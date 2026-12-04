@@ -944,6 +944,12 @@ export function overlayLiveLanes(
   let changed = false
 
   const ownedElsewhere = (session: SessionInfo): boolean => {
+    // `authoritativeOwners` comes from the window gateway's `$projectTree` only;
+    // foreign-gateway projects already scope their live rows by connectionId.
+    if (project.connectionId) {
+      return false
+    }
+
     const owner = ownerOf(authoritativeOwners, session)
 
     return Boolean(owner) && owner !== project.id
@@ -997,6 +1003,45 @@ interface PreviewOverlayOptions {
   rankIds?: string[]
 }
 
+function buildForeignOwnersByConnection(projects: SidebarProjectTree[]): Map<string, Map<string, string>> {
+  const foreignOwnersByConnection = new Map<string, Map<string, string>>()
+
+  for (const project of projects) {
+    if (!project.connectionId || project.isNoProject) {
+      continue
+    }
+
+    let connOwners = foreignOwnersByConnection.get(project.connectionId)
+
+    if (!connOwners) {
+      connOwners = new Map()
+      foreignOwnersByConnection.set(project.connectionId, connOwners)
+    }
+
+    for (const id of project.sessionIds ?? []) {
+      connOwners.set(id, project.id)
+    }
+  }
+
+  return foreignOwnersByConnection
+}
+
+function resolvePreviewProjectOwner(
+  session: SessionInfo,
+  explicitProjects: ProjectInfo[],
+  windowOwners: ReadonlyMap<string, string>,
+  foreignOwnersByConnection: ReadonlyMap<string, ReadonlyMap<string, string>>
+): null | string {
+  const connId = (session.connection_id || '').trim()
+  const foreignOwners = connId ? foreignOwnersByConnection.get(connId) : undefined
+
+  if (foreignOwners) {
+    return ownerOf(foreignOwners, session) ?? (isDetachedSession(session) ? NO_PROJECT_ID : null)
+  }
+
+  return ownerOf(windowOwners, session) ?? sessionBucketId(session, explicitProjects)
+}
+
 /** Merge live sessions into per-project overview previews, keyed by project id. */
 export function overlayLivePreviews(
   projects: SidebarProjectTree[],
@@ -1006,14 +1051,15 @@ export function overlayLivePreviews(
   { ownerKey, removed = NO_REMOVED, rankIds }: PreviewOverlayOptions = {}
 ): Record<string, SessionInfo[]> {
   const byProject = new Map<string, SessionInfo[]>()
-  const authoritativeOwners = projectOwnerBySessionId(projects)
+  const windowOwners = projectOwnerBySessionId(projects.filter(project => !project.connectionId || project.isNoProject))
+  const foreignOwnersByConnection = buildForeignOwnersByConnection(projects)
 
   for (const session of live) {
     if (removed.has(session.id)) {
       continue
     }
 
-    const projectId = ownerOf(authoritativeOwners, session) ?? sessionBucketId(session, explicitProjects)
+    const projectId = resolvePreviewProjectOwner(session, explicitProjects, windowOwners, foreignOwnersByConnection)
 
     if (!projectId) {
       continue

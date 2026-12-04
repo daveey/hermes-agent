@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 
 import { resolveProfileBackendRoute } from './connection-config'
+import { reuseMatchingPrimaryRemoteBackend } from './connection-registry'
 import { desktopConnectionRequestInheritsPrimary, resolveDesktopConnectionRequest } from './desktop-profile'
 import { joinPrimaryBoot, primaryBootRequest, primaryProfileRestorable } from './primary-boot-join'
 import { PrimaryProfilePin } from './primary-profile-pin'
@@ -131,4 +132,67 @@ test('a default profile kept local with only remembered SSH settings still repai
 
   assert.deepEqual(reads, ['profiles'])
   assert.equal(connection.profile, 'default')
+})
+
+test('passive primary boot refuses to cold-spawn when no primary connection is live and forwards passive through reuseMatchingPrimaryRemoteBackend', async () => {
+  const pin = new PrimaryProfilePin()
+  const request = primaryBootRequest('default', 'default', true)
+  const route = resolveProfileBackendRoute('default', { globalRemote: true, primaryProfile: 'default' })
+  let started = false
+
+  await assert.rejects(
+    () =>
+      joinPrimaryBoot(request, route, {
+        hasLivePrimary: () => false,
+        onPassiveMiss: key => {
+          throw new Error(`Passive backend read refused cold spawn for "${key}"`)
+        },
+        passive: true,
+        primaryKey: () => pin.resolve(() => 'default'),
+        resolveRoute: key => resolveProfileBackendRoute(key, { globalRemote: true, primaryProfile: key }),
+        start: async () => {
+          started = true
+
+          return { mode: 'remote' }
+        }
+      }),
+    /Passive backend read refused cold spawn for "default"/
+  )
+  assert.equal(started, false)
+
+  // Forwarding `{ passive: true }` through reuseMatchingPrimaryRemoteBackend's ensurePrimary rejects when disconnected.
+  const registry = {
+    version: 2 as const,
+    primary: 'hermes-hub',
+    launchMode: 'primary' as const,
+    lastUsed: 'hermes-hub',
+    connections: [{ id: 'hermes-hub', label: 'hub (EC2)', kind: 'remote' as const, url: 'https://hub.example.test' }]
+  }
+
+  let receivedPassive = false
+  await assert.rejects(
+    () =>
+      reuseMatchingPrimaryRemoteBackend({
+        connectionId: 'hermes-hub',
+        ensurePrimary: async targetProfile => {
+          receivedPassive = true
+
+          return joinPrimaryBoot(primaryBootRequest(targetProfile, 'default', false), route, {
+            hasLivePrimary: () => false,
+            onPassiveMiss: key => {
+              throw new Error(`Passive miss: ${key}`)
+            },
+            passive: true,
+            primaryKey: () => 'default',
+            resolveRoute: () => route,
+            start: async () => ({ baseUrl: 'https://hub.example.test', mode: 'remote' as const, wsUrl: 'wss://hub.example.test/ws', token: '' })
+          }).then(res => res.descriptor as any)
+        },
+        profile: 'default',
+        registry: registry as any,
+        source: registry.connections[0] as any
+      }),
+    /Passive miss: default/
+  )
+  assert.equal(receivedPassive, true)
 })

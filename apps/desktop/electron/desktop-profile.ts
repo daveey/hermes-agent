@@ -372,3 +372,66 @@ export function createDesktopProfilePreferences(
     setDefault
   }
 }
+
+export function validateRouteAgainstConnections(
+  route: DesktopProfileRoute,
+  connections: ReadonlyArray<{ id: string }>
+): void {
+  if (route.connectionId && !connections.some(source => source.id === route.connectionId)) {
+    throw new Error(`No connection with id "${route.connectionId}".`)
+  }
+}
+
+export function syncDefaultRouteToConnectionsRegistry<
+  T extends { connections: Array<{ id: string }>; lastUsed?: string | null; primary?: string | null }
+>(
+  route: DesktopProfileRoute | null,
+  deps: {
+    assertCanMutatePrimary: () => void
+    log: (message: string) => void
+    onSaved: (connectionId: string) => void
+    readRegistry: () => T
+    setLastUsed: (registry: T, id: string) => T
+    setPrimary: (registry: T, id: string) => T
+    writeRegistry: (registry: T) => void
+  }
+): void {
+  const connectionId = route?.connectionId
+
+  if (!connectionId) {
+    return
+  }
+
+  try {
+    let registry = deps.readRegistry()
+
+    if (!registry.connections.some(source => source.id === connectionId)) {
+      return
+    }
+
+    let changed = false
+
+    if (registry.lastUsed !== connectionId) {
+      registry = deps.setLastUsed(registry, connectionId)
+      changed = true
+    }
+
+    try {
+      deps.assertCanMutatePrimary()
+
+      if (registry.primary !== connectionId) {
+        registry = deps.setPrimary(registry, connectionId)
+        changed = true
+      }
+    } catch {
+      // Managed primary routing is locked by admin policy; lastUsed still updates.
+    }
+
+    if (changed) {
+      deps.writeRegistry(registry)
+      deps.onSaved(connectionId)
+    }
+  } catch (error) {
+    deps.log(`[connections] could not sync default route to connections registry: ${(error as Error).message}`)
+  }
+}

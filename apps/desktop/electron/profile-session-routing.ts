@@ -1,3 +1,5 @@
+import { type CachedRegistrySessionRows, registrySessionRowsCache } from './connection-caches'
+
 interface SessionListResponse {
   sessions: unknown[]
   total: number
@@ -309,6 +311,7 @@ export async function fetchPrimaryProfileSessions(
   options: { prefixForMerge?: boolean; aggregate?: ProfileSessionAggregateFetchOptions } = {}
 ): Promise<ProfileSessionsResponse> {
   const aggregate = options.aggregate
+
   const fetchJson =
     aggregate && resolveProfileSessionAggregateRoute(aggregate) === 'global-remote'
       ? aggregate.fetchJsonForGlobalRemote
@@ -454,7 +457,8 @@ interface PagedSessionRows {
 async function fetchSessionRowsInPages(
   basePath: string,
   searchParams: URLSearchParams,
-  getPage: (path: string) => Promise<unknown>
+  getPage: (path: string) => Promise<unknown>,
+  onError?: (error: unknown) => void
 ): Promise<PagedSessionRows | null> {
   const requestedLimit = Number(searchParams.get('limit'))
   const requestedOffset = Number(searchParams.get('offset') || '0')
@@ -546,9 +550,156 @@ async function fetchSessionRowsInPages(
     }
 
     return { rows: sessions, first }
-  } catch {
+  } catch (error) {
+    onError?.(error)
+
     return null
   }
+}
+
+const MAX_REGISTRY_SESSION_CACHE_CONNECTIONS = 32
+const MAX_REGISTRY_SESSION_CACHE_QUERIES = 32
+
+function cloneSessionRows(rows: unknown[]): unknown[] {
+  return rows.map(row => (row && typeof row === 'object' ? { ...(row as Record<string, unknown>) } : row))
+}
+
+function cloneCachedPagedRows(cached: CachedRegistrySessionRows): PagedSessionRows {
+  return {
+    first:
+      cached.first && typeof cached.first === 'object'
+        ? { ...(cached.first as Record<string, unknown>) }
+        : cached.first,
+    rows: cloneSessionRows(cached.rows)
+  }
+}
+
+function registrySessionQueryKey(profileScope: string, basePath: string, params: URLSearchParams): string {
+  const sorted = [...params.entries()]
+    .sort(([aKey, aVal], [bKey, bVal]) => aKey.localeCompare(bKey) || aVal.localeCompare(bVal))
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&')
+
+  return `${profileScope}\0${basePath}?${sorted}`
+}
+
+function getCachedRegistrySessionRows(connectionId: string, queryKey: string): PagedSessionRows | null {
+  const perConnection = registrySessionRowsCache.get(connectionId)
+  const hit = perConnection?.get(queryKey)
+
+  return hit ? cloneCachedPagedRows(hit) : null
+}
+
+function setCachedRegistrySessionRows(connectionId: string, queryKey: string, value: PagedSessionRows): void {
+  let perConnection = registrySessionRowsCache.get(connectionId)
+
+  if (!perConnection) {
+    if (registrySessionRowsCache.size >= MAX_REGISTRY_SESSION_CACHE_CONNECTIONS) {
+      const oldestConnection = registrySessionRowsCache.keys().next().value
+
+      if (oldestConnection !== undefined) {
+        registrySessionRowsCache.delete(oldestConnection)
+      }
+    }
+
+    perConnection = new Map()
+  } else {
+    // Refresh connection recency on write.
+    registrySessionRowsCache.delete(connectionId)
+  }
+
+  registrySessionRowsCache.set(connectionId, perConnection)
+
+  if (perConnection.has(queryKey)) {
+    perConnection.delete(queryKey)
+  } else if (perConnection.size >= MAX_REGISTRY_SESSION_CACHE_QUERIES) {
+    const oldestQuery = perConnection.keys().next().value
+
+    if (oldestQuery !== undefined) {
+      perConnection.delete(oldestQuery)
+    }
+  }
+
+  perConnection.set(queryKey, cloneCachedPagedRows(value))
+}
+
+/** Forget cached session rows for one connection (or every connection when omitted). */
+export function clearRegistrySessionRowsCache(connectionId?: string): void {
+  if (connectionId === undefined) {
+    registrySessionRowsCache.clear()
+
+    return
+  }
+
+  registrySessionRowsCache.delete(connectionId)
+}
+
+function httpStatusOfError(err: unknown): number | null {
+  if (!err || typeof err !== 'object') {
+    return null
+  }
+
+  const candidate = (err as { statusCode?: unknown }).statusCode ?? (err as { status?: unknown }).status
+
+  if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+    return candidate
+  }
+
+  const message = err instanceof Error ? err.message : ''
+  const match = message.match(/(?:^\s*|error:\s*|http\s+)(\d{3})\b/i)
+
+  return match ? Number(match[1]) : null
+}
+
+function isTransientRegistryReadFailure(err: unknown): boolean {
+  const status = httpStatusOfError(err)
+
+  if (status !== null) {
+    return status >= 500 || status === 408 || status === 429
+  }
+
+  return true
+}
+
+async function fetchSessionRowsWithSwr(
+  connectionId: string,
+  profileScope: string,
+  basePath: string,
+  params: URLSearchParams,
+  getPage: (path: string) => Promise<unknown>
+): Promise<PagedSessionRows | null> {
+  const queryKey = registrySessionQueryKey(profileScope, basePath, params)
+  let failure: unknown = undefined
+  let failed = false
+
+  const read = await fetchSessionRowsInPages(basePath, params, getPage, error => {
+    failed = true
+    failure = error
+  })
+
+  if (read) {
+    // If the aggregate endpoint returned 0 rows alongside profile scan errors
+    // (e.g. Aurora CP restarting), serve last-good snapshot instead of wiping.
+    if (read.rows.length === 0 && errorsOf(read.first)?.length) {
+      const cached = getCachedRegistrySessionRows(connectionId, queryKey)
+
+      if (cached) {
+        return cached
+      }
+    }
+
+    setCachedRegistrySessionRows(connectionId, queryKey, read)
+
+    return read
+  }
+
+  if (failed && !isTransientRegistryReadFailure(failure)) {
+    registrySessionRowsCache.get(connectionId)?.delete(queryKey)
+
+    return null
+  }
+
+  return getCachedRegistrySessionRows(connectionId, queryKey)
 }
 
 /**
@@ -562,8 +713,8 @@ async function fetchSessionRowsInPages(
  * are. Do not add include_hidden here; the Bots view has its own scoped
  * browser for those.
  *
- * A dead or erroring gateway contributes nothing rather than breaking the
- * sidebar.
+ * A dead or erroring gateway serves its bounded last-good snapshot (stale-while-
+ * revalidate) when available, or contributes nothing rather than breaking the sidebar.
  */
 export async function fetchRegistrySessionRows(
   sources: RegistrySessionSource[],
@@ -628,13 +779,17 @@ export async function fetchRegistrySessionRows(
   const readEachBackend = (source: RegistrySessionSource) =>
     Promise.all(
       source.backends.map(async ({ descriptor, profileLabel }) => {
+        const label = profileLabel || 'default'
         const params = new URLSearchParams(searchParams)
         params.delete('profile')
-        const read = await fetchSessionRowsInPages('/api/sessions', params, path => getJson(descriptor, path))
+
+        const read = await fetchSessionRowsWithSwr(source.connectionId, label, '/api/sessions', params, path =>
+          getJson(descriptor, path)
+        )
 
         if (read) {
-          recordTotals(read.first, source.connectionId, profileLabel || 'default')
-          tag(read.rows, source.connectionId, profileLabel || 'default')
+          recordTotals(read.first, source.connectionId, label)
+          tag(read.rows, source.connectionId, label)
         }
       })
     )
@@ -661,7 +816,14 @@ export async function fetchRegistrySessionRows(
       const params = new URLSearchParams(searchParams)
       params.set('profile', 'all')
       const getShared = (path: string) => getJson(shared.descriptor, path)
-      const aggregate = await fetchSessionRowsInPages('/api/profiles/sessions', params, getShared)
+
+      const aggregate = await fetchSessionRowsWithSwr(
+        source.connectionId,
+        '__aggregate__',
+        '/api/profiles/sessions',
+        params,
+        getShared
+      )
 
       if (aggregate) {
         recordTotals(aggregate.first, source.connectionId, null)
@@ -681,7 +843,14 @@ export async function fetchRegistrySessionRows(
       // Older remote without the aggregator: its own default-profile list.
       const flat = new URLSearchParams(searchParams)
       flat.delete('profile')
-      const read = await fetchSessionRowsInPages('/api/sessions', flat, getShared)
+
+      const read = await fetchSessionRowsWithSwr(
+        source.connectionId,
+        '__flat_default__',
+        '/api/sessions',
+        flat,
+        getShared
+      )
 
       if (read) {
         recordTotals(read.first, source.connectionId, 'default')
@@ -880,10 +1049,17 @@ export async function mergeRegistrySessionRows(
     }
   }
 
-  return applyRegistrySessionTotals(registryRows, merged.slice(before), reportedTotals, profileTotals, merged.slice(0, before), {
-    ...identity,
-    backendIds
-  })
+  return applyRegistrySessionTotals(
+    registryRows,
+    merged.slice(before),
+    reportedTotals,
+    profileTotals,
+    merged.slice(0, before),
+    {
+      ...identity,
+      backendIds
+    }
+  )
 }
 
 /**
@@ -1243,7 +1419,9 @@ export function composeUnifiedSessionResponse(
 
   return {
     ...(base as Record<string, unknown>),
-    sessions: options.archivedOnly ? archivedOnlyWindow(merged, offset, limit) : mergeProfileSessionWindow(merged, offset, limit),
+    sessions: options.archivedOnly
+      ? archivedOnlyWindow(merged, offset, limit)
+      : mergeProfileSessionWindow(merged, offset, limit),
     total,
     profile_totals: profileTotals,
     limit,
@@ -1303,7 +1481,11 @@ function recencyOf(row: any): number {
 }
 
 function sortedWindow(rows: unknown[], key: (row: any) => number, offset: number, limit: number): unknown[] {
-  return mergeProfileSessionWindow([...rows].sort((a, b) => key(b) - key(a)), offset, limit)
+  return mergeProfileSessionWindow(
+    [...rows].sort((a, b) => key(b) - key(a)),
+    offset,
+    limit
+  )
 }
 
 function failedProfiles(errors: SessionScanError[]): Record<string, { failed: true; retry: true; error: string }> {
@@ -1344,7 +1526,7 @@ async function readProfileSessionRows(url: URL, profile: string, want: number, f
   const archivedOnly = url.searchParams.get('archived') === 'only'
   let archivedRows = 0
 
-  for (let offset = 0; ; ) {
+  for (let offset = 0; ;) {
     const params = new URLSearchParams(url.searchParams)
     const remaining = archivedOnly ? want - archivedRows : want - offset
     const limit = Math.min(PROFILE_SESSION_PAGE_CAP, Math.max(0, remaining))
@@ -1402,7 +1584,10 @@ async function allProfilesSessionList(url: URL, profiles: readonly string[], fet
   const limit = Math.max(0, Number(url.searchParams.get('limit') ?? 20) || 0)
   const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0)
   const created = url.searchParams.get('order') === 'created'
-  const reads = await readEachProfile(profiles, profile => readProfileSessionRows(url, profile, limit + offset, fetchPage))
+
+  const reads = await readEachProfile(profiles, profile =>
+    readProfileSessionRows(url, profile, limit + offset, fetchPage)
+  )
 
   const rows: unknown[] = []
   const totals: Record<string, number> = {}
@@ -1439,7 +1624,11 @@ async function allProfilesSidebar(url: URL, profiles: readonly string[], fetchPa
   const cap = (key: string, fallback: number) =>
     Math.min(Math.max(Number(url.searchParams.get(key)) || fallback, 1), PROFILE_SESSION_PAGE_CAP)
 
-  const caps = { recents: cap('recents_limit', 20), cron: cap('cron_limit', 50), messaging: cap('messaging_limit', 100) }
+  const caps = {
+    recents: cap('recents_limit', 20),
+    cron: cap('cron_limit', 50),
+    messaging: cap('messaging_limit', 100)
+  }
 
   const reads = await readEachProfile(profiles, profile => {
     const params = new URLSearchParams(url.searchParams)
@@ -1499,7 +1688,12 @@ async function allProfilesSidebar(url: URL, profiles: readonly string[], fetchPa
   const live = profiles.filter(profile => !(profile in storage))
 
   if (live.length && !contributed && live.every(profile => failed.some(err => err.profile === profile))) {
-    const failedSlice = (extra = {}) => ({ failed: true, retry: true, errors: failed.map(err => ({ ...err })), ...extra })
+    const failedSlice = (extra = {}) => ({
+      failed: true,
+      retry: true,
+      errors: failed.map(err => ({ ...err })),
+      ...extra
+    })
 
     return {
       recents: failedSlice({ profiles_truncated: {}, profiles_usage: {} }),
@@ -1580,7 +1774,9 @@ export function isAllProfilesAggregateRequest(method: string | undefined, path: 
   return (
     (verb === 'GET' && pathname === '/api/profiles/projects/tree') ||
     (verb === 'POST' && pathname === '/api/profiles/sessions/pull-requests') ||
-    (verb === 'GET' && pathname === '/api/cron/jobs' && (url.searchParams.get('profile') || 'all').trim().toLowerCase() === 'all')
+    (verb === 'GET' &&
+      pathname === '/api/cron/jobs' &&
+      (url.searchParams.get('profile') || 'all').trim().toLowerCase() === 'all')
   )
 }
 
@@ -1744,7 +1940,9 @@ export async function fetchAllProfilesAggregatePerProfile(
   })
 
   if (!reads.some(read => !('error' in read))) {
-    throw new Error(reads.map(read => ('error' in read ? `${read.profile}: ${read.error}` : '')).join('; ') || 'No profiles to read')
+    throw new Error(
+      reads.map(read => ('error' in read ? `${read.profile}: ${read.error}` : '')).join('; ') || 'No profiles to read'
+    )
   }
 
   const pathname = url.pathname.replace(/\/+$/, '')

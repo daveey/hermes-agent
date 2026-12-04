@@ -212,8 +212,7 @@ import {
   updateEligibility,
   upsertConnection
 } from './connection-registry'
-import type { RegistryConnection } from './connection-registry'
-import type { RosterProfileMetadata } from './connection-registry'
+import type { RegistryConnection, RosterProfileMetadata } from './connection-registry'
 import { forgetRemovedGlobalRoute, registerGlobalRoute, removeSavedConnection } from './connection-registry-remove'
 import { buildRemoteBlock } from './connection-remote-block'
 import { liveWindowState, overlayWindowState } from './connection-window-state'
@@ -231,7 +230,9 @@ import {
   type DesktopProfileRoute,
   registerDesktopProfilePreferenceIpc,
   resolveDesktopConnectionRequest,
-  resolveDesktopWindowLaunch
+  resolveDesktopWindowLaunch,
+  syncDefaultRouteToConnectionsRegistry,
+  validateRouteAgainstConnections
 } from './desktop-profile'
 import { registryPrimaryBootRoute, resolveDesktopRemoteRoute, v1SshTerminalPoolKey } from './desktop-remote-route'
 import { type DesktopSharedMetrics, registerDesktopSharedMetrics } from './desktop-shared-metrics'
@@ -8337,6 +8338,16 @@ async function saveRegistryConnection(input: any = {}) {
 const desktopProfilePreferences = createDesktopProfilePreferences(DESKTOP_PROFILE_CONFIG_PATH, {
   validateRoute: validateDesktopProfileRoute,
   onDefaultChanged: route => {
+    syncDefaultRouteToConnectionsRegistry(route, {
+      assertCanMutatePrimary: assertCanMutateManagedPrimaryRouting,
+      log: rememberLog,
+      onSaved: connectionId => broadcastConnectionsChanged({ connectionId, reason: 'saved' }),
+      readRegistry: readDesktopConnectionsRegistry,
+      setLastUsed: setLastUsedConnection,
+      setPrimary: setPrimaryConnection,
+      writeRegistry: writeDesktopConnectionsRegistry
+    })
+
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.webContents.isDestroyed()) {
         win.webContents.send('hermes:profile:default:changed', route)
@@ -8346,12 +8357,7 @@ const desktopProfilePreferences = createDesktopProfilePreferences(DESKTOP_PROFIL
 })
 
 function validateDesktopProfileRoute(route: DesktopProfileRoute) {
-  if (
-    route.connectionId &&
-    !readDesktopConnectionsRegistry().connections.some((source: { id: string }) => source.id === route.connectionId)
-  ) {
-    throw new Error(`No connection with id "${route.connectionId}".`)
-  }
+  validateRouteAgainstConnections(route, readDesktopConnectionsRegistry().connections)
 }
 
 function readActiveDesktopProfile() {
@@ -8362,16 +8368,7 @@ function writeActiveDesktopProfile(name: string | null): string | null {
   return desktopProfilePreferences.remember(name)
 }
 
-// Seed active-profile.json from the best available signal when the file does
-// not yet exist.  Runs exactly once (no-op once the file exists).  Priority:
-//   1. Legacy ~/.hermes/active_profile (explicit CLI choice via hermes profile use)
-//   2. Running gateway (gateway.pid with verified liveness + hermes identity)
-//   3. state.db heuristics (hybrid recency×size score picks the primary workspace)
-// The stored JSON includes _migrated:true so the renderer can optionally surface
-// a one-time notification that the profile was auto-detected.
-//
-// Decision logic lives in profile-migration.ts (pure + unit-tested). This wrapper
-// just wires Electron/Node fs into a MigrationDeps bag and delegates.
+// Seed active-profile.json once when missing (decision logic in profile-migration.ts).
 let activeProfileMigrationAttempted = false
 
 function migrateActiveProfileIfMissing() {
@@ -9933,6 +9930,9 @@ async function ensureBackend(
   if (route.backend === 'primary') {
     const joined = await launchedProfiles.serveByScope(key, routeOpts, () =>
       joinPrimaryBoot(request, route, {
+        hasLivePrimary: () => Boolean(backendConnectionState.getPromise()),
+        onPassiveMiss: target => assertNotPassiveSpawn(true, target),
+        passive,
         primaryKey: primaryProfileKey,
         resolveRoute: next => resolveProfileBackendRoute(next, profileRouteOptions(next, opts.request)),
         start: boot => startHermes(boot.key, boot.inheritsPrimary)
@@ -10067,7 +10067,7 @@ async function ensureRegistryBackend(
   const sharedPrimary: (ResolvedConnectionDescriptor & SharedRegistryProfileScope) | null =
     await reuseMatchingPrimaryRemoteBackend({
       connectionId: id,
-      ensurePrimary: ensureBackend,
+      ensurePrimary: targetProfile => ensureBackend(targetProfile, { passive }),
       profile,
       registry,
       source

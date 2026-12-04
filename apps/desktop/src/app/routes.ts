@@ -5,6 +5,7 @@ import { noteActiveTreeGroup, revealTreePane } from '@/components/pane-shell/tre
 import { registry } from '@/contrib/registry'
 import type { Contribution } from '@/contrib/types'
 import type { InterfaceTier } from '@/store/interface-mode'
+import { $workspaceIsPage } from '@/store/workspace-page-state'
 
 type NavigateLike = (to: string, options?: { replace?: boolean }) => void
 
@@ -275,7 +276,7 @@ export function isWorkspacePageRoute(to: string): boolean {
  *  (which owns the router location); the workspace pane contribution mirrors
  *  it as `headerVeto` so the zone tab bar stands down on pages. Overlays
  *  (settings/…) don't count — the chat stays beneath them. */
-export const $workspaceIsPage = atom(false)
+export { $workspaceIsPage }
 
 /** Page-owned controls (kanban's board switcher) projected into the workspace
  *  panel's tab-header space while `$workspaceIsPage` holds — the page's title

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 
-import { test } from 'vitest'
+import { beforeEach, test } from 'vitest'
 
 import {
   applyRegistrySessionTotals,
   assembleSidebarSessionSlices,
   buildSidebarSessionSliceParams,
+  clearRegistrySessionRowsCache,
   composeUnifiedSessionResponse,
   fetchAllProfilesAggregatePerProfile,
   fetchAllProfilesSessionsPerProfile,
@@ -30,6 +31,10 @@ import {
   tagRegistrySessionResponse,
   tagRemoteSessionRows
 } from './profile-session-routing'
+
+beforeEach(() => {
+  clearRegistrySessionRowsCache()
+})
 
 test('remote session routing includes the mutation snapshot and session reads, no other child route', () => {
   assert.equal(isRemoteSessionRequestPath('/api/sessions/stored-session'), true)

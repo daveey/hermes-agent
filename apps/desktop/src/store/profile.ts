@@ -28,6 +28,7 @@ import {
   openGatewayForAgent,
   openGatewayForProfile
 } from '@/store/gateway'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { notifyError } from '@/store/notifications'
 import { notifyRemoteOverrideAuthFailure } from '@/store/profile-remote-override'
 import { dismissProfileSwitchFailure, invalidateProfileSwitch, trackProfileSwitch } from '@/store/profile-switch-state'
@@ -677,6 +678,58 @@ async function resolveConnectionForProfile(profile: string): Promise<HermesConne
   }
 }
 
+function isDescriptorSharedPrimary(descriptor: HermesConnection | null | undefined): boolean {
+  if (!descriptor) {
+    return false
+  }
+
+  if (descriptor.sharedPrimary === true) {
+    return true
+  }
+
+  const primaryConnId = $primaryGatewayRoute.get().connectionId
+
+  return Boolean(primaryConnId && descriptor.connectionId === primaryConnId && descriptor.sharedRemote === true)
+}
+
+function nonLocalActiveConnectionId(forceLegacyRoute: boolean): null | string {
+  if (forceLegacyRoute) {
+    return null
+  }
+
+  try {
+    const id = activeGatewayConnectionId?.() ?? null
+
+    return id && id !== LOCAL_CONNECTION_ID ? id : null
+  } catch {
+    return null
+  }
+}
+
+function initialProfileDescriptorLookup(target: string, forceLegacyRoute: boolean): Promise<HermesConnection | null> {
+  const preConnId = nonLocalActiveConnectionId(forceLegacyRoute)
+
+  if (preConnId && preConnId === $primaryGatewayRoute.get().connectionId && window.hermesDesktop?.getConnectionFor) {
+    return resolveConnectionForAgent(preConnId, target)
+  }
+
+  return resolveConnectionForProfile(target)
+}
+
+async function upgradeLandedProfileDescriptor(
+  initialConnection: HermesConnection | null,
+  target: string,
+  forceLegacyRoute: boolean
+): Promise<HermesConnection | null> {
+  const landedConnId = nonLocalActiveConnectionId(forceLegacyRoute)
+
+  if (landedConnId && initialConnection?.connectionId !== landedConnId && window.hermesDesktop?.getConnectionFor) {
+    return (await resolveConnectionForAgent(landedConnId, target)) ?? initialConnection
+  }
+
+  return initialConnection
+}
+
 // Make `profile`'s backend the active gateway, lazily opening its socket if it
 // isn't live yet. Unlike the old single-socket swap, background profiles keep
 // their sockets — so their sessions keep streaming concurrently. A null/empty
@@ -726,16 +779,18 @@ export async function ensureGatewayProfile(
     }
 
     const routeKey = normalizeProfileKey(activeGatewayProfileKey())
+    const descriptor = $connection.get()
+    const activeConnId = nonLocalActiveConnectionId(forceLegacyRoute)
+
+    if (activeConnId && descriptor?.connectionId && descriptor.connectionId !== activeConnId) {
+      return false
+    }
 
     if (routeKey === target) {
       return true
     }
 
-    const descriptor = $connection.get()
-
-    return Boolean(
-      descriptor && descriptor.sharedPrimary === true && normalizeProfileKey(descriptor.profile) === target
-    )
+    return Boolean(isDescriptorSharedPrimary(descriptor) && normalizeProfileKey(descriptor?.profile) === target)
   }
 
   if (!gatewaySwitch && routeAgrees()) {
@@ -769,7 +824,12 @@ export async function ensureGatewayProfile(
     // syncConnectionToActiveProfile await left a window where $gateway
     // already targeted the new backend while $connection still described the
     // previous one, and remote-aware paths announced the wrong mode (#46651).
-    const [connection] = await Promise.all([resolveConnectionForProfile(target), ensureGatewayForProfile(target)])
+    const [initialConnection] = await Promise.all([
+      initialProfileDescriptorLookup(target, forceLegacyRoute),
+      ensureGatewayForProfile(target)
+    ])
+
+    const connection = await upgradeLandedProfileDescriptor(initialConnection, target, forceLegacyRoute)
 
     // ONE publication frame. batch() defers Nanostores' notifications to the
     // end of the callback, so the profile pointer and the connection
@@ -789,7 +849,7 @@ export async function ensureGatewayProfile(
     // switching must never turn registry churn into dead profile clicks
     // (#89622).
     const routeKey = normalizeProfileKey(activeGatewayProfileKey())
-    const sharedPrimary = connection?.sharedPrimary === true
+    const sharedPrimary = isDescriptorSharedPrimary(connection)
     const landed = sharedPrimary || routeKey === target
 
     if (!landed) {

@@ -43,6 +43,7 @@ import {
 import { currentUserSessionOpen, LAUNCH_USER_SESSION_OPEN } from '@/store/session-open-intent'
 import { reloadOpenStarmapGraph, resetStarmapGraph } from '@/store/starmap'
 import { isPeerInstanceWindow, windowProfileOverride } from '@/store/windows'
+import { $workspaceIsPage } from '@/store/workspace-page-state'
 
 import { launchTargetUnreachable, servedProfileSet, startupProfileForConnection } from './startup-profile-restore'
 
@@ -158,6 +159,7 @@ export function _resetConnectionsForTests(): void {
   switchRevision = 0
   tentativeRehome = null
   $pendingConnectionId.set(null)
+  $workspaceIsPage.set(false)
 }
 
 // A gateway pick is a new-chat intent on THAT gateway: keep the registry
@@ -471,6 +473,24 @@ async function restorePreferredConnection(
   }
 }
 
+function shouldSkipDefaultRouteRestore(userOpenSince: number): { onPageRoute: boolean; skip: boolean } {
+  const onPageRoute = $workspaceIsPage.get()
+
+  if (onPageRoute) {
+    return { onPageRoute: true, skip: false }
+  }
+
+  const skip =
+    Boolean($activeSessionId.get()) ||
+    (Boolean($selectedStoredSessionId.get()) && currentUserSessionOpen() !== userOpenSince)
+
+  return { onPageRoute: false, skip }
+}
+
+function resolvePreserveRouteOption(options: SelectConnectionOptions): boolean {
+  return options.preserveRoute !== undefined ? options.preserveRoute : $workspaceIsPage.get()
+}
+
 function userActedDuringBoot(freshSessionRequest: number, userOpenSince: number): boolean {
   return (
     switchRevision > 0 ||
@@ -526,7 +546,9 @@ export async function initializeConnectionsRegistry(): Promise<DesktopConnection
   const defaultRoute = $defaultProfileRoute.get()
 
   if (defaultRoute) {
-    if ($activeSessionId.get() || $selectedStoredSessionId.get()) {
+    const { onPageRoute, skip } = shouldSkipDefaultRouteRestore(userOpenSince)
+
+    if (skip) {
       return registry
     }
 
@@ -537,7 +559,11 @@ export async function initializeConnectionsRegistry(): Promise<DesktopConnection
     }
 
     if (registry.connections.some(connection => connection.id === connectionId)) {
-      await restoreConnection(connectionId, { profile: defaultRoute.profile, userOpenSince })
+      await restoreConnection(connectionId, {
+        preserveRoute: onPageRoute,
+        profile: defaultRoute.profile,
+        userOpenSince
+      })
     }
 
     return $connectionsRegistry.get() ?? registry
@@ -720,8 +746,10 @@ export async function selectConnection(connectionId: string, options: SelectConn
     return
   }
 
+  const preserveRoute = resolvePreserveRouteOption(options)
+
   if (pendingTarget === null && currentConnectionId === connectionId && currentProfile === targetProfile) {
-    await settleLivePair(connectionId, targetProfile, restoreOnBoot, options.preserveRoute)
+    await settleLivePair(connectionId, targetProfile, restoreOnBoot, preserveRoute)
 
     return
   }
@@ -779,7 +807,7 @@ export async function selectConnection(connectionId: string, options: SelectConn
       setActiveSessionId(null)
       setSelectedStoredSessionId(null)
       const restore = draftBeforePick(ahead)
-      rehomeNewChatDraft(targetProfile, restoreOnBoot, connectionId, options.preserveRoute)
+      rehomeNewChatDraft(targetProfile, restoreOnBoot, connectionId, preserveRoute)
 
       const rehome: DraftRehome = {
         intent: currentNewChatIntent(),
@@ -787,7 +815,7 @@ export async function selectConnection(connectionId: string, options: SelectConn
         restore,
         revision,
         undoneAs: null,
-        preserveRoute: options.preserveRoute ?? false
+        preserveRoute
       }
 
       tentativeRehome = rehome

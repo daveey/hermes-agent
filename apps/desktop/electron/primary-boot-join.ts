@@ -30,11 +30,18 @@ export async function joinPrimaryBoot<Connection extends object, Route extends {
   request: PrimaryBootRequest,
   route: Route,
   deps: {
+    hasLivePrimary?: () => boolean
+    onPassiveMiss?: (key: string) => void
+    passive?: boolean
     primaryKey: () => string
     resolveRoute: (key: string) => Route
     start: (request: PrimaryBootRequest) => Promise<Connection>
   }
 ) {
+  if (deps.passive && deps.hasLivePrimary && !deps.hasLivePrimary()) {
+    deps.onPassiveMiss?.(request.key)
+  }
+
   const connection = await deps.start(request)
   const key = request.inheritsPrimary ? deps.primaryKey() : request.key
   const settled = key === request.key ? route : deps.resolveRoute(key)

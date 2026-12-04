@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useMemo } from 'react'
 
+import type { DesktopConnectionsRegistry } from '@/global'
 import { useI18n } from '@/i18n'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $activeConnectionId } from '@/store/connections'
@@ -10,7 +11,8 @@ import {
   gatewayRouteKey,
   loadGatewayProjectLooks
 } from '@/store/gateway-project-looks'
-import type { AgentProfileRoute } from '@/store/profile'
+import { $profiles, $profileScope, type AgentProfileRoute, ALL_PROFILES } from '@/store/profile'
+import { $foreignGatewayProjectTrees } from '@/store/projects'
 import type { SessionInfo } from '@/types/hermes'
 
 import { gatewayLabel } from '../gateway-group-model'
@@ -48,6 +50,22 @@ export function useSessionOwners(): SessionOwners {
   }, [registry, activeConnectionId])
 }
 
+function hasMultipleVisibleRegistryConnections(registry: DesktopConnectionsRegistry | null): boolean {
+  let visible = 0
+
+  for (const entry of registry?.connections ?? []) {
+    if (!(entry as { hidden?: boolean }).hidden) {
+      visible += 1
+
+      if (visible > 1) {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
 /** The window gateway's project tree plus the rows other gateways own (`withGatewayProjectRows`),
  *  and the row ownership it was filed by. */
 export function useGatewayProjectTree(
@@ -56,20 +74,30 @@ export function useGatewayProjectTree(
 ): { owners: SessionOwners; ownerKey: SessionOwnerKey; tree: SidebarProjectTree[] } {
   const { t } = useI18n()
   const registry = useStore($connectionsRegistry)
+  const profileScope = useStore($profileScope)
+  const profiles = useStore($profiles)
   const owners = useSessionOwners()
   const localLabel = t.settings.gateway.webappHostTitle
 
   const looks = useStore($gatewayProjectLooks)
+  const foreignTrees = useStore($foreignGatewayProjectTrees)
+
+  const showForeignTrees =
+    profileScope === ALL_PROFILES && (profiles.length > 1 || hasMultipleVisibleRegistryConnections(registry))
 
   const merged = useMemo(() => {
     if (!registry) {
       return tree
     }
 
-    return withGatewayProjectRows(tree, live, owners.foreignOwner, connectionId =>
-      gatewayLabel(connectionId, registry, localLabel)
+    return withGatewayProjectRows(
+      tree,
+      live,
+      owners.foreignOwner,
+      connectionId => gatewayLabel(connectionId, registry, localLabel),
+      showForeignTrees ? foreignTrees : undefined
     )
-  }, [tree, live, registry, owners, localLabel])
+  }, [tree, live, registry, owners, localLabel, foreignTrees, showForeignTrees])
 
   // Each owner's project looks, read once per (gateway, profile) its projects here come from, and
   // only over a socket already open to it: a render that finds none retries on the next render.

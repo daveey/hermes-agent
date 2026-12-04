@@ -1,4 +1,5 @@
 import type { NewSessionSplitHandler } from '@/app/chat/new-session-drag'
+import { isUnderPath } from '@/lib/path-compare'
 import type { AgentProfileRoute } from '@/store/profile'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -27,7 +28,54 @@ const basename = (path: string): string =>
 export const gatewayProjectId = (connectionId: string, path: string): string =>
   JSON.stringify(['gateway-project', connectionId, path])
 
+/** Parse a `gatewayProjectId` back into `{ connectionId, key }`, or null for window-gateway ids. */
+export function parseGatewayProjectId(id: string): { connectionId: string; key: string } | null {
+  if (!id.startsWith('["gateway-project",')) {
+    return null
+  }
+
+  try {
+    const parsed = JSON.parse(id) as unknown
+
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 3 &&
+      parsed[0] === 'gateway-project' &&
+      typeof parsed[1] === 'string' &&
+      parsed[1].trim() &&
+      typeof parsed[2] === 'string'
+    ) {
+      return { connectionId: parsed[1].trim(), key: parsed[2] }
+    }
+  } catch {
+    // Ignore non-JSON or malformed project ids.
+  }
+
+  return null
+}
+
 const profileOf = (session: SessionInfo): string => (session.profile || '').trim() || 'default'
+
+/** Convert a foreign gateway's `/api/profiles/projects/tree` node into a gateway-qualified sidebar node. */
+export function mapForeignGatewayProjectNode(connectionId: string, node: SidebarProjectTree): SidebarProjectTree {
+  const key = (node.path || '').trim() || node.id
+  const id = gatewayProjectId(connectionId, key)
+  const firstSession = node.previewSessions?.[0] ?? node.repos[0]?.groups[0]?.sessions[0]
+  const profile = (node.profile || '').trim() || (firstSession ? profileOf(firstSession) : 'default')
+
+  const sessionIds =
+    node.sessionIds && node.sessionIds.length > 0
+      ? node.sessionIds
+      : (node.previewSessions ?? []).map(session => session.id)
+
+  return {
+    ...node,
+    connectionId,
+    id,
+    profile,
+    sessionIds
+  }
+}
 
 /** A row's identity across gateways: two profiles or gateways can each hold the same durable id. */
 export const sessionIdentityKey = (owner: string, session: SessionInfo): string =>
@@ -93,21 +141,137 @@ function gatewayProjectNode(connectionId: string, path: string, rows: SessionInf
   }
 }
 
-/**
- * The project tree is served by ONE backend (the window's gateway), so it only knows that gateway's
- * rows. Rows another gateway owns (All profiles across gateways) would otherwise match no project and
- * vanish from Project grouping. File them the way that backend files its own: a folder-less row goes
- * to Home, a row with a folder to a project for that folder on its gateway. A project name two
- * sources share gets the gateway in its label.
- */
-export function withGatewayProjectRows(
-  tree: SidebarProjectTree[],
+function mergeLiveIntoForeignNode(
+  node: SidebarProjectTree,
+  connectionId: string,
+  liveRows: SessionInfo[]
+): SidebarProjectTree {
+  if (!liveRows.length) {
+    return node
+  }
+
+  const known = new Set(node.sessionIds ?? [])
+  const seen = new Set<string>()
+  const mergedPreviews: SessionInfo[] = []
+  let newCount = 0
+  const addedIds: string[] = []
+
+  for (const session of [...liveRows, ...(node.previewSessions ?? [])]) {
+    const key = sessionIdentityKey(connectionId, session)
+
+    if (seen.has(key)) {
+      continue
+    }
+
+    seen.add(key)
+    mergedPreviews.push(session)
+  }
+
+  for (const session of liveRows) {
+    const inSnapshot =
+      known.has(session.id) || (session._lineage_root_id != null && known.has(session._lineage_root_id))
+
+    if (!inSnapshot && !addedIds.includes(session.id)) {
+      newCount += 1
+      addedIds.push(session.id)
+    }
+  }
+
+  mergedPreviews.sort((a, b) => sessionRecency(b) - sessionRecency(a))
+  const firstSession = mergedPreviews[0]
+  const profile = firstSession ? profileOf(firstSession) : node.profile || 'default'
+
+  return {
+    ...node,
+    lastActive: Math.max(node.lastActive ?? 0, ...liveRows.map(sessionRecency)),
+    previewSessions: mergedPreviews,
+    profile,
+    sessionCount: node.sessionCount + newCount,
+    sessionIds: addedIds.length ? [...(node.sessionIds ?? []), ...addedIds] : node.sessionIds
+  }
+}
+
+function findMatchingForeignNodeIndex(nodes: SidebarProjectTree[], session: SessionInfo, folder: string): number {
+  for (let i = 0; i < nodes.length; i += 1) {
+    const ids = nodes[i].sessionIds ?? []
+
+    if (ids.includes(session.id) || (session._lineage_root_id != null && ids.includes(session._lineage_root_id))) {
+      return i
+    }
+  }
+
+  let bestIdx = -1
+  let bestLen = -1
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
+    const paths = [node.path, ...node.repos.flatMap(repo => [repo.path, ...repo.groups.map(group => group.path)])]
+
+    for (const candidate of paths) {
+      const trimmed = (candidate || '').trim()
+
+      if (trimmed && isUnderPath(trimmed, folder) && trimmed.length > bestLen) {
+        bestLen = trimmed.length
+        bestIdx = i
+      }
+    }
+  }
+
+  return bestIdx
+}
+
+interface FolderRowsBucket {
+  connectionId: string
+  path: string
+  rows: SessionInfo[]
+}
+
+interface ForeignHomeExtras {
+  count: number
+  lastActive: number
+  rows: SessionInfo[]
+  sessionIds: string[]
+}
+
+function collectActiveForeignTrees(
+  foreignTrees: ReadonlyMap<string, SidebarProjectTree[]> | undefined,
+  foreignOwner: (session: SessionInfo) => null | string
+): Map<string, SidebarProjectTree[]> {
+  const active = new Map<string, SidebarProjectTree[]>()
+
+  if (!foreignTrees?.size) {
+    return active
+  }
+
+  for (const [connectionId, rawNodes] of foreignTrees) {
+    if (foreignOwner({ connection_id: connectionId } as SessionInfo) === connectionId) {
+      active.set(connectionId, rawNodes)
+    }
+  }
+
+  return active
+}
+
+function addFolderBucketRow(byFolder: Map<string, FolderRowsBucket>, connectionId: string, path: string, row: SessionInfo) {
+  const id = gatewayProjectId(connectionId, path)
+  const bucket = byFolder.get(id) ?? { connectionId, path, rows: [] }
+
+  bucket.rows.push(row)
+  byFolder.set(id, bucket)
+}
+
+function partitionForeignSessions(
   live: SessionInfo[],
   foreignOwner: (session: SessionInfo) => null | string,
-  gatewayLabel: (connectionId: string) => string
-): SidebarProjectTree[] {
+  activeForeignTrees: ReadonlyMap<string, SidebarProjectTree[]>
+): {
+  byFolder: Map<string, FolderRowsBucket>
+  foreignLiveByConn: Map<string, SessionInfo[]>
+  home: SessionInfo[]
+} {
   const home: SessionInfo[] = []
-  const byFolder = new Map<string, { connectionId: string; path: string; rows: SessionInfo[] }>()
+  const byFolder = new Map<string, FolderRowsBucket>()
+  const foreignLiveByConn = new Map<string, SessionInfo[]>()
 
   for (const session of live) {
     const connectionId = foreignOwner(session)
@@ -116,48 +280,141 @@ export function withGatewayProjectRows(
       continue
     }
 
-    const path = rowAnchor(session)
-
-    if (!path) {
-      home.push(session)
+    if (activeForeignTrees.has(connectionId)) {
+      const bucket = foreignLiveByConn.get(connectionId) ?? []
+      bucket.push(session)
+      foreignLiveByConn.set(connectionId, bucket)
 
       continue
     }
 
-    const id = gatewayProjectId(connectionId, path)
-    const bucket = byFolder.get(id) ?? { connectionId, path, rows: [] }
+    const path = rowAnchor(session)
 
-    bucket.rows.push(session)
-    byFolder.set(id, bucket)
+    if (!path) {
+      home.push(session)
+    } else {
+      addFolderBucketRow(byFolder, connectionId, path, session)
+    }
   }
 
-  if (!home.length && !byFolder.size) {
+  return { byFolder, foreignLiveByConn, home }
+}
+
+function collectGatewayHomeContribution(
+  connectionId: string,
+  foreignHome: SidebarProjectTree | undefined,
+  liveDetached: SessionInfo[]
+): ForeignHomeExtras {
+  const knownHomeIds = new Set(foreignHome?.sessionIds ?? (foreignHome?.previewSessions ?? []).map(s => s.id))
+
+  const newDetached = liveDetached.filter(
+    s => !knownHomeIds.has(s.id) && (s._lineage_root_id == null || !knownHomeIds.has(s._lineage_root_id))
+  )
+
+  const seenHome = new Set<string>()
+
+  const rows = [...liveDetached, ...(foreignHome?.previewSessions ?? [])].filter(s => {
+    const key = sessionIdentityKey(connectionId, s)
+
+    return !seenHome.has(key) && Boolean(seenHome.add(key))
+  })
+
+  const trueHomeCount = (foreignHome?.sessionCount ?? 0) + newDetached.length
+  const sessionIds = [...knownHomeIds].filter(id => !rows.some(s => s.id === id))
+
+  return {
+    count: Math.max(0, trueHomeCount - rows.length),
+    lastActive: foreignHome?.lastActive ?? 0,
+    rows,
+    sessionIds
+  }
+}
+
+function buildOneForeignTreeNodes(
+  connectionId: string,
+  rawNodes: SidebarProjectTree[],
+  liveForConn: SessionInfo[],
+  byFolder: Map<string, FolderRowsBucket>,
+  homeExtras: ForeignHomeExtras
+): SidebarProjectTree[] {
+  const foreignHome = rawNodes.find(node => node.isNoProject || node.id === NO_PROJECT_ID)
+
+  const nonHomeNodes = rawNodes
+    .filter(node => !node.isNoProject && node.id !== NO_PROJECT_ID)
+    .map(node => mapForeignGatewayProjectNode(connectionId, node))
+
+  const liveByNodeIndex = new Map<number, SessionInfo[]>()
+  const liveDetached: SessionInfo[] = []
+
+  for (const session of liveForConn) {
+    const folder = rowAnchor(session)
+
+    if (!folder) {
+      liveDetached.push(session)
+
+      continue
+    }
+
+    const matchIdx = findMatchingForeignNodeIndex(nonHomeNodes, session, folder)
+
+    if (matchIdx >= 0) {
+      const list = liveByNodeIndex.get(matchIdx) ?? []
+      list.push(session)
+      liveByNodeIndex.set(matchIdx, list)
+    } else {
+      addFolderBucketRow(byFolder, connectionId, folder, session)
+    }
+  }
+
+  if (foreignHome || liveDetached.length) {
+    const contrib = collectGatewayHomeContribution(connectionId, foreignHome, liveDetached)
+    homeExtras.rows.push(...contrib.rows)
+    homeExtras.count += contrib.count
+    homeExtras.lastActive = Math.max(homeExtras.lastActive, contrib.lastActive)
+    homeExtras.sessionIds.push(...contrib.sessionIds)
+  }
+
+  return nonHomeNodes.map((node, i) => mergeLiveIntoForeignNode(node, connectionId, liveByNodeIndex.get(i) ?? []))
+}
+
+function mergeForeignHomeIntoTree(
+  tree: SidebarProjectTree[],
+  homeExtras: ForeignHomeExtras,
+  ownerOf: (s: SessionInfo) => string
+): SidebarProjectTree[] {
+  if (!homeExtras.rows.length && !homeExtras.count) {
     return tree
   }
 
-  const ownerOf = (session: SessionInfo): string => foreignOwner(session) ?? ''
+  const applyExtras = (base: SidebarProjectTree): SidebarProjectTree => {
+    const withRows = addToNode(base, homeExtras.rows, ownerOf)
 
-  let next = tree
+    if (!homeExtras.count && !homeExtras.sessionIds.length && !homeExtras.lastActive) {
+      return withRows
+    }
 
-  if (home.length) {
-    const homeNode = tree.find(node => node.isNoProject)
-
-    next = homeNode
-      ? tree.map(node => (node === homeNode ? addToNode(node, home, ownerOf) : node))
-      : [
-          addToNode(
-            { id: NO_PROJECT_ID, isNoProject: true, label: '', path: null, repos: [], sessionCount: 0 },
-            home,
-            ownerOf
-          ),
-          ...tree
-        ]
+    return {
+      ...withRows,
+      lastActive: Math.max(withRows.lastActive ?? 0, homeExtras.lastActive),
+      sessionCount: withRows.sessionCount + homeExtras.count,
+      sessionIds: homeExtras.sessionIds.length
+        ? [...(withRows.sessionIds ?? []), ...homeExtras.sessionIds]
+        : withRows.sessionIds
+    }
   }
 
-  const added = [...byFolder.values()].map(({ connectionId, path, rows }) =>
-    gatewayProjectNode(connectionId, path, rows)
-  )
+  const homeNode = tree.find(node => node.isNoProject)
 
+  return homeNode
+    ? tree.map(node => (node === homeNode ? applyExtras(node) : node))
+    : [applyExtras({ id: NO_PROJECT_ID, isNoProject: true, label: '', path: null, repos: [], sessionCount: 0 }), ...tree]
+}
+
+function disambiguateAddedProjectLabels(
+  next: SidebarProjectTree[],
+  added: SidebarProjectTree[],
+  gatewayLabel: (connectionId: string) => string
+): SidebarProjectTree[] {
   const labelCount = new Map<string, number>()
 
   for (const node of [...next, ...added]) {
@@ -174,6 +431,44 @@ export function withGatewayProjectRows(
         : node
     )
   ]
+}
+
+/**
+ * The primary `$projectTree` is served by the window's gateway, while `$foreignGatewayProjectTrees`
+ * carries passive `/api/profiles/projects/tree` snapshots from other connected registry gateways.
+ * Merge foreign gateways' real project trees directly (preserving projects beyond the 50-row flat
+ * session page), falling back to session-derived `gatewayProjectNode` rows only for gateways with
+ * no `/api/profiles/projects/tree` snapshot (e.g. older backends or unit tests passing `live` only).
+ */
+export function withGatewayProjectRows(
+  tree: SidebarProjectTree[],
+  live: SessionInfo[],
+  foreignOwner: (session: SessionInfo) => null | string,
+  gatewayLabel: (connectionId: string) => string,
+  foreignTrees?: ReadonlyMap<string, SidebarProjectTree[]>
+): SidebarProjectTree[] {
+  const activeForeignTrees = collectActiveForeignTrees(foreignTrees, foreignOwner)
+  const { byFolder, foreignLiveByConn, home } = partitionForeignSessions(live, foreignOwner, activeForeignTrees)
+  const homeExtras: ForeignHomeExtras = { count: 0, lastActive: 0, rows: home, sessionIds: [] }
+  const mappedForeignNodes: SidebarProjectTree[] = []
+
+  for (const [connectionId, rawNodes] of activeForeignTrees) {
+    const liveForConn = foreignLiveByConn.get(connectionId) ?? []
+    mappedForeignNodes.push(...buildOneForeignTreeNodes(connectionId, rawNodes, liveForConn, byFolder, homeExtras))
+  }
+
+  if (!homeExtras.rows.length && !homeExtras.count && !mappedForeignNodes.length && !byFolder.size) {
+    return tree
+  }
+
+  const next = mergeForeignHomeIntoTree(tree, homeExtras, session => foreignOwner(session) ?? '')
+
+  const added = [
+    ...mappedForeignNodes,
+    ...[...byFolder.values()].map(({ connectionId, path, rows }) => gatewayProjectNode(connectionId, path, rows))
+  ]
+
+  return disambiguateAddedProjectLabels(next, added, gatewayLabel)
 }
 
 /** The route a new chat in `project` is created on: the owning gateway profile of a project that

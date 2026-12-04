@@ -162,9 +162,9 @@ export function ProjectOverviewRow({
       : project.path
 
   const showAll = () => {
-    // All-profiles view has no single backend to ask for one project's lanes;
-    // drilling in is the reach there.
-    if (!projectProfile()) {
+    // All-profiles view and foreign-gateway projects have no single active RPC
+    // backend to ask for one project's lanes; drilling in is the reach there.
+    if (!projectProfile() || project.connectionId) {
       onEnter?.(project.id)
 
       return

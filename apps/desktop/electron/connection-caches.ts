@@ -27,11 +27,20 @@ export const connectionInstallIds = new Map<string, { id?: string; ts: number }>
 /** Last logged roster failure per connection, so repeat polls do not spam the log. */
 export const rosterSourceErrors = new Map<string, string>()
 
+export interface CachedRegistrySessionRows {
+  first: unknown
+  rows: unknown[]
+}
+
+/** Bounded last-good session page snapshots per connection id (inner key: profileScope + querySignature). */
+export const registrySessionRowsCache = new Map<string, Map<string, CachedRegistrySessionRows>>()
+
 const CONNECTION_SCOPED_CACHES: Map<string, unknown>[] = [
   sshRosterCache,
   sshInventoryAttemptedAt,
   connectionInstallIds,
-  rosterSourceErrors
+  rosterSourceErrors,
+  registrySessionRowsCache
 ]
 
 /**

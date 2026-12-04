@@ -42,6 +42,7 @@ import {
 import { resetBackgroundPollingGuard } from '@/store/composer-status'
 import { primaryWireSource, recordConnectionWire } from '@/store/connection-wire'
 import { noteBackendDrop, noteBackendExited } from '@/store/desktop-metrics'
+import { evictForeignGatewayProjectTree } from '@/store/foreign-gateway-projects'
 import {
   $gateway,
   activeGateway,
@@ -78,6 +79,25 @@ import { forgetItemIndexOwner } from '@/store/item-index'
 import { watchLocalRuntimeJobs } from '@/store/local-runtime-jobs'
 import { notify, notifyError, RECOVERY_ACTIONS } from '@/store/notifications'
 import { startPresenceReporter } from '@/store/presence'
+
+function resolveFallbackGatewayConnection(
+  desktop: NonNullable<Window['hermesDesktop']>,
+  fallbackProfile: string
+): Promise<HermesConnection> {
+  const primaryRoute = $primaryGatewayRoute.get()
+
+  if (
+    primaryRoute.connectionId &&
+    primaryRoute.connectionId !== LOCAL_CONNECTION_ID &&
+    primaryRoute.mode === 'remote' &&
+    desktop.getConnectionFor
+  ) {
+    return desktop.getConnectionFor({ connectionId: primaryRoute.connectionId, profile: fallbackProfile })
+  }
+
+  return desktop.getConnection(fallbackProfile)
+}
+
 import {
   $activeGatewayProfile,
   currentProfileSelectionRevision,
@@ -203,7 +223,9 @@ async function openWebappTabProfile(desktop: Window['hermesDesktop'], primary: s
   const routes = await desktop.getProfileRoutes?.([profile]).catch(() => null)
 
   if (routes && !routes.some(route => normalizeProfileKey(route.profile) === normalizeProfileKey(profile))) {
-    console.warn(`[gateway] this gateway has no profile "${profile}" or does not serve it; this tab stays on "${primary}"`)
+    console.warn(
+      `[gateway] this gateway has no profile "${profile}" or does not serve it; this tab stays on "${primary}"`
+    )
     await desktop.profile?.remember?.(primary)
 
     return
@@ -1248,7 +1270,7 @@ export function useGatewayBoot({
         // must not latch the profile atom to a connection that never resolves
         // if the main-process IPC round-trip wedges.
         void withTimeout(
-          desktop.getConnection(fallbackProfile),
+          resolveFallbackGatewayConnection(desktop, fallbackProfile),
           RECONNECT_ATTEMPT_TIMEOUT_MS,
           'Timed out resolving the fallback gateway connection'
         )
@@ -1490,6 +1512,7 @@ export function useGatewayBoot({
       }
 
       disposeSecondariesForConnection(payload.connectionId, { redial: payload.reason === 'updated' })
+      evictForeignGatewayProjectTree(payload.connectionId)
 
       if (payload.reason !== 'updated') {
         // Nothing can dial the removed source again: drop the persisted exact

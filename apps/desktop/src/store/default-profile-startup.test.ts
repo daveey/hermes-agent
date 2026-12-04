@@ -3,11 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DesktopConnectionsRegistry, DesktopProfileRoute, HermesConnection } from '@/global'
 import { deferred } from '@/test/deferred'
 
-import { _resetConnectionsForTests, initializeConnectionsRegistry } from './connections'
+import { _resetConnectionsForTests, initializeConnectionsRegistry, selectConnection } from './connections'
 import { $defaultProfileRoute } from './default-profile'
 import { ensureGatewayForAgent, openGatewayForAgent } from './gateway'
-import { $activeGatewayProfile, pinNewChatProfile, requestFreshSession } from './profile'
-import { $connection, setActiveSessionId, setConnection } from './session'
+import { $activeGatewayProfile, $freshSessionRequestOptions, pinNewChatProfile, requestFreshSession } from './profile'
+import { $connection, setActiveSessionId, setConnection, setSelectedStoredSessionId } from './session'
+import { $workspaceIsPage } from './workspace-page-state'
 
 vi.mock('@/store/gateway', async original => ({
   ...(await original<Record<string, unknown>>()),
@@ -68,6 +69,8 @@ afterEach(() => {
   window.history.replaceState(null, '', '/')
   setConnection(null)
   setActiveSessionId(null)
+  setSelectedStoredSessionId(null)
+  $workspaceIsPage.set(false)
   $defaultProfileRoute.set(null)
   vi.clearAllMocks()
 })
@@ -134,5 +137,22 @@ describe('startup default route', () => {
     await initializeConnectionsRegistry()
     expect($connection.get()).toMatchObject({ connectionId: 'local', profile: 'personal' })
     expect(openGatewayForAgent).not.toHaveBeenCalled()
+  })
+
+  it('restores defaultRoute and switches gateways in place on workspace page routes (/attention)', async () => {
+    $workspaceIsPage.set(true)
+    setSelectedStoredSessionId('auto-resumed-local-session')
+    window.hermesDesktop.profile.getDefault = async () => ({ connectionId: 'lab', profile: 'research' })
+
+    await initializeConnectionsRegistry()
+
+    expect($connection.get()).toMatchObject({ connectionId: 'lab', profile: 'research' })
+    expect($activeGatewayProfile.get()).toBe('research')
+    // `preserveRoute: true` keeps the router on `/attention` instead of navigating back to `/`.
+    expect($freshSessionRequestOptions.get()).toEqual({ preserveRoute: true })
+
+    await selectConnection('local', { profile: 'personal' })
+    expect($connection.get()).toMatchObject({ connectionId: 'local', profile: 'personal' })
+    expect($freshSessionRequestOptions.get()).toEqual({ preserveRoute: true })
   })
 })

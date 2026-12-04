@@ -11,6 +11,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { Sidebar, SidebarContent } from '@/components/ui/sidebar'
 import { Tip } from '@/components/ui/tooltip'
+import type { DesktopConnectionsRegistry } from '@/global'
 import { type SessionInfo, type SessionSearchResult } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { sessionMatchesSearch } from '@/lib/session-search'
@@ -376,6 +377,38 @@ function useSidebarProjectModel(
   ])
 }
 
+function isMultiProfileSidebar(profilesCount: number, registry: DesktopConnectionsRegistry | null): boolean {
+  if (profilesCount > 1) {
+    return true
+  }
+
+  let visible = 0
+
+  for (const entry of registry?.connections ?? []) {
+    if (!(entry as { hidden?: boolean }).hidden) {
+      visible += 1
+
+      if (visible > 1) {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
+function syncWindowProjectCwd(project: SidebarProjectTree): void {
+  if (project.connectionId) {
+    return
+  }
+
+  const target = projectTreeCwd(project)
+
+  if (target) {
+    followEnteredProjectCwd(target)
+  }
+}
+
 export function ChatSidebar({
   currentView: routeView,
   onLoadMoreSessions,
@@ -447,9 +480,8 @@ export function ChatSidebar({
     row && markSessionUnread(storedId, row.unread !== true).catch(err => notifyError(err, s.row.unreadFailed))
   }
 
-  // Only surface the profile switcher when more than one profile exists, so
-  // single-profile users see the unchanged sidebar.
-  const multiProfile = profiles.length > 1
+  const connectionsRegistry = useStore($connectionsRegistry)
+  const multiProfile = isMultiProfileSidebar(profiles.length, connectionsRegistry)
   // Gate ALL-profiles grouping on multiProfile too: if a user drops back to one
   // profile while scope is still ALL (persisted), the rail is hidden and they'd
   // otherwise be stuck in the grouped view with no way out.
@@ -907,12 +939,13 @@ export function ChatSidebar({
 
   // Entering a project lazily hydrates its full lanes (repo -> lane -> sessions)
   // from the backend — same grouping/ids as the overview, just with rows.
+  const enteredScopeKey = `${activeConnectionId}:${profileScope}`
   const {
     project: enteredProjectTree,
     failed: projectLoadFailed,
     loading: projectLoading,
     retry: retryProject
-  } = useEnteredProjectSessions(enteredProjectId, gatewayReady, projectTree, `${activeConnectionId}:${profileScope}`)
+  } = useEnteredProjectSessions(enteredProjectId, gatewayReady, gatewayProjectTree, enteredScopeKey)
 
   // Prefer the hydrated tree; fall back to the overview node (empty lanes) while
   // the drill-in fetch is in flight, so the header/structure render immediately.
@@ -1014,14 +1047,6 @@ export function ChatSidebar({
 
   const lastProjectCwdSyncRef = useRef<null | string>(null)
 
-  const syncProjectCwd = useCallback((project: SidebarProjectTree) => {
-    const target = projectTreeCwd(project)
-
-    if (target) {
-      followEnteredProjectCwd(target)
-    }
-  }, [])
-
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (!inProject || !enteredProject) {
@@ -1034,9 +1059,9 @@ export function ChatSidebar({
       return
     }
 
-    syncProjectCwd(enteredProject)
+    syncWindowProjectCwd(enteredProject)
     lastProjectCwdSyncRef.current = enteredProject.id
-  }, [inProject, enteredProject, syncProjectCwd])
+  }, [inProject, enteredProject])
 
   // A persisted scope can go stale (project archived/removed, or a profile
   // switch swapped the whole catalog). Once projects have loaded, drop back to
@@ -1096,14 +1121,10 @@ export function ChatSidebar({
   const onEnterProject = useCallback(
     (id: string) => {
       const project = projectModel.find(node => node.id === id)
-
-      if (project) {
-        syncProjectCwd(project)
-      }
-
+      project && syncWindowProjectCwd(project)
       enterProject(id)
     },
-    [projectModel, syncProjectCwd]
+    [projectModel]
   )
 
   // The section header must name what the section is showing. Grouped mode
@@ -1224,7 +1245,6 @@ export function ChatSidebar({
   // ([connectionId, profile]), so a platform's groups line up with recents.
   const ownerGrouped = profileScope === ALL_PROFILES && grouping === 'profile'
   const profileGroups = useGatewaySessionGroups(agentSessions, ownerGrouped, filtersNarrow)
-  const connectionsRegistry = useStore($connectionsRegistry)
   const profileColors = useStore($profileColors)
 
   // The flat Sessions list always shows ALL recent sessions; Projects is a

@@ -91,10 +91,13 @@ function useProjectActions({
     }
   }
 
-  // Rename / add folder / set active — explicit projects only (auto ones lack a
-  // materialized record). Appearance is handled per-surface (popover vs submenu)
-  // by the caller since its picker chrome differs.
-  const identityItems: ActionItemSpec[] = project.isAuto
+  // Rename / add folder / set active — explicit window-gateway projects only
+  // (auto ones lack a materialized record, and foreign-gateway nodes are scoped
+  // to another backend's projects.db). Appearance is handled per-surface
+  // (popover vs submenu) by the caller since its picker chrome differs.
+  const windowOwnedExplicit = !project.isAuto && !project.connectionId
+
+  const identityItems: ActionItemSpec[] = !windowOwnedExplicit
     ? []
     : [
         { icon: 'edit', key: 'rename', label: p.menuRename, onSelect: () => openProjectRename(target) },
@@ -141,7 +144,7 @@ function useProjectActions({
     }
   ]
 
-  const dangerItem: ActionItemSpec = project.isAuto
+  const dangerItem: ActionItemSpec = !windowOwnedExplicit
     ? { icon: 'trash', key: 'remove', label: p.removeFromSidebar, onSelect: removeAuto, variant: 'destructive' }
     : {
         icon: 'trash',
@@ -260,10 +263,10 @@ export function ProjectMenu({
           onCloseAutoFocus={event => event.preventDefault()}
           sideOffset={6}
         >
-          {project.isAuto ? (
-            // Inherited (auto) repos can still be themed — the change adopts the
-            // repo as a real project. Rename / add-folder / set-active stay out
-            // until then (they need the materialized record).
+          {!identityItems.length ? (
+            // Inherited (auto) repos and foreign-gateway projects can still be
+            // themed when they carry a folder path. Rename / add-folder /
+            // set-active stay out for non-window-owned records.
             project.path && (
               <>
                 {appearanceItem}
@@ -331,7 +334,7 @@ export function ProjectContextMenu({
     scoped
   })
 
-  const canTheme = !project.isAuto || Boolean(project.path)
+  const canTheme = (!project.isAuto && !project.connectionId) || Boolean(project.path)
 
   const applyAppearance = (patch: { color?: null | string; icon?: null | string }) => {
     void setProjectAppearance(project, patch)

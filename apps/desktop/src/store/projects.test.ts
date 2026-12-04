@@ -3,6 +3,7 @@ import { atom } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { NO_PROJECT_ID, type SidebarProjectTree } from '@/app/chat/sidebar/projects/workspace-groups'
+import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $sidebarAgentsGrouped, setSidebarAgentsGrouped } from '@/store/layout'
 import { $activeGatewayProfile, $profiles, $profileScope, ALL_PROFILES, setShowAllProfiles } from '@/store/profile'
 import { $currentCwd, $selectedStoredSessionId, $sessions, applyConfiguredDefaultProjectDir } from '@/store/session'
@@ -13,9 +14,11 @@ import { $projectScope, ALL_PROJECTS, exitProjectScope } from './project-scope'
 import { resetPendingSessionMoves } from './project-session-move'
 import {
   $activeProjectId,
+  $foreignGatewayProjectTrees,
   $projects,
   $projectsRpcAvailable,
   $projectTree,
+  _resetForeignGatewayProjectTreesForTests,
   addProjectFolder,
   addProjectFolders,
   applyRenamedSessionTitle,
@@ -1594,7 +1597,13 @@ describe('moveSessionToProject optimistic updates', () => {
     $sessions.set([sessionA as never])
     $projectTree.set(initialTree)
 
-    const emptyTree = initialTree.map(node => ({ ...node, previewSessions: [], repos: [], sessionCount: 0, sessionIds: [] }))
+    const emptyTree = initialTree.map(node => ({
+      ...node,
+      previewSessions: [],
+      repos: [],
+      sessionCount: 0,
+      sessionIds: []
+    }))
 
     const request = vi.fn((method: string) => {
       if (method === 'session.workspace.move') {
@@ -1660,7 +1669,9 @@ describe('moveSessionToProject optimistic updates', () => {
     // Profile switch guard: a failed move from profile A must not overwrite profile B's tree.
     const move3 = deferred<{ branch: string; cwd: string; git_repo_root: string }>()
     request.mockImplementation((method: string) =>
-      method === 'session.workspace.move' ? move3.promise : Promise.resolve({ active_id: null, projects: [], scoped_session_ids: [] })
+      method === 'session.workspace.move'
+        ? move3.promise
+        : Promise.resolve({ active_id: null, projects: [], scoped_session_ids: [] })
     )
     const p3 = moveSessionToProject('sess-move', 'p_b')
     $activeGatewayProfile.set('other-profile')
@@ -1798,5 +1809,175 @@ describe('moveSessionToProject keeps the sidebar scope', () => {
     await expect(moveSessionToProject('s1', 'p_dest')).rejects.toThrow('boom')
     await followActiveSessionCwd('/repos/dest', { sessionId: 's1' })
     expect($projectScope.get()).toBe('p_dest')
+  })
+})
+
+describe('all-profiles project tree SWR and multi-gateway fan-out', () => {
+  const hermesApiMock = vi.mocked(hermes.hermesApi)
+  const activeGatewayConnectionId = vi.mocked(gw.activeGatewayConnectionId)
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    _resetForeignGatewayProjectTreesForTests()
+    $connectionsRegistry.set(null)
+    $activeGatewayProfile.set('default')
+    $profiles.set([{ is_default: true, name: 'default' } as never, { is_default: false, name: 'bb-tuner' } as never])
+    setShowAllProfiles(true)
+    $projectTree.set([])
+    activeGatewayConnectionId.mockReturnValue('local')
+  })
+
+  afterEach(() => {
+    setShowAllProfiles(false)
+    _resetForeignGatewayProjectTreesForTests()
+    $connectionsRegistry.set(null)
+    activeGatewayConnectionId.mockReturnValue(null)
+  })
+
+  it('preserves $projectTree when /api/profiles/projects/tree returns partial profile errors with empty projects', async () => {
+    const cachedProjects: SidebarProjectTree[] = [
+      {
+        id: 'p_hermes',
+        label: 'hermes',
+        path: '/Users/daveey/code/hermes',
+        repos: [],
+        sessionCount: 5,
+        lastActive: 500,
+        previewSessions: [{ id: 's-1', profile: 'default', title: 'Hermes chat' } as never],
+        sessionIds: ['s-1']
+      }
+    ]
+
+    hermesApiMock.mockResolvedValueOnce({
+      active_id: null,
+      projects: cachedProjects,
+      scoped_session_ids: ['s-1'],
+      errors: []
+    })
+
+    await refreshProjectTree()
+    expect($projectTree.get()).toHaveLength(1)
+    expect($projectTree.get()[0].id).toBe('p_hermes')
+
+    // Simulate Aurora CP restart: default profile fails with Connection refused and projects=[]
+    hermesApiMock.mockResolvedValueOnce({
+      active_id: null,
+      projects: [],
+      scoped_session_ids: [],
+      errors: [{ profile: 'default', error: 'ControlPlaneError: Connection refused' }]
+    } as never)
+
+    await refreshProjectTree()
+    expect($projectTree.get()).toHaveLength(1)
+    expect($projectTree.get()[0].id).toBe('p_hermes')
+
+    // Also retains default-profile projects if bb-tuner returns 1 project while default fails
+    hermesApiMock.mockResolvedValueOnce({
+      active_id: null,
+      projects: [
+        {
+          id: 'p_tuner',
+          label: 'bb-tuner',
+          path: '/Users/daveey/code/bb-tuner',
+          repos: [],
+          sessionCount: 1,
+          lastActive: 600,
+          previewSessions: [{ id: 's-tuner', profile: 'bb-tuner', title: 'Tuner' } as never],
+          sessionIds: ['s-tuner']
+        }
+      ],
+      scoped_session_ids: ['s-tuner'],
+      errors: [{ profile: 'default', error: 'ControlPlaneError: Connection refused' }]
+    } as never)
+
+    await refreshProjectTree()
+    expect($projectTree.get().map(p => p.id)).toEqual(['p_tuner', 'p_hermes'])
+  })
+
+  it('fans out passive /api/profiles/projects/tree to connected registry gateways even when local has 1 profile', async () => {
+    // Local has only 1 profile (`default`), while registry has `local`, `hermes-hub`, and a hidden entry.
+    $profiles.set([{ is_default: true, name: 'default' } as never])
+    $connectionsRegistry.set({
+      version: 2,
+      primary: 'local',
+      secureTokenStorage: true,
+      connections: [
+        { id: 'local', label: 'This device', kind: 'local', tokenSet: false, tokenPreview: null },
+        { id: 'hermes-hub', label: 'hub (EC2)', kind: 'remote', tokenSet: true, tokenPreview: null },
+        {
+          id: 'hidden-box',
+          label: 'Hidden',
+          kind: 'remote',
+          hidden: true,
+          tokenSet: false,
+          tokenPreview: null
+        } as never
+      ]
+    } as NonNullable<typeof $connectionsRegistry.value>)
+
+    const hubProjects: SidebarProjectTree[] = Array.from({ length: 22 }, (_, i) => ({
+      id: `/home/ubuntu/code/proj-${i + 1}`,
+      label: `proj-${i + 1}`,
+      path: `/home/ubuntu/code/proj-${i + 1}`,
+      isAuto: true,
+      repos: [],
+      sessionCount: 2,
+      lastActive: 1000 - i,
+      previewSessions: [{ id: `hub-sess-${i + 1}`, profile: 'default', title: `Hub ${i + 1}` } as never],
+      sessionIds: [`hub-sess-${i + 1}`]
+    }))
+
+    hermesApiMock.mockImplementation(async (req: { connectionId?: string | null; passive?: boolean; path: string }) => {
+      if (req.connectionId === 'hermes-hub') {
+        expect(req.passive).toBe(true)
+
+        return { active_id: null, projects: hubProjects, scoped_session_ids: [], errors: [] } as never
+      }
+
+      return {
+        active_id: null,
+        projects: [
+          {
+            id: '/Users/daveey/code/local-only',
+            label: 'local-only',
+            path: '/Users/daveey/code/local-only',
+            repos: [],
+            sessionCount: 1
+          }
+        ],
+        scoped_session_ids: [],
+        errors: []
+      } as never
+    })
+
+    await refreshProjectTree()
+
+    expect(hermesApiMock).toHaveBeenCalledTimes(2)
+    expect($projectTree.get().map(p => p.label)).toEqual(['local-only'])
+    const hubTree = $foreignGatewayProjectTrees.get().get('hermes-hub')
+    expect(hubTree).toHaveLength(22)
+    expect(hubTree?.[0].previewSessions?.[0].connection_id).toBe('hermes-hub')
+    expect($foreignGatewayProjectTrees.get().has('hidden-box')).toBe(false)
+
+    // Transient ECONNRESET on hermes-hub keeps its 22-project tree via SWR.
+    hermesApiMock.mockImplementation(async (req: { connectionId?: string | null }) => {
+      if (req.connectionId === 'hermes-hub') {
+        throw new Error('read ECONNRESET')
+      }
+
+      return { active_id: null, projects: $projectTree.get(), scoped_session_ids: [], errors: [] } as never
+    })
+
+    await refreshProjectTree()
+    expect($foreignGatewayProjectTrees.get().get('hermes-hub')).toHaveLength(22)
+
+    // Removing hermes-hub from $connectionsRegistry evicts its cached foreign tree.
+    $connectionsRegistry.set({
+      version: 2,
+      primary: 'local',
+      secureTokenStorage: true,
+      connections: [{ id: 'local', label: 'This device', kind: 'local', tokenSet: false, tokenPreview: null }]
+    } as NonNullable<typeof $connectionsRegistry.value>)
+    expect($foreignGatewayProjectTrees.get().has('hermes-hub')).toBe(false)
   })
 })

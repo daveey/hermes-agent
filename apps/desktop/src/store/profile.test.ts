@@ -49,6 +49,7 @@ const { $projectScope, ALL_PROJECTS } = await import('./project-scope')
 const { $projectTree, resolveNewSessionCwd } = await import('./projects')
 
 const { $connectionsRegistry } = await import('@/store/connection-registry-state')
+const { $primaryGatewayRoute } = await import('@/store/gateway-primary-route')
 
 const { $connection } = await import('./session')
 const { invalidateProfileScopedQueries } = await import('@/lib/query-client')
@@ -87,6 +88,8 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  activeGatewayConnectionId.mockReturnValue(null)
+  $primaryGatewayRoute.set({ connectionId: null, mode: null })
   $connection.set(null)
 })
 
@@ -142,6 +145,58 @@ describe('ensureGatewayProfile → $connection sync (#46651)', () => {
     expect(getConnection).not.toHaveBeenCalled()
     expect(ensureGatewayForProfile).not.toHaveBeenCalled()
     expect($connection.get()?.mode).toBe('remote')
+  })
+
+  it('resolves registry-scoped primary connection via getConnectionFor instead of clobbering to local', async () => {
+    const getConnectionFor = vi.fn(
+      async ({ connectionId, profile: target }: { connectionId: string; profile: string }) =>
+        remoteConn({ connectionId, profile: target, registryScoped: true })
+    )
+
+    getConnection.mockResolvedValue(localConn({ connectionId: 'local', profile: 'default', registryScoped: true }))
+    vi.stubGlobal('window', { hermesDesktop: { getConnection, getConnectionFor } })
+
+    // Primary gateway booted on hermes-hub, while $connection had drifted to local.
+    $primaryGatewayRoute.set({ connectionId: 'hermes-hub', mode: 'remote' })
+    activeGatewayConnectionId.mockReturnValue('hermes-hub')
+    $activeGatewayProfile.set('default')
+    $connection.set(localConn({ connectionId: 'local', profile: 'default', registryScoped: true }))
+
+    await ensureGatewayProfile('default')
+
+    expect(getConnectionFor).toHaveBeenCalledWith({ connectionId: 'hermes-hub', profile: 'default' })
+    expect(getConnection).not.toHaveBeenCalled()
+    expect($connection.get()?.connectionId).toBe('hermes-hub')
+    expect($connection.get()?.mode).toBe('remote')
+  })
+
+  it('keeps getConnection(profile) for local primary (preserving Webapp sharedPrimary) and honors sharedRemote on remote primary', async () => {
+    const getConnectionFor = vi.fn(async ({ connectionId, profile: target }: { connectionId: string; profile: string }) =>
+      remoteConn({ connectionId, profile: target, registryScoped: true, sharedRemote: true })
+    )
+
+    getConnection.mockImplementation(async target =>
+      localConn({ connectionId: 'local', profile: target ?? 'default', sharedPrimary: true })
+    )
+    vi.stubGlobal('window', { hermesDesktop: { getConnection, getConnectionFor } })
+
+    // Local / Webapp primary (`connectionId === 'local'`) must use `getConnection` so `sharedPrimary: true` survives.
+    $primaryGatewayRoute.set({ connectionId: 'local', mode: 'local' })
+    activeGatewayConnectionId.mockReturnValue('local')
+    await ensureGatewayProfile('research')
+    expect(getConnection).toHaveBeenCalledWith('research')
+    expect(getConnectionFor).not.toHaveBeenCalled()
+    expect($activeGatewayProfile.get()).toBe('research')
+    expect($connection.get()?.sharedPrimary).toBe(true)
+
+    // Remote primary (`hermes-hub`) with `sharedRemote: true` treats target profile as landed on the shared primary socket.
+    $primaryGatewayRoute.set({ connectionId: 'hermes-hub', mode: 'remote' })
+    activeGatewayConnectionId.mockReturnValue('hermes-hub')
+    ensureGatewayForProfile.mockClear()
+    await ensureGatewayProfile('bb-tuner')
+    expect(getConnectionFor).toHaveBeenCalledWith({ connectionId: 'hermes-hub', profile: 'bb-tuner' })
+    expect($activeGatewayProfile.get()).toBe('bb-tuner')
+    expect($connection.get()).toMatchObject({ connectionId: 'hermes-hub', profile: 'bb-tuner', sharedRemote: true })
   })
 
   it('reconnects when the target profile is active but its gateway socket is closed', async () => {

@@ -16,7 +16,6 @@ import { desktopDefaultCwd, isDesktopFsRemoteMode, selectDesktopPaths, writeDesk
 import { desktopGit, desktopGitFor, type GitOwnerRoute } from '@/lib/desktop-git'
 import { isMissingRestEndpoint, isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { isUnderPath } from '@/lib/path-compare'
-import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
 import { revealFile } from '@/store/file-actions'
 import {
   $gateway,
@@ -59,10 +58,24 @@ import type { ProjectInfo, ProjectsPayload } from '@/types/hermes'
 
 import { recordFeatureUse } from './desktop-metrics'
 import {
+  $foreignGatewayProjectTrees,
+  _resetForeignGatewayProjectTreesForTests,
+  fetchForeignGatewayProjectSessions,
+  findForeignGatewayProjectNode,
+  hasMultipleVisibleConnections,
+  preservePartialErrorProjects,
+  type ProjectRowOwner,
+  type ProjectTreePayload,
+  refreshForeignGatewayProjectTrees,
+  tagProjectSessionConnection
+} from './foreign-gateway-projects'
+import {
   applyPendingMovesToProjects,
   findSessionInProjectTree,
   startOptimisticSessionMove
 } from './project-session-move'
+
+export { $foreignGatewayProjectTrees, _resetForeignGatewayProjectTreesForTests }
 
 // First-class, per-profile Projects (named, multi-folder workspaces). State is
 // served by the live gateway's `projects.*` JSON-RPC methods, which wrap the
@@ -139,6 +152,10 @@ export function enterProject(id: string): void {
 export const projectRootCwd = (project: SidebarProjectTree | undefined): string =>
   (project?.path || project?.repos.find(repo => repo.path)?.path || '').trim()
 
+function findAnyProjectNode(id: string): SidebarProjectTree | undefined {
+  return $projectTree.get().find(node => node.id === id) ?? findForeignGatewayProjectNode(id)
+}
+
 // ⌘K "go to project": flip the sidebar into grouped mode and enter the project
 // — a pure scope switch, same as clicking the overview row (never spends main).
 // With `newSession` (⌘-select / ⌘-Enter) it also lands on a fresh session draft
@@ -153,10 +170,14 @@ export function goToProject(id: string, options?: { newSession?: boolean }): voi
     return
   }
 
-  const cwd = projectRootCwd($projectTree.get().find(node => node.id === id))
+  const node = findAnyProjectNode(id)
+  const cwd = projectRootCwd(node)
 
   if (cwd) {
-    requestStartWorkSession(cwd, undefined, { openTab: true })
+    requestStartWorkSession(cwd, undefined, {
+      openTab: true,
+      ...(node?.connectionId ? { owner: { connectionId: node.connectionId, profile: node.profile || 'default' } } : {})
+    })
   } else {
     requestFreshSession()
   }
@@ -186,7 +207,8 @@ export function resolveNewSessionCwd(profile?: string): string {
   }
 
   if (scope !== ALL_PROJECTS) {
-    const cwd = projectRootCwd($projectTree.get().find(node => node.id === scope))
+    const node = $projectTree.get().find(candidate => candidate.id === scope && !candidate.connectionId)
+    const cwd = projectRootCwd(node)
 
     if (cwd) {
       return cwd
@@ -286,6 +308,7 @@ export function projectNameForCwd(cwd: string): null | string {
 // id (not cwd) so symlink/`~`/WSL path canonicalization during the RPC can
 // never miss and moving an inactive session cannot affect the active one.
 const MOVE_FOLLOW_SUPPRESS_MS = 15_000
+
 const moveFollowSuppressed = new Map<
   string,
   { consumedInFlight: number; inFlight: number; postRpcCredits: number; until: number }
@@ -408,7 +431,7 @@ async function gatewayRequest<T>(method: string, params: Record<string, unknown>
 }
 
 function viewingAllProfiles(): boolean {
-  return $profileScope.get() === ALL_PROFILES && $profiles.get().length > 1
+  return $profileScope.get() === ALL_PROFILES && ($profiles.get().length > 1 || hasMultipleVisibleConnections())
 }
 
 export function projectProfile(): null | string {
@@ -451,13 +474,6 @@ function isRetryableProjectTreeReadError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '')
 
   return message.includes('request timed out') || message.includes('gateway connection closed')
-}
-
-interface ProjectRowOwner {
-  connectionId: null | string
-  // `local` served as an active registry SECONDARY: its bare rows would
-  // resolve to the window primary, so they need the owner tag.
-  stampLocal: boolean
 }
 
 interface ActiveProjectsContext extends ProjectRowOwner {
@@ -541,12 +557,6 @@ export async function refreshProjects(): Promise<void> {
   }
 }
 
-interface ProjectTreePayload {
-  projects: SidebarProjectTree[]
-  active_id: null | string
-  scoped_session_ids: string[]
-}
-
 // Expanded previews need the complete existing tree window before the renderer
 // finds its two recency groups. Keep the normal three-row payload unchanged.
 const projectTreePreviewLimit = () => ($sidebarShowAllSessions.get() ? 2000 : 3)
@@ -557,42 +567,23 @@ const PROJECT_TREE_REQUEST_TIMEOUT_MS = 60_000
 
 let projectTreeRefreshGeneration = 0
 
-// Like REST session-list rows, tree-only rows need their registry owner, stamped
-// at the response boundary rather than derived on click. The canonical stamper
-// owns the rules: a row that already names an owner is never re-owned, and
-// `local` stays bare so the primary keeps the legacy profile door (#94166).
-// The one addition is `local` as a registry secondary (see ProjectRowOwner).
-function stampProjectSessions(sessions: SessionInfo[], owner: ProjectRowOwner): SessionInfo[] {
-  if (owner.connectionId !== 'local') {
-    return stampRowsWithOwningConnection(sessions, owner.connectionId)
-  }
-
-  return owner.stampLocal
-    ? sessions.map(session => (session.connection_id?.trim() ? session : { ...session, connection_id: 'local' }))
-    : sessions
-}
-
-function tagProjectSessionConnection(project: SidebarProjectTree, owner: ProjectRowOwner): SidebarProjectTree {
-  if (!owner.connectionId || (owner.connectionId === 'local' && !owner.stampLocal)) {
-    return project
-  }
-
-  return {
-    ...project,
-    ...(project.previewSessions ? { previewSessions: stampProjectSessions(project.previewSessions, owner) } : {}),
-    repos: project.repos.map(repo => ({
-      ...repo,
-      groups: repo.groups.map(group => ({ ...group, sessions: stampProjectSessions(group.sessions, owner) }))
-    }))
-  }
-}
-
 function applyProjectTreePayload(res: ProjectTreePayload, owner: ProjectRowOwner, refreshGeneration: number): void {
+  const hasPartialErrors = (res.errors?.length ?? 0) > 0
+  const previousTree = $projectTree.get()
+  const sameOwner = projectTreeConnectionId === owner.connectionId
+
+  // Stale-while-revalidate: if a profile database / CP read transiently failed
+  // (`res.errors` non-empty) and left `projects` empty, preserve the cached
+  // tree for this connection instead of wiping the sidebar to empty.
+  if (hasPartialErrors && (res.projects?.length ?? 0) === 0 && sameOwner && previousTree.length > 0) {
+    return
+  }
+
   const scoped = new Set(res.scoped_session_ids ?? [])
   projectTreeConnectionId = owner.connectionId
   const tombstones = $removedSessionIds.get()
 
-  const incomingProjects = applyPendingMovesToProjects(
+  const taggedProjects = applyPendingMovesToProjects(
     (res.projects ?? []).map(project => tagProjectSessionConnection(project, owner)),
     owner.connectionId,
     projectProfile(),
@@ -601,13 +592,17 @@ function applyProjectTreePayload(res: ProjectTreePayload, owner: ProjectRowOwner
     tombstones
   )
 
+  const incomingProjects = sameOwner
+    ? preservePartialErrorProjects(taggedProjects, previousTree, res.errors)
+    : taggedProjects
+
   // The tree refreshes on every sessions.changed and window focus, and most of
   // those answers are unchanged. Keep unchanged nodes by reference so the
   // entered project doesn't refetch and rebuild on a no-op (#77591).
-  $projectTree.set(replaceEqualDeep($projectTree.get(), incomingProjects))
+  $projectTree.set(replaceEqualDeep(previousTree, incomingProjects))
   $activeProjectId.set(res.active_id ?? null)
 
-  if (tombstones.size) {
+  if (tombstones.size && !hasPartialErrors) {
     // Keep a tombstone while the backend still lists the id (delete pending on
     // its side) OR while its mutation is still in flight locally — dropping it
     // early flashes the row back until the RPC lands.
@@ -694,21 +689,29 @@ export async function refreshProjectTree(): Promise<void> {
 async function refreshProjectTreeAcrossProfiles(): Promise<void> {
   const owner = projectRowOwner()
   const generation = ++projectTreeRefreshGeneration
+  const previewLimit = projectTreePreviewLimit()
   $projectTreeLoading.set(true)
+
+  const isStillCurrent = () =>
+    generation === projectTreeRefreshGeneration &&
+    viewingAllProfiles() &&
+    activeGatewayConnectionId() === owner.connectionId
+
+  const foreignRefresh = refreshForeignGatewayProjectTrees({
+    generation,
+    isStillCurrent,
+    ownerConnectionId: owner.connectionId,
+    previewLimit,
+    timeoutMs: PROJECT_TREE_REQUEST_TIMEOUT_MS
+  })
 
   try {
     const res = await hermesApi<ProjectTreePayload>({
-      path: `/api/profiles/projects/tree?preview_limit=${projectTreePreviewLimit()}`,
+      path: `/api/profiles/projects/tree?preview_limit=${previewLimit}`,
       timeoutMs: PROJECT_TREE_REQUEST_TIMEOUT_MS
     })
 
-    // A profile switch mid-flight leaves this payload describing the wrong
-    // scope; the newer refresh owns the tree.
-    if (
-      generation !== projectTreeRefreshGeneration ||
-      !viewingAllProfiles() ||
-      activeGatewayConnectionId() !== owner.connectionId
-    ) {
+    if (!isStillCurrent()) {
       return
     }
 
@@ -717,6 +720,8 @@ async function refreshProjectTreeAcrossProfiles(): Promise<void> {
   } catch (err) {
     markProjectsRpcFailure(err)
   } finally {
+    await foreignRefresh.catch(() => undefined)
+
     if (generation === projectTreeRefreshGeneration) {
       $projectTreeLoading.set(false)
     }
@@ -759,6 +764,19 @@ export async function fetchProjectSessions(
   { supersedable = true }: { supersedable?: boolean } = {}
 ): Promise<SidebarProjectTree | null> {
   const generation = supersedable ? ++projectSessionsRefreshGeneration : null
+
+  if (projectId.startsWith('["gateway-project",')) {
+    const removalSnapshot = captureSessionTombstoneGenerations()
+
+    const hydrated = await fetchForeignGatewayProjectSessions(
+      projectId,
+      PROJECT_TREE_REQUEST_TIMEOUT_MS,
+      () => generation === null || generation === projectSessionsRefreshGeneration
+    )
+
+    return dropRemovedProjectSessions(hydrated, removalSnapshot)
+  }
+
   const profile = projectProfile()
 
   if (!profile) {
@@ -932,9 +950,7 @@ export async function moveSessionToProject(
   const previousSession =
     $sessions.get().find(s => sessionMatchesStoredId(s, sessionId)) ?? findSessionInProjectTree(previousTree, sessionId)
 
-  const optimisticSession = previousSession
-    ? { ...previousSession, cwd, git_branch: null, git_repo_root: null }
-    : null
+  const optimisticSession = previousSession ? { ...previousSession, cwd, git_branch: null, git_repo_root: null } : null
 
   const move = startOptimisticSessionMove(previousTree, {
     connectionId: moveConnectionId,
