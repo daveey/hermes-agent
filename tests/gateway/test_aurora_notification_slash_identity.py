@@ -15,11 +15,15 @@ from tests.hermes_cli.test_aurora_notification_bindings import KEY
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('board', ['', '--board default ', '--board=default ',
+                                  '--b default ', '--b=default ', '--bo default ', '--bo=default ',
+                                  '--boa default ', '--boa=default ',
+                                  '--boar default ', '--boar=default '])
 @pytest.mark.parametrize('action', ['notify-subscribe', 'notify-unsubscribe'])
 @pytest.mark.parametrize('extra', ['', '--session-id current-sid --platform telegram --chat-id current-chat',
                                    '--session-id foreign-sid', '--chat-id foreign-chat',
                                    '--platform discord', '--thread-id foreign-thread'])
-async def test_messaging_notification_identity(monkeypatch, action, extra):
+async def test_messaging_notification_identity(monkeypatch, action, extra, board):
     clear_session_vars([])
     monkeypatch.setattr(aurora_kanban, 'is_enabled', lambda: True)
     monkeypatch.setattr(control_plane, 'configured_url', lambda *a: 'https://cp.example')
@@ -36,7 +40,7 @@ async def test_messaging_notification_identity(monkeypatch, action, extra):
                              profile='default')
     runner = SimpleNamespace(async_session_store=SimpleNamespace(
         get_or_create_session=AsyncMock(return_value=SimpleNamespace(session_id='current-sid'))))
-    event = MessageEvent(text=f'/kanban {action} card-a {extra}', source=source)
+    event = MessageEvent(text=f'/kanban {board}{action} card-a {extra}', source=source)
     output = await GatewayRunner._handle_kanban_command(runner, event)
     if 'foreign' in extra or 'discord' in extra:
         assert calls == [], output

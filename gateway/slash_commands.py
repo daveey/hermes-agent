@@ -363,11 +363,10 @@ class GatewaySlashCommandsMixin(
             text = text[len("kanban"):].lstrip()
         requested_board = action = None
         tokens = iter(shlex.split(text) if text else [])
-        for tok in tokens:  # leading --board/--board=<b> options, then the action verb
-            if tok == "--board":
-                requested_board = next(tokens, requested_board)
-            elif tok.startswith("--board="):
-                requested_board = tok.split("=", 1)[1]
+        for tok in tokens:  # Match argparse's leading --board abbreviations too.
+            option, equals, value = tok.partition("=")
+            if option.startswith("--") and "--board".startswith(option) and option != "--":
+                requested_board = value if equals else next(tokens, requested_board)
             else:
                 action = tok
                 break
