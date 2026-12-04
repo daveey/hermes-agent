@@ -231,7 +231,8 @@ def test_sqlite_completion_repository_is_explicitly_unsupported(tmp_path):
         store = backend.open(ProfileScope(tmp_path, "work"))
         assert isinstance(store.completions, CompletionRepository)
         for name in ("capabilities", "get_owner", "register_owner", "renew_owner", "release_owner", "admit", "get",
-                     "pending", "claim", "ack", "enroll_terminal", "reconcile_terminal", "get_receipt"):
+                     "pending", "claim", "ack", "enroll_terminal", "reconcile_terminal", "get_receipt",
+                     "card_snapshot", "attach_current_run"):
             with pytest.raises(CapabilityUnsupported, match="sqlite:completions"):
                 method = getattr(store.completions, name)
                 kwargs = {key: None for key, param in inspect.signature(method).parameters.items()

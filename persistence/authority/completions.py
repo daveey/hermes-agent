@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 
-__all__ = ['ClaimedCompletion', 'CompletionCapabilities', 'CompletionReceipt', 'CompletionRepository', 'CompletionState', 'CompletionStatus', 'OwnerCredential', 'OwnerView', 'ReconciledTerminal', 'RegisteredOwner', 'TerminalBinding', 'TerminalEnrollment', 'TerminalOutcome', 'TerminalPayload']
+__all__ = ['CardSnapshot', 'ClaimedCompletion', 'CompletionCapabilities', 'CompletionReceipt', 'CompletionRepository', 'CompletionState', 'CompletionStatus', 'CurrentRunAttachment', 'CurrentRunCredential', 'OwnerCredential', 'OwnerView', 'ReconciledTerminal', 'RegisteredOwner', 'TerminalBinding', 'TerminalEnrollment', 'TerminalOutcome', 'TerminalPayload']
 
 CompletionState = Literal["queued", "claimed", "acked"]
 TerminalOutcome = Literal["ran", "declined", "failed", "abandoned", "expired-closed"]
@@ -22,6 +22,9 @@ class CompletionCapabilities:
     terminal_reconciliations_v1: bool
     runtime_consumer: bool
     migration: str
+    coherent_card_snapshot_v1: bool = False
+    current_run_attachment_v1: bool = False
+    store_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +115,43 @@ class ReconciledTerminal(TerminalBinding):
     card_status: str
 
 
+@dataclass(frozen=True, slots=True)
+class CardSnapshot:
+    """One exact CP store/session/profile cut. Revision is the card version, not a lease."""
+
+    store_id: str
+    profile_name: str
+    session_id: str
+    card_id: str
+    revision: int
+    card: Mapping[str, Any]
+    runs: tuple[Mapping[str, Any], ...]
+    events: tuple[Mapping[str, Any], ...]
+    holds: tuple[Mapping[str, Any], ...]
+    asks: tuple[Mapping[str, Any], ...]
+    runs_complete: bool
+    events_complete: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentRunCredential:
+    run_id: str
+    worker_id: str
+    lease_token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentRunAttachment:
+    store_id: str
+    profile_name: str
+    session_id: str
+    card_id: str
+    job_id: str
+    run_id: str
+    worker_id: str
+    card_version: int
+
+
 @runtime_checkable
 class CompletionRepository(Protocol):
     """The server is the sole authority. Reads return None only for absent readback.
@@ -119,6 +159,12 @@ class CompletionRepository(Protocol):
     Mutations refuse on read-only handles. Check capabilities before using routes;
     a source merge does not imply a deployed migration or an active runtime consumer.
     """
+
+    def card_snapshot(self, *, store_id: str, session_id: str, card_id: str) -> CardSnapshot: ...
+
+    def attach_current_run(self, *, store_id: str, session_id: str, card_id: str,
+                           job_id: str, credential: CurrentRunCredential,
+                           expected_card_version: int) -> CurrentRunAttachment: ...
 
     def capabilities(self) -> CompletionCapabilities: ...
 

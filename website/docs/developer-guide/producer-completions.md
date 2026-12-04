@@ -54,6 +54,38 @@ fences require fresh authoritative state, not blind relaxation. A transport fail
 is not evidence that a mutation did not commit: retain immutable receipt and claim
 identities and use authoritative readback.
 
+## Coherent card acquisition and current-run attachment
+
+`capabilities()` advertises `coherent_card_snapshot_v1`, `current_run_attachment_v1`
+and the persistent CP `store_id`. Older servers yield false flags and no identity.
+The adapter opts into the expanded capability wire shape with `card_authority=true`;
+legacy clients retain their original exact-field response.
+
+`card_snapshot(*, store_id: str, session_id: str, card_id: str) -> CardSnapshot`
+is available on read-only handles. Profile comes from the bound store, and all
+three explicit identities are checked on the server. The session must belong to
+that profile and own the card or be an actual run session of that card. The CP
+uses a single read-only repeatable-read transaction for card, runs, events, holds
+and asks. `revision` is the captured card version, not an execution lease or a
+cross-request cache key. Each complete collection is capped at 10,000; overflow,
+missing scope, missing card and unsupported storage refuse, never return healthy
+empty state. Lease tokens are omitted from returned rows.
+
+`attach_current_run(*, store_id: str, session_id: str, card_id: str, job_id: str,
+credential: CurrentRunCredential, expected_card_version: int) -> CurrentRunAttachment`
+atomically binds a job to the authenticated current run. `CurrentRunCredential`
+holds `run_id`, `worker_id`, and a repr-hidden `lease_token`. The CP checks both
+card/run tokens, current-running identity, worker, exact run session/profile,
+card version, both lease expiries and the absolute run deadline while holding
+canonical run/card locks. Replay rechecks the live lease and exact original
+binding; it cannot revive an expired run or rebind a job. A read-only handle
+refuses before HTTP. This does not renew leases, create asks/holds, execute a
+command or replace explicit ended-run terminal reconciliation enrollment.
+
+The store identity belongs to the CP database, not the client's local path.
+Persist it with a job so changing the endpoint/profile cannot silently select a
+new authority. A source merge does not deploy the migration.
+
 ## Explicit inline runtime integration
 
 `hermes_cli.producer_completions.InlineCompletionConsumer` is the actual structured

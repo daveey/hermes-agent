@@ -2,6 +2,7 @@
 from typing import Any, Mapping, NoReturn
 
 from ...authority.completions import (
+    CardSnapshot, CurrentRunAttachment, CurrentRunCredential,
     CompletionCapabilities, CompletionReceipt, CompletionStatus, OwnerCredential, OwnerView,
     ReconciledTerminal, RegisteredOwner, TerminalBinding, TerminalEnrollment, TerminalPayload,
 )
@@ -16,6 +17,14 @@ def _unsupported(verb: str) -> NoReturn:
 class UnsupportedCompletions:
     def __init__(self, store: Any) -> None:
         pass
+
+    def card_snapshot(self, *, store_id: str, session_id: str, card_id: str) -> CardSnapshot:
+        _unsupported("card_snapshot")
+
+    def attach_current_run(self, *, store_id: str, session_id: str, card_id: str,
+                           job_id: str, credential: CurrentRunCredential,
+                           expected_card_version: int) -> CurrentRunAttachment:
+        _unsupported("attach_current_run")
 
     def capabilities(self) -> CompletionCapabilities:
         _unsupported("capabilities")

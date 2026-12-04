@@ -8,12 +8,14 @@ from typing import Any, Literal, Mapping, TypeVar, get_args, get_origin, get_typ
 import types
 
 from ..authority.completions import (
+    CardSnapshot, CurrentRunAttachment, CurrentRunCredential,
     ClaimedCompletion, CompletionCapabilities, CompletionReceipt, CompletionRepository,
     CompletionStatus, OwnerCredential, OwnerView, ReconciledTerminal, RegisteredOwner,
     TerminalBinding, TerminalEnrollment, TerminalPayload,
 )
 from ..core.errors import AuthorityRefusal, NotFound, PermanentStoreError
 from ._base import UnsupportedRepository
+from ._card_completions import snapshot
 from ._transport import quote
 
 T = TypeVar("T")
@@ -87,7 +89,34 @@ class AuroraCompletions(UnsupportedRepository):
         return out
 
     def capabilities(self) -> CompletionCapabilities:
-        return _parse(CompletionCapabilities, self._ctx.transport.request("GET", "/v1/completion-capabilities"))
+        value = self._ctx.transport.request("GET", "/v1/completion-capabilities",
+                                            query={"card_authority": "true"})
+        # Older CPs advertise neither feature; do not invent authority from a route 404.
+        if isinstance(value, dict):
+            value = {"coherent_card_snapshot_v1": False, "current_run_attachment_v1": False,
+                     "store_id": None, **value}
+        return _parse(CompletionCapabilities, value)
+
+    def card_snapshot(self, *, store_id: str, session_id: str, card_id: str) -> CardSnapshot:
+        out = self._read(f"/v1/cards/{quote(card_id)}/completion-snapshot",
+                         store_id=store_id, session_id=session_id)
+        return snapshot(out, store_id=store_id, profile_name=self._ctx.profile,
+                        session_id=session_id, card_id=card_id)
+
+    def attach_current_run(self, *, store_id: str, session_id: str, card_id: str,
+                           job_id: str, credential: CurrentRunCredential,
+                           expected_card_version: int) -> CurrentRunAttachment:
+        out = self._write(f"/v1/cards/{quote(card_id)}/current-run-attachments", {
+            "store_id": store_id, "session_id": session_id, "job_id": job_id,
+            "expected_card_version": expected_card_version, **asdict(credential),
+        })
+        result = _parse(CurrentRunAttachment, out)
+        expected = CurrentRunAttachment(store_id, self._ctx.profile, session_id, card_id,
+                                       job_id, credential.run_id, credential.worker_id,
+                                       expected_card_version)
+        if result != expected:
+            raise PermanentStoreError("aurora completions: foreign current-run attachment")
+        return result
 
     def get_owner(self, *, session_id: str) -> OwnerView | None:
         out = self._read("/v1/inline-owners", session_id=session_id)
