@@ -195,9 +195,12 @@ KANBAN_COMPLETE_SCHEMA = _schema(
             "type": "string",
             "enum": list(COMPLETION_OUTCOME_VALUES),
             "description": (
-                "Structured outcome for this completion (defaults to \"passed\"). "
-                "Use \"failed\", \"partial\", or \"unverified\" when closing a "
-                "QA/verification or bounded card whose goal did not fully pass."
+                "Structured outcome for whether THIS card fulfilled its own assignment "
+                "(defaults to \"passed\"). Use \"failed\", \"partial\", or \"unverified\" "
+                "only when this card could not finish its own work (e.g. broken check, "
+                "incomplete slice, rejected landing). For code-review, audit, or diagnosis "
+                "cards that successfully delivered their verdict (including REQUEST_CHANGES), "
+                "use \"passed\" — record the verdict in the summary/metadata instead."
             ),
         },
     },
