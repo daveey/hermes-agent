@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import typing
 
+import pytest
+
+from persistence.core.errors import CapabilityUnsupported
+
 from persistence.conversation.messages import MessageRepository
 from persistence.core.backend import PersistenceBackend, PersistenceStore
 from persistence.core.health import StorageHealth
@@ -36,3 +40,19 @@ def test_open_binds_a_store_handle_to_one_profile(backend, scope_a, scope_b):
     assert store_b.state_meta.get("door-key") is None
     # CONTRACT: a second open of one profile reaches the same store.
     assert backend.open(scope_a).state_meta.get("door-key") == "a"
+
+
+@pytest.mark.parametrize("verb,kwargs", [
+    ("capabilities", {}),
+    ("register_owner", dict(session_id="session", runtime_id="runtime", expected_revision=0,
+                            expected_generation=0, expected_incarnation=None)),
+    ("admit", dict(session_id="session", producer_id="producer", payload={"result": "done"})),
+    ("pending", dict(credential=None)),
+    ("enroll_terminal", dict(enrollment=None)),
+    ("reconcile_terminal", dict(enrollment=None, receipt_id="receipt", payload=None)),
+    ("get_receipt", dict(card_id="card", receipt_id="receipt")),
+])
+def test_local_backends_refuse_remote_completion_authority(backend, scope_a, verb, kwargs):
+    store = backend.open(scope_a)
+    with pytest.raises(CapabilityUnsupported, match=f"completions.{verb}"):
+        getattr(store.completions, verb)(**kwargs)
