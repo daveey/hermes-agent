@@ -162,7 +162,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             return aurora_rc
         return _err(f"kanban: {action!r} is not available on the Aurora control plane", 2)
 
-    if action in {"origin-create", "origin-adopt"}:
+    if action in {"origin-create", "origin-adopt", "origin-bind"}:
         return _err("kanban: origin publication requires the configured Aurora control plane", 2)
     if action == "stranded":
         return _cmd_stranded_unavailable(args)
@@ -220,7 +220,7 @@ def _profile_author() -> str:
 
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
-    "init", "create", "origin-create", "origin-adopt", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
+    "init", "create", "origin-create", "origin-adopt", "origin-bind", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",

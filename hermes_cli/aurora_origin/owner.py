@@ -15,11 +15,14 @@ from pathlib import Path
 from agent.delegation_context import is_delegated_child_context, is_delegated_child_process_context
 from agent.secret_scope import get_secret_str
 from hermes_cli.profiles import get_active_profile_name
+from hermes_cli.control_plane import ControlPlaneError
 
 _NAME = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}')
 _CREATE_FIELDS = frozenset({'title', 'body', 'assignee', 'priority', 'lane', 'tenant', 'skills',
                             'required_capabilities', 'max_runtime_seconds', 'max_runs',
-                            'max_comments', 'max_budget_usd', 'max_tokens', 'session_id', 'board'})
+                            'max_comments', 'max_budget_usd', 'max_tokens', 'session_id', 'board',
+                            'idempotency_key', 'goal_mode', 'goal_max_turns', 'max_retries',
+                            'requires', 'runs_on', 'initial_status', 'human_request'})
 
 
 def _name(value):
@@ -89,8 +92,10 @@ def receive(request, client, *, action, profile, publisher_token):
             session = origin['session']
         if session is not None:
             payload['owning_session_id'] = session
-        payload.update(created_by='origin-courier', human_approved=False,
-                       idempotency_key='origin:' + _digest(request), publication=publication)
+        payload.setdefault('idempotency_key', 'origin:' + _digest(request))
+        payload.setdefault('initial_status', 'ready')
+        payload.update(created_by='origin-courier', human_approved=False, publication=publication)
+        payload['courier_request_hash'] = _digest(request)
         result = client._request('POST', '/v1/cards', body=payload, publisher_token=publisher_token)
     card = result['card']
     marker = {k: publication[k] for k in ('binding_id', 'version', 'origin')}
@@ -108,12 +113,15 @@ def receive(request, client, *, action, profile, publisher_token):
 
 def command(args, client, as_json):
     del as_json
-    raw = sys.stdin.read() if args.request_file == '-' else Path(args.request_file).read_text(encoding='utf-8-sig')
     try:
+        raw = sys.stdin.read() if args.request_file == '-' else Path(args.request_file).read_text(encoding='utf-8-sig')
         result = receive(json.loads(raw), client, action=args.kanban_action,
                          profile=get_active_profile_name(),
                          publisher_token=get_secret_str('HERMES_CP_CARD_PUBLISHER_TOKEN'))
-    except (ValueError, KeyError, TypeError):
+    except ControlPlaneError as exc:
+        result = {'status': 'rejected' if exc.status is not None and 400 <= exc.status < 500 else 'pending',
+                  'code': 'origin_owner_unavailable', 'handoff_complete': False}
+    except (ValueError, KeyError, TypeError, OSError):
         result = {'status': 'rejected', 'code': 'origin_request_invalid', 'handoff_complete': False}
     print(json.dumps(result))
-    return 0
+    return 0 if result.get('status') == 'accepted' else 1

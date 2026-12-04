@@ -114,3 +114,35 @@ def test_parser_registers_both_courier_verbs():
     for verb in ('origin-create', 'origin-adopt'):
         args = parser.parse_args(['kanban', verb, '--request-file', '-', '--json'])
         assert args.kanban_action == verb and args.request_file == '-' and args.json
+
+
+def test_complete_producer_payload_is_forwarded_without_overwriting_intent():
+    envelope = request()
+    create = {'title': 'finding', 'body': 'detail', 'assignee': 'worker', 'tenant': 'babybear',
+              'idempotency_key': 'producer-key', 'priority': 3, 'goal_mode': True,
+              'goal_max_turns': 12, 'max_runtime_seconds': 600, 'max_retries': 2,
+              'skills': ['one'], 'requires': ['linux'], 'runs_on': 'worker',
+              'initial_status': 'ready', 'human_request': 'Please investigate',
+              'session_id': 'owning-chat', 'board': 'default'}
+    envelope['args']['create'] = copy.deepcopy(create)
+    client = Client()
+    receive(envelope, client, action='origin-create', profile='work', publisher_token='test')
+    payload = client.calls[0][2]
+    expected = {k: v for k, v in create.items() if k not in {'board', 'session_id'}}
+    expected.update(owning_session_id='owning-chat', created_by='origin-courier',
+                    human_approved=False, publication=payload['publication'])
+    from hermes_cli.aurora_origin.owner import _digest
+    expected['courier_request_hash'] = _digest(envelope)
+    assert payload == expected
+    assert envelope['args']['create'] == create
+    changed = copy.deepcopy(envelope)
+    changed['args']['create']['body'] = 'changed'
+    receive(changed, client, action='origin-create', profile='work', publisher_token='test')
+    assert client.calls[1][2]['idempotency_key'] == 'producer-key'
+    assert client.calls[1][2] != payload  # CP payload digest must conflict, not duplicate.
+
+
+def test_default_ready_is_explicit():
+    client = Client()
+    receive(request(), client, action='origin-create', profile='work', publisher_token='test')
+    assert client.calls[0][2]['initial_status'] == 'ready'
