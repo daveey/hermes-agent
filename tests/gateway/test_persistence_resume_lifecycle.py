@@ -80,6 +80,48 @@ async def test_committed_continuation_survives_owner_handoff(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('lifecycle', ['retiring', 'draining'])
+@pytest.mark.parametrize('boundary', ['list', 'admit'])
+async def test_explicit_stop_still_consumes_allowance_during_handoff(
+        interrupted, monkeypatch, lifecycle, boundary):
+    authority, actor, ref, row, calls = interrupted
+    live = authority.sessions[ref.session_id]
+    entered, release = threading.Event(), threading.Event()
+    original = getattr(authority.persistence.admissions, boundary)
+    blocked_once = False
+
+    def blocked(**kwargs):
+        nonlocal blocked_once
+        result = original(**kwargs)
+        if not blocked_once:
+            blocked_once = True
+            entered.set()
+            assert release.wait(10)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority.persistence.admissions, boundary, blocked)
+        task = asyncio.create_task(recovery.enqueue_resume(authority, live, ref, row))
+        try:
+            await async_wait_until(entered.is_set, timeout=10)
+            await authority.interrupt(actor, ref, row['generation'])
+            if lifecycle == 'retiring':
+                authority.retiring = True
+            else:
+                authority.runner._draining = True
+        finally:
+            release.set()
+        await asyncio.wait_for(task, 10)
+    assert not authority.runner.session_store._entries[live.route].resume_pending
+    assert calls == ['original']
+    rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+    if boundary == 'admit':
+        assert len(rows) == 2 and rows[1].outcome == 'cancelled'
+    else:
+        assert len(rows) == 1
+
+
+@pytest.mark.asyncio
 async def test_cancelled_restore_releases_single_flight(interrupted, monkeypatch):
     authority, _, ref, _, calls = interrupted
     entered, release = asyncio.Event(), asyncio.Event()

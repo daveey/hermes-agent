@@ -37,11 +37,14 @@ def _owner_exiting(authority, live, ref):
             or authority.sessions.get(ref.session_id) is not live)
 
 
-def _stopped(authority, live, ref, row):
-    return (_owner_exiting(authority, live, ref)
-            or not live.resume_pending
+def _cancelled(authority, live, ref, row):
+    return (not live.resume_pending
             or authority.pending_stops.get(ref.session_id) == row['generation']
             or authority.delivered_stops.get(ref.session_id) == row['generation'])
+
+
+def _stopped(authority, live, ref, row):
+    return _owner_exiting(authority, live, ref) or _cancelled(authority, live, ref, row)
 
 
 async def prepare_resume(authority, live, ref, row):
@@ -204,11 +207,11 @@ async def _restored_row(authority, ref, failed_id):
 
 
 async def _handoff_existing(authority, live, ref, row, existing):
-    if existing.status != 'queued' or _owner_exiting(authority, live, ref):
+    if existing.status != 'queued':
         return
-    if _stopped(authority, live, ref, row):
+    if _cancelled(authority, live, ref, row):
         await authority._refuse_head(ref, existing.admission_id, 'interrupted')
-    else:
+    elif not _owner_exiting(authority, live, ref):
         authority._schedule(ref)
 
 
@@ -282,5 +285,5 @@ async def enqueue_resume(authority, live, ref, row):
         # leave a durable marker that can resurrect superseded work at startup.
         # Retirement/drain without a committed continuation transfers custody;
         # it is not a user cancellation and must survive for the next owner.
-        if consumed or not _owner_exiting(authority, live, ref):
+        if consumed or _cancelled(authority, live, ref, row) or not _owner_exiting(authority, live, ref):
             await _clear_marker(authority, live, ref, row)
