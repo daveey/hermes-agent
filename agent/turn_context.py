@@ -1393,7 +1393,9 @@ def build_turn_context(
         agent, messages, current_turn_user_idx, plugin_user_context
     )
 
-    if not plugin_block_message:
+    # Passive owner history belongs to a new human input, not a machinery
+    # continuation (process/delegation completion or internal notification).
+    if not plugin_block_message and not persist_user_display_kind and not (turn_author or {}).get("is_bot"):
         from agent.card_notices.context import owner_notice_context
 
         owner_notices = owner_notice_context(agent)

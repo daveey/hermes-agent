@@ -20,7 +20,9 @@ so an unopened idle chat gets its normal unread dot. No transcript message, turn
 turn lease, worker admission or automatic wake is created. Opening/marking the
 chat read uses the existing read watermark; UI polling does not re-badge history.
 
-At the next actual user turn, the bound Aurora persistence handle reads
+At the next actual user turn (not internal notifications, process/delegation
+completions, auto-continuations or bot-authored inputs), the bound Aurora
+persistence handle reads
 `GET /v1/sessions/{id}/notices/context?profile_name=...`. This read-only snapshot
 contains the newest 50 completion/archive/supersession events in chronological
 order and is independent of UI receiving/read state. It intentionally repeats
