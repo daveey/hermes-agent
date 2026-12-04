@@ -1,6 +1,7 @@
 """The operator importer tolerates absent optional stores without creating them."""
 from __future__ import annotations
 
+import json
 import sqlite3
 
 import pytest
@@ -61,6 +62,63 @@ def test_catch_up_retains_newer_destination_and_imports_missing_keys(stores, app
     assert rows["one"] == "newer"
     assert rows["remote-only"] == "authoritative"
     assert ("late" in rows) == apply
+
+
+@pytest.mark.parametrize("status", ["delivered", "unknown", "suppressed", "failed", None])
+@pytest.mark.parametrize("tombstone_home", ["source", "destination"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_catch_up_does_not_resurrect_pruned_deliveries(tmp_path, monkeypatch, status, tombstone_home, apply):
+    from cron import delivery_queue, executions, incidents, notepad
+
+    home = tmp_path / "home"
+    (home / "cron").mkdir(parents=True)
+    remote = tmp_path / "destination.db"
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
+    with sqlite3.connect(home / "cron" / "executions.db") as conn:
+        executions._initialize_schema(conn)
+        incidents._initialize_schema(conn)
+    source = home / "cron" / "deliveries.db"
+    for path in (source, remote):
+        with sqlite3.connect(path) as conn:
+            delivery_queue._initialize_schema(conn)
+            if path == remote:
+                executions._initialize_schema(conn)
+                incidents._initialize_schema(conn)
+                notepad._initialize_schema(conn)
+    tombstone_path = source if tombstone_home == "source" else remote
+    if status is not None:
+        with sqlite3.connect(tombstone_path) as conn:
+            conn.execute("INSERT INTO deliveries (execution_id,job_json,content,status,created_at,finished_at) "
+                         "VALUES ('old','{}','',?,'2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')", (status,))
+            monkeypatch.setattr(delivery_queue, "MAX_TERMINAL_DELIVERIES", 0)
+            delivery_queue._prune_terminal_unlocked(conn)
+            assert conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == 0
+            assert conn.execute("SELECT terminal_status FROM delivery_tombstones").fetchone()[0] == status
+    with sqlite3.connect(source) as conn:
+        conn.execute("INSERT INTO deliveries (execution_id,job_json,content,status,created_at) "
+                     "VALUES ('old','{}','stale pending','pending','2026-01-01T00:00:00Z')")
+        conn.execute("INSERT INTO deliveries (execution_id,job_json,content,status,created_at) "
+                     "VALUES ('healthy','{}','new pending','pending','2026-01-02T00:00:00Z')")
+    config = migration.primary_config(home)
+    (home / "cron-aurora-primary.json").write_text(json.dumps({"version": 1, "scope": config.scope}))
+    result = migration.migrate(home, apply=apply, source_quiesced=apply, catch_up=True,
+                               connection_factory=lambda _: sqlite3.connect(remote))
+    assert result["fresh_transaction_verified"]
+    assert result["tombstoned_deliveries"] == int(status is not None)
+    with sqlite3.connect(remote) as conn:
+        ids = {row[0] for row in conn.execute("SELECT execution_id FROM deliveries")}
+        assert ids == ({"healthy"} | ({"old"} if status is None else set()) if apply else set())
+        tombstones = list(conn.execute("SELECT execution_id,terminal_status FROM delivery_tombstones"))
+        assert tombstones == ([("old", status)] if status is not None and (apply or tombstone_home == "destination") else [])
+    def connect():
+        conn = sqlite3.connect(remote)
+        conn.row_factory = sqlite3.Row
+        return conn
+    monkeypatch.setattr(delivery_queue, "_connect", connect)
+    claimed = delivery_queue.claim_next()
+    assert (claimed["execution_id"] if claimed else None) == (
+        ("old" if status is None else "healthy") if apply else None)
 
 
 def test_catch_up_requires_activation(stores):

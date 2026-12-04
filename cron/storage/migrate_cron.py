@@ -63,6 +63,22 @@ def destination(conn, spec):
             for table, (columns, keys, _rows) in spec.items()}
 
 
+def catch_up_source(source_rows, original):
+    # A pruned terminal key is still authoritative: table-local ON CONFLICT
+    # cannot stop an old pending row from resurrecting it in deliveries.
+    tombstones = source_rows["delivery_tombstones"].keys() | original["delivery_tombstones"].keys()
+    retained = {key: row for key, row in source_rows["deliveries"].items() if key not in tombstones}
+    return source_rows | {"deliveries": retained}
+
+
+def insert_rows(conn, spec, source_rows):
+    for table, (columns, _keys, _rows) in spec.items():
+        sql = f'INSERT INTO {table} ({",".join(columns)}) VALUES ({",".join("?" for _ in columns)}) ON CONFLICT DO NOTHING'
+        values = list(source_rows[table].values())
+        for start in range(0, len(values), 100):
+            conn.executemany(sql, values[start:start + 100])
+
+
 def migrate(home, *, apply=False, source_quiesced=False, catch_up=False, connection_factory=Connection):
     if apply and not source_quiesced:
         raise RuntimeError("apply requires verified source quiescence")
@@ -108,12 +124,11 @@ def migrate(home, *, apply=False, source_quiesced=False, catch_up=False, connect
             if columns != remote_columns:
                 raise RuntimeError(f"schema mismatch {table}")
         original = destination(conn, spec)
-        for table, (columns, keys, rows) in spec.items():
-            sql = f'INSERT INTO {table} ({",".join(columns)}) VALUES ({",".join("?" for _ in columns)}) ON CONFLICT DO NOTHING'
-            values = list(rows.values())
-            for start in range(0, len(values), 100):
-                conn.executemany(sql, values[start:start + 100])
         source_rows = {table: rows for table, (_columns, _keys, rows) in spec.items()}
+        if catch_up:
+            source_rows = catch_up_source(source_rows, original)
+        tombstoned_deliveries = len(spec["deliveries"][2]) - len(source_rows["deliveries"])
+        insert_rows(conn, spec, source_rows)
         # After activation Aurora owns existing keys: retain newer values and extra rows.
         expected = ({table: rows | original[table] for table, rows in source_rows.items()}
                     if catch_up else source_rows)
@@ -137,6 +152,7 @@ def migrate(home, *, apply=False, source_quiesced=False, catch_up=False, connect
     return {
         "mode": "apply" if apply else "rollback", "scope": config.scope,
         "absent": absent, "absent_tables": absent_tables, "catch_up": catch_up,
+        "tombstoned_deliveries": tombstoned_deliveries,
         "retained_conflicts": {table: sum(key in original[table] and original[table][key] != row
                                           for key, row in rows.items())
                                for table, rows in source_rows.items()},

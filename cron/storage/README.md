@@ -29,7 +29,9 @@ Online procedure (no service stop or Desktop reconnect fence):
 4. Run `--apply --source-quiesced --catch-up` after activation. This mode requires
    a valid receipt and preserves Aurora's newer existing keys/values. It imports
    only missing keys, reports retained conflicts, and verifies the resulting union
-   in a fresh transaction. Do not use its union counts as preactivation parity.
+   in a fresh transaction. Delivery keys tombstoned at either source or destination
+   are not restored; `tombstoned_deliveries` counts those skipped source rows.
+   Do not use its union counts as preactivation parity.
 5. Verify each live store selects the Aurora adapter. Record all per-table counts,
    absent sources, source fences, lsof open-file inventory and activation receipts.
 6. Start the 24-hour no-write observation after read handles close. Verify DB/WAL
