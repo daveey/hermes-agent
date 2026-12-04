@@ -1722,3 +1722,60 @@ def test_card_comment_prefix_filters_and_wait_predicate_passthrough_and_validati
         )
         assert err["ok"] is False and err["status"] == 400, bad_wait
     assert cp_bad.calls == []
+
+
+def test_tool_wait_preserves_clock_only_boolean_for_clock_and_timer_waits() -> None:
+    cp = StructuralFakeCP()
+    env = _leased_env()
+
+    for clock_kind in ("clock", "timer"):
+        cp.calls.clear()
+        cp.cards["t_card1"].update(status="running", current_run_id=RUN_UUID, waits=[])
+        res = json.loads(
+            ak.try_tool_dispatch(
+                "kanban_wait",
+                {"wait": {"kind": clock_kind}, "deadline_at": "2026-12-04T18:00:00Z"},
+                client=cp,
+                env=env,
+            )
+            or "{}"
+        )
+        assert res["ok"] is True
+        wait_body = next(b for m, p, b in cp.calls if m == "POST" and p == "/v1/cards/t_card1/waits")
+        assert wait_body["kind"] == clock_kind
+        assert wait_body["predicate"]["clock_only"] is True
+
+    # Explicit predicate.clock_only=False override is still respected
+    cp.calls.clear()
+    cp.cards["t_card1"].update(status="running", current_run_id=RUN_UUID, waits=[])
+    res_override = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_wait",
+            {"wait": {"kind": "clock", "predicate": {"clock_only": False}}, "deadline_at": "2026-12-04T18:00:00Z"},
+            client=cp,
+            env=env,
+        )
+        or "{}"
+    )
+    assert res_override["ok"] is True
+    wait_override = next(b for m, p, b in cp.calls if m == "POST" and p == "/v1/cards/t_card1/waits")
+    assert wait_override["predicate"]["clock_only"] is False
+
+    # Non-clock wait keeps clock_only=False
+    cp.calls.clear()
+    cp.cards["t_card1"].update(status="running", current_run_id=RUN_UUID, waits=[])
+    res_ci = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_wait",
+            {
+                "wait": {"kind": "github_pr_checks", "repo": "softmax-universe/daveey-hermes", "pr_number": 5280},
+                "deadline_at": "2026-12-04T18:00:00Z",
+            },
+            client=cp,
+            env=env,
+        )
+        or "{}"
+    )
+    assert res_ci["ok"] is True
+    wait_ci = next(b for m, p, b in cp.calls if m == "POST" and p == "/v1/cards/t_card1/waits")
+    assert wait_ci["predicate"]["clock_only"] is False

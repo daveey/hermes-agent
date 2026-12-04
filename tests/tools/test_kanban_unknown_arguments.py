@@ -68,3 +68,37 @@ def test_undeclared_internal_keys_survive_the_strict_check():
     result = json.loads(registry.dispatch(
         'kanban_attach_url', {'task_id': 'x', 'url': 'https://example.invalid/y.pdf', 'title': 'spec'}))
     assert 'unknown parameter' not in result.get('error', ''), result
+
+
+def test_kanban_continue_watch_and_schedule_undeclared_args_validation(monkeypatch):
+    from tools import kanban_tools
+    from tools.registry import registry
+
+    for tool_name in ('kanban_continue', 'kanban_schedule'):
+        props = set(registry.get_schema(tool_name)['parameters']['properties'])
+        assert not (props & kanban_tools._UNDECLARED_ARGS[tool_name]), tool_name
+
+    monkeypatch.setenv('HERMES_AURORA_KANBAN', '1')
+    monkeypatch.setenv('HERMES_AURORA_CP_URL', 'http://127.0.0.1:8780')
+    monkeypatch.setenv('HERMES_CONTROL_PLANE_CARD_ID', 't_watch_1')
+    monkeypatch.setenv('HERMES_CONTROL_PLANE_RUN_ID', 'run-watch-1')
+    monkeypatch.setenv('HERMES_CONTROL_PLANE_LEASE_TOKEN', 'lease-watch-1')
+
+    captured = {}
+
+    def _fake_dispatch(tool_name, args, **_kw):
+        captured['tool_name'] = tool_name
+        captured['args'] = dict(args)
+        return json.dumps({'ok': True, 'watch': args.get('watch')})
+
+    monkeypatch.setattr(kanban_tools.kanban_aurora_tools, 'aurora_tools_enabled', lambda: True)
+    monkeypatch.setattr(kanban_tools.kanban_aurora_tools, 'try_tool_dispatch', _fake_dispatch)
+
+    out = json.loads(registry.dispatch(
+        'kanban_continue',
+        {'checkpoint': 'waiting on CI', 'resume_after_seconds': 300, 'watch': True},
+    ))
+    assert out['ok'] is True, out
+    assert out['watch'] is True
+    assert captured['tool_name'] == 'kanban_continue'
+    assert captured['args']['watch'] is True

@@ -56,3 +56,42 @@ def test_validator_is_read_only_and_excludes_recovery_writers():
     assert recorded(card)
     assert card == before
     assert all(not hasattr(module, name) for name in ('apply', 'preview', 'escalate', 'authorize'))
+
+
+def test_kanban_wait_parked_card_binds_waits_without_legacy_metadata():
+    card = {
+        'id': 't_wait_rec',
+        'version': 4,
+        'status': 'scheduled',
+        'assignee': 'default',
+        'waits': [{
+            'id': 'w-1',
+            'kind': 'card_state',
+            'state': 'waiting',
+            'target_card_id': 't_dep',
+            'wake_deadline_at': '2027-01-01T00:00:00Z',
+            'predicate': {'wake_check': 'probe-v1'},
+        }],
+        'metadata': {},
+    }
+    facts = bound_facts(card)
+    assert facts['scheduled_until'] is not None
+    assert facts['scheduled_wait']['wait']['kind'] == 'card_state'
+    assert facts['scheduled_wait']['wait']['target'] == 't_dep'
+    assert facts['scheduled_wait']['wake_check'] == 'probe-v1'
+
+    request = {'task_id': card['id'], 'facts': facts, 'owner': current_owner(card), 'deadline_at': 300}
+    card['metadata']['actionability_contract'] = {
+        'version': 1,
+        **request,
+        'request': deepcopy(request),
+        'request_sha256': digest(canonical(request)),
+        'op_id': 'aa-wait',
+        'execution_authority': False,
+    }
+    card['version'] += 1
+    assert recorded(card)['deadline_at'] == 300
+
+    # Mutating the active wait invalidates the recorded contract
+    card['waits'][0]['target_card_id'] = 't_other'
+    assert recorded(card) is None

@@ -139,8 +139,8 @@ def collect_acceptance(contract: str, published_pr: str | None,
                        assignee: str | None = None) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
                "pr_url": published_pr, "checks": [],
-               "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
-                           "Use kanban_block if human input is needed; receipts remain on the task event log."}
+               "recovery": "Fix required failures, rerun infrastructure checks or wait with kanban_wait, then retry completion. "
+                           "Use kanban_ask_human if human input is needed; receipts remain on the task event log."}
     try:
         profile_home = _assignee_profile_home(assignee)
         declared = _PR.fullmatch(contract)
@@ -239,7 +239,8 @@ def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: i
     )
     receipt["recovery"] = (
         "Obtain authoritative GitHub App attribution before retrying completion; "
-        "do not remove the source pin or force completion. Use kanban_block to retain "
+        "do not remove the source pin or force completion. Use kanban_ask_human if human action "
+        "is needed, or kanban_block (clear_authority='owning_session' / kind='transient') to retain "
         "the task and workspace while this native capability is unavailable."
     )
     return classification

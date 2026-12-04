@@ -252,3 +252,77 @@ def test_probe_only_wait_stays_unknown_and_read_only(adapter, monkeypatch):
     assert result['read_only'] is True and result['admission_authority'] is False
     assert client.cards == before
     assert all(call == 'metrics' or call[0] == 'list' for call in client.calls)
+
+
+def test_kanban_wait_parked_cards_read_waits_without_legacy_metadata(adapter):
+    cards = [
+        card(
+            't_wait_ci',
+            'scheduled',
+            waits=[{
+                'id': 'w-ci',
+                'kind': 'github_pr_checks',
+                'state': 'waiting',
+                'repo': 'softmax-universe/daveey-hermes',
+                'pr_number': 5040,
+                'wake_deadline_at': '2027-01-01T00:00:00Z',
+                'note': 'Waiting on PR #5040 checks',
+            }],
+            metadata={},
+        ),
+        card(
+            't_wait_card_state',
+            'scheduled',
+            waits=[{
+                'id': 'w-card',
+                'kind': 'card_state',
+                'state': 'waiting',
+                'target_card_id': 't_prereq_1',
+                'wake_deadline_at': '2027-01-01T00:00:00Z',
+                'note': 'Waiting on t_prereq_1',
+            }],
+            metadata={},
+        ),
+        card(
+            't_wait_card_comment',
+            'scheduled',
+            waits=[{
+                'id': 'w-comment',
+                'kind': 'card_comment',
+                'state': 'waiting',
+                'target_card_id': 't_peer_2',
+                'wake_deadline_at': '2027-01-01T00:00:00Z',
+            }],
+            metadata={},
+        ),
+        card(
+            't_wait_timer',
+            'scheduled',
+            waits=[{
+                'id': 'w-timer',
+                'kind': 'timer',
+                'state': 'waiting',
+                'wake_deadline_at': '2027-01-01T00:00:00Z',
+                'note': 'Soak window',
+                'predicate': {'clock_only': True},
+            }],
+            # Stale legacy metadata must lose to active card.waits
+            metadata={'scheduled_until': '2026-01-01T00:00:00Z', 'wake_on_card': {'card_id': 't_stale'}},
+        ),
+    ]
+    result = aurora.report(FakeClient(cards), now=NOW)
+    rows = {r['task_id']: r for r in result['rows']}
+    expected_wake = aurora._epoch('2027-01-01T00:00:00Z')
+    assert expected_wake is not None
+
+    for cid in ('t_wait_ci', 't_wait_card_state', 't_wait_card_comment', 't_wait_timer'):
+        assert rows[cid]['action'] == 'wait_for_named_producer', (cid, rows[cid])
+        assert 'scheduled_wake_missing' not in rows[cid]['violations'], (cid, rows[cid])
+        assert 'recovery_trigger_missing' not in rows[cid]['violations'], (cid, rows[cid])
+        assert 'schedule_producer_malformed' not in rows[cid]['violations'], (cid, rows[cid])
+        assert rows[cid]['summary']['deadline'] == expected_wake + 600
+
+    assert rows['t_wait_ci']['blocker']['trigger'] == 'Recorded ci producer softmax-universe/daveey-hermes#5040'
+    assert rows['t_wait_card_state']['blocker']['trigger'] == 'Recorded card producer t_prereq_1'
+    assert rows['t_wait_card_comment']['blocker']['trigger'] == 'Recorded card producer t_peer_2'
+    assert rows['t_wait_timer']['blocker']['trigger'] == f'Recorded clock reaches {expected_wake}'

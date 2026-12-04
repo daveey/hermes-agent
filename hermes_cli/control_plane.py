@@ -273,9 +273,6 @@ class ControlPlaneClient:
             body["actor"] = actor
         return self.request("PATCH", f"/v1/cards/{_q(card_id)}", body=body)
 
-    def schedule_card(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return self.request("POST", f"/v1/cards/{_q(card_id)}/schedule", body=dict(payload))
-
     def comment(self, card_id: str, body: str, *, author: str = "user") -> dict[str, Any]:
         return self.request("POST", f"/v1/cards/{_q(card_id)}/comments", body={"body": body, "author": author})
 

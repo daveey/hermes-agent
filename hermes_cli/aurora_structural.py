@@ -852,6 +852,34 @@ def _resolve_cp_wait_kind_and_source(
     )
 
 
+def _extract_wait_kind_fields_and_predicate(
+    source: Mapping[str, Any],
+    *,
+    kind: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract kind-specific top-level CP fields and redacted ``predicate`` for a wait."""
+    kind_fields: dict[str, Any] = {}
+    for key in _CP_WAIT_KIND_FIELDS.get(kind, ()):
+        if key in source and source[key] is not None and source[key] != "":
+            kind_fields[key] = source[key]
+
+    predicate: dict[str, Any] = {}
+    if isinstance(source.get("predicate"), Mapping):
+        predicate.update(_redact_dict(source["predicate"]))
+        predicate.pop("wake_check", None)
+    if kind == "card_comment":
+        for pkey in ("body_prefixes", "exclude_body_prefixes"):
+            val = kind_fields.get(pkey) if pkey in kind_fields else source.get(pkey)
+            if isinstance(val, list):
+                predicate[pkey] = list(val)
+    if isinstance(source.get("args"), Mapping) and source["args"]:
+        predicate["args"] = _redact_dict(source["args"])
+    for routing_k in ("gateway", "board"):
+        if source.get(routing_k):
+            predicate[routing_k] = str(source[routing_k]).strip()
+    return kind_fields, predicate
+
+
 def project_cp_schedule_wait(
     normalized_wait: Mapping[str, Any],
     *,
@@ -870,23 +898,8 @@ def project_cp_schedule_wait(
         out["target"] = str(source["target"]).strip()
     if source.get("note"):
         out["note"] = _redact(source["note"])[:600]
-    for key in _CP_WAIT_KIND_FIELDS.get(eff_kind, ()):
-        if key in source and source[key] is not None and source[key] != "":
-            out[key] = source[key]
-
-    predicate: dict[str, Any] = {}
-    if isinstance(source.get("predicate"), Mapping):
-        predicate.update(_redact_dict(source["predicate"]))
-        predicate.pop("wake_check", None)
-    if eff_kind == "card_comment":
-        for pkey in ("body_prefixes", "exclude_body_prefixes"):
-            if isinstance(out.get(pkey), list):
-                predicate[pkey] = list(out[pkey])
-    if isinstance(source.get("args"), Mapping) and source["args"]:
-        predicate["args"] = _redact_dict(source["args"])
-    for routing_k in ("gateway", "board"):
-        if source.get(routing_k):
-            predicate[routing_k] = str(source[routing_k]).strip()
+    kind_fields, predicate = _extract_wait_kind_fields_and_predicate(source, kind=eff_kind)
+    out.update(kind_fields)
     if predicate:
         out["predicate"] = predicate
     return out
@@ -1349,19 +1362,7 @@ def _build_cp_wait_request_body(
     if normalized_wait.get("target"):
         body["target"] = str(normalized_wait["target"]).strip()
 
-    predicate: dict[str, Any] = {}
-    if isinstance(normalized_wait.get("predicate"), Mapping):
-        predicate.update(_redact_dict(normalized_wait["predicate"]))
-        predicate.pop("wake_check", None)
-    if kind == "card_comment":
-        for pkey in ("body_prefixes", "exclude_body_prefixes"):
-            if isinstance(normalized_wait.get(pkey), list):
-                predicate[pkey] = list(normalized_wait[pkey])
-    if isinstance(normalized_wait.get("args"), Mapping) and normalized_wait["args"]:
-        predicate["args"] = _redact_dict(normalized_wait["args"])
-    for routing_k in ("gateway", "board"):
-        if normalized_wait.get(routing_k):
-            predicate[routing_k] = str(normalized_wait[routing_k]).strip()
+    kind_fields, predicate = _extract_wait_kind_fields_and_predicate(normalized_wait, kind=kind)
     if watch is not None:
         predicate["watch"] = bool(watch)
     if check_every_seconds is not None:
@@ -1371,9 +1372,7 @@ def _build_cp_wait_request_body(
     if predicate:
         body["predicate"] = predicate
 
-    for key in _CP_WAIT_KIND_FIELDS.get(kind, ()):
-        if key in normalized_wait and normalized_wait[key] is not None and normalized_wait[key] != "":
-            body[key] = normalized_wait[key]
+    body.update(kind_fields)
     return body
 
 
@@ -1440,10 +1439,22 @@ def tool_wait(
     )
     if normalized_wait["kind"] not in CP_WAITS_ENDPOINT_KINDS:
         raise _bad_request("invalid_wait_kind", f"kanban_wait does not support kind {normalized_wait['kind']!r}")
+    raw_pred = normalized_wait.get("predicate")
+    pred_clock_only = (
+        raw_pred.get("clock_only")
+        if isinstance(raw_pred, Mapping) and isinstance(raw_pred.get("clock_only"), bool)
+        else None
+    )
+    if isinstance(a.get("clock_only"), bool):
+        clock_only = a["clock_only"]
+    elif pred_clock_only is not None:
+        clock_only = pred_clock_only
+    else:
+        clock_only = bool(normalized_wait["kind"] in CLOCK_WAIT_KINDS)
     cp_wait = project_cp_schedule_wait(
         normalized_wait,
         eff_wc=eff_wc,
-        clock_only=normalized_wait["kind"] in CLOCK_WAIT_KINDS,
+        clock_only=clock_only,
         tid=tid,
     )
 
@@ -1458,7 +1469,7 @@ def tool_wait(
 
     now_s = int(datetime.now(UTC).timestamp())
     deadline_rec = stamp.policy("scheduled", kind="scheduled", now=now_s, wake_at=stamp.epoch(deadline_at))
-    extra_pred: dict[str, Any] = {"clock_only": False, "awaiting": None}
+    extra_pred: dict[str, Any] = {"clock_only": bool(clock_only), "awaiting": None}
     if deadline_rec is not None:
         extra_pred[stamp.KEY] = deadline_rec
     wait_body = _build_cp_wait_request_body(

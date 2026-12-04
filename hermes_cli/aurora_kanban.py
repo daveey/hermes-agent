@@ -593,12 +593,6 @@ class AuroraKanbanClient:
         invalidate_kanban_cache(card_id)
         return res
 
-    def schedule_card(self, card_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """``POST /v1/cards/{id}/schedule``: park with wake/deadline (lease-fenced when the payload carries one)."""
-        res = self._request("POST", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/schedule", body=dict(payload))
-        invalidate_kanban_cache(card_id)
-        return res
-
     def list_attachments(self, card_id: str) -> list[dict[str, Any]]:
         out = self._request("GET", f"/v1/cards/{urllib.parse.quote(card_id, safe='')}/attachments")
         items = out.get("attachments", out.get("data")) if isinstance(out, dict) else out

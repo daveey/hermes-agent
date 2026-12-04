@@ -1588,19 +1588,21 @@ KANBAN_GOAL_CONTINUATION_TEMPLATE = (
     "is genuinely finished, call kanban_complete with a summary. If it is a "
     "code change that needs same-card review before counting as done, call "
     "kanban_request_review with a summary instead. If you are blocked and "
-    "need human input, call kanban_block with a reason. Do not stop without "
-    "calling one of them."
+    "need human input, call kanban_ask_human with structured context and choices "
+    "(use kanban_block only for internal Repo Manager or non-human operational "
+    "blocks). Do not stop without calling one of them."
 )
 
 # Judge says done but the worker never made a terminal board call
-# (kanban_complete/kanban_request_review/kanban_block): one explicit nudge.
+# (kanban_complete/kanban_request_review/kanban_ask_human/kanban_block): one explicit nudge.
 KANBAN_GOAL_FINALIZE_TEMPLATE = (
     "[The work looks complete, but the task is still open]\n"
     "Reason: {reason}\n\n"
     "If the task is genuinely done, call kanban_complete now with a short "
     "summary of what you did. If it is a code change awaiting same-card review, "
-    "call kanban_request_review with that summary instead. If something still "
-    "blocks completion, call kanban_block with the reason instead."
+    "call kanban_request_review with that summary instead. If human input or "
+    "approval blocks completion, call kanban_ask_human instead (or kanban_block "
+    "for an internal non-human operational block)."
 )
 
 
@@ -1629,7 +1631,7 @@ def run_kanban_goal_loop(
     """Drive a kanban worker through a Ralph-style goal loop.
 
     Each iteration: stop if the worker already terminated the task (``kanban_complete`` /
-    ``kanban_block`` / review hand-off); otherwise judge the latest response against ``goal_text``
+    ``kanban_ask_human`` / ``kanban_block`` / review hand-off); otherwise judge the latest response against ``goal_text``
     (the card's title + body) and feed a continuation or finalize nudge. A WAIT verdict is treated
     as CONTINUE (workers finish via kanban tools, not by parking).
     """

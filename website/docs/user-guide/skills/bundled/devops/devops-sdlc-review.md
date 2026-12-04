@@ -45,7 +45,7 @@ Do not use it for a separate downstream review card. A downstream card is ordina
 ## Prerequisites
 
 - A Kanban worker context with the current task and run identifiers.
-- Native Kanban tools: `kanban_show`, `kanban_comment`, `kanban_complete`, `kanban_request_changes`, and `kanban_block`.
+- Native Kanban tools: `kanban_show`, `kanban_comment`, `kanban_complete`, `kanban_request_changes`, `kanban_ask_human`, and `kanban_block`.
 - Workspace access through `read_file`, `search_files`, and `terminal` when the deliverable is code.
 - The task's original specification, acceptance criteria, handoff summary, and prior run history must be available through `kanban_show`.
 
@@ -64,7 +64,7 @@ This skill is loaded automatically by the review dispatcher. Start with `kanban_
 |---|---|---|
 | Approve | Acceptance criteria and verification pass | `kanban_complete` |
 | Request changes | Correctable implementation defects remain | `kanban_comment`, then `kanban_request_changes` |
-| Escalate | A human decision or external prerequisite is required | `kanban_block` |
+| Escalate | A human decision or external prerequisite is required | `kanban_ask_human` (human decision/approval) or `kanban_block` (Repo Manager / non-human block) |
 
 A requested-changes transition returns the task to its original implementer. When that implementer requests review again without naming a reviewer, the persisted reviewer provenance routes the re-review back to the same reviewer profile.
 
@@ -156,15 +156,23 @@ State where the defect is, how it reproduces, why it violates the task, and what
 
 #### Escalate
 
-Use escalation only when the reviewer and implementer cannot resolve the problem without a human decision or external prerequisite:
+Use escalation only when the reviewer and implementer cannot resolve the problem without a human decision or external prerequisite. For human decisions or approvals, call `kanban_ask_human`:
 
 ```text
-kanban_block(
-    reason="escalation: <decision or prerequisite required>"
+kanban_ask_human(
+    ask_kind="decision",
+    title="<concise decision headline>",
+    situation="<verified state and review context>",
+    tried="<checks already performed>",
+    why_human="<why the reviewer and implementer cannot resolve this autonomously>",
+    choices=[
+        {"id": "opt_a", "label": "<option A>", "consequence": "<effect of choosing A>"},
+        {"id": "opt_b", "label": "<option B>", "consequence": "<effect of choosing B>"}
+    ]
 )
 ```
 
-Explain the blocked decision and the smallest information needed to continue.
+Reserve `kanban_block` for internal Repo Manager (`clear_authority="owning_session"`) escalations or non-human operational blocks (`kind="transient"` / `kind="dependency"`). Explain the blocked decision and the smallest information needed to continue.
 
 ### 4. Preserve role separation
 
@@ -177,7 +185,7 @@ Do not edit the implementation while acting as reviewer. Request changes and let
 - **Vague findings:** “Needs work” does not give the implementer a reproducible correction target.
 - **Style-only blocking:** Do not request changes for preference-level nits when behavior and repository standards are satisfied.
 - **Skipping prior rounds:** Re-review must confirm both the requested corrections and preservation of previously passing behavior.
-- **Using blockers for ordinary rework:** Correctable defects belong in `kanban_request_changes`; reserve `kanban_block` for genuine external blockers or human decisions.
+- **Using blockers for ordinary rework:** Correctable defects belong in `kanban_request_changes`; use `kanban_ask_human` for human decisions or approvals, and reserve `kanban_block` for internal Repo Manager or non-human operational blocks.
 - **Completing without evidence:** Every approval summary must name the checks or artifacts actually inspected.
 
 ## Verification

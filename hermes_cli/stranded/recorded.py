@@ -23,6 +23,20 @@ def _epoch(value: Any) -> int | None:
     return parse(value)
 
 
+def _scheduled_wait_facts(card: Mapping[str, Any], meta: Mapping[str, Any]) -> Any:
+    from hermes_cli.aurora_structural import extract_card_wake_check, extract_structured_card_wait
+
+    sw = extract_structured_card_wait(card, meta)
+    legacy = {key: meta.get(key) for key in ('schedule_reason', 'wake_on_card', 'wake_check')}
+    if sw is None:
+        return json.loads(canonical(legacy))
+    return json.loads(canonical({
+        'wait': sw,
+        'wake_check': extract_card_wake_check(card, meta) or None,
+        'legacy': legacy,
+    }))
+
+
 def bound_facts(card: Mapping[str, Any]) -> dict:
     """What a contract is recorded for; a later park, reassignment or new wake is another episode."""
     raw = card.get('metadata')
@@ -36,10 +50,8 @@ def bound_facts(card: Mapping[str, Any]) -> dict:
             # PATCH (including blocker edits and wake observations) needs a fresh
             # owner preview, whereas comments and unchanged-snapshot replays remain valid.
             'episode_revision': card.get('version') if card.get('status') in REVISION_BOUND else None,
-            'scheduled_until': _wake_at(meta) if card.get('status') == 'scheduled' else None,
-            'scheduled_wait': json.loads(canonical({key: meta.get(key) for key in
-                               ('schedule_reason', 'wake_on_card', 'wake_check')}))
-                              if card.get('status') == 'scheduled' else None,
+            'scheduled_until': _wake_at(meta, card=card) if card.get('status') == 'scheduled' else None,
+            'scheduled_wait': _scheduled_wait_facts(card, meta) if card.get('status') == 'scheduled' else None,
             'blocked_at': _epoch(card.get('blocked_at')) if card.get('status') == 'blocked' else None}
 
 

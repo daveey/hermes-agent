@@ -157,12 +157,11 @@ _UNDECLARED_ARGS: dict[str, frozenset[str]] = {
     # Aurora control-plane fields honoured when routing through hermes_cli.kanban_aurora_tools.
     "kanban_block": frozenset({"choices", "human_request", "block_kind", "question", "clear_authority"}),
     "kanban_schedule": frozenset({
-        "deadline_at", "scheduled_until", "until", "wait", "watch",
         "wake_check", "wake_every_seconds",
         "wake_every", "check_every", "wake_on_card", "note",
         "awaiting", "awaiting_why", "clock_only", "check", "check_cmd",
     }),
-    "kanban_continue": frozenset({"summary", "wake_every_seconds", "awaiting_why", "wait"}),
+    "kanban_continue": frozenset({"summary", "wake_every_seconds", "awaiting_why", "watch"}),
     "kanban_list": frozenset({"session_id", "include_terminal", "all", "lane"}),
 }
 
@@ -364,8 +363,9 @@ def _require_orchestrator_tool(tool_name: str) -> None:
     if _worker_env_task_id():
         raise _Reject(
             f"{tool_name} is orchestrator-only; dispatcher-spawned workers must use "
-            "kanban_complete, kanban_request_review, kanban_request_changes, kanban_block, "
-            "kanban_heartbeat, or kanban_comment for their assigned task.")
+            "kanban_complete, kanban_request_review, kanban_request_changes, kanban_ask_human, "
+            "kanban_wait, kanban_depend_on, kanban_block, kanban_heartbeat, or kanban_comment "
+            "for their assigned task.")
 
 
 @contextmanager
@@ -526,8 +526,8 @@ _GOAL_GATE_MESSAGES = {
     "kanban_complete": {
         "blocked": (
             "Goal completion rejected: judge ruled the goal unachievable — {reason}. The task "
-            "will NOT complete silently. Either re-scope the task with kanban_edit, or record "
-            "the block with kanban_block and hand the decision to a human / reviewer."),
+            "will NOT complete silently. Either hand the decision to a human with kanban_ask_human, "
+            "or escalate/record a non-human operational block with kanban_block."),
         "continue": (
             "Goal completion rejected by judge: {reason}. To proceed, either: (1) provide "
             "explicit acceptance evidence in your summary matching the task's criteria, or (2) "
@@ -535,7 +535,8 @@ _GOAL_GATE_MESSAGES = {
     "kanban_request_review": {
         "blocked": (
             "Goal review handoff rejected: judge ruled the goal unachievable — {reason}. "
-            "Record the block with kanban_block instead of requesting review."),
+            "Hand the decision to a human with kanban_ask_human (or record a non-human "
+            "operational block with kanban_block) instead of requesting review."),
         "continue": (
             "Goal review handoff rejected by judge: {reason}. Provide acceptance evidence "
             "matching the card before requesting review.")}}
@@ -939,7 +940,8 @@ def _handle_schedule(args: dict, **kw) -> str:
         # parking would bypass the completion judge (see kanban_block, #38696).
         task = kb.get_task(conn, tid)
         _check(not (task and task.goal_mode),
-               "goal_mode tasks cannot be scheduled: use kanban_block with kind "
+               "goal_mode tasks cannot be scheduled: use kanban_ask_human for human input, "
+               "kanban_depend_on for card dependencies, kanban_block with kind "
                f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
                "blocker, or kanban_complete so the completion judge can evaluate it.")
         ok = kb.schedule_task(
@@ -1380,7 +1382,7 @@ def _handle_continue(args: dict, **kw) -> str:
     _worker_guard("kanban_continue", args)
     return tool_error(
         "kanban_continue requires the Aurora control plane (HERMES_CONTROL_PLANE_URL / "
-        "HERMES_AURORA_CP_URL); use kanban_schedule or kanban_complete on a local SQLite board.")
+        "HERMES_AURORA_CP_URL); use kanban_wait (or kanban_schedule) or kanban_complete on a local SQLite board.")
 
 
 # --- Registration (order preserved: it is the order tools appear in the schema) ---

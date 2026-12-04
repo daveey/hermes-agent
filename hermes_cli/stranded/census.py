@@ -14,7 +14,7 @@ from collections import Counter
 from datetime import UTC, datetime
 import re
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from hermes_cli.stranded.projection import NONTERMINAL, owner, positive_time, project
 
@@ -98,12 +98,114 @@ def census(client, *, lane: str | None = None, attempts: int = 3) -> tuple[dict[
                             f'(metrics before, listed, metrics after): {last}')
 
 
-def _wake_at(meta: dict) -> int | None:
+def _wake_at(meta: Mapping[str, Any], card: Mapping[str, Any] | None = None) -> int | None:
+    if card is not None:
+        from hermes_cli.aurora_structural import _iter_active_card_waits, extract_structured_card_wait
+
+        sw = extract_structured_card_wait(card, meta)
+        if isinstance(sw, Mapping):
+            wake = _epoch(sw.get('wake_deadline_at') or sw.get('deadline_at'))
+            if wake:
+                return wake
+        active_wakes = [
+            w
+            for w in (
+                _epoch(item.get('wake_deadline_at') or item.get('deadline_at'))
+                for item in _iter_active_card_waits(card)
+            )
+            if w is not None
+        ]
+        if active_wakes:
+            return min(active_wakes)
     wake = _epoch(meta.get('scheduled_until'))
     if wake:
         return wake
     match = _SCHEDULED_UNTIL.search(str(meta.get('schedule_reason') or ''))
     return _epoch(match.group(1)) if match else None
+
+
+_REF_AWAITING_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
+    'card': ('card', ('target_card_id', 'target')),
+    'card_state': ('card', ('target_card_id', 'target')),
+    'card_comment': ('card', ('target_card_id', 'target')),
+    'ci': ('ci', ('target',)),
+    'github_pr_checks': ('ci', ('target',)),
+    'github_run': ('ci', ('target',)),
+    'merge_queue': ('ci', ('target',)),
+    'deploy': ('deploy', ('target',)),
+    'release_sha': ('deploy', ('target',)),
+    'git_ancestor': ('deploy', ('target',)),
+    'named_probe': ('external', ('target', 'probe_name')),
+    'resource': ('resource', ('target',)),
+}
+
+
+def _first_nonempty(sw: Mapping[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        val = str(sw.get(key) or '').strip()
+        if val:
+            return val
+    return ''
+
+
+def _awaiting_clock(sw: Mapping[str, Any], *, why: str | None, wake: int | None) -> dict[str, Any] | None:
+    pred = sw.get('predicate') if isinstance(sw.get('predicate'), Mapping) else {}
+    pred_aw = pred.get('awaiting') if not sw.get('clock_only') and isinstance(pred.get('awaiting'), Mapping) else None
+    if pred_aw and isinstance(pred_aw.get('kind'), str):
+        cand: dict[str, Any] = {
+            'kind': str(pred_aw['kind']).strip().lower(),
+            'why': ' '.join(str(pred_aw.get('why') or why or '').split()) or None,
+        }
+        if isinstance(pred_aw.get('ref'), str) and pred_aw['ref'].strip():
+            cand['ref'] = pred_aw['ref'].strip()
+        from hermes_cli.stranded.projection import valid_awaiting
+
+        if valid_awaiting(cand):
+            return cand
+    return {'kind': 'clock', 'why': why} if wake else None
+
+
+def _awaiting_external(sw: Mapping[str, Any], *, why: str | None, wake: int | None) -> dict[str, Any] | None:
+    ref = _first_nonempty(sw, ('target',))
+    if ref:
+        return {'kind': 'external', 'ref': ref, 'why': why}
+    if why:
+        return {'kind': 'external', 'why': why}
+    return {'kind': 'clock', 'why': why} if wake else None
+
+
+def _awaiting_chat(_sw: Mapping[str, Any], *, why: str | None, wake: int | None) -> dict[str, Any] | None:
+    if why:
+        return {'kind': 'chat', 'why': why}
+    return {'kind': 'clock', 'why': why} if wake else None
+
+
+_AWAITING_SPECIAL_HANDLERS = {
+    'clock': _awaiting_clock,
+    'timer': _awaiting_clock,
+    'external': _awaiting_external,
+    'chat': _awaiting_chat,
+}
+
+
+def _structured_awaiting(
+    sw: Mapping[str, Any],
+    *,
+    why: str | None,
+    wake: int | None,
+) -> dict[str, Any] | None:
+    sw_kind = str(sw.get('kind') or '').strip().lower()
+    mapped = _REF_AWAITING_MAP.get(sw_kind)
+    if mapped is not None:
+        aw_kind, ref_keys = mapped
+        ref = _first_nonempty(sw, ref_keys)
+        if ref:
+            return {'kind': aw_kind, 'ref': ref, 'why': why}
+        return {'kind': 'clock', 'why': why} if wake else None
+    handler = _AWAITING_SPECIAL_HANDLERS.get(sw_kind)
+    if handler is not None:
+        return handler(sw, why=why, wake=wake)
+    return {'kind': 'clock', 'why': why} if wake else None
 
 
 def _dependencies(client, card: dict, cards: dict[str, dict], cache: dict) -> tuple[list[dict], bool]:
@@ -164,15 +266,22 @@ def facts(card: dict, *, deps: list[dict], deps_unknown: bool, now: int) -> dict
     if status in ('blocked', 'triage') and isinstance(question, str) and question.strip():
         out['human_step'] = ' '.join(question.split())
     if status == 'scheduled':
-        wake = _wake_at(meta)
+        from hermes_cli.aurora_structural import extract_card_wake_check, extract_structured_card_wait
+
+        sw = extract_structured_card_wait(card, meta)
+        wake = _wake_at(meta, card=card)
         out['wake_at'] = wake
-        why = ' '.join(str(meta.get('schedule_reason') or '').split()) or None
-        on_card = meta.get('wake_on_card')
-        if isinstance(on_card, dict) and isinstance(on_card.get('card_id'), str) and on_card['card_id']:
-            out['awaiting'] = {'kind': 'card', 'ref': on_card['card_id'], 'why': why}
-        elif wake:
-            out['awaiting'] = {'kind': 'clock', 'why': why}
-        from hermes_cli.aurora_structural import extract_card_wake_check
+        sw_note = sw.get('note') if isinstance(sw, Mapping) else None
+        why = ' '.join(str(sw_note or meta.get('schedule_reason') or '').split()) or None
+        awaiting = _structured_awaiting(sw, why=why, wake=wake) if isinstance(sw, Mapping) else None
+        if awaiting is not None:
+            out['awaiting'] = awaiting
+        else:
+            on_card = meta.get('wake_on_card')
+            if isinstance(on_card, dict) and isinstance(on_card.get('card_id'), str) and on_card['card_id']:
+                out['awaiting'] = {'kind': 'card', 'ref': on_card['card_id'], 'why': why}
+            elif wake:
+                out['awaiting'] = {'kind': 'clock', 'why': why}
         probe = extract_card_wake_check(card, meta)
         if probe:
             out['probe'] = probe.strip()
