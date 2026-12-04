@@ -391,6 +391,15 @@ class _BaseAuroraClient:
         return res if isinstance(res, dict) else {"card": res}
 
     def _lease_post(self, run_id: str, verb: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        if verb in ("complete", "block"):
+            from hermes_cli.worker_child_settlement import child_settlement
+            bridged = child_settlement(
+                self.base_url, run_id, verb,
+                {k: v for k, v in body.items() if v is not None},
+            )
+            if bridged is not None:
+                self._invalidate_cache()
+                return bridged
         res = self._call(
             "POST",
             f"/v1/leases/{_q(run_id)}/{verb}",

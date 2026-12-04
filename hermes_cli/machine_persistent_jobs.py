@@ -154,9 +154,13 @@ def collect() -> dict:
 
 
 def fresh(sample: dict) -> dict:
-    """Validate the existing paired wire contract without restamping or mutation."""
+    """Validate a positive lower bound without restamping or mutation.
+
+    A fresh bare zero is not proof of complete custody or all-ingress fencing.
+    No zero protocol exists in this collector; refuse older/injected zero pairs.
+    """
     count, stamp = (sample.get(key) for key in FIELDS)
-    if (type(count) is int and 0 <= count <= MAX_COUNT and type(stamp) is int and stamp > 0
+    if (type(count) is int and 0 < count <= MAX_COUNT and type(stamp) is int and stamp > 0
             and 0 <= time.time() * 1000 - stamp <= MAX_AGE_MS):
         return dict(sample)
     return {key: value for key, value in sample.items() if key not in FIELDS}

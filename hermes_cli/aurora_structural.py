@@ -1181,7 +1181,21 @@ def tool_wait(
         uuid_fence=fence_pair,
         extra_predicate=extra_pred,
     )
-    resp = cli.create_wait(tid, wait_body)
+    from hermes_cli.worker_child_settlement import bridge_advertised, child_settlement
+
+    receipted_wait = bridge_advertised(eff_env)
+    if receipted_wait:
+        # This exact receipt is historical; never follow it with an unfenced
+        # metadata PATCH that could mutate a successor run's card. CP commits
+        # the wait's watch projection atomically with its receipt instead.
+        if not leased or tid != eff_env.get("HERMES_CONTROL_PLANE_CARD_ID"):
+            raise RuntimeError("child wait settlement scope unavailable")
+        resp = child_settlement(cli.base_url, _run_id, "wait", wait_body, env=eff_env)
+        if resp is None:
+            raise RuntimeError("child wait settlement bridge unresolved")
+        cli._invalidate_cache(tid)
+    else:
+        resp = cli.create_wait(tid, wait_body)
 
     if leased:
         write_run_exit_envelope(

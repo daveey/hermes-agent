@@ -403,6 +403,10 @@ def _tool_continue(
                 task_id=tid or None,
             )
     run_id, lease_token = _lease_creds(tid, default_tid, env)
+    from hermes_cli.worker_child_settlement import bridge_advertised
+
+    if bridge_advertised(env):
+        raise RuntimeError("immediate child continuation settlement unsupported; use kanban_wait")
     refusal = _continue_refusal(tid, default_tid, run_id, cli)
     if refusal is not None:
         return _err(refusal, task_id=tid)

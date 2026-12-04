@@ -162,6 +162,7 @@ def test_positive_lower_bound_and_no_restamping_after_slow_scan(monkeypatch):
 
 
 @pytest.mark.parametrize('count,stamp', [
+    (0, 100000),
     (True, 100000), (-1, 100000), (100001, 100000), (1, True),
     (1, 0), (1, 100001), (1, 97999), (1, None), (None, 100000),
 ])
