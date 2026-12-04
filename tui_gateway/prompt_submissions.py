@@ -53,7 +53,15 @@ def _submission_ledger(session: dict) -> dict:
     ledger = session.get("_submission_ledger")
     if not isinstance(ledger, dict):
         ledger = session["_submission_ledger"] = {}
+        # One bounded context token survives entry eviction, but never ledger loss/restart.
+        session["_submission_context"] = uuid.uuid4().hex
     return ledger
+
+
+def _submission_local_record(session: dict, record: dict) -> bool:
+    context = session.get("_submission_context")
+    nonce = record.get("nonce")
+    return bool(context and isinstance(nonce, str) and nonce.startswith(context + ":"))
 
 
 def _submission_queued_ids(session: dict) -> list[str]:
@@ -106,6 +114,7 @@ def _submission_record(session: dict, submission_id: str) -> dict | None:
                         session["_submission_reconciliation_unknown"] = any(
                             (r["state"] == "reserved" and local.get(i) != r.get("nonce"))
                             or (r["state"] == "admitted" and _submission_ledger(session).get(i) != "admitted"
+                                and not _submission_local_record(session, r)
                                 and _submission_status(session, i) == "terminal")
                             for i, r in records.items())
                     return records.get(submission_id, {})
@@ -123,7 +132,8 @@ def _submission_transition(session: dict, submission_id: str, state: str,
     retains its text and queue intent for recovery; only a definite pre-dispatch refusal releases it.
     """
     key = str(session.get("session_key") or "")
-    nonce = uuid.uuid4().hex
+    _submission_ledger(session)
+    nonce = session["_submission_context"] + ":" + uuid.uuid4().hex
     wire_state = "admitted" if state == "consumed" else state
     metadata = {"submission_id": submission_id, "state": wire_state, "nonce": nonce}
     if work is not None:
@@ -131,7 +141,11 @@ def _submission_transition(session: dict, submission_id: str, state: str,
     # Replay and refusal compete for ONE successor of a handoff token. A stale read in
     # another process must not append a release after that token already granted a replay.
     edge = "handoff" if state in {"forwarded", "refused", "consumed"} else state
-    dedupe = submission_id if not predecessor else f"{submission_id}:{edge}:{predecessor}"
+    # Client ids are arbitrary strings, never event keys. Encode every edge (including
+    # the initial reservation) in one injective namespace. Metadata remains the lookup
+    # authority, so already-written raw/concatenated keys continue to replay unchanged.
+    import json
+    dedupe = json.dumps(["prompt.submission.v1", submission_id, edge, predecessor], separators=(",", ":"))
     try:
         if state == "reserved" and _ensure_session_db_row(session) is False:
             return None
@@ -196,9 +210,10 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
             else:
                 # Durable acceptance is not completion evidence. A different serving
                 # process cannot observe this turn through its own empty local state.
-                if _submission_status(session, submission_id) == "terminal":
+                if (_submission_status(session, submission_id) == "terminal"
+                        and not _submission_local_record(session, record)):
                     return _err(rid, 4009, "submission accepted by another context; completion unconfirmed")
-                ledger[submission_id] = "admitted"
+                # A durable replay does not reinsert an evicted cache entry.
     if owner_replay:
         return _submission_owner_replay(rid, sid, session, submission_id, params or {}, forward_token)
     with session["history_lock"]:
@@ -252,8 +267,11 @@ def _submission_forward(session: dict, submission_id: str | None) -> str | bool:
 def _submission_owner_replay(rid, sid: str, session: dict, submission_id: str, params: dict,
                              token: str | None) -> dict:
     from tui_gateway import owner_forward
+    from hermes_cli.input_sanitize import sanitize_user_prompt_text
+    raw_text = params.get("text", "")
+    text = sanitize_user_prompt_text(raw_text) if isinstance(raw_text, str) else raw_text
     try:
-        receipt = owner_forward.forward_prompt(sid, session, params.get("text", ""), submission_id=submission_id)
+        receipt = owner_forward.forward_prompt(sid, session, text, submission_id=submission_id)
     except Exception:
         logger.warning("owner submission replay unavailable for %s", submission_id, exc_info=True)
         return _err(rid, 4009, "owner admission unconfirmed; retry this same submission identity")
