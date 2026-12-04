@@ -886,6 +886,7 @@ def _(rid, params: dict) -> dict:
     response = _prompt_submit_admit(rid, params)
     if not isinstance(response, dict) or response.get("error"):
         _submission_release(session, submission_id, reservation_token=reservation_token)
+        _submission_publish(params.get("session_id", ""), session)
         return response
     return _submission_admitted(params.get("session_id", ""), session, submission_id, response,
                                 reservation_token=reservation_token)

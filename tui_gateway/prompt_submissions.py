@@ -342,15 +342,17 @@ def _submission_admitted(sid: str, session: dict, submission_id: str, response: 
             _submission_owner_pending(sid, session, submission_id, result.get("admission_id") or submission_id, status)
         result.update(status=status, submission_id=submission_id)
         return response
-    if result.get("forwarded") is not True:
-        # A forwarded prompt is journaled by the owner's ledger under this same identity.
-        nonce = session.get("_submission_reservations", {}).pop(submission_id, "")
-        if nonce:
-            _submission_transition(session, submission_id, "admitted", nonce)
+    # Keep the live token visible while appending: a concurrent journal reader may
+    # still see reserved. Retire it only with the admitted cache under the reader's
+    # custody lock; a failed append retains the durable reservation's live binding.
+    nonce = session.get("_submission_reservations", {}).get(submission_id, "")
+    admitted = _submission_transition(session, submission_id, "admitted", nonce) if nonce else None
     with _RESERVE_LOCK:
         ledger = _submission_ledger(session)
         ledger.pop(submission_id, None)
         ledger[submission_id] = "admitted"
+        if admitted is not None:
+            session.get("_submission_reservations", {}).pop(submission_id, None)
         for stale in [i for i, state in ledger.items() if state == "admitted"][:-_MEMORY]:
             del ledger[stale]
     result.update(status=status, submission_id=submission_id)

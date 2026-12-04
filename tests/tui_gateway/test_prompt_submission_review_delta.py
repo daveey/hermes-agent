@@ -10,6 +10,85 @@ from tests.tui_gateway.test_prompt_submission_identity import _submit
 from tui_gateway import owner_forward, server
 
 
+def test_refused_submit_republishes_settlement_suppressed_by_its_reservation(live, monkeypatch):
+    sid, _, session, _, emitted = live
+    assert _submit(sid, "A", "a")["result"]["status"] == "started"
+    reserved = threading.Event()
+    resume = threading.Event()
+    admit = server._prompt_submit_admit
+    replies = {}
+
+    def paused_admit(rid, params):
+        if params.get("submission_id") == "b":
+            reserved.set()
+            assert resume.wait(5)
+        return admit(rid, params)
+
+    monkeypatch.setattr(server, "_prompt_submit_admit", paused_admit)
+    b = threading.Thread(target=lambda: replies.update(b=_submit(
+        sid, "B", "b", truncate_before_user_ordinal=0)))
+    b.start()
+    try:
+        assert reserved.wait(5)
+        with session["history_lock"]:
+            session["running"] = False
+        server._submission_publish(sid, session)
+        assert server._submission_snapshot(session) == {}, "B still suppresses authoritative absence"
+    finally:
+        resume.set()
+        b.join(5)
+    assert not b.is_alive()
+    assert replies["b"]["error"]["code"] == 4029
+    assert server._submission_snapshot(session) == {"pending_submissions": []}
+    frames = [p["pending_submissions"] for event, _, p in emitted
+              if event == "session.info" and isinstance(p, dict) and "pending_submissions" in p]
+    assert frames[-1] == [], frames
+
+
+@pytest.mark.parametrize("append_fails", [False, True])
+def test_admission_journal_read_cannot_mistake_a_live_settlement_for_a_crash(live, monkeypatch, append_fails):
+    sid, _, session, _, emitted = live
+    settling = threading.Event()
+    resume = threading.Event()
+    transition = server._submission_transition
+    replies = {}
+
+    def paused_transition(context, identity, state, *args, **kwargs):
+        if identity == "a" and state == "admitted":
+            settling.set()
+            assert resume.wait(5)
+            if append_fails:
+                return None
+        return transition(context, identity, state, *args, **kwargs)
+
+    monkeypatch.setattr(server, "_submission_transition", paused_transition)
+    a = threading.Thread(target=lambda: replies.update(a=_submit(sid, "A", "a")))
+    a.start()
+    try:
+        assert settling.wait(5)
+        with session["history_lock"]:
+            session["running"] = False
+        # B reads A's durable reservation while A is settling, then genuinely refuses.
+        refused = _submit(sid, "B", "b", truncate_before_user_ordinal=0)
+        assert refused["error"]["code"] == 4029
+    finally:
+        resume.set()
+        a.join(5)
+    assert not a.is_alive()
+    assert replies["a"]["result"]["status"] == "started"
+    assert session.get("_submission_reconciliation_unknown") is False
+    server._submission_publish(sid, session)
+    assert server._submission_snapshot(session) == {"pending_submissions": []}
+    frames = [p["pending_submissions"] for event, _, p in emitted
+              if event == "session.info" and isinstance(p, dict) and "pending_submissions" in p]
+    assert frames[-1] == [], frames
+    # Loss of the live context must still fail closed, including a failed admitted append.
+    session.pop("_submission_ledger")
+    session.pop("_submission_reservations", None)
+    assert _submit(sid, "A", "a")["error"]["code"] == 4009
+    assert server._submission_snapshot(session) == {}
+
+
 def test_concurrent_public_submits_cannot_publish_a_stale_retirement(live, monkeypatch):
     sid, _, session, _, emitted = live
     captured_a = threading.Event()
