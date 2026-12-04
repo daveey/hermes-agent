@@ -24,8 +24,6 @@ REQUIRED_FILES: tuple[str, ...] = (
     # Desktop sidebar / filters / plugins (#5064, #5069, #5070, #5074)
     "apps/desktop/electron/api-transport.ts",
     "apps/desktop/electron/api-transport.test.ts",
-    "apps/desktop/src/app/chat/sidebar/owner-chats.ts",
-    "apps/desktop/src/app/chat/sidebar/owner-chats.test.ts",
     "apps/desktop/src/app/chat/sidebar/use-sidebar-card-filters.ts",
     "apps/desktop/src/app/chat/sidebar/session-status-filter-strip.tsx",
     "apps/desktop/src/app/chat/sidebar/session-status-filter-strip.test.tsx",
@@ -182,11 +180,6 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
         rel_path="apps/desktop/electron/api-transport.ts",
         feature="Electron HTTP gzip/deflate decoding",
         required=("'gzip'", "'deflate'"),
-    ),
-    FileInvariant(
-        rel_path="apps/desktop/src/app/chat/sidebar/owner-chats.ts",
-        feature="kanban_owner_* partitioning out of Pinned sidebar",
-        required=("kanban_owner_",),
     ),
     FileInvariant(
         rel_path="apps/desktop/src/app/shell/titlebar-controls.tsx",

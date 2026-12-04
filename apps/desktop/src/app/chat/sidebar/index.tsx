@@ -132,7 +132,6 @@ import { type AppView } from '../../routes'
 import type { SidebarNavItem } from '../../types'
 import { type NewSessionSplitHandler } from '../new-session-drag'
 
-import { SidebarPinnedAndBackgroundSections } from './background-section'
 import { SidebarSectionAddButton } from './chrome'
 import { SidebarContributedSections } from './contributed-sections'
 import { SidebarCronJobsSection } from './cron-jobs-section'
@@ -140,7 +139,6 @@ import { SidebarFilterMenu } from './filter-menu'
 import { buildGatewaySessionGroups, scopeGatewaySessionGroups, useGatewaySessionGroups } from './gateway-group-model'
 import { SidebarLoadMoreRow } from './load-more-row'
 import { orderByIds, reconcileOrderIds, resolveManualSessionOrderIds, sameIds } from './order'
-import { ownerChatPolicy } from './owner-chats'
 import { filterSessionsByProfileScope } from './profile-scope'
 import { ProfileRail } from './profile-switcher'
 import { ProjectDialog } from './project-dialog'
@@ -763,15 +761,14 @@ export function ChatSidebar({
     [pinnedIdentitySet]
   )
 
-  // What the project tree drops: pins, synthetic kanban owners, and filtered-out rows.
+  // What the project tree drops: pins and filtered-out rows.
   const isHiddenFromProjects = useCallback(
-    (session: SessionInfo) =>
-      ownerChatPolicy.hiddenFromProjects(session, isPinnedSession, filtersNarrow, activeSessionMatchesFilters),
+    (session: SessionInfo) => isPinnedSession(session) || (filtersNarrow && !activeSessionMatchesFilters(session)),
     [isPinnedSession, filtersNarrow, activeSessionMatchesFilters]
   )
 
   const unpinnedAgentSessions = useMemo(
-    () => sortedSessions.filter(s => !ownerChatPolicy.outsideOrdinaryLists(s, isPinnedSession)),
+    () => sortedSessions.filter(s => !isPinnedSession(s)),
     [sortedSessions, isPinnedSession]
   )
 
@@ -1572,7 +1569,7 @@ export function ChatSidebar({
             )}
 
             {!trimmedQuery && (
-              <SidebarPinnedAndBackgroundSections
+              <SidebarSessionsSection
                 activeSessionId={activeSidebarSessionId}
                 // Inbox style rides whichever view is active — pinned rows
                 // included, so one column never mixes card and inline

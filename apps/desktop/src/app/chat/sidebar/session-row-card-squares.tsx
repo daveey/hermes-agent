@@ -1,5 +1,4 @@
-import { useStore } from '@nanostores/react'
-import { type ReactNode, useContext, useEffect, useMemo, useState } from 'react'
+import { type ReactNode, useEffect, useState } from 'react'
 
 import { CardCountSquare } from '@/components/ui/card-count-squares'
 import { Tip } from '@/components/ui/tooltip'
@@ -9,11 +8,10 @@ import { enSessionRowStatus } from '@/i18n/en_session_row_status'
 import { deriveExternalVisual } from '@/lib/external-run'
 import { cn } from '@/lib/utils'
 import { isWaitKind, ORANGE_OVER, type WaitEta, type WaitReadout, waitReadout } from '@/lib/wait-eta'
-import { $kanbanObservationTick, hasFreshKanbanObservation } from '@/store/kanban-observation'
+import { hasFreshKanbanObservation } from '@/store/kanban-observation'
 import type { SessionStatusStripe } from '@/store/session-dot-state'
 import { sidebarCardWork } from '@/store/sidebar-card-work'
 
-import { CardCountsContext } from './card-counts-context'
 import { SessionRowCardTimers } from './session-row-card-timers'
 import { DEPLOY_COLOUR, deployCardCount } from './session-row-deploy'
 import { rowTimers } from './session-row-timer-memory'
@@ -68,56 +66,11 @@ export function sessionCardColours(
   )
 }
 
-/** Retained work is not completion; expired observations cannot assert its current state. */
-function backgroundCardColours(session: SessionInfo): ReturnType<typeof sessionCardColours> {
-  const colours = sessionCardColours(session, 0)
-
-  if (hasFreshKanbanObservation(session)) {
-    return colours
-  }
-
-  const count = colours
-    .filter(item => item.colour !== 'red')
-    .reduce((sum, item) => sum + item.count, 0)
-
-  return [
-    ...colours.filter(item => item.colour === 'red'),
-    ...(count > 0 ? [{ colour: 'unknown' as const, count }] : [])
-  ]
-}
-
-export function aggregateCardColours(sessions: SessionInfo[]): ReturnType<typeof sessionCardColours> {
-  const totals = new Map<CardColour, number>()
-
-  for (const session of sessions) {
-    for (const { colour, count } of backgroundCardColours(session)) {
-      totals.set(colour, (totals.get(colour) ?? 0) + count)
-    }
-  }
-
-  return (Object.keys(COLOURS) as CardColour[]).flatMap(colour => {
-    const count = totals.get(colour) ?? 0
-
-    return count > 0 ? [{ colour, count }] : []
-  })
-}
-
 export const runningCardCount = (session: SessionInfo): number =>
   sessionCardColours(session, 0).find(item => item.colour === 'blue')?.count ?? 0
 
 const overdueTriageCount = (session: SessionInfo): number =>
   hasFreshKanbanObservation(session) ? (session.kanban_triage_attention?.count ?? 0) : 0
-
-export function BackgroundCardSquares({ sessions }: { sessions: SessionInfo[] }) {
-  const tick = useStore($kanbanObservationTick)
-  // The input can stay unchanged while freshness expires. Do not hide its retained work.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const colours = useMemo(() => aggregateCardColours(sessions), [sessions, tick])
-
-  return (
-    <CardSquares attention={sessions.reduce((sum, s) => sum + overdueTriageCount(s), 0)} colours={colours} counts />
-  )
-}
 
 const trailingColours = (session: SessionInfo, executionUnknown: number) =>
   sessionCardColours(session, executionUnknown).filter(item => item.colour !== 'blue' && item.colour !== 'grey')
@@ -129,14 +82,7 @@ export function SessionRowCardSquares({
   session: SessionInfo
   executionUnknown: number
 }) {
-  const counts = useContext(CardCountsContext)
-  const colours = counts ? backgroundCardColours(session) : trailingColours(session, executionUnknown)
-
-  return counts ? (
-    <BackgroundCardSquares sessions={[session]} />
-  ) : (
-    <CardSquares attention={overdueTriageCount(session)} colours={colours} />
-  )
+  return <CardSquares attention={overdueTriageCount(session)} colours={trailingColours(session, executionUnknown)} />
 }
 
 export function CardSquares({
@@ -207,23 +153,22 @@ export function useFlatRowCardMarks(
   gatewayIcon: ReactNode,
   statusStripe?: null | SessionStatusStripe
 ): ReactNode {
-  return flatRowCardMarks(session, executionUnknown, gatewayIcon, statusStripe, useContext(CardCountsContext))
+  return flatRowCardMarks(session, executionUnknown, gatewayIcon, statusStripe)
 }
 
 export function flatRowCardMarks(
   session: SessionInfo,
   executionUnknown: number,
   gatewayIcon: ReactNode,
-  statusStripe?: null | SessionStatusStripe,
-  counts = false
+  statusStripe?: null | SessionStatusStripe
 ): ReactNode {
   const now = Date.now() / 1000
 
-  const readouts = !counts && statusStripe === 'external'
+  const readouts = statusStripe === 'external'
     ? sessionWaitEtas(session, now).filter(eta => waitReadout(eta, now) !== null)
     : []
 
-  const colours = counts ? backgroundCardColours(session) : trailingColours(session, executionUnknown)
+  const colours = trailingColours(session, executionUnknown)
 
   if (!gatewayIcon && !readouts.length && !colours.length && !rowTimers(session).cards.length) {
     return null
@@ -231,9 +176,7 @@ export function flatRowCardMarks(
 
   return (
     <span className="pointer-events-none whitespace-nowrap text-[0.625rem] leading-none text-(--ui-text-tertiary)">
-      {counts ? (
-        <BackgroundCardSquares sessions={[session]} />
-      ) : readouts.length ? (
+      {readouts.length ? (
         <SessionRowCardTimers session={session}>
           {title => <SessionRowEtaReadout etas={readouts} timerTitle={title} />}
         </SessionRowCardTimers>

@@ -30,7 +30,7 @@ Inspect every conflicted or shared-file hunk in a detached worktree (`git worktr
 During `#5059`, resolving shared-file conflicts toward `upstream/main` passed upstream unit tests while silently dropping fork behavior across four surfaces:
 
 1. **Fork invariants & core contracts (`scripts/check_fork_invariants.py`):**
-   - Sidebar defaults (`$sidebarShowAllSessions=true`, `$sidebarShowEmptyProjects=false`), `kanban_owner_*` partitioning, `pluginRest` scoping, text-encoded `[tool_calls]` hydration, Desktop fork shortcuts/keybinds, contributed titlebar tools drag-handle reservation, cold Aurora session control (`_authorize_aurora_cold_control`), shutdown turn-marker preservation (`_exit_keeps_turn_marker`), `startup_resume`, `class:*` auxiliary routing, and `session.title.suggest`.
+   - Sidebar defaults (`$sidebarShowAllSessions=true`, `$sidebarShowEmptyProjects=false`), `pluginRest` scoping, text-encoded `[tool_calls]` hydration, Desktop fork shortcuts/keybinds, contributed titlebar tools drag-handle reservation, cold Aurora session control (`_authorize_aurora_cold_control`), shutdown turn-marker preservation (`_exit_keeps_turn_marker`), `startup_resume`, `class:*` auxiliary routing, and `session.title.suggest`.
    - Run `python3 scripts/check --only fork-invariants` (and `python3 scripts/check`) before opening the PR.
 2. **Semantic & Aurora storage/control-plane drift:**
    - Verify no local SQLite `kanban.db` / `state.db` fallbacks or stale prompts slip back in when Aurora (`HERMES_AURORA_PRIMARY=1` / `HERMES_AURORA_KANBAN=1` / `control_plane.url`) owns state.
