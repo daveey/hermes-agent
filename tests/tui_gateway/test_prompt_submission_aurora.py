@@ -15,7 +15,7 @@ from persistence.core.context import ProfileScope
 from persistence.core.errors import StoreUnavailable
 from tests.tui_gateway.test_prompt_submission_identity import _submit, _user_rows
 from tests.tui_gateway.test_prompt_submission_identity import live as live  # noqa: PLC0414
-from tui_gateway import owner_forward, server
+from tui_gateway import owner_forward, prompt_submissions, server
 
 
 @pytest.fixture
@@ -120,6 +120,41 @@ def test_malformed_aurora_lookup_cannot_mean_new_identity(live, journal, monkeyp
         assert not _user_rows(db, key, "malformed")
     session.pop("_submission_ledger", None)
     assert _submit(sid, "malformed", "aurora-id")["result"]["status"] == "started"
+
+
+@pytest.mark.parametrize("forwarded", [False, True])
+def test_aurora_consumed_stop_replays_cold_and_allows_fresh_identity(live, journal, monkeypatch, forwarded):
+    sid, key, session, db, _ = live
+    calls = []
+    if forwarded:
+        monkeypatch.setattr(server, "_ensure_active_session_slot",
+                            lambda *_: SimpleNamespace(ledger_status="started", reason="SESSION_OWNER_BUSY"))
+        monkeypatch.setattr(owner_forward, "forwardable", lambda *_: True)
+        monkeypatch.setattr(owner_forward, "forward_prompt",
+                            lambda *a, **k: calls.append("forward") or {"voice_stopped": True})
+    else:
+        monkeypatch.setattr(server, "_consume_typed_stop_phrase",
+                            lambda *_: calls.append("consume") or True)
+    first = _submit(sid, "stop", "aurora-stop")
+    assert first.get("result") == {"voice_stopped": True}, first
+    assert journal.rows[-1]["payload"]["state"] == "consumed"
+    for cold in (False, True):
+        if cold:
+            for name in list(session):
+                if name.startswith("_submission_"):
+                    session.pop(name)
+            session["running"] = False
+        replay = _submit(sid, "stop", "aurora-stop")
+        assert replay.get("result") == {"voice_stopped": True}, replay
+        assert not session.get("running")
+        assert not _user_rows(db, key, "stop")
+    assert len(calls) == 1
+    assert prompt_submissions._submission_snapshot(session) == {"pending_submissions": []}
+    monkeypatch.setattr(server, "_ensure_active_session_slot", lambda *_: None)
+    monkeypatch.setattr(server, "_consume_typed_stop_phrase", lambda *_: False)
+    fresh = _submit(sid, "fresh work", "aurora-fresh")
+    assert fresh.get("result", {}).get("status") == "started", fresh
+    assert len(_user_rows(db, key, "fresh work")) == 1
 
 
 def test_aurora_identity_is_reserved_before_forwarding(live, journal, monkeypatch):

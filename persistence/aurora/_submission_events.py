@@ -24,7 +24,7 @@ class AuroraSubmissionEvents:
             payload = row.get("payload") if isinstance(row, dict) else None
             if (not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= cursor
                     or row.get("event_kind") != "prompt.submission" or not isinstance(payload, dict)
-                    or payload.get("state") not in {"reserved", "admitted", "refused", "forwarded", "owner_terminal"}
+                    or payload.get("state") not in {"reserved", "admitted", "refused", "forwarded", "owner_terminal", "consumed"}
                     or not isinstance(payload.get("submission_id"), str) or not payload["submission_id"]
                     or not isinstance(payload.get("nonce"), str) or not payload["nonce"]):
                 raise PermanentStoreError("Malformed Aurora submission event row")
