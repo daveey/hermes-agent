@@ -22,8 +22,19 @@ Uncertain transport or unverifiable responses return sanitized pending JSON and 
 
 ## Producer option fidelity and idempotency
 
-Create forwards `tenant`, `idempotency_key`, `priority`, `goal_mode`, `goal_max_turns`, `max_runtime_seconds`, `max_retries`, `skills`, `requires`, `runs_on`, `initial_status`, and `human_request` without rewriting them. Other existing supported fields remain supported and unknown fields fail closed. Omitted `initial_status` is explicitly `ready`; `session_id` becomes `owning_session_id`, and only an explicitly same-owner origin can resolve `kanban-placement`.
+Create forwards `tenant`, `idempotency_key`, `priority`, `goal_mode`, `goal_max_turns`, `max_runtime_seconds`, `max_retries`, `skills`, `requires`, `runs_on`, `initial_status`, and `human_request` without rewriting them. Other existing supported fields remain supported and unknown fields fail closed. Omitted `initial_status` preserves CP's existing `ready` default; `session_id` becomes `owning_session_id`, and only an explicitly same-owner origin can resolve `kanban-placement`.
 
-A supplied producer idempotency key is preserved exactly; only omission generates the courier's `origin:<envelope digest>` fallback. Core sends a top-level `courier_request_hash` alongside the create payload, separate from the frozen publication schema. CP includes that hash in immutable replay comparison, so envelope-only changes conflict even with a supplied producer key. New CP create fields omitted by older producers are excluded from the legacy payload hash, preserving their exact replay identity across upgrades. Goal options are persisted in card metadata (`goal_mode`, `goal_max_turns`), and explicit placement constraints in `metadata.kanban_requirements` (`requires`, `runs_on`); retry/runtime/skills/tenant/priority/idempotency remain canonical card columns. Blocked intake retains its structured human request and uses CP's existing typed hold/ask creation.
+A supplied producer idempotency key is preserved exactly; only omission generates the courier's `origin:<envelope digest>` fallback. For supplied producer keys, core sends a top-level `courier_request_hash` alongside the create payload, separate from the frozen publication schema. For fallback keys the immutable hash is already in the key, so no redundant hash field is added. CP includes that hash in immutable replay comparison, so envelope-only changes conflict even with a supplied producer key. New CP create fields omitted by older producers are excluded from the legacy payload hash, preserving their exact replay identity across upgrades. Goal options are persisted in card metadata (`goal_mode`, `goal_max_turns`), and explicit placement constraints in `metadata.kanban_requirements` (`requires`, `runs_on`); retry/runtime/skills/tenant/priority/idempotency remain canonical card columns. Blocked intake retains its structured human request and uses CP's existing typed hold/ask creation.
+
+For historical full-claim creates (whose old fallback key included mutable claim
+fields), a 409 without a supplied producer key invokes CP's supported
+`POST /v1/cards/origin-replay` with the exact request. CP must verify the historical
+full-claim hash preimage AND its existing accepted publication payload hash before
+persisting a private immutable replay alias. It never rewrites the old key,
+binding, obligations or accepted input hash. Once verified, saved-envelope and
+changed-claim retries preserve the same card. Missing historical evidence stays
+pending/nonzero; known recovered immutable-identity changes conflict. Do not guess
+claim history or infer legacy adoption. This recovers owner-create only, never an
+origin receipt; full semantics are CP `docs/origin-acceptance.md`.
 
 Tests: `scripts/run_tests.sh tests/hermes_cli/test_aurora_origin_owner.py tests/hermes_cli/test_aurora_origin_receiver.py tests/test_aurora_kanban.py`. The CP suite additionally supports explicit current-core integration via HERMES_ORIGIN_CORE_ROOT and HERMES_ORIGIN_CORE_PYTHON: it executes this checkout's real configured CLI against loopback HTTP and PostgreSQL, proving accepted create/replay/adopt and exact qualified marker readback, with isolated homes and no SQLite fallback. A frozen historical protocol fixture is not evidence for this producer.

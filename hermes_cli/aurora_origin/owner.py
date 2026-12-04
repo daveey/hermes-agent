@@ -103,7 +103,16 @@ def receive(request, client, *, action, profile, publisher_token):
             # The fallback key already binds the complete immutable request.
             payload['idempotency_key'] = 'origin:' + _digest(immutable)
         payload.update(created_by='origin-courier', human_approved=False, publication=publication)
-        result = client._request('POST', '/v1/cards', body=payload, publisher_token=publisher_token)
+        try:
+            result = client._request('POST', '/v1/cards', body=payload, publisher_token=publisher_token)
+        except ControlPlaneError as exc:
+            if exc.status != 409 or 'idempotency_key' in create:
+                raise
+            # Old writers hashed the full claim. Only CP can prove that exact
+            # historical acceptance and durably bind its immutable replay alias.
+            # Never guess an old key, alter the binding, or open a local ledger.
+            result = client._request('POST', '/v1/cards/origin-replay',
+                body={'request': request}, publisher_token=publisher_token)
     card = result['card']
     marker = {k: publication[k] for k in ('binding_id', 'version', 'origin')}
     marker.update(owner={k: card[k] for k in ('gateway', 'profile', 'board')},
@@ -126,7 +135,9 @@ def command(args, client, as_json):
                          profile=get_active_profile_name(),
                          publisher_token=get_secret_str('HERMES_CP_CARD_PUBLISHER_TOKEN'))
     except ControlPlaneError as exc:
-        result = {'status': 'rejected' if exc.status is not None and 400 <= exc.status < 500 else 'pending',
+        detail = exc.detail.get('detail') if isinstance(exc.detail, dict) else None
+        history_unknown = isinstance(detail, dict) and detail.get('code') == 'publication_historical_replay_unproven'
+        result = {'status': 'rejected' if not history_unknown and exc.status is not None and 400 <= exc.status < 500 else 'pending',
                   'code': 'origin_owner_unavailable', 'handoff_complete': False}
     except (ValueError, KeyError, TypeError, OSError):
         result = {'status': 'rejected', 'code': 'origin_request_invalid', 'handoff_complete': False}

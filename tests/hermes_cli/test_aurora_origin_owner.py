@@ -164,3 +164,61 @@ def test_claim_view_and_saved_envelope_have_identical_owner_identity(supplied_ke
     first = receive(claimed, client, action='origin-create', profile='work', publisher_token='test')
     assert receive(saved, client, action='origin-create', profile='work', publisher_token='test') == first
     assert client.calls[0][2] == client.calls[1][2]
+
+@pytest.mark.parametrize('status,supplied_key', [(401, False), (403, False), (500, False), (None, False), (409, True)])
+def test_owner_failure_never_uses_historical_recovery_without_eligible_conflict(status, supplied_key):
+    from hermes_cli.control_plane import ControlPlaneError
+    envelope = request()
+    if supplied_key:
+        envelope['args']['create']['idempotency_key'] = 'producer-key'
+    class Refused:
+        def __init__(self):
+            self.paths = []
+
+        def _request(self, method, path, **kwargs):
+            self.paths.append(path)
+            raise ControlPlaneError('unavailable', status=status)
+
+    client = Refused()
+    with pytest.raises(ControlPlaneError):
+        receive(envelope, client, action='origin-create', profile='work', publisher_token='test')
+    assert client.paths == ['/v1/cards']
+
+
+def test_historical_recovery_sends_exact_claim_and_still_requires_server_binding():
+    from hermes_cli.control_plane import ControlPlaneError
+    envelope = {**request(), 'state': 'waiting', 'claims': 2, 'result': {'status': 'pending'}}
+    class Recovery:
+        def __init__(self):
+            self.calls = []
+
+        def _request(self, method, path, *, body, publisher_token):
+            self.calls.append((path, body, publisher_token))
+            if path == '/v1/cards':
+                raise ControlPlaneError('conflict', status=409)
+            return {'card': {'id': 't_one', 'gateway': 'owner', 'profile': 'work', 'board': 'default',
+                'task_record_key': 'work/default/t_one', 'origin_bindings': []}}
+
+    client = Recovery()
+    with pytest.raises(ValueError, match='origin_authoritative_binding_missing'):
+        receive(envelope, client, action='origin-create', profile='work', publisher_token='test')
+    assert client.calls[1] == ('/v1/cards/origin-replay', {'request': envelope}, 'test')
+
+
+@pytest.mark.parametrize('code,status', [('publication_historical_replay_unproven', 'pending'),
+                                        ('publication_request_conflict', 'rejected')])
+def test_historical_unknown_is_resumable_but_known_conflict_is_terminal(monkeypatch, capsys, code, status):
+    import argparse
+    import io
+    import json
+    from hermes_cli.aurora_origin import owner
+    from hermes_cli.control_plane import ControlPlaneError
+    def refused(*args, **kwargs):
+        raise ControlPlaneError('private failure', status=409, detail={'detail': {'code': code}})
+    monkeypatch.setattr(owner, 'receive', refused)
+    monkeypatch.setattr(owner.sys, 'stdin', io.StringIO('{}'))
+    monkeypatch.setattr(owner, 'get_secret_str', lambda key: 'test')
+    args = argparse.Namespace(request_file='-', kanban_action='origin-create')
+    assert owner.command(args, object(), True) == 1
+    assert json.loads(capsys.readouterr().out) == {'status': status, 'code': 'origin_owner_unavailable',
+                                                'handoff_complete': False}
