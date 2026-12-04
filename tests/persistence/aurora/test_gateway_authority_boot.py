@@ -298,7 +298,9 @@ def test_aurora_bindings_reserve_creates_matching_session_row(tmp_path, monkeypa
             assert foreign_sid not in store.bindings.local_session_ids()
             assert cp.sessions[foreign_sid]["profile_name"] == "other-profile"
         finally:
+            store.close()
             assembly.close_all_stores()
+        assert scope.hermes_home_key not in assembly._shared
     finally:
         server.shutdown()
         server.server_close()
