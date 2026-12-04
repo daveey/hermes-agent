@@ -568,6 +568,8 @@ export interface SessionLiveInfo {
   terminal_backend?: string
   personality?: string
   running?: boolean
+  resume_pending?: boolean | null
+  resume_reason?: string | null
   turn_started_at?: number | null
   title?: string
   stored_session_id?: string
@@ -3595,6 +3597,8 @@ export interface SessionCwdSetResult {
   terminal_backend?: string
   personality?: string
   running?: boolean
+  resume_pending?: boolean | null
+  resume_reason?: string | null
   turn_started_at?: number | null
   title?: string
   stored_session_id?: string
@@ -5018,6 +5022,7 @@ export interface CanonicalSessionInfo {
   tool_availability_warnings?: string[] | null
   unknown_toolsets?: string[] | null
   usage?: Usage | null
+  resume_pending?: boolean | null
   source: string
   model?: string | null
   lazy: boolean
@@ -5448,6 +5453,7 @@ export interface CanonicalSnapshotInfo {
   tool_availability_warnings?: string[] | null
   unknown_toolsets?: string[] | null
   usage?: Usage | null
+  resume_pending?: boolean | null
   desktop_protocol: 'hermes-gateway-v1'
   source?: string | null
   model?: string | null

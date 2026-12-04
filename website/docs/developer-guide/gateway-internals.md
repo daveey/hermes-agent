@@ -141,6 +141,24 @@ clients discover the multiplexer through the default home's descriptor
 (`served_profiles`) and attach to its control socket with their own `profile_id`
 ([Local control socket](#local-control-socket-public-client-contract)).
 
+## Transient persistence interruption
+
+An interactive local admission ending with `session_persistence_failed:unreachable`
+keeps its returned result in the live authority while a fresh backend health probe
+waits for recovery. Only refused/unreachable socket errors proven through the
+exception chain receive this classification; disk, corruption, locks, timeouts and
+unclassified failures do not. The live session publishes `resume_pending` so Desktop
+paints it interrupted rather than finished. The routing marker becomes durable when
+the backend is writable again.
+
+After the interrupted result commits, the authority admits a restart-style
+continuation with a deterministic identity derived from the failed admission. It
+never requeues the original tool-bearing admission. A failing automatic continuation
+cannot recursively arm another; newer human input, Stop, suspension, retirement and
+the existing interruption freshness window prevent stale recovery. Startup can
+consume a surviving marker for a committed interrupted result, using the same
+identity; an unknown original execution still requires explicit resolution.
+
 ## Shared authority local slash commands
 
 Authenticated local sessions accept `slash.exec({session_id, command})` and

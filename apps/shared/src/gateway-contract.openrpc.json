@@ -10898,6 +10898,18 @@
             ],
             "default": null
           },
+          "resume_pending": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Resume Pending"
+          },
           "source": {
             "title": "Source",
             "type": "string"
@@ -11770,6 +11782,18 @@
               }
             ],
             "default": null
+          },
+          "resume_pending": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Resume Pending"
           },
           "desktop_protocol": {
             "const": "hermes-gateway-v1",
@@ -39803,6 +39827,30 @@
             "title": "Running",
             "type": "boolean"
           },
+          "resume_pending": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Resume Pending"
+          },
+          "resume_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Resume Reason"
+          },
           "turn_started_at": {
             "anyOf": [
               {
@@ -40834,6 +40882,30 @@
             "default": false,
             "title": "Running",
             "type": "boolean"
+          },
+          "resume_pending": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Resume Pending"
+          },
+          "resume_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Resume Reason"
           },
           "turn_started_at": {
             "anyOf": [

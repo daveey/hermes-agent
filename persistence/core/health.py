@@ -31,6 +31,6 @@ class StorageHealth(Protocol):
         """The latched state of the scope's store; process-local, no store access."""
         ...
 
-    def probe(self) -> StorageProbe:
+    def probe(self, *, fresh: bool = False) -> StorageProbe:
         """Probe readiness: a store that does not exist yet is ``ok`` with ``"not initialized"``; a latched store is ``degraded`` with ``"corrupt"``; otherwise one read that never creates or migrates, whose structural failure latches and reports ``"corrupt"`` and whose other failures report their class name."""
         ...

@@ -149,6 +149,33 @@ _PERSISTENCE_CAUSE_BY_PHRASE = (
 )
 
 
+def is_backend_unreachable(exc: object) -> bool:
+    """Only proven refused/unreachable connections, never a timeout or an error's prose.
+
+    Remote persistence wraps the socket error twice (and urllib puts it in ``reason``).
+    Keep non-network store failures authoritative even when a wrapper has stale context.
+    """
+    pending, seen, unreachable = [exc], set(), False
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if (_typed_cause(current) is not None or isinstance(current, sqlite3.Error)
+                or is_disk_full_error(current)
+                or (isinstance(current, OSError) and current.errno is not None and current.errno not in {
+                    errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN})):
+            return False
+        if isinstance(current, OSError) and current.errno in {
+                errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH,
+                errno.ENETDOWN, errno.EHOSTDOWN}:
+            unreachable = True
+        pending.extend((current.__cause__,
+                        None if current.__suppress_context__ else current.__context__,
+                        getattr(current, "reason", None)))
+    return unreachable
+
+
 def classify_persistence_error(exc_or_str) -> str:
     """Coarse cause bucket (PERSISTENCE_ERROR_CAUSES) so the user's guidance
     matches: "locked" = busy, retry; "disk" = full/read-only/permissions;
@@ -182,4 +209,4 @@ def classify_persistence_error(exc_or_str) -> str:
             return cause
     if is_disk_full_error(exc_or_str) or any(m in text for m in ("disk", "readonly", "read-only")):
         return "disk"
-    return "unknown"
+    return "unreachable" if is_backend_unreachable(exc_or_str) else "unknown"

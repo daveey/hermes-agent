@@ -107,11 +107,11 @@ class AuroraStorageHealth:
     def storage_state(self) -> StorageState:
         return StorageState.OK
 
-    def probe(self) -> StorageProbe:
+    def probe(self, *, fresh: bool = False) -> StorageProbe:
         if getattr(self._transport, "_closed", False):
             return StorageProbe("degraded", "StoreUnavailable")
         key = _probe_cache_key(self._transport, self._scope.name)
-        if _probe_cached_ok(key):
+        if not fresh and _probe_cached_ok(key):
             return StorageProbe("ok", None)
         try:
             self._transport.request("GET", "/v1/sessions", query={"profile_name": self._scope.name, "limit": 0})

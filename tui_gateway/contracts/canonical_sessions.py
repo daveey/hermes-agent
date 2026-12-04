@@ -120,6 +120,7 @@ class CanonicalPendingPrompt(Result):
 
 
 class CanonicalSnapshotInfo(SessionInventoryFields):
+    resume_pending: bool | None = None
     desktop_protocol: Literal['hermes-gateway-v1']
     source: str | None = None
     model: str | None = None

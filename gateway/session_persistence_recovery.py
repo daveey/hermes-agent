@@ -1,0 +1,179 @@
+"""A live interactive owner continues once after a proven connection outage.
+
+Never replay the failed admission or its tools. Retain the returned result until the
+store is healthy, settle it interrupted, then admit a fresh restart-style continuation
+through the same FIFO. Its request identity is the failed admission, not a retry clock.
+"""
+import asyncio
+import logging
+import time
+from datetime import datetime
+
+from gateway.config import Platform
+from gateway.session_operator import is_viewer_input
+from gateway.session_persistence import authority_persistence
+from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
+
+logger = logging.getLogger(__name__)
+
+
+def _publish(live, ref, pending):
+    live.resume_pending = pending
+    with live.event_stream.lock:
+        live.event_stream.publish(ref.session_id, {
+            'resume_pending': pending, 'resume_reason': 'persistence_unreachable' if pending else None,
+        }, event_type='session.info')
+
+
+def _entry(authority, live):
+    # The running turn already loaded this route. Do not issue a read to the dead backend.
+    store = authority.runner.session_store
+    with store._lock:
+        return store._entries.get(live.route)
+
+
+def _stopped(authority, live, ref, row):
+    return (authority.runner._draining or authority.retiring
+            or authority.sessions.get(ref.session_id) is not live
+            or not live.resume_pending
+            or authority.pending_stops.get(ref.session_id) == row['generation']
+            or authority.delivered_stops.get(ref.session_id) == row['generation'])
+
+
+async def prepare_resume(authority, live, ref, row):
+    """Keep the captured result known while storage is down, rather than fencing it unknown.
+
+    Only a person's interactive local turn gets this allowance. Automation (including
+    this recovery's own admission), finite CLI jobs and managed workers keep their own
+    failure/retry policy. Disk, corruption, locks and unclassified errors never enter.
+    """
+    captured = authority.pending_results.get(row['admission_id']) or {}
+    result = captured.get('result') or {}
+    if (result.get('failure_reason') != 'session_persistence_failed:unreachable'
+            or live.source.platform != Platform.LOCAL or not is_viewer_input(row)
+            or row['payload'].get('finite') or 'kanban_card_v1' in row['payload']):
+        return False
+    entry = _entry(authority, live)
+    if entry is None or entry.suspended:
+        return False
+    entry.resume_pending = True
+    reason = 'persistence_unreachable:' + row['admission_id']
+    entry.resume_reason = reason
+    entry.last_resume_marked_at = datetime.now()
+    result.update(interrupted=True, completed=False, resume_pending=True)
+    _publish(live, ref, True)
+    from gateway.run import _auto_continue_freshness_window
+    deadline = time.monotonic() + _auto_continue_freshness_window()
+    health = authority_persistence(authority).health
+    while time.monotonic() < deadline and not _stopped(authority, live, ref, row):
+        probe = await asyncio.to_thread(health.probe, fresh=True)
+        if probe.status == 'ok':
+            # Persist the marker only after readiness. During the outage its live carrier
+            # is the authoritative owner, not a local shadow transcript or a failed write.
+            try:
+                async with live.mutation_lock:
+                    if _entry(authority, live) is not entry or entry.resume_reason != reason or entry.suspended:
+                        break
+                    await authority.runner.async_session_store.mark_resume_pending(live.route, reason=reason)
+                    return True
+            except (OSError, *STORE_FAILURES):
+                logger.debug('Recovery marker waits for persistence', exc_info=True)
+        await asyncio.sleep(5)
+    result.pop('resume_pending', None)
+    await _clear_marker(authority, live, ref, row)
+    return False
+
+
+async def _clear_marker(authority, live, ref, row):
+    entry = _entry(authority, live)
+    if entry is not None and entry.resume_pending and entry.resume_reason != (
+            'persistence_unreachable:' + row['admission_id']):
+        return  # another failure/reset owns the route now
+    try:
+        await authority.runner.async_session_store.clear_resume_pending(live.route)
+    except (OSError, *STORE_FAILURES):
+        logger.debug('Recovery marker clear deferred by persistence', exc_info=True)
+    _publish(live, ref, False)
+
+
+def schedule_restored_resume(authority, live, ref):
+    entry = _entry(authority, live)
+    if entry is not None and entry.resume_pending and str(entry.resume_reason or '').startswith(
+            'persistence_unreachable:'):
+        from gateway.session_runtime_workers import track_mutation
+        track_mutation(authority, restore_resume(authority, ref))
+
+
+async def restore_resume(authority, ref):
+    """Recover a marker after settlement committed but before continuation admission ACKed.
+
+    A started/unknown original still requires explicit resolution. A previously admitted
+    continuation deduplicates by the original failure id, even across owner restarts.
+    """
+    from gateway.run import _is_fresh_gateway_interruption
+    from gateway.session_authority import admission_row
+    live = authority.sessions[ref.session_id]
+    entry = _entry(authority, live)
+    if entry is None or not entry.resume_pending:
+        return
+    reason = str(entry.resume_reason or '')
+    if not reason.startswith('persistence_unreachable:') or not _is_fresh_gateway_interruption(
+            entry.last_resume_marked_at):
+        return
+    store = authority_persistence(authority)
+    failed_id = reason.partition(':')[2]
+    saved = await asyncio.to_thread(store.admissions.get, admission_id=failed_id)
+    if (saved is None or saved.target_session_id != ref.session_id
+            or saved.status != 'terminal' or saved.outcome != 'interrupted'):
+        return
+    result = await asyncio.to_thread(store.admissions.settled_result, admission_id=failed_id)
+    if result is None:
+        return
+    value = (result.result or {}).get('result') or {}
+    if (value.get('failure_reason') != 'session_persistence_failed:unreachable'
+            or value.get('resume_pending') is not True):
+        return
+    _publish(live, ref, True)
+    await enqueue_resume(authority, live, ref, admission_row(saved))
+
+
+async def enqueue_resume(authority, live, ref, row):
+    """Commit one deduplicated continuation after the interrupted result committed.
+
+    A newer human input, Stop, closed/reset route or retired owner wins. Admission
+    retries are reads/writes of the same identity; they are not new model attempts.
+    """
+    from gateway.run import build_resume_recovery_note, _auto_continue_freshness_window
+    from gateway.session_automation import admit_route_wake
+    deadline = time.monotonic() + _auto_continue_freshness_window()
+    text = build_resume_recovery_note('restart_interrupted', '')
+    store = authority_persistence(authority)
+    try:
+        while time.monotonic() < deadline and not _stopped(authority, live, ref, row):
+            try:
+                async with live.mutation_lock:
+                    entry = _entry(authority, live)
+                    rows = await asyncio.to_thread(
+                        store.admissions.list, session_id=ref.session_id, pending_only=False)
+                    if (entry is None or entry.suspended or not entry.resume_pending
+                            or entry.resume_reason != 'persistence_unreachable:' + row['admission_id'] or any(
+                            item.status in ('queued', 'unknown') or (
+                                item.seq > row['seq'] and is_viewer_input({
+                                    'request_id': item.request_id, 'payload': item.payload}))
+                            for item in rows)):
+                        return
+                    adapter = authority.runner._adapter_for_source(live.source)
+                    if adapter is not None and await admit_route_wake(
+                            authority.runner, adapter, live.source, text, 'persistence-resume',
+                            {'completion_resumes_parent': True}, request_id=row['admission_id']):
+                        await authority.runner.async_session_store.clear_resume_pending(live.route)
+                        return
+            except (OSError, *STORE_FAILURES):
+                logger.debug('Recovery admission waits for persistence', exc_info=True)
+            except AuthorityRefusal:
+                return  # a fence/refusal is never permission to try another identity
+            await asyncio.sleep(5)
+    finally:
+        # A later human turn or Stop also consumes this failure's allowance. Never
+        # leave a durable marker that can resurrect superseded work at startup.
+        await _clear_marker(authority, live, ref, row)

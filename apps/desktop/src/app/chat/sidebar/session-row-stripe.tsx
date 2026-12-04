@@ -13,6 +13,7 @@ import {
   outcomeTooltip
 } from '@/lib/session-outcome'
 import { sessionStatusStripeColor } from '@/lib/session-status-stripe'
+import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import {
   $blockedSessionIds,
@@ -22,7 +23,7 @@ import {
   muteWriteFor,
   rememberParkRow
 } from '@/store/session-blocked'
-import type { SessionStatusStripe } from '@/store/session-dot-state'
+import { $resumePendingSessionIds, type SessionStatusStripe } from '@/store/session-dot-state'
 
 import { allDeployWaits, DEPLOY_COLOUR } from './session-row-deploy'
 
@@ -30,6 +31,7 @@ import { allDeployWaits, DEPLOY_COLOUR } from './session-row-deploy'
 export function useSessionParkSync(session: null | SessionInfo | undefined): void {
   useStore($blockedSessionIds)
   useStore($muteWriteGuard)
+  useStoreSelector($resumePendingSessionIds, ids => Boolean(session && ids.includes(session.id)))
 
   useEffect(() => {
     if (session) {
@@ -45,6 +47,11 @@ export function resolveSessionStripe(session: SessionInfo, live: boolean): {
 } {
   if (!live || session.archived) {
     return { outcomePainted: false, statusStripe: null }
+  }
+
+  // A live owner report outranks the stored verdict while persistence cannot refresh it.
+  if ($resumePendingSessionIds.get().includes(session.id)) {
+    return { outcomePainted: false, statusStripe: 'attention' }
   }
 
   if (isSessionParked(session.id, session)) {
@@ -104,7 +111,11 @@ export function SessionRowStatusStripe({ outcomePainted, session, statusStripe }
   }
 
   const outcomeKind = outcomePainted ? session.outcome?.kind : undefined
-  const tipText = outcomePainted && session.outcome ? outcomeTooltip(session.outcome, enSessionRowStatus) : null
+
+  const tipText = $resumePendingSessionIds.get().includes(session.id)
+    ? enSessionRowStatus.outcomeUnresolved('interrupted')
+    : outcomePainted && session.outcome ? outcomeTooltip(session.outcome, enSessionRowStatus) : null
+
   const { doneWatch, glyph, mainGlyph } = stripeGlyphs(statusStripe, session.outcome)
 
   return (

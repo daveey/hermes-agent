@@ -53,7 +53,7 @@ class SQLiteStorageHealth:
         corrupt = storage_state(self._path) == STORAGE_CORRUPT
         return StorageState.CORRUPT if corrupt else StorageState.OK
 
-    def probe(self) -> StorageProbe:
+    def probe(self, *, fresh: bool = False) -> StorageProbe:
         return probe_state_db(self._path)
 
 

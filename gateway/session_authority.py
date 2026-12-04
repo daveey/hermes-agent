@@ -66,6 +66,8 @@ class LiveSession:
     pause_notified: bool = False
     # Failed-delegation wakes run in a row with no viewer (session_completion_notes.UNATTENDED_WAKE_LIMIT).
     unattended_wakes: int = 0
+    # A returned turn waiting for the remote persistence service, not a live agent.
+    resume_pending: bool = False
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Held by the FIFO claim and by compress across its summarization (which runs outside
     # ``mutation_lock``, so admissions are not parked behind an LLM call): no turn is claimed
@@ -1028,6 +1030,9 @@ class SessionAuthority:
         if handle.execution_generation != generation:
             raise AuthorityRefusal('stale_generation')
         live, agent = self.sessions[ref.session_id], None
+        if live.resume_pending:
+            live.resume_pending = False
+            self.pending_stops[ref.session_id] = generation
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
             # agent is called: an adoption racing the call consumes them. The agent is called outside it.
@@ -1494,6 +1499,8 @@ class SessionAuthority:
                 if isinstance(exc, ManagedExecutionUnknown):
                     return
                 raise
+            from gateway.session_persistence_recovery import prepare_resume, enqueue_resume
+            resume = await prepare_resume(self, live, ref, row)
             from gateway.session_runtime_workers import track_mutation
             from gateway.session_settlement_recovery import settle_and_deliver
             delivery = track_mutation(self, settle_and_deliver(self, live, ref, row, response, outcome))
@@ -1509,6 +1516,8 @@ class SessionAuthority:
                     logging.getLogger(__name__).exception(
                         'Delivery of admission %s failed after its drain was cancelled', row['admission_id'])
                 raise
+            if resume and advance:
+                await enqueue_resume(self, live, ref, row)
             if not advance:
                 return
 

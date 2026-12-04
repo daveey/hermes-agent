@@ -96,6 +96,7 @@ export type SessionDotState =
   | 'delegating'
   | 'draft'
   | 'idle'
+  | 'interrupted'
   | 'needs-input'
   | 'stalled'
   | 'unread'
@@ -113,14 +114,24 @@ export const showsRunningArc = (state: SessionDotState): boolean =>
 /** Whether the session is live: brighter title, and the row's age yields to
  *  the actions menu. Wider than the arc — a turn waiting on an answer has not
  *  ended. */
-export const hasLiveTurn = (state: SessionDotState): boolean => showsRunningArc(state) || state === 'needs-input'
+export const hasLiveTurn = (state: SessionDotState): boolean =>
+  showsRunningArc(state) || state === 'needs-input' || state === 'interrupted'
 
 /** The buckets the sidebar's status filter and ordering work in. `stalled`,
  *  `background`, and `delegating` fold into the state a user would name them. */
 export type SessionStatusBucket = 'draft' | 'idle' | 'needs-input' | 'unread' | 'working'
 
 export const sessionStatusBucket = (state: SessionDotState = 'idle'): SessionStatusBucket =>
-  state === 'stalled' || state === 'background' || state === 'delegating' ? 'working' : state
+  state === 'stalled' || state === 'background' || state === 'delegating' || state === 'interrupted' ? 'working' : state
+
+let resumePendingIds: readonly string[] = []
+export const $resumePendingSessionIds = computed([$sessionStates, $sessions], (states, sessions) => {
+  const ids = Object.entries(states)
+    .filter(([, state]) => state.resumePending)
+    .flatMap(([runtimeId, state]) => lineageAliases(state.storedSessionId ?? runtimeId, sessions))
+
+  return (resumePendingIds = stableArray(resumePendingIds, ids))
+})
 
 const STATUS_RANK: Record<SessionStatusBucket, number> = {
   'needs-input': 0,
@@ -148,7 +159,8 @@ export const $sessionDotStateById = computed(
     $messagingSessions,
     $cronSessions,
     $unreadWriteGuard,
-    $pausedQueueSessionIds
+    $pausedQueueSessionIds,
+    $resumePendingSessionIds
   ],
   (
     attention,
@@ -162,7 +174,8 @@ export const $sessionDotStateById = computed(
     messaging,
     cron,
     unreadWriteGuard,
-    paused
+    paused,
+    resumePending
   ) => {
     const next: Record<string, SessionDotState> = {}
 
@@ -231,6 +244,8 @@ export const $sessionDotStateById = computed(
       }
     }
 
+    // Retained recovery is neither idle nor finished, even with stale live/unread signals.
+    claim(resumePending, 'interrupted')
     claim(attention, 'needs-input')
 
     return (dotStates = stableRecord(dotStates, next))

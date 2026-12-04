@@ -765,7 +765,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
                                after=partial(authority._schedule_admitted, ref))
 
 
-_ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})
+_ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick', 'persistence-resume'})
 
 
 def route_owner_lock(runner, session_id):

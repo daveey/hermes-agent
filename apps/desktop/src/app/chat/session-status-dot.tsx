@@ -31,6 +31,12 @@ const DOT_BASE = 'size-1.5 rounded-full'
 // filled means producing, hollow means open but quiet. The two states this
 // replaces differed by 30% opacity and were, in practice, the same dot.
 const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
+  interrupted: {
+    ariaLabel: () => enSessionRowStatus.outcomeUnresolved('interrupted'),
+    className: `${DOT_BASE} border border-amber-500`,
+    role: 'status',
+    title: () => enSessionRowStatus.outcomeUnresolved('interrupted')
+  },
   // Amber — a clarify/approval is blocking the turn. The one "act now" color,
   // and the only state the user is required to do something about.
   'needs-input': {

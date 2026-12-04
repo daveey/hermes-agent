@@ -13,7 +13,7 @@ from hermes_cli.observability.shared_metrics_busy import (
     busy_turn_started, note_busy_admitted, note_busy_parked, settle_busy_arrival)
 from gateway.session_persistence import authority_persistence
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -408,6 +408,13 @@ async def execute_admission(authority, ref, row):
             handed = True
             await _hand_over_turn_marker(authority, row['admission_id'], event)
             return response
+    except (OSError, *STORE_FAILURES):
+        result = captured.get('terminal_result', captured.get('result')) or {}
+        if result.get('failure_reason') != 'session_persistence_failed:unreachable':
+            raise
+        authority.pending_results[row['admission_id']] = {
+            'result': result, 'usage': captured.get('usage', {})}
+        return ''
     finally:
         if not native:
             # No adapter task awaits this turn to run its post-delivery callbacks: the drain runs them

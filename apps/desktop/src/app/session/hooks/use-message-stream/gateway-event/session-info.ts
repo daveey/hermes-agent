@@ -458,6 +458,17 @@ export function handleSessionUpdatedEvent(ctx: GatewayEventContext): boolean {
   return true
 }
 
+function noteResumePending({ deps, explicitSid, payload }: GatewayEventContext): void {
+  const resumePending = (payload as Record<string, unknown>)?.resume_pending
+
+  // A partial heartbeat must not erase recovery still retained by the owner.
+  if (explicitSid && typeof resumePending === 'boolean') {
+    deps.updateSessionState(explicitSid, state =>
+      state.resumePending === resumePending ? state : { ...state, resumePending }
+    )
+  }
+}
+
 /** session.info / session.usage / session.title. */
 export function handleSessionInfoEvent(ctx: GatewayEventContext): boolean {
   const { deps, event, payload, sessionId, explicitSid, isActiveEvent, occurredAt, fromActiveSource } = ctx
@@ -474,6 +485,8 @@ export function handleSessionInfoEvent(ctx: GatewayEventContext): boolean {
   } = deps
 
   if (event.type === 'session.info') {
+    noteResumePending(ctx)
+
     // A rebuilt runtime (mid-conversation model/provider switch) speaks under
     // a NEW session_id. Before scoping anything by isActiveEvent, check
     // whether this event is the rebuilt runtime announcing itself for the

@@ -183,6 +183,8 @@ export interface ClientSessionState {
   adoptedRunningTurn: boolean
   pendingBranchGroup: string | null
   interrupted: boolean
+  /** Live recovery retained by the gateway; not a terminal outcome or a user Stop. */
+  resumePending?: boolean
   /** True after message.interim finalized a bubble in the still-running turn. */
   interimBoundaryPending: boolean
   /** Stream bubble a running=false heartbeat settled before its turn's

@@ -97,6 +97,8 @@ class SessionLiveInfo(OpenModel):
     terminal_backend: str = ""
     personality: str = ""
     running: bool = False
+    resume_pending: bool | None = None
+    resume_reason: str | None = None
     turn_started_at: float | None = None
     title: str = ""
     stored_session_id: str = ""

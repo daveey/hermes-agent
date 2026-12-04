@@ -86,6 +86,8 @@ def _publish_closes(authority, published, pending, closes, delays, previous_clos
         if rows and not unknown:
             authority._schedule(SessionRef(authority.profile_id, sid))
         live = authority.sessions[sid]
+        from gateway.session_persistence_recovery import schedule_restored_resume
+        schedule_restored_resume(authority, live, SessionRef(authority.profile_id, sid))
         if live.viewer_revision != viewers.get(sid, 0):
             continue  # attach cancelled this snapshot, including a subsequent plain detach
         record = closes.get(sid)

@@ -577,7 +577,7 @@ def local_session_info(authority, ref):
         source = authority_persistence(authority).sessions.get(ref.session_id).source
     else:
         source = policy.source if policy else live.source.platform.value
-    info = {'source': source,
+    info = {'source': source, 'resume_pending': live.resume_pending,
             'model': (getattr(agent, 'model', policy.current_model(authority) if policy else None) if agent is not None
                       else _lazy_model(authority, policy)),
             'provider': _session_provider(authority, agent, policy),

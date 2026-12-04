@@ -190,6 +190,7 @@ class CanonicalClientLabel(Result):
 class CanonicalSessionInfo(SessionInventoryFields, OpenModel):
     """``gateway/session_local_inventory.py::snapshot_info``: ``local_session_info`` + the inventory."""
 
+    resume_pending: bool | None = None
     source: str
     model: str | None = None
     lazy: bool
