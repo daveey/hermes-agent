@@ -242,6 +242,11 @@ export function createBrowserConnectionBridge({
     }
   }
 
+  const localConnection = (profile?: null | string): HermesConnection => ({
+    ...connectionFor(bootstrap, profile, served.serves(profile)),
+    connectionId: LOCAL_CONNECTION_ID
+  })
+
   return {
     getAgentRoster: async () => {
       const [profiles, remote] = await Promise.all([installedProfiles(), relayedRoster()])
@@ -292,10 +297,7 @@ export function createBrowserConnectionBridge({
     // profile the tab is on. A named profile the gateway serves, other than its own, is a view of
     // that same socket (sharedPrimary), so its requests carry `profile`. Routing reads the cached
     // served set and never fetches it.
-    getConnection: async (profile?: null | string) => ({
-      ...connectionFor(bootstrap, profile, served.serves(profile)),
-      connectionId: LOCAL_CONNECTION_ID
-    }),
+    getConnection: async (profile?: null | string) => localConnection(profile),
     getConnectionConfig: async (profile?: null | string) => browserConnectionConfig(bootstrap, profile),
     getConnectionFor: async (payload: { connectionId?: null | string; profile?: null | string }) => {
       if (relayed(relays, payload.connectionId)) {
@@ -311,10 +313,8 @@ export function createBrowserConnectionBridge({
       requireBrowserConnection(payload.connectionId)
 
       return {
-        ...connectionFor(bootstrap, payload.profile, served.serves(payload.profile)),
-        connectionId: LOCAL_CONNECTION_ID,
+        ...localConnection(payload.profile),
         registryScoped: true,
-        sharedPrimary: false,
         sharedRemote: Boolean(payload.profile) && reachesSocket(payload.profile)
       }
     },

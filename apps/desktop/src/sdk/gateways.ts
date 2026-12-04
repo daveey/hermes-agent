@@ -24,6 +24,19 @@ export interface ResolvableGateway {
   url?: string
 }
 
+/** Input entry accepted by `resolveHubId` / `resolveHubConnectionId`. */
+export type HubGatewayCandidate =
+  | string
+  | (ResolvableGateway & {
+      mode?: string
+      name?: string
+    })
+
+export interface ResolveHubIdOptions {
+  /** Fallback connection id returned when no hub gateway matches. */
+  fallback?: null | string
+}
+
 export const $gateways = computed($connectionsRegistry, (registry): PluginGateway[] =>
   (registry?.connections ?? []).map(({ id, kind, label }) => ({ id, kind, label }))
 )
@@ -75,6 +88,72 @@ function uniqueGatewayId(
 
   return hits.length === 1 ? hits[0].id : null
 }
+
+function normalizeHubFallback(fallbackOrOptions?: null | ResolveHubIdOptions | string): null | string {
+  const raw = typeof fallbackOrOptions === 'string' ? fallbackOrOptions : fallbackOrOptions?.fallback
+
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+function isHubGatewayMatch(entry: ResolvableGateway & { mode?: string; name?: string }): boolean {
+  if (entry.kind === 'local' || entry.mode === 'local' || entry.id === 'local') {
+    return false
+  }
+
+  return /\bhub\b/i.test(`${entry.id} ${entry.label ?? ''} ${entry.name ?? ''} ${entry.host ?? ''}`)
+}
+
+/**
+ * Resolve the fleet hub connection id from an explicit candidate list or
+ * Desktop's connection registry (`$connectionsRegistry`).
+ *
+ * Preference order:
+ * 1. Exact `id === 'hermes-hub'`
+ * 2. Unique non-local entry matching `/\bhub\b/i` across `id`, `label`, `name`, `host`
+ * 3. Optional `fallback` (or `null`)
+ */
+export function resolveHubId(
+  connections?: readonly HubGatewayCandidate[] | null,
+  fallbackOrOptions?: null | ResolveHubIdOptions | string
+): null | string {
+  const fallback = normalizeHubFallback(fallbackOrOptions)
+
+  const rows: readonly HubGatewayCandidate[] =
+    connections === undefined ? ($connectionsRegistry.get()?.connections ?? []) : Array.isArray(connections) ? connections : []
+
+  const items = rows
+    .map(entry => {
+      if (typeof entry === 'string') {
+        const id = entry.trim()
+
+        return id ? { id } : null
+      }
+
+      if (entry && typeof entry === 'object' && typeof entry.id === 'string') {
+        const id = entry.id.trim()
+
+        return id ? { ...entry, id } : null
+      }
+
+      return null
+    })
+    .filter((entry): entry is ResolvableGateway & { mode?: string; name?: string } => entry !== null)
+
+  if (items.length === 0) {
+    return fallback
+  }
+
+  const exact = items.find(entry => entry.id === 'hermes-hub')
+
+  if (exact) {
+    return exact.id
+  }
+
+  return uniqueGatewayId(items, isHubGatewayMatch) ?? fallback
+}
+
+/** Alias of `resolveHubId` for fleet plugins migrating from `pickHubConnectionId`. */
+export const resolveHubConnectionId = resolveHubId
 
 /** [daveey] Resolve a gateway name/alias to its registered connection id using
  *  Desktop's connection registry (id, slug, explicit gateway/alias/hostname,
@@ -154,10 +233,7 @@ export function resolveGateway(gateway: string, gateways?: readonly ResolvableGa
   }
 
   if (low === 'hub' || low === 'hermes-hub') {
-    return (
-      list.find(x => x.id === 'hermes-hub')?.id ??
-      uniqueGatewayId(list, x => x.kind !== 'local' && /\bhub\b/i.test(`${x.id} ${x.label ?? ''}`))
-    )
+    return resolveHubId(list)
   }
 
   if (low === 'local' || slug === 'this-device') {
@@ -167,4 +243,29 @@ export function resolveGateway(gateway: string, gateways?: readonly ResolvableGa
   }
 
   return null
+}
+
+/** The registered connection list (labels, kinds, primary) — token bytes never included. */
+export async function listPluginConnections() {
+  const bridge = window.hermesDesktop?.connections
+
+  if (!bridge) {
+    throw new Error('This Desktop build has no connection registry. Update Hermes Desktop.')
+  }
+
+  const registryPayload = await bridge.list()
+  const rows = Array.isArray(registryPayload?.connections) ? registryPayload.connections : []
+
+  return rows.map(connection => ({ ...connection, primary: connection.id === registryPayload.primary }))
+}
+
+/** The union agent roster across every registered connection. */
+export async function listPluginAgents() {
+  const roster = window.hermesDesktop?.getAgentRoster
+
+  if (!roster) {
+    throw new Error('This Desktop build cannot enumerate multi-source agents. Update Hermes Desktop.')
+  }
+
+  return roster()
 }

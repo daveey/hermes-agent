@@ -14,6 +14,7 @@ export type {
   PluginFiles,
   PluginFilesResult,
   PluginFolder,
+  PluginGateways,
   PluginNativeNotificationInput,
   PluginNotificationAction,
   PluginOs,

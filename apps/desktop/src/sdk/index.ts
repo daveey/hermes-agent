@@ -108,7 +108,15 @@ import type { SessionMutationSnapshot } from '../../../shared/src/session-http-m
 import { logBotWake } from './bot-wake-log'
 import { pluginDecisions, profiles, skills, toolsets } from './bridge'
 import { composerHost } from './composer'
-import { $gateways, type PluginGateway, resolveGateway } from './gateways'
+import {
+  $gateways,
+  listPluginAgents,
+  listPluginConnections,
+  type PluginGateway,
+  resolveGateway,
+  resolveHubConnectionId,
+  resolveHubId
+} from './gateways'
 import { i18nHost } from './i18n'
 import { planPluginOpenSession } from './plugin-open-session-plan'
 import { profileBackendHost } from './profile-backend'
@@ -127,7 +135,8 @@ import { $viewport, type ViewportRect } from './viewport'
 
 /** Pane, status bar and titlebar slots; see `./areas` for the mount rules. */
 export * from './areas'
-export type { PluginGateway, ResolvableGateway } from './gateways'
+export { resolveGateway, resolveHubConnectionId, resolveHubId } from './gateways'
+export type { HubGatewayCandidate, PluginGateway, ResolvableGateway, ResolveHubIdOptions } from './gateways'
 /** The plugin authoring contract (`HermesPlugin`, `PluginContext`, `ctx.*` door types). */
 export type * from './plugin-contract'
 export type { PluginProfileRequestOptions, PluginProfileRoute } from './profile-request'
@@ -763,35 +772,18 @@ export const host = {
    *  profile/agent swaps. */
   activeConnectionId: (): null | string => activeGatewayConnectionId(),
   resolveGateway,
+  resolveHubConnectionId,
+  resolveHubId,
 
   /** The registered connection list (labels, kinds, primary) — token bytes
    *  never included. Rejects on Desktop builds without the registry. */
-  connections: async () => {
-    const bridge = window.hermesDesktop?.connections
-
-    if (!bridge) {
-      throw new Error('This Desktop build has no connection registry. Update Hermes Desktop.')
-    }
-
-    const registryPayload = await bridge.list()
-    const rows = Array.isArray(registryPayload?.connections) ? registryPayload.connections : []
-
-    return rows.map(connection => ({ ...connection, primary: connection.id === registryPayload.primary }))
-  },
+  connections: listPluginConnections,
 
   /** The union agent roster across every registered connection: one row per
    *  (source, profile) with the pre-computed @name-device handle for
    *  duplicates. Sources that are unreachable (or ssh connect-on-demand)
    *  appear in `sources` with an error instead of failing the call. */
-  agents: async () => {
-    const roster = window.hermesDesktop?.getAgentRoster
-
-    if (!roster) {
-      throw new Error('This Desktop build cannot enumerate multi-source agents. Update Hermes Desktop.')
-    }
-
-    return roster()
-  },
+  agents: listPluginAgents,
 
   /** Pre-dial an agent's socket on ITS source — the (connection, profile)
    *  analogue of warmProfile. Fire-and-forget, same semantics, same guarded

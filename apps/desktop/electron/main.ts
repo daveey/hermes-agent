@@ -2,7 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import type { GatewayEndpoint } from './local-gateway'
-import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, redialLocalGateway, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
+import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
 import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
 import { createPluginWsUrlHandler } from './plugin-ws-url'
 const localGatewayDials = createLocalGatewayDials()
@@ -44,7 +44,6 @@ import {
 import type { Session } from 'electron'
 
 import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
-import { HERMES_API_EXPECTED_404 } from './api-expected-404'
 import {
   type BackendFetchOptions,
   destroyKeepaliveAgents,
@@ -146,7 +145,6 @@ import {
   sshRosterCache
 } from './connection-caches'
 import {
-  apiRequestRegistryConnectionId,
   authModeFromStatus,
   buildGatewayWsUrl,
   buildGatewayWsUrlWithTicket,
@@ -171,7 +169,6 @@ import {
   profileSshOverride,
   type RegistryBackendRequestScope,
   resolveAuthMode,
-  resolveProfileApiRequest,
   resolveProfileBackendRoute,
   resolveRemoteSshDashboardProfile,
   resolveTestWsUrl,
@@ -195,7 +192,6 @@ import {
   profileMetadataFromApiProfiles,
   reconcileAppliedGlobalConnection,
   registryDialConnectionId,
-  registrySourceOwnsPrimaryBackend,
   rememberSshEnumeration,
   type ResolvedConnectionDescriptor,
   resolvedConnectionId,
@@ -224,15 +220,13 @@ import { createPreflightGatewayRunner, DEFAULT_PLUGINS_BOOT_MESSAGE, DEFAULT_PLU
 import { loadOrCreateInstallationId, sshOwnershipId } from './desktop-installation'
 import { formatDesktopLogLine, formatLogStamp } from './desktop-log-line'
 import {
-  createDesktopProfilePreferences,
   DESKTOP_PROFILE_NAME_RE,
   desktopConnectionRequestInheritsPrimary,
   type DesktopProfileRoute,
-  registerDesktopProfilePreferenceIpc,
   resolveDesktopConnectionRequest,
-  resolveDesktopWindowLaunch,
-  validateRouteAgainstConnections
+  resolveDesktopWindowLaunch
 } from './desktop-profile'
+import { createDesktopProfileRuntime } from './desktop-profile-ipc'
 import { registryPrimaryBootRoute, resolveDesktopRemoteRoute, v1SshTerminalPoolKey } from './desktop-remote-route'
 import { type DesktopSharedMetrics, registerDesktopSharedMetrics } from './desktop-shared-metrics'
 import { type DesktopSshBudgets, readDesktopSshBudgets } from './desktop-ssh-budgets'
@@ -468,39 +462,11 @@ import { registerProfileBackendIpc } from './profile-backend-ipc'
 import {
   assertLocalProfileCanStart,
   decideProfileDeleteAction,
-  dispatchConnectionScopedProfileDelete,
   localProfilePoolKeys,
   ProfileDeletionGate,
-  profileNameFromDeleteRequest,
-  resolveRouteProfile
+  profileNameFromDeleteRequest
 } from './profile-delete-routing'
-import { migrateActiveProfileIfMissing as migrateActiveProfileIfMissingPure } from './profile-migration'
-import { prepareProfileRenameLifecycle, profileRenameFromRequest } from './profile-rename-routing'
-import {
-  applyRemoteProfileSessionOutcomes,
-  assembleSidebarSessionSlices,
-  buildSidebarSessionSliceParams,
-  composeUnifiedSessionResponse,
-  fetchAllProfilesAggregatePerProfile,
-  fetchAllProfilesSessionsPerProfile,
-  fetchPrimaryProfileSessions,
-  fetchRemoteProfileSessions,
-  findRemoteOwnerProfileForSession,
-  hasPinnedRegistrySessionSource,
-  isAllProfilesAggregateRequest,
-  isAllProfilesSessionListRequest,
-  isNotFoundApiError,
-  isRemoteSessionRequestPath,
-  mergeRegistrySessionRows,
-  type RegistrySessionSource,
-  remoteOwnerRoutePath,
-  remoteProfileQueryScope,
-  settleRemoteProfileSessions,
-  shouldIncludeLocalRegistrySessionSource,
-  tagPrimaryAggregateRows,
-  tagRegistrySessionResponse,
-  tagRemoteSessionRows
-} from './profile-session-routing'
+import { prepareProfileRenameLifecycle } from './profile-rename-routing'
 import {
   createQuickEntryShortcut,
   createQuickEntrySubmitRelay,
@@ -522,17 +488,10 @@ import {
   createQuitTeardownCoordinator,
   type QuitTeardownTask
 } from './quit-teardown'
-import { sendRegistryApiRequest } from './registry-api-redial'
 import {
-  boundedInstallId,
-  createPrimaryInstallIdResolver,
-  INSTALL_ID_NEGATIVE_TTL_MS,
-  INSTALL_ID_TTL_MS,
   probeCachedConnectionInstallId,
   rememberConnectionInstallId
 } from './registry-backend-identity'
-import { fetchSidebarSessionSlicesWithExclusions } from './registry-session-filter'
-import { collectRegistrySessionSources } from './registry-session-sources'
 import { releaseHolderRetry } from './release-holder-consent'
 import * as remoteLifecycle from './remote-lifecycle'
 import { probeSshReuseProof } from './remote-lifecycle-reuse-miss'
@@ -549,7 +508,6 @@ import {
   revalidateSuspectPooledRemoteBackends
 } from './remote-liveness'
 import { resolveRemoteOauthTicket, rosterSourceEnumerationTimeoutMs } from './remote-oauth-ticket'
-import { createRemoteOwnerCache } from './remote-owner-cache'
 import { RemotePrewarmer } from './remote-prewarm'
 import { remoteSessionCookies } from './remote-session-cookies'
 import { startRemoteTiming, withRemoteAnswer } from './remote-timing'
@@ -582,6 +540,7 @@ import {
 } from './secret-storage-policy'
 import { selectPathsDialogProperties } from './select-paths-dialog'
 import { selectRunnableBinary } from './select-runnable-binary'
+import { registerSessionRoutingIpc } from './session-routing-ipc'
 import {
   buildInstanceWindowUrl,
   buildSessionWindowUrl,
@@ -607,7 +566,7 @@ import {
 } from './ssh-config'
 import { createSshProbeConnection, pickLocalPort, redactSecrets, SshConnection } from './ssh-connection'
 import { createSshIsolatedKeepaliveRegistry } from './ssh-isolated-keepalive'
-import { managedSshConfig, resolveSharedSshProfileBackend, sharedSshProfiles } from './ssh-shared-profile-backend'
+import { managedSshConfig, resolveSharedSshProfileBackend } from './ssh-shared-profile-backend'
 import { createSshTeardownTracker } from './ssh-teardown'
 import { remoteCleanupFor, remoteTeardownAction, type SshTeardownReason } from './ssh-teardown-policy'
 import { createStreamThrottle } from './stream-throttle'
@@ -8335,58 +8294,27 @@ async function saveRegistryConnection(input: any = {}) {
 
 // Last-used profile and explicit app-wide default share the existing desktop
 // preference file, but only the explicit action changes the default route.
-const desktopProfilePreferences = createDesktopProfilePreferences(DESKTOP_PROFILE_CONFIG_PATH, {
-  validateRoute: validateDesktopProfileRoute,
+const desktopProfileRuntime = createDesktopProfileRuntime({
+  configPath: DESKTOP_PROFILE_CONFIG_PATH,
+  hermesHome: HERMES_HOME,
+  isHermesProcess,
+  isValidProfileName: p => PROFILE_NAME_RE.test(p),
   onDefaultChanged: route => {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.webContents.isDestroyed()) {
         win.webContents.send('hermes:profile:default:changed', route)
       }
     }
-  }
+  },
+  readConnections: () => readDesktopConnectionsRegistry().connections,
+  writeFileAtomic
 })
 
-function validateDesktopProfileRoute(route: DesktopProfileRoute) {
-  validateRouteAgainstConnections(route, readDesktopConnectionsRegistry().connections)
-}
-
-function readActiveDesktopProfile() {
-  return desktopProfilePreferences.readActive()
-}
-
-function writeActiveDesktopProfile(name: string | null): string | null {
-  return desktopProfilePreferences.remember(name)
-}
-
-// Seed active-profile.json once when missing (decision logic in profile-migration.ts).
-let activeProfileMigrationAttempted = false
-
-function migrateActiveProfileIfMissing() {
-  if (activeProfileMigrationAttempted) {
-    return
-  }
-
-  activeProfileMigrationAttempted = true
-  migrateActiveProfileIfMissingPure(DESKTOP_PROFILE_CONFIG_PATH, {
-    legacyActivePath: path.join(HERMES_HOME, 'active_profile'),
-    hermesHome: HERMES_HOME,
-    profilesRoot: path.join(HERMES_HOME, 'profiles'),
-    existsSync: p => fs.existsSync(p),
-    readFileSync: (p, enc) => fs.readFileSync(p, enc),
-    statSync: p => fs.statSync(p),
-    readdirSync: (p, opts) => fs.readdirSync(p, opts as { withFileTypes: true }),
-    isHermesProcess,
-    now: () => Date.now(),
-    writeJson: (target, decision) => {
-      // Mirror writeActiveDesktopProfile's atomic-write + parent-dir-create
-      // semantics so the migration produces a file indistinguishable from a
-      // user-driven profile switch.
-      fs.mkdirSync(path.dirname(target), { recursive: true })
-      writeFileAtomic(target, JSON.stringify(decision, null, 2))
-    },
-    isValidProfileName: p => PROFILE_NAME_RE.test(p)
-  })
-}
+const desktopProfilePreferences = desktopProfileRuntime.preferences
+const validateDesktopProfileRoute = desktopProfileRuntime.validateRoute
+const readActiveDesktopProfile = desktopProfileRuntime.readActive
+const writeActiveDesktopProfile = desktopProfileRuntime.remember
+const migrateActiveProfileIfMissing = desktopProfileRuntime.migrateActiveProfileIfMissing
 
 // Sanitize a connection config into the renderer-facing shape. With no
 // `profile` this describes the global/default connection (the existing
@@ -14557,23 +14485,10 @@ async function fetchJsonForBackend(
   // A native grant names one profile and the gateway refuses `all`: assemble the unified
   // session lists, project tree and PR scan from one read per profile, each carrying that
   // profile's own grant.
-  if (descriptor.gatewayEndpoint && !opts.profileScoped) {
-    const sessions = isAllProfilesSessionListRequest(opts.method, path)
+  const perProfileAggregate = await sessionRouting.fetchPerProfileGatewayAggregate(descriptor, path, opts)
 
-    if (sessions || isAllProfilesAggregateRequest(opts.method, path)) {
-      const listing = (await fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: opts.timeoutMs })) as any
-
-      const profiles = (Array.isArray(listing?.profiles) ? listing.profiles : [])
-        .map(profile => profile?.name)
-        .filter(name => typeof name === 'string' && name)
-
-      const readProfile = (_profile, scoped) =>
-        fetchJsonForBackend(descriptor, scoped, { method: opts.method, body: opts.body, timeoutMs: opts.timeoutMs, profileScoped: true })
-
-      return sessions
-        ? fetchAllProfilesSessionsPerProfile(path, profiles, readProfile)
-        : fetchAllProfilesAggregatePerProfile(path, profiles, readProfile)
-    }
+  if (perProfileAggregate !== undefined) {
+    return perProfileAggregate
   }
 
   if (descriptor.authMode === 'oauth') {
@@ -14911,27 +14826,10 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
   return sanitizeDesktopConnectionConfig(config, payload?.profile)
 })
 
-registerDesktopProfilePreferenceIpc(ipcMain, desktopProfilePreferences, connectionId =>
-  readDesktopConnectionsRegistry().connections.some(connection => connection.id === connectionId)
-)
-ipcMain.handle('hermes:profile:get', async () => ({ profile: readActiveDesktopProfile() }))
-// Persistence-only sibling of hermes:profile:set: records the profile the
-// Desktop last used WITHOUT tearing down the backend or reloading the window.
-// An explicit default route wins at launch and is never replaced here.
-ipcMain.handle('hermes:profile:remember', async (_event, name) => ({
-  profile: writeActiveDesktopProfile(name)
-}))
-ipcMain.handle('hermes:profile:set', async (_event, name) => {
-  assertCanMutateManagedPrimaryRouting()
-  const next = writeActiveDesktopProfile(name)
-
-  // Switching profiles is a backend re-home: relaunch the dashboard under the
-  // new HERMES_HOME. Pool backends keep their own homes, so only the primary
-  // is torn down.
-  await teardownPrimaryBackendAndWait()
-  mainWindow?.reload()
-
-  return { profile: next }
+desktopProfileRuntime.registerIpc(ipcMain, {
+  assertCanMutateManagedPrimaryRouting,
+  reloadMainWindow: () => mainWindow?.reload(),
+  teardownPrimaryBackendAndWait
 })
 
 ipcMain.on('hermes:previewShortcutActive', (_event, active) => {
@@ -14992,589 +14890,34 @@ ipcMain.handle('hermes:window:readBelow', async event => {
   return readWindowBelow(process.pid, { x, y, width, height }, titlesAvailable)
 })
 
-// Re-route remote-profile session requests to the owning remote backend. Returns
-// `undefined` when not interceptable (caller takes the normal local path), else
-// the response. Reads tag the profile as ?profile=<name>; mutations carry it in
-// request.profile. Either way, a remote profile's session lives only on its
-// remote host, so the request must go there (where it serves its own state.db).
-//   GET    /api/profiles/sessions        → splice each remote profile's rows in
-//   GET    /api/sessions/{id}[/messages|/mutation-snapshot|/timeline|/messages/around] → read from remote
-//   DELETE/PATCH /api/sessions/{id}      → delete/rename/archive on remote
-async function interceptSessionRequestForRemote(request, registryConnectionId = null) {
-  if (typeof request?.path !== 'string') {
-    return undefined
-  }
-
-  const method = (request.method || 'GET').toUpperCase()
-
-  let parsed
-
-  try {
-    parsed = new URL(request.path, 'http://x')
-  } catch {
-    return undefined
-  }
-
-  const { pathname, searchParams } = parsed
-
-  // List endpoints (/api/profiles/sessions + batched /api/profiles/sessions/sidebar):
-  // when remote overrides or connected registry gateways exist, merge/assemble
-  // across sources; otherwise fall through to the primary backend's fast path.
-  if (method === 'GET' && (pathname === '/api/profiles/sessions' || pathname === '/api/profiles/sessions/sidebar')) {
-    const remoteProfiles = configuredRemoteProfileNames()
-
-    const pooledSources = await pooledRegistrySessionSources(
-      shouldIncludeLocalRegistrySessionSource(registryConnectionId, !globalRemoteActive())
-    )
-
-    if (!hasPinnedRegistrySessionSource(registryConnectionId, request?.profile, pooledSources, !globalRemoteActive())) {
-      return undefined
-    }
-
-    if (remoteProfiles.length === 0 && pooledSources.length === 0) {
-      return undefined // no remote profiles and no connected registry gateways → local fast path
-    }
-
-    if (pathname === '/api/profiles/sessions/sidebar') {
-      const slices = buildSidebarSessionSliceParams(searchParams)
-
-      const [recents, cron, messaging] = await fetchSidebarSessionSlicesWithExclusions(
-        pooledSources,
-        searchParams,
-        slices,
-        (sliceParams, sources) => fetchProfilesSessionSlice(sliceParams, remoteProfiles, sources, registryConnectionId)
-      )
-
-      return assembleSidebarSessionSlices(recents, cron, messaging)
-    }
-
-    const requested = (searchParams.get('profile') || 'all').trim() || 'all'
-
-    if (requested !== 'all') {
-      return profileHasRemoteOverride(requested) ? remoteSessionList(requested, searchParams) : undefined
-    }
-
-    return mergeRemoteProfileSessions(searchParams, remoteProfiles, pooledSources, registryConnectionId)
-  }
-
-  // Per-session read/mutation. Owner is in ?profile= (reads) or request.profile
-  // (mutations). Two remote shapes:
-  //  - per-profile override: route to that profile's own remote, sans profile
-  //    param (it serves its own state.db natively).
-  //  - global remote mode: ONE backend serves every profile via ?profile=, so
-  //    route there and KEEP the profile param so it opens the right state.db.
-  if (isRemoteSessionRequestPath(pathname)) {
-    let profile = (searchParams.get('profile') || request.profile || '').trim()
-
-    if (!profile) {
-      // No explicit owner hint (#85834). The list endpoints above already know
-      // which remote profile owns each row (remoteSessionList tags s.profile),
-      // but a caller without a hint used to fall straight through to the LOCAL
-      // backend and 404 on its state.db even though the session lives on a
-      // remote. Consult the same remote lists to find the owner; only fall
-      // through when the id is genuinely unknown remotely.
-      const sessionId = decodeURIComponent(pathname.split('/')[3] || '')
-      profile = (await remoteOwnerProfileForSession(sessionId)) || ''
-
-      if (!profile) {
-        return undefined
-      }
-    }
-
-    // Preserve every non-profile query param (limit/offset/order pagination —
-    // stripping them made getAllSessionMessages loop the same default page
-    // against paginating remote backends).
-    const passthroughParams = new URLSearchParams(searchParams)
-    passthroughParams.delete('profile')
-
-    if (profileHasRemoteOverride(profile)) {
-      // #64999: the override's remote can be a multi-profile backend — an
-      // unscoped read opens its launch-profile state.db, so a resume 4007s
-      // even though the row exists under its real owner. Scope the read the
-      // same way the list fetch does; a legacy single-profile scope ('')
-      // keeps the path bare.
-      const ownerScope =
-        remoteProfileQueryScope(profile, profileSshOverride(readDesktopConnectionConfig(), profile)?.remoteProfile) ||
-        profile
-
-      const ownerPath = remoteOwnerRoutePath(pathname, searchParams, ownerScope)
-
-      if (method === 'GET') {
-        return fetchJsonForProfile(profile, ownerPath)
-      }
-
-      const body = request.body && typeof request.body === 'object' ? { ...request.body } : request.body
-
-      if (body && ownerScope) {
-        ;(body as Record<string, unknown>).profile = ownerScope
-      }
-
-      // A DELETE's mutation identity is query-only; a bare pathname 409s on the remote.
-      return requestJsonForProfile(profile, ownerPath, method, body)
-    }
-
-    if (globalRemoteActive()) {
-      // Single global backend: keep ?profile= so it opens the right state.db.
-      passthroughParams.set('profile', profile)
-      const path = `${pathname}?${passthroughParams.toString()}`
-
-      if (method === 'GET') {
-        return globalRemoteSessions.request(path, method)
-      }
-
-      const body = request.body && typeof request.body === 'object' ? { ...request.body, profile } : { profile }
-
-      return globalRemoteSessions.request(path, method, body)
-    }
-
-    return undefined
-  }
-
-  return undefined
-}
-
-const rowsOf = data => (Array.isArray(data?.sessions) ? data.sessions : [])
-
-// A remote profile's session list. The fetch itself is profile-scoped
-// (fetchRemoteProfileSessions, #64999); the remote's own stamps carry the
-// authoritative identity — never relabel rows with the Desktop scope name.
-async function remoteSessionList(profile, searchParams) {
-  const sshOverride = profileSshOverride(readDesktopConnectionConfig(), profile)
-
-  const data = await fetchRemoteProfileSessions(profile, searchParams, fetchJsonForProfile, {
-    remoteProfileAlias: sshOverride?.remoteProfile
-  })
-
-  const rows = tagRemoteSessionRows(
-    rowsOf(data),
-    remoteProfileQueryScope(profile, sshOverride?.remoteProfile) || profile
-  )
-
-  return { ...(data as any), sessions: rows }
-}
-
-// #85834: find which remote profile owns a session id when the caller gave no
-// profile hint (pure lookup lives in profile-session-routing.ts; the bounded
-// memo lives in remote-owner-cache.ts — #58485: it only ever INSERTS, so the
-// raw Map grew one entry per session id ever resolved, unbounded, on the main
-// process heap).
-const remoteOwnerCache = createRemoteOwnerCache()
-
-async function remoteOwnerProfileForSession(sessionId: string) {
-  if (!sessionId) {
-    return null
-  }
-
-  const remoteProfiles = configuredRemoteProfileNames()
-
-  if (remoteProfiles.length === 0) {
-    return null
-  }
-
-  const cached = remoteOwnerCache.fresh(sessionId)
-
-  if (cached) {
-    return cached.profile
-  }
-
-  const owner = await findRemoteOwnerProfileForSession(sessionId, remoteProfiles, (profile, params) =>
-    remoteSessionList(profile, params)
-  ).catch(() => null)
-
-  remoteOwnerCache.remember(sessionId, owner)
-
-  return owner
-}
-
-// Resolve one /api/profiles/sessions slice with remote profiles spliced in —
-// the same branch logic as the GET /api/profiles/sessions intercept, but always
-// returns data (never `undefined`) so a batched caller can compose slices. A
-// specific local profile reads from the local primary; a remote-override profile
-// reads from its remote; 'all' merges every remote into the primary aggregate.
-async function fetchProfilesSessionSlice(searchParams, remoteProfiles, registrySources = null, pinnedConnectionId = null) {
-  const requested = (searchParams.get('profile') || 'all').trim() || 'all'
-
-  if (requested !== 'all') {
-    if (profileHasRemoteOverride(requested)) {
-      return remoteSessionList(requested, searchParams)
-    }
-
-    return fetchPrimaryProfileSessions(searchParams, fetchJsonForProfile, {
-      aggregate: globalRemoteSessions.fetchOptions()
-    })
-  }
-
-  return mergeRemoteProfileSessions(searchParams, remoteProfiles, registrySources, pinnedConnectionId)
-}
-
-// Unified list: primary's local aggregate, with each remote profile's stale local
-// rows/totals swapped for the remote's real ones, re-sorted by recency and
-// re-windowed to the requested page. A dead remote contributes nothing rather
-// than breaking the sidebar. Connected registry gateways' sessions are spliced
-// in too (#88880) — the unified Sessions list shows EVERY connected gateway's
-// chats, tagged with connection_id + profile so opens route correctly.
-async function mergeRemoteProfileSessions(searchParams, remoteProfiles, registrySourcesOverride = null, pinned = null) {
-  const limit = Math.max(1, Number(searchParams.get('limit')) || 20)
-  const offset = Math.max(0, Number(searchParams.get('offset')) || 0)
-  const order = searchParams.get('order') === 'created' ? 'started_at' : 'last_active'
-
-  const base = (await fetchPrimaryProfileSessions(searchParams, fetchJsonForProfile, {
-    prefixForMerge: true,
-    aggregate: globalRemoteSessions.fetchOptions()
-  })) as any
-
-  if (pinned) {
-    await tagPrimaryAggregateRows(base, globalRemoteSessions.aggregateBackend, pinned)
-  }
-
-  // Over-fetch each remote from offset 0 (limit+offset rows) so the merged window
-  // is correct for this page — mirrors the primary's per-profile over-fetch.
-  const remoteParams = new URLSearchParams(searchParams)
-  remoteParams.set('limit', String(limit + offset))
-  remoteParams.set('offset', '0')
-
-  const remoteSet = new Set(remoteProfiles)
-  const merged = rowsOf(base).filter(s => !remoteSet.has(s?.profile))
-  const profileTotals = { ...(base.profile_totals || {}) }
-  let total = (Number(base.total) || 0) - remoteProfiles.reduce((n, p) => n + (profileTotals[p] || 0), 0)
-
-  // Swap each remote profile's stale local rows/total for the remote's real
-  // ones. #75712: each remote fetch runs under its own bounded budget and
-  // settles — one unavailable remote no longer holds the whole aggregate (and
-  // the sidebar behind it) hostage for the 180s backend readiness wait. A
-  // dead or still-pending remote contributes no rows, drops its stale local
-  // total, and is NAMED in the response `errors` instead of silently
-  // vanishing; the fetch itself keeps running so a remote that is merely slow
-  // to boot lands on a later refresh.
-  const remoteOutcomes = await settleRemoteProfileSessions(remoteProfiles, name =>
-    remoteSessionList(name, remoteParams)
-  )
-
-  const { total: remoteTotal, errors: remoteErrors } = applyRemoteProfileSessionOutcomes(
-    remoteOutcomes,
-    merged,
-    profileTotals,
-    total
-  )
-
-  total = remoteTotal
-
-  // Registry gateways (v2 connections): splice every CONNECTED gateway's rows
-  // into the unified list. Only already-pooled backends are read — a sidebar
-  // refresh must never dial or spawn a backend (the Bot Mode roster-respawn
-  // trap). Reads omit include_hidden, so Bot Mode's hidden canonical chats
-  // stay out of the global list, same as local sessions.
-  const registrySources = registrySourcesOverride || (await pooledRegistrySessionSources())
-
-  if (registrySources.length) {
-    const getRegistryJson = (descriptor, path) => fetchJsonForBackend(descriptor, path, { timeoutMs: 10_000 })
-    // RT-42: count each backend (install_id) once; remote-override profiles are another backend.
-    const identity = { primaryBackendId: await primaryBackendInstallId(), unknownPrimaryProfiles: remoteProfiles }
-    total += await mergeRegistrySessionRows(registrySources, remoteParams, getRegistryJson, merged, profileTotals, identity)
-  }
-
-  const recency = s => s?.[order] ?? s?.started_at ?? 0
-  merged.sort((a, b) => recency(b) - recency(a))
-
-  const archivedOnly = searchParams.get('archived') === 'only'
-
-  return composeUnifiedSessionResponse(base, merged, offset, limit, total, profileTotals, remoteErrors, { archivedOnly })
-}
-
-// Every CONNECTED registry gateway as a session source (see the module); never dials.
-async function pooledRegistrySessionSources(includeLocal = false): Promise<RegistrySessionSource[]> {
-  const registry = readDesktopConnectionsRegistry()
-
-  return collectRegistrySessionSources(
-    {
-      connections: registry.connections,
-      pool: backendPool.entries(),
-      scopePrefix: backendScopePrefix,
-      reusedPrimary: connectionId => reusedPrimarySshDescriptor(registry, connectionId),
-      installId: (connectionId, descriptor) => boundedInstallId(probeConnectionInstallId(connectionId, descriptor)),
-      sharedProfiles: sharedSshProfiles
-    },
-    includeLocal
-  )
-}
-
-// The running primary descriptor when it IS this registry SSH connection: its
-// registry routes reuse it rather than pooling a backend. Never starts one.
-async function reusedPrimarySshDescriptor(registry, connectionId: string) {
-  const pending = connectionId === registry.primary ? backendConnectionState.getPromise() : null
-
-  if (!pending) {
-    return null
-  }
-
-  try {
-    const descriptor = await Promise.race([
-      pending,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('pending')), 2_000))
-    ])
-
-    return descriptor?.mode === 'remote' &&
-      descriptor.remoteKind === 'ssh' &&
-      registrySourceOwnsPrimaryBackend(registry, connectionId, descriptor)
-      ? descriptor
-      : null
-  } catch {
-    return null
-  }
-}
-
-// RT-42: install_id of the backend the primary session aggregate reads (see the module).
-const primaryBackendInstallId = createPrimaryInstallIdResolver({
-  // The backend the aggregate was read from (the app-global remote in mixed mode), so its rows
-  // are not counted again when that server is also a registry source.
-  resolve: () => globalRemoteSessions.aggregateBackend(),
-  status: descriptor => fetchJsonForBackend(descriptor, '/api/status', { timeoutMs: 2_000 }),
-  ttlMs: INSTALL_ID_TTL_MS,
-  negativeTtlMs: INSTALL_ID_NEGATIVE_TTL_MS
-})
-
-async function dispatchRegistryApiRequest(
-  request,
-  registryConnectionId,
-  routeProfile = request?.profile,
-  requestProfile = request?.profile
-) {
-  // Claim-guarded (#90812): every registry-scoped REST call funnels through
-  // here, so it can race a renderer's own WS reconnect dial for the same
-  // (connectionId, profile) scope; coalescing avoids bootstrapping a second
-  // SSH tunnel / remote dashboard. A passive read never dials, so it stays
-  // OUT of the claim: an interactive open coalescing onto an in-flight
-  // passive read would otherwise inherit its "no warm backend" rejection.
-  // A local descriptor a gateway restart retired re-ensures once (sendRegistryApiRequest).
-  const { connection, requestPath, response } = await sendRegistryApiRequest<any, any>({
-    ensure: () => request?.passive
-      ? ensureRegistryBackend(registryConnectionId, routeProfile, '', { passive: true })
-      : backendDialClaims.run(backendScopeKey(registryConnectionId, routeProfile), () => ensureRegistryBackend(registryConnectionId, routeProfile)),
-    fetch: (current, currentPath) => fetchJsonForBackend(current, currentPath, { method: request?.method, body: request?.body,
-      upload: request?.upload, timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS) }),
-    forget: () => forgetRegistryLocalGatewayDescriptor(registryConnectionId, routeProfile),
-    pathFor: current => pathForRegistryBackendRequest(request.path, requestProfile, current, request?.method || 'GET')
-  })
-
-  desktopProfilePreferences.afterProfileRequest(registryConnectionId, request, response, connection.mode)
-
-  return (request?.method || 'GET').toUpperCase() === 'GET'
-    ? tagRegistrySessionResponse(requestPath, response, registryConnectionId)
-    : response
-}
-
-function registryConnectionKind(connectionId) {
-  const registry = readDesktopConnectionsRegistry()
-  const source = registry.connections.find(connection => connection.id === connectionId)
-
-  if (!source) {
-    throw new Error(`No connection with id "${connectionId}".`)
-  }
-
-  return source.kind
-}
-
-async function teardownConnectionScopedProfileBackend(connectionId, profile) {
-  const key = backendScopeKey(connectionId, profile)
-  await Promise.all([
-    stopPoolBackend(key),
-    sshBootstrapCoordinator.cancelAndWait(key, () => teardownSshConnection(key, 'profile-teardown'))
-  ])
-}
-
-async function handleHermesApiRequest(request) {
-  // Registry-pinned request (request.connectionId): the renderer is working
-  // against a REGISTERED gateway connection, so the data — cron jobs and their
-  // run sessions included — lives in THAT host's state.db, not any local
-  // profile's. Resolve the backend through the registry (same pool the job
-  // list and WS traffic use) instead of the legacy profile route; a shared
-  // remote/cloud host serves every profile via ?profile=, so scope the path.
-  // An absent/empty id falls through to the byte-identical v1 route below.
-  // Explicit `local` stays registry-pinned so it cannot inherit a v1 remote.
-  const registryConnectionId = apiRequestRegistryConnectionId(request)
-
-  // A launched profile's listing is this computer's to answer, also when the
-  // request is pinned to "This device"; a pinned remote gateway answers its own.
-  return launchedProfiles.answerOr(
-    request,
-    registryConnectionId
-      ? {
-          dial: () => ensureRegistryBackend(registryConnectionId, null),
-          kind: () => registryConnectionKind(registryConnectionId)
-        }
-      : undefined,
-    () => forwardHermesApiRequest(request, registryConnectionId)
-  )
-}
-
-// Every request the launched-profile host does not answer itself.
-async function forwardHermesApiRequest(request, registryConnectionId) {
-  if (registryConnectionId) {
-    if (isAllProfilesSessionListRequest(request?.method, request?.path)) {
-      const aggregate = await interceptSessionRequestForRemote(request, registryConnectionId)
-
-      if (aggregate !== undefined) {
-        return aggregate
-      }
-    }
-
-    return dispatchRegistryApiRequest(request, registryConnectionId)
-  }
-
-  // Remote-profile session requests would otherwise hit the local primary off
-  // each profile's on-disk state.db — fine for local profiles, but a remote
-  // profile's sessions live on its remote host, so the UI's IDs 404 (or mutations
-  // no-op) the moment they run there. Route reads + mutations to the remote.
-  const rerouted = await interceptSessionRequestForRemote(request)
-
-  if (rerouted !== undefined) {
-    return rerouted
-  }
-
-  const profileRename = await prepareProfileRenameRequest(request)
-  const tornDownProfile = await prepareProfileDeleteRequest(request)
-
-  const profile = request?.profile
-  // After tearing down a backend for profile deletion, route to the primary
-  // backend instead of spawning a fresh pool backend.  A freshly spawned
-  // backend calls ensure_hermes_home() which recreates the profile directory,
-  // defeating the deletion and leaving a zombie process.
-  //
-  // Local-profile REST calls stay on the primary dashboard and carry ?profile=
-  // (or name the profile in the path / PATCH body). A request that MUTATES
-  // state the server cannot scope at all retains its pooled backend, whose
-  // HERMES_HOME is then the scope, so a destructive call can never fall
-  // through to the primary home — `resolveProfileBackendRoute` case 6.
-  //
-  // A profile rename tears down the old-name backend the same way; for a
-  // primary rename the lifecycle has already made `default` the temporary
-  // primary until the PATCH settles, so the request routes there.
-  const apiRoute = resolveProfileApiRequest(profile, request.path, profileRouteOptions(profile, request))
-
-  const routeProfile = profileRename
-    ? profileRename.routeProfile
-    : resolveRouteProfile(tornDownProfile, apiRoute.backendProfile)
-
-  let response
-  let connection
-
-  try {
-    // The redial reuses these options: without the request an unscopable mutation's retry
-    // resolves the shared primary and writes in the wrong profile (B2-15).
-    const ensureOpts = { passive: request?.passive, request: { method: request?.method, path: request?.path } }
-    connection = await ensureBackend(routeProfile, ensureOpts)
-
-    const timeoutMs = resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
-
-    // Main's shared transport for every descriptor: configured headers, a native
-    // gateway grant per attempt, and the OAuth bearer→cookie fallback that
-    // survives refresh failures and login races (requestWithOauthFallback).
-    const send = current => fetchJsonForBackend(current, apiRoute.requestPath, {
-      method: request?.method,
-      body: request?.body,
-      upload: request?.upload,
-      timeoutMs
-    })
-
-    response = connection.gatewayEndpoint
-      ? await redialLocalGateway({
-          ensure: () => ensureBackend(routeProfile, ensureOpts),
-          forget: () => forgetLocalGatewayDescriptor(routeProfile, ensureOpts.request),
-          use: send
-        })
-      : await send(connection)
-  } catch (error) {
-    // A failed rename PATCH must not strand the app on the temporary primary:
-    // restore the original active profile and restart its backend.
-    if (profileRename) {
-      try {
-        await profileRename.rollback()
-      } catch (rollbackError) {
-        rememberLog(`Failed to restore primary profile after rename error: ${String(rollbackError)}`)
-      }
-    }
-
-    throw error
-  }
-
-  try {
-    desktopProfilePreferences.afterProfileRequest(null, request, response, connection.mode)
-  } finally {
-    await profileRename?.complete()
-  }
-
-  return response
-}
-
-// Format an api-request failure for desktop.log. The renderer only ever sees
-// the invoke rejection; the real stack lives here in main, so persist it
-// before rethrowing. Clamp: paths and error detail must not bloat the log.
-function formatApiRequestFailure(
-  request: { method?: string; path?: string } | null | undefined,
-  error: unknown
-): string {
-  const method = String(request?.method ?? 'GET').toUpperCase()
-  const path = String(request?.path ?? '(no path)').slice(0, 500)
-  const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
-
-  return `[hermes:api ${method} ${path}] ${detail}`.slice(0, 6000)
-}
-
-ipcMain.handle('hermes:api', async (_event, request) => {
-  // Hold the deletion gate for BOTH profile deletes and renames: a concurrent
-  // renderer reconnect entering ensureBackend() mid-mutation would otherwise
-  // respawn the old-name backend and recreate its HERMES_HOME (#45474).
-  const deletingProfile = profileNameFromDeleteRequest(request)
-  const mutatingProfile = deletingProfile || profileRenameFromRequest(request)?.oldName || null
-  const registryConnectionId = apiRequestRegistryConnectionId(request)
-
-  try {
-    if (deletingProfile && registryConnectionId) {
-      return await dispatchConnectionScopedProfileDelete(request, {
-        acquire: profile => profileDeletionGate.acquire(profile),
-        connectionKind: connectionId => registryConnectionKind(connectionId),
-        dispatch: routeProfile =>
-          dispatchRegistryApiRequest(request, registryConnectionId, routeProfile, deletingProfile),
-        isDefaultProfile: profile => profile === 'default',
-        isValidProfileName: profile => PROFILE_NAME_RE.test(profile),
-        prepareLocal: localRequest => prepareProfileDeleteRequest(localRequest).then(() => undefined),
-        teardownConnection: (connectionId, profile) => teardownConnectionScopedProfileBackend(connectionId, profile)
-      })
-    }
-
-    if (!mutatingProfile) {
-      return await handleHermesApiRequest(request)
-    }
-
-    const releaseProfileDeletion = profileDeletionGate.acquire(mutatingProfile)
-
-    return await handleHermesApiRequest(request).finally(releaseProfileDeletion)
-  } catch (error) {
-    // Electron logs "Error occurred in handler for 'hermes:api'" with a full
-    // stack for EVERY rejected invoke, and there is no opt-out on the handler.
-    // Session resolution is a deliberate probe ladder (`resolveStoredSession`:
-    // cache → active backend → each other profile) and the renderer already
-    // handles a miss by falling to the next rung — so an expected 404 is not an
-    // error condition. Left rejecting, it printed a multi-line stack per probe
-    // on every startup and session switch: pure noise that buries genuine
-    // handler failures.
-    //
-    // So don't reject for that one case — RESOLVE with a sentinel and let
-    // preload (our own code, the other side of the same seam) turn it back into
-    // a rejection with the identical `404: <body>` message. The renderer
-    // contract is unchanged; only Electron's logging is bypassed. Every other
-    // failure still rejects and still logs in full.
-    if (isNotFoundApiError(error)) {
-      return { [HERMES_API_EXPECTED_404]: String((error as any)?.message ?? error) }
-    }
-
-    // Persist the failure (full stack) before the rejection crosses to the
-    // renderer, where the invoke wrapper strips it to a one-line message.
-    rememberLog(formatApiRequestFailure(request, error))
-    flushDesktopLogBufferSync()
-
-    throw error
-  }
+const sessionRouting = registerSessionRoutingIpc(ipcMain, {
+  afterProfileRequest: (connectionId, request, response, backendMode) =>
+    desktopProfilePreferences.afterProfileRequest(connectionId, request, response, backendMode),
+  backendConnectionStatePromise: () => backendConnectionState.getPromise(),
+  backendDialClaimsRun: (key, fn) => backendDialClaims.run(key, fn),
+  backendPoolEntries: () => backendPool.entries(),
+  configuredRemoteProfileNames,
+  ensureBackend,
+  ensureRegistryBackend,
+  fetchJsonForBackend,
+  flushDesktopLogBufferSync,
+  forgetLocalGatewayDescriptor,
+  forgetRegistryLocalGatewayDescriptor,
+  globalRemoteActive,
+  globalRemoteSessions,
+  isValidProfileName: profile => PROFILE_NAME_RE.test(profile),
+  launchedProfiles,
+  prepareProfileDeleteRequest,
+  prepareProfileRenameRequest,
+  probeConnectionInstallId,
+  profileDeletionGateAcquire: profile => profileDeletionGate.acquire(profile),
+  profileHasRemoteOverride,
+  profileRouteOptions,
+  readDesktopConnectionConfig,
+  readDesktopConnectionsRegistry,
+  rememberLog,
+  stopPoolBackend,
+  teardownSshScope: (key, reason) => sshBootstrapCoordinator.cancelAndWait(key, () => teardownSshConnection(key, reason))
 })
 
 // Speech claims outlive instant cues so throttled peer windows cannot replay a reply.
@@ -16518,7 +15861,7 @@ ipcMain.handle('hermes:updates:channel:set', async (_event, name: unknown): Prom
 })
 
 function resolveHermesVersion(scope: { connectionId?: string; profile?: string } = {}): Promise<string> {
-  return resolveGatewayVersion(path => handleHermesApiRequest({ ...scope, path, timeoutMs: 5000 }))
+  return resolveGatewayVersion(path => sessionRouting.handleHermesApiRequest({ ...scope, path, timeoutMs: 5000 }))
 }
 
 // Renderer-bundle skew: `hermes update` moves the SOURCE TREE, but the UI

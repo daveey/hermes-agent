@@ -130,6 +130,7 @@ describe('remote warm set: what counts as use', () => {
 
 describe('main.ts wiring', () => {
   const main = fs.readFileSync(path.join(__dirname, 'main.ts'), 'utf8')
+  const sessionRouting = fs.readFileSync(path.join(__dirname, 'session-routing-ipc.ts'), 'utf8')
 
   it('ensureRegistryBackend stamps only through noteDial (no unconditional touch / noteUse left)', () => {
     expect(main).toContain('remoteWarmSet.noteDial(id, profileKey, opts)')
@@ -147,7 +148,7 @@ describe('main.ts wiring', () => {
     expect(main).toMatch(
       /const connection = await ensureRegistryBackend\(payload\?\.connectionId, payload\?\.profile\)\n/
     )
-    expect(main).toContain('ensureRegistryBackend(registryConnectionId, routeProfile)),\n')
+    expect(sessionRouting).toContain('deps.ensureRegistryBackend(registryConnectionId, routeProfile)')
     expect(main).toMatch(
       /route\.connectionId\s*\? ensureRegistryBackend\(route\.connectionId, route\.profile\)\s*: ensureBackend\(route\.profile, \{ inheritsPrimary \}\)/
     )

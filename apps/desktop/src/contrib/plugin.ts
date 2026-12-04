@@ -24,10 +24,20 @@ import {
   runPluginAppAction
 } from '@/lib/keybinds/plugin-actions'
 import { readKey, writeKey } from '@/lib/storage'
+import {
+  $gateways,
+  type HubGatewayCandidate,
+  type PluginGateway,
+  resolveHubConnectionId,
+  resolveHubId,
+  type ResolveHubIdOptions
+} from '@/sdk/gateways'
 import { type ArchiveHotkeyHandler, openNextSessionFrom, registerArchiveHotkeyHandler } from '@/store/archive-hotkey'
+import { activeGatewayConnectionId } from '@/store/gateway'
 import { dispatchPluginNativeNotification, type PluginNativeNotificationInput } from '@/store/native-notifications'
 import { $petActive } from '@/store/pet'
 import { clearPetMessages, type PetSayOptions, sayPetMessage } from '@/store/pet-plugin-messages'
+import { $connection } from '@/store/session'
 
 import { type GatewayEventListener, onGatewayEvent } from './events'
 import { createPluginFiles, type PluginFiles } from './plugin-files'
@@ -44,6 +54,7 @@ export type { PluginSettingsPage, PluginSettingsSubpage } from './settings-pages
 export type { PluginRestOptions } from '@/hermes'
 export type { HermesOpenTarget } from '@/lib/hermes-open-target'
 export type { PluginAppActionId, PluginAppActionInfo, PluginRunActionResult } from '@/lib/keybinds/plugin-actions'
+export type { HubGatewayCandidate, PluginGateway, ResolveHubIdOptions } from '@/sdk/gateways'
 export type { PluginNativeNotificationInput, PluginNotificationAction } from '@/store/native-notifications'
 export type { PetMessageTone, PetSayOptions } from '@/store/pet-plugin-messages'
 
@@ -105,6 +116,32 @@ export interface PluginPet {
   /** True while a pet is installed and shown (in-window or popped out). A
    *  plugin can fall back to its own chip or pane while this is false. */
   visible: ReadableAtom<boolean>
+}
+
+export interface PluginGateways {
+  /** Active registry connection id, or null on legacy local/unscoped paths. */
+  activeId: () => null | string
+  /** Registered gateways (`id`, `kind`, `label`) in registry order. */
+  list: () => PluginGateway[]
+  /** Pick the fleet hub connection id (`id === 'hermes-hub'`, else unique
+   *  non-local `/\bhub\b/i` match, else `fallback` — or `activeId()` when
+   *  `fallbackToActive` is true). */
+  pickHubId: (options?: {
+    connections?: readonly HubGatewayCandidate[] | null
+    fallback?: null | string
+    fallbackToActive?: boolean
+  }) => null | string
+  /** Alias of `resolveHubId` for fleet plugins migrating from `pickHubConnectionId`. */
+  resolveHubConnectionId: (
+    connections?: readonly HubGatewayCandidate[] | null,
+    fallback?: null | string | ResolveHubIdOptions
+  ) => null | string
+  /** Pure hub connection id resolver (`id === 'hermes-hub'`, else unique
+   *  non-local `/\bhub\b/i` match, else optional fallback / null). */
+  resolveHubId: (
+    connections?: readonly HubGatewayCandidate[] | null,
+    fallback?: null | string | ResolveHubIdOptions
+  ) => null | string
 }
 
 export interface PluginFileDialogOptions {
@@ -196,6 +233,9 @@ export interface PluginContext {
   /** Plugin-scoped i18n: ship + register locale bundles under this plugin,
    *  resolved against the app's active locale — no core `en.ts` edit. */
   i18n: PluginI18n
+  /** Gateway registry + hub connection helpers (`ctx.gateways.pickHubId()`,
+   *  `ctx.gateways.resolveHubId()`). Feature-detect: `ctx.gateways?.pickHubId?.()`. */
+  gateways: PluginGateways
 }
 
 export interface HermesPlugin {
@@ -374,6 +414,42 @@ export function declaredCapabilities(plugin: Pick<HermesPlugin, 'capabilities'>)
     : []
 }
 
+function activePluginGatewayId(): null | string {
+  const fromRegistry = activeGatewayConnectionId()
+
+  if (fromRegistry) {
+    return fromRegistry
+  }
+
+  const connection = $connection.get()
+
+  if (!connection) {
+    return null
+  }
+
+  if (connection.connectionId?.trim()) {
+    return connection.connectionId.trim()
+  }
+
+  return connection.mode === 'local' ? 'local' : null
+}
+
+function createPluginGateways(): PluginGateways {
+  return {
+    activeId: activePluginGatewayId,
+    list: () => $gateways.get(),
+    pickHubId: options => {
+      const fallback = options?.fallbackToActive
+        ? (options.fallback ?? activePluginGatewayId())
+        : options?.fallback
+
+      return resolveHubId(options?.connections, fallback)
+    },
+    resolveHubConnectionId,
+    resolveHubId
+  }
+}
+
 /** Build the scoped context handed to a plugin's `register`. `onDispose`
  *  receives every registration's disposer (the loader's unload/reload hook);
  *  `capabilities` is what the plugin declared (`declaredCapabilities`). */
@@ -410,6 +486,7 @@ export function createPluginContext(
     preview: createPluginPreview(pluginId, capabilities),
     storage: createPluginStorage(pluginId),
     files: createPluginFiles(pluginId),
-    i18n: createPluginI18n(pluginId, track)
+    i18n: createPluginI18n(pluginId, track),
+    gateways: createPluginGateways()
   }
 }

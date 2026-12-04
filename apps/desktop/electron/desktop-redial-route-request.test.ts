@@ -13,11 +13,12 @@ test('the REST redial re-ensures and forgets the route the failed request used',
 
   // main.ts is not importable under vitest; pin the one REST redial seam's wiring instead.
   const fs = await import('node:fs/promises')
-  const source = await fs.readFile(new URL('./main.ts', import.meta.url), 'utf8')
-  const first = source.indexOf('connection = await ensureBackend(routeProfile, ensureOpts)')
-  const seam = source.slice(first, source.indexOf('use: send', first))
+  const mainSource = await fs.readFile(new URL('./main.ts', import.meta.url), 'utf8')
+  const routingSource = await fs.readFile(new URL('./session-routing-ipc.ts', import.meta.url), 'utf8')
+  const first = routingSource.indexOf('connection = await deps.ensureBackend(routeProfile, ensureOpts)')
+  const seam = routingSource.slice(first, routingSource.indexOf('use: send', first))
   expect(first).toBeGreaterThan(0)
-  expect(seam).toContain('ensure: () => ensureBackend(routeProfile, ensureOpts)')
-  expect(seam).toContain('forget: () => forgetLocalGatewayDescriptor(routeProfile, ensureOpts.request)')
-  expect(source).toContain('resolveProfileBackendRoute(key, profileRouteOptions(key, request))')
+  expect(seam).toContain('ensure: () => deps.ensureBackend(routeProfile, ensureOpts)')
+  expect(seam).toContain('forget: () => deps.forgetLocalGatewayDescriptor(routeProfile, ensureOpts.request)')
+  expect(mainSource).toContain('resolveProfileBackendRoute(key, profileRouteOptions(key, request))')
 })
