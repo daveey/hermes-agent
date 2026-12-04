@@ -5,12 +5,13 @@ The canonical gateway admits a Desktop prompt once per ``submission_id`` (its le
 refuse that key (``4000``), so Desktop resent every prompt identityless, which no retry can ever
 deduplicate. This module gives the sidecar the same identity contract:
 
-- a ``submission_id`` is reserved before admission and released on any refusal, so a refused send
-  stays retryable under its identity;
-- an admitted one is journaled durably (a ``session_events`` row deduplicated on
-  ``(conversation root, EVENT_KIND, submission_id)``) before the receipt leaves, so a replay after a
-  lost ACK, a recovery resume or a sidecar restart answers the original admission instead of
-  running it twice;
+- a durable ``submission_id`` reservation precedes transcript/queue/worker side effects; definite
+  refusals append a release so a refused send stays retryable under its identity;
+- append-only reserved/admitted/refused transitions deduplicate on conversation root and the previous
+  transition. Unavailable storage refuses BEFORE dispatch; an unresolved crash reservation refuses
+  duplicate execution rather than guessing whether work ran. The reservation retains text/queue intent;
+- forwarding durably selects the owner before handoff, so replays (including after restart) consult
+  its ledger with the same identity, never dispatch locally or infer terminal from local absence;
 - receipts carry the canonical admission statuses (``started`` / ``queued`` / ``terminal``), and
   ``session.info`` frames list the session's pending ones as ``pending_submissions`` (unfenced: the
   sidecar has no replay epoch, so Desktop applies its absence rule).
@@ -33,7 +34,8 @@ EVENT_KIND = "prompt.submission"
 # Admitted identities remembered per live session; older ones still answer from the durable journal.
 _MEMORY = 512
 # The legacy busy-path statuses as the canonical admission state they leave the prompt in.
-_ADMISSION_STATUS = {"streaming": "started", "steered": "started", "redirected": "started", "queued": "queued"}
+_ADMISSION_STATUS = {"streaming": "started", "steered": "started", "redirected": "started",
+                     "queued": "queued", "started": "started", "terminal": "terminal"}
 
 _RESERVE_LOCK = threading.Lock()
 
@@ -66,83 +68,149 @@ def _submission_status(session: dict, submission_id: str) -> str:
     return "terminal"
 
 
-def _submission_journal(session: dict, submission_id: str) -> bool | None:
-    """Journal an admitted identity durably. ``True``: recorded now; ``False``: an earlier admission
-    already holds it; ``None``: no store (nothing durable to dedupe against)."""
+def _submission_record(session: dict, submission_id: str) -> dict | None:
+    """Latest durable transition, or None on unavailable storage (never proof of absence)."""
     key = str(session.get("session_key") or "")
     if not key:
         return None
-    nonce = uuid.uuid4().hex
     try:
         with _session_db(session) as db, _persistence_for(db) as persistence:
             if persistence is None:
                 return None
             root = persistence.lineage.conversation_root(key) or key
+            after, found = 0, {}
+            while True:
+                rows = persistence.messages.session_events(
+                    root, event_kind=EVENT_KIND, after_id=after, limit=1000, include_lineage=True)
+                for row in rows:
+                    metadata = dict(row.metadata or {})
+                    if metadata.get("submission_id", row.dedupe_key) == submission_id:
+                        found = {"state": "admitted", **metadata}
+                if len(rows) < 1000:
+                    return found
+                after = rows[-1].id
+    except Exception:
+        logger.warning("prompt submission journal read failed for %s", key, exc_info=True)
+        return None
+
+
+def _submission_transition(session: dict, submission_id: str, state: str,
+                           predecessor: str = "", work: dict | None = None) -> dict | None:
+    """Append and read back a fenced transition. Competing reservations share a dedupe key.
+
+    A crash leaves a reserved identity unresolved, never eligible to execute again. The reservation
+    retains its text and queue intent for recovery; only a definite pre-dispatch refusal releases it.
+    """
+    key = str(session.get("session_key") or "")
+    nonce = uuid.uuid4().hex
+    metadata = {"submission_id": submission_id, "state": state, "nonce": nonce}
+    if work is not None:
+        metadata["work"] = work
+    dedupe = submission_id if not predecessor else f"{submission_id}:{state}:{predecessor}"
+    try:
+        if state == "reserved" and _ensure_session_db_row(session) is False:
+            return None
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            if persistence is None or not key:
+                return None
+            root = persistence.lineage.conversation_root(key) or key
             event_id = persistence.messages.append_session_event(
-                root, EVENT_KIND, "", {"nonce": nonce}, dedupe_key=submission_id)
-            # The store answers an existing ``(session, kind, dedupe_key)`` with that row's id: only our
-            # own nonce proves this append created it.
-            held = persistence.messages.session_events(
+                root, EVENT_KIND, "", metadata, dedupe_key=dedupe)
+            rows = persistence.messages.session_events(
                 root, event_kind=EVENT_KIND, after_id=max(0, int(event_id) - 1), limit=1, include_lineage=False)
-            return not held or (held[0].metadata or {}).get("nonce") == nonce
+            if not rows or rows[0].id != event_id:
+                return None
+            held = dict(rows[0].metadata or {})
+            return held if held.get("nonce") == nonce else None
     except Exception:
         logger.warning("prompt submission journal unavailable for %s", key, exc_info=True)
         return None
 
 
-def _submission_journaled(session: dict, submission_id: str) -> bool:
-    """Whether the durable journal already holds this identity (a sidecar restart lost the memory)."""
-    key = str(session.get("session_key") or "")
-    if not key:
-        return False
-    try:
-        with _session_db(session) as db, _persistence_for(db) as persistence:
-            if persistence is None:
-                return False
-            root = persistence.lineage.conversation_root(key) or key
-            after = 0
-            while True:
-                rows = persistence.messages.session_events(
-                    root, event_kind=EVENT_KIND, after_id=after, limit=1000, include_lineage=True)
-                if any(row.dedupe_key == submission_id for row in rows):
-                    return True
-                if len(rows) < 1000:
-                    return False
-                after = rows[-1].id
-    except Exception:
-        logger.warning("prompt submission journal read failed for %s", key, exc_info=True)
-        return False
+def _submission_journaled(session: dict, submission_id: str) -> bool | None:
+    record = _submission_record(session, submission_id)
+    return None if record is None else record.get("state") in {"reserved", "admitted"}
 
 
-def _submission_replay(rid, sid: str, session: dict, submission_id: str) -> dict | None:
-    """Reserve ``submission_id`` for this admission, or answer the admission that already holds it.
-
-    ``None``: reserved, admit it (and settle with ``_submission_admitted`` / ``_submission_release``).
-    A receipt: an earlier admission holds the identity, nothing new is admitted.
-    ``4009``: another request is admitting it right now (busy; the client retries)."""
+def _submission_replay(rid, sid: str, session: dict, submission_id: str, params: dict | None = None) -> dict | None:
+    """Fence a new admission durably BEFORE any transcript, queue or worker side effect."""
     ledger = _submission_ledger(session)
     with _RESERVE_LOCK:
         state = ledger.get(submission_id)
         if state == "admitting":
             return _err(rid, 4009, "session busy: this submission is being admitted")
-        if state is None:
-            ledger[submission_id] = "admitting"
-    if state is None:
-        if not _submission_journaled(session, submission_id):
-            return None
-        with _RESERVE_LOCK:
-            ledger[submission_id] = "admitted"
-    logger.info("prompt.submit replay of admitted submission %s on %s", submission_id, sid)
+        if state != "admitted":
+            record = _submission_record(session, submission_id)
+            if record is None:
+                return _err(rid, 4009, "submission identity store unavailable; nothing dispatched")
+            if record.get("state") == "reserved":
+                return _err(rid, 4009, "submission admission unresolved; refusing duplicate dispatch")
+            if record.get("state") == "forwarded":
+                ledger[submission_id] = "forwarded"
+            elif record.get("state") != "admitted":
+                work = {"text": (params or {}).get("text", ""), "queued": bool((params or {}).get("queued"))}
+                reserved = _submission_transition(session, submission_id, "reserved", record.get("nonce", ""), work)
+                if reserved is None:
+                    return _err(rid, 4009, "submission identity reservation unavailable; nothing dispatched")
+                session.setdefault("_submission_reservations", {})[submission_id] = reserved["nonce"]
+                ledger[submission_id] = "admitting"
+                return None
+            else:
+                ledger[submission_id] = "admitted"
+    if ledger.get(submission_id) == "forwarded":
+        return _submission_owner_replay(rid, sid, session, submission_id, params or {})
     return _ok(rid, {"status": _submission_status(session, submission_id), "submission_id": submission_id,
                      "session_id": sid})
 
 
 def _submission_release(session: dict, submission_id: str) -> None:
-    """The admission was refused: nothing holds the identity, a retry may admit it."""
+    """Release only a definitely refused admission, never an exception with uncertain side effects."""
     with _RESERVE_LOCK:
-        ledger = _submission_ledger(session)
-        if ledger.get(submission_id) == "admitting":
-            del ledger[submission_id]
+        nonce = session.get("_submission_reservations", {}).pop(submission_id, None)
+        if nonce:
+            _submission_transition(session, submission_id, "refused", nonce)
+        _submission_ledger(session).pop(submission_id, None)
+
+
+def _submission_forward(session: dict, submission_id: str | None) -> bool:
+    """Durably select the owner BEFORE the network handoff. Never fall back to local execution."""
+    if submission_id is None:
+        return True
+    with _RESERVE_LOCK:
+        nonce = session.get("_submission_reservations", {}).get(submission_id)
+        if not nonce or _submission_transition(session, submission_id, "forwarded", nonce) is None:
+            return False
+        session["_submission_reservations"].pop(submission_id, None)
+        _submission_ledger(session)[submission_id] = "forwarded"
+    return True
+
+
+def _submission_owner_replay(rid, sid: str, session: dict, submission_id: str, params: dict) -> dict:
+    from tui_gateway import owner_forward
+    try:
+        receipt = owner_forward.forward_prompt(sid, session, params.get("text", ""), submission_id=submission_id)
+    except Exception:
+        logger.warning("owner submission replay unavailable for %s", submission_id, exc_info=True)
+        return _err(rid, 4009, "owner admission unconfirmed; retry this same submission identity")
+    response = _ok(rid, {**receipt, "forwarded": True})
+    return _submission_admitted(sid, session, submission_id, response)
+
+
+def _submission_owner_pending(sid: str, session: dict, submission_id: str, admission_id: str, status: str) -> None:
+    """Retain owner-held work independently of local running/queue absence."""
+    with session["history_lock"]:
+        states = session.setdefault("_submission_owner_states", {})
+        rank = {"queued": 0, "started": 1, "terminal": 2}
+        if status not in rank or rank.get(states.get(submission_id), -1) > rank[status]:
+            return
+        states[submission_id] = status
+        pending = session.setdefault("_submission_owner_pending", {})
+        if status == "terminal":
+            pending.pop(submission_id, None)
+        elif status in {"queued", "started"}:
+            pending[submission_id] = {"admission_id": admission_id, "input_id": submission_id,
+                                      "status": status, "user": ""}
+    _submission_publish(sid, session)
 
 
 def _submission_admitted(sid: str, session: dict, submission_id: str, response: dict) -> dict:
@@ -156,7 +224,13 @@ def _submission_admitted(sid: str, session: dict, submission_id: str, response: 
         return response
     legacy = result.get("status")
     status = _ADMISSION_STATUS.get(legacy, "started") if isinstance(legacy, str) else "started"
-    if status == "started" and result.get("forwarded") is not True:
+    if result.get("forwarded") is True:
+        # No local admitted/terminal cache: every replay asks the owner with the same request_id.
+        if submission_id not in session.get("_submission_owner_observed", ()):
+            _submission_owner_pending(sid, session, submission_id, result.get("admission_id") or submission_id, status)
+        result.update(status=status, submission_id=submission_id)
+        return response
+    if status == "started":
         with session["history_lock"]:
             ids = session.setdefault("_turn_submission_ids", [])
             if legacy == "streaming":
@@ -165,8 +239,9 @@ def _submission_admitted(sid: str, session: dict, submission_id: str, response: 
                 ids.append(submission_id)
     if result.get("forwarded") is not True:
         # A forwarded prompt is journaled by the owner's ledger under this same identity.
-        if _submission_journal(session, submission_id) is False:
-            logger.warning("prompt.submit %s was journaled by an earlier admission", submission_id)
+        nonce = session.get("_submission_reservations", {}).pop(submission_id, "")
+        if nonce:
+            _submission_transition(session, submission_id, "admitted", nonce)
     with _RESERVE_LOCK:
         ledger = _submission_ledger(session)
         ledger.pop(submission_id, None)
@@ -179,7 +254,7 @@ def _submission_admitted(sid: str, session: dict, submission_id: str, response: 
 
 
 def _submission_pending(session: dict) -> list[dict]:
-    rows = []
+    rows = list(session.get("_submission_owner_pending", {}).values())
     texts = {}
     for envelope in ([session.get("queued_prompt")] + list(session.get("queued_prompts") or [])):
         if isinstance(envelope, dict):

@@ -128,6 +128,7 @@ class _Relay:
                  submission_id: str | None = None):
         self.sid, self.session, self.key, self.home, self.text, self.emit = sid, session, key, home, text, emit
         self.endpoint, self.listed = endpoint, None
+        self.identified = submission_id is not None
         self.admitted: Future = Future()
         # The client's identity, when it sent one, so the owner's ledger deduplicates a resend.
         self.request_id = submission_id or "desktop-forward-" + uuid.uuid4().hex
@@ -156,6 +157,7 @@ class _Relay:
             admission_id = receipt.get("admission_id")
             if not isinstance(admission_id, str) or receipt.get("status") not in ("queued", "started", "terminal"):
                 raise OwnerUnavailable("the gateway did not admit it")
+            self._owner_state(admission_id, receipt["status"])
             self.admitted.set_result(receipt)
             logger.info("forwarded Desktop prompt for %s to the owner FIFO: admission=%s",
                         self.key, admission_id)
@@ -178,11 +180,25 @@ class _Relay:
                 raise
             raise OwnerUnconfirmed("the gateway did not confirm it") from exc
 
+    def _owner_state(self, admission_id: str, status: str) -> None:
+        if not self.identified:
+            return
+        from tui_gateway import server
+        with self.session["history_lock"]:
+            self.session.setdefault("_submission_owner_observed", set()).add(self.request_id)
+        server._submission_owner_pending(self.sid, self.session, self.request_id, admission_id, status)
+
     def _pending(self, params: dict, admission_id: str) -> None:
         """The owner's pending list as this wire's ``pending_submissions``, this admission only: the
         Desktop's queued-row card while it waits, retired once the owner starts it."""
         rows = (params.get("payload") or {}).get("pending")
         if not isinstance(rows, list):
+            return
+        if self.identified:
+            row = next((row for row in rows if isinstance(row, dict) and row.get("admission_id") == admission_id), None)
+            # An absent row may be a buffered pre-admission snapshot, not a terminal verdict.
+            if row is not None:
+                self._owner_state(admission_id, row.get("status"))
             return
         listed = [{"admission_id": admission_id, "status": "queued", "user": self.text, "input_id": self.request_id}
                   for row in rows if isinstance(row, dict) and row.get("admission_id") == admission_id
@@ -217,6 +233,7 @@ class _Relay:
                     payload = _payload_for(event_type, params.get("payload"))
                     if payload is None:
                         continue
+                    self._owner_state(admission_id, "terminal" if event_type == "message.complete" else "started")
                     self.emit(event_type, self.sid, payload)
                     settled = event_type == "message.complete"
         finally:

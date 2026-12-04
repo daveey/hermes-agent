@@ -761,6 +761,8 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
         if _unstage_refused_images(session):
             why = "an image cannot join its queue, so it was removed from this message"
     else:
+        if not _submission_forward(session, _submission_id_param(params)):
+            return _err(rid, 4009, "submission owner reservation unavailable; nothing forwarded")
         try:
             receipt = owner_forward.forward_prompt(sid, session, text, submission_id=_submission_id_param(params))
         except owner_forward.OwnerNotRunning:
@@ -776,7 +778,7 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
         else:
             if receipt.get("voice_stopped") is True:
                 return _ok(rid, {"voice_stopped": True})  # the owner ended its voice chat; nothing queued
-            return _ok(rid, {"status": "queued", "admission_id": receipt.get("admission_id"),
+            return _ok(rid, {"status": receipt.get("status", "queued"), "admission_id": receipt.get("admission_id"),
                              "forwarded": True})
     return _err(rid, 4090, "The gateway is running a turn in this chat and " + why
                 + ". Nothing was sent. Send it again when the current turn ends.",
@@ -864,13 +866,10 @@ def _(rid, params: dict) -> dict:
     session, err = _sess_nowait(params, rid)
     if err:
         return err
-    if (replayed := _submission_replay(rid, params.get("session_id", ""), session, submission_id)) is not None:
+    if (replayed := _submission_replay(rid, params.get("session_id", ""), session, submission_id, params)) is not None:
         return replayed
-    try:
-        response = _prompt_submit_admit(rid, params)
-    except BaseException:
-        _submission_release(session, submission_id)
-        raise
+    # Exceptions may follow dispatch: only explicit refusals below release the reservation.
+    response = _prompt_submit_admit(rid, params)
     if not isinstance(response, dict) or response.get("error"):
         _submission_release(session, submission_id)
         return response
