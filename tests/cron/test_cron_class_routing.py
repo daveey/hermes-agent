@@ -76,7 +76,8 @@ def test_resolve_cron_agent_setup_resolves_class_route_and_binds_agent(monkeypat
     pool = SimpleNamespace(current=lambda: SimpleNamespace(auth_type="oauth"))
     captured = {}
 
-    def fake_resolve_class_runtime(selector, provider, *, config=None, session_id=None, requirements=None):
+    def fake_resolve_class_runtime(selector, provider, *, config=None, session_id=None,
+                                   parent_session_id=None, requirements=None):
         captured["resolve"] = (selector, provider, session_id, requirements)
         return {
             "provider": "anthropic",
@@ -208,7 +209,8 @@ def test_run_job_end_to_end_resolves_class_route_and_binds_agent(monkeypatch):
     pool = SimpleNamespace(current=lambda: SimpleNamespace(auth_type="oauth"))
     created = {}
 
-    def fake_resolve_class_runtime(selector, provider, *, config=None, session_id=None, requirements=None):
+    def fake_resolve_class_runtime(selector, provider, *, config=None, session_id=None,
+                                   parent_session_id=None, requirements=None):
         created["resolved"] = (selector, provider, session_id)
         return {
             "provider": "anthropic",

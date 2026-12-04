@@ -19,7 +19,7 @@ def deferred(model, provider, config):
     return None
 
 
-def resolve_gateway_route(model, runtime, config, session_id):
+def resolve_gateway_route(model, runtime, config, session_id, *, parent_session_id=None):
     """Called after session/one-turn precedence with the executing durable session id."""
     if not (is_class_selector(model) or managed(config)):
         return model, runtime
@@ -47,7 +47,8 @@ def resolve_gateway_route(model, runtime, config, session_id):
     from hermes_cli.runtime_provider import frozen_runtime_config
     with frozen_runtime_config(config):
         resolved = resolve_class_runtime(selector, provider, config=config,
-                                         session_id=session_id, requirements=requirements)
+                                         session_id=session_id, parent_session_id=parent_session_id,
+                                         requirements=requirements)
     selected_model = resolved.pop('model')
     metadata = resolved.pop('model_routing')
     entry_id = resolved.pop('credential_pool_entry_id', None)

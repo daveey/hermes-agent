@@ -17,6 +17,8 @@ import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.class_routing.gateway import bind_agent
+from session_rules.session_ids import new_session_id
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -33,7 +35,7 @@ from agent.subagents.config import (
     _get_max_concurrent_children,
     _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled,
     _inherit_parent_capabilities, _merge_request_overrides, _resolve_child_credential_pool,
-    _resolve_child_runtime,
+    _resolve_child_class_runtime, _resolve_child_runtime,
     _subagent_auto_approve, _subagent_auto_deny,
 )
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _run_batch
@@ -286,14 +288,6 @@ def _build_child_agent(
             override_acp_args=override_acp_args,
             routing_cfg=routing_cfg, override_reasoning_effort=override_reasoning_effort,
         )
-        # An inherited route re-resolves from the parent, which may have switched provider since: its transcript
-        # must not continue on another backend (or send another provider's key to its endpoint).
-        if expect_endpoint is not None and endpoint_identity(rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
-            raise ValueError(
-                f"Subagent '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to "
-                f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
-                "conversation cannot continue on the same backend. Spawn a new task instead."
-            )
         if override_service_tier:
             rt["service_tier"] = override_service_tier
         if override_request_overrides is not None:
@@ -313,6 +307,17 @@ def _build_child_agent(
         child_persistence = _open_child_persistence(child_session_db)
         with delegated_child_context():
             try:
+                child_sid = session_id or getattr(child_session_db, "reserved_session_id", None) or new_session_id()
+                rt, class_route = _resolve_child_class_runtime(
+                    rt, override_provider=override_provider, session_id=child_sid, parent_session_id=parent_sid,
+                )
+                # Check the final route, not the inherited runtime that a class selection replaces.
+                if expect_endpoint is not None and endpoint_identity(rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
+                    raise ValueError(
+                        f"Subagent '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to "
+                        f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
+                        "conversation cannot continue on the same backend. Spawn a new task instead."
+                    )
                 child = AIAgent(
                     **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
@@ -326,12 +331,13 @@ def _build_child_agent(
                     ),
                     session_db=child_session_db, persistence=child_persistence, parent_session_id=parent_sid,
                     request_overrides=request_overrides,
-                    session_id=session_id or getattr(child_session_db, "reserved_session_id", None),
+                    session_id=child_sid,
                     tool_progress_callback=child_progress_cb,
                     iteration_budget=None,  # fresh budget per subagent
                     # A profile route carries that profile's identity (its SOUL.md under the bound home).
                     **({"load_soul_identity": True} if profile_home is not None else {}),
                 )
+                bind_agent(child, class_route)
             except BaseException:
                 # No child close() will ever run: release the dedicated handle here.
                 if child_session_db is not None:
@@ -343,7 +349,7 @@ def _build_child_agent(
                 raise
         # Shared pool lets children rotate credentials on rate limits. A profile child loads ITS profile's pool
         # (inside the scope) and never shares the launching parent's.
-        child_pool = _resolve_child_credential_pool(
+        child_pool = class_route["pool"] if class_route else _resolve_child_credential_pool(
             rt["provider"], None if profile_home is not None else parent_agent, rt["base_url"],
             effective_requested_provider=rt.get("requested_provider"),
         )

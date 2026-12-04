@@ -6,6 +6,9 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from agent.class_routing.gateway import managed, resolve_gateway_route
+from agent.class_routing.policy import is_class_selector
+from hermes_cli.config_effective import load_user_config_effective
 from utils import base_url_hostname, is_truthy_value
 from hermes_cli.fallback_config import scoped_fallback_chain
 
@@ -577,6 +580,29 @@ def _child_reasoning(parent_agent, delegation_cfg: dict, route_effort: Any) -> A
         else:
             child_reasoning = parsed
     return child_reasoning
+
+
+def _resolve_child_class_runtime(
+    runtime: dict[str, Any], *, override_provider: Optional[str], session_id: str,
+    parent_session_id: Optional[str],
+) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    """Resolve under the child's profile before construction; never borrow an inherited provider pin."""
+    config = load_user_config_effective()
+    model = runtime["model"]
+    if not (is_class_selector(model) or managed(config)):
+        return runtime, None
+    requested = override_provider or ("auto" if is_class_selector(model) else runtime["requested_provider"])
+    model, selected = resolve_gateway_route(
+        model, {"requested_provider": requested}, config, session_id, parent_session_id=parent_session_id,
+    )
+    route = selected.pop("_class_route")
+    # Only the resolved credential bundle crosses into AIAgent. Inherited ACP, capability and
+    # paid recovery settings describe the parent, not this selected subscription transport.
+    runtime.update({key: selected.get(key) for key in (
+        "provider", "requested_provider", "base_url", "api_key", "api_mode", "credential_pool",
+    )})
+    runtime.update(model=model, acp_command=None, acp_args=[], capabilities=None, fallback_model=None)
+    return runtime, route
 
 
 def _resolve_child_runtime(
