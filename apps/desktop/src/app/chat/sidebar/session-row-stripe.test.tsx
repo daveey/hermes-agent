@@ -9,7 +9,6 @@ import type { SessionInfo } from '@/hermes'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $hiddenGatewayIds } from '@/store/gateway-visibility'
 import { $cardNoCardsFilter, $cardStatusFilter, $sidebarSessionsPreCardFilter, clearCardStatusFilters } from '@/store/session-filter'
-import { $renderedSidebarSessions } from '@/store/sidebar-rendered-sessions'
 
 function makeSession(overrides: Partial<SessionInfo> & { id: string }): SessionInfo {
   return {
@@ -39,7 +38,7 @@ afterEach(() => {
 })
 
 describe('resolveSessionStripe & SessionRowStatusStripe', () => {
-  it('maps canonical backend outcomes, mute, and needs_you to stripes and publishes rendered state', async () => {
+  it('maps canonical backend outcomes, mute, and needs_you to stripes', async () => {
     const doneSession = makeSession({
       id: 'sess-done',
       outcome: {
@@ -79,9 +78,6 @@ describe('resolveSessionStripe & SessionRowStatusStripe', () => {
     const stripe = container.querySelector('[data-slot="session-status-stripe"]')
 
     expect(stripe?.getAttribute('data-status-stripe')).toBe('done')
-    expect($renderedSidebarSessions.get().some(item => item.session.id === 'sess-done' && item.stripe === 'done')).toBe(
-      true
-    )
   })
 
   it('applies --pane-tab-active-accent on SessionTabAccent when stripe is present', () => {

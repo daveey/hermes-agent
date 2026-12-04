@@ -78,5 +78,3 @@ export function sessionHasOpenCards(session: SessionInfo): boolean {
  *  card-status tab-strip filter. Published by ChatSidebar while mounted and
  *  read by SessionStatusFilterStrip. */
 export const $sidebarSessionsPreCardFilter = atom<readonly SessionInfo[]>([])
-
-export { $renderedSidebarSessions } from './sidebar-rendered-sessions'

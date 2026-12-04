@@ -23,7 +23,6 @@ import {
   rememberParkRow
 } from '@/store/session-blocked'
 import type { SessionStatusStripe } from '@/store/session-dot-state'
-import { useRenderedSidebarSession } from '@/store/sidebar-rendered-sessions'
 
 import { allDeployWaits, DEPLOY_COLOUR } from './session-row-deploy'
 
@@ -100,8 +99,6 @@ export interface SessionRowStatusStripeProps {
 
 /** Colored left status stripe (and glyph for waits/external/cron) on each sidebar session row. */
 export function SessionRowStatusStripe({ outcomePainted, session, statusStripe }: SessionRowStatusStripeProps) {
-  useRenderedSidebarSession(session, statusStripe)
-
   if (!statusStripe) {
     return null
   }
