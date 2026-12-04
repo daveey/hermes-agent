@@ -65,7 +65,7 @@ def test_cleanup_primary_still_refuses_live_execution(tmp_path, monkeypatch):
         _refuse_cron_writers(tmp_path)
 
 
-def test_unmigrated_primary_home_cleanup_still_checks_sqlite_owners(tmp_path, monkeypatch):
+def test_unmigrated_primary_home_cleanup_refuses_without_receipt(tmp_path, monkeypatch):
     from gateway import status
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
@@ -80,7 +80,7 @@ def test_unmigrated_primary_home_cleanup_still_checks_sqlite_owners(tmp_path, mo
         conn.commit()
     finally:
         conn.close()
-    with pytest.raises(RuntimeError, match="still owns"):
+    with pytest.raises(RuntimeError, match="missing cron activation receipt"):
         _refuse_cron_writers(tmp_path)
 
 

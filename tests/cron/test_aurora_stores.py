@@ -241,18 +241,15 @@ def test_delivery_drain_does_not_skip_quarantined_primary(monkeypatch):
     (executions, "executions.db"), (incidents, "executions.db"),
     (notepad, "notepad.db"), (delivery_queue, "deliveries.db"),
 ])
-def test_primary_environment_alone_does_not_switch_unmigrated_home(store, filename):
+def test_primary_environment_without_receipt_refuses_unmigrated_home(store, filename):
     home = get_hermes_home()
     (home / "cron-aurora-primary.json").unlink()
     from cron.storage.config import primary_config
-    # The reviewed importer can prepare a remote connection BEFORE live activation.
+    # The importer can prepare a remote connection BEFORE live activation.
     assert primary_config(home) is not None
-    conn = store._connect()
-    try:
-        assert isinstance(conn, sqlite3.Connection)
-    finally:
-        conn.close()
-    assert (home / "cron" / filename).exists()
+    with pytest.raises(sqlite3.OperationalError, match="activation receipt"):
+        store._connect()
+    assert not (home / "cron" / filename).exists()
 
 
 @pytest.mark.parametrize("receipt", ["not-json", "[]", "{}",
@@ -276,7 +273,8 @@ def test_activation_receipt_cannot_be_copied_to_another_home(tmp_path):
     other = tmp_path / "other"
     other.mkdir()
     path = other / "cron" / "executions.db"
-    assert connect_primary(path, home=other) is None
+    with pytest.raises(sqlite3.OperationalError, match="activation receipt"):
+        connect_primary(path, home=other)
     (other / "cron-aurora-primary.json").write_text(
         (home / "cron-aurora-primary.json").read_text())
     with pytest.raises(sqlite3.OperationalError, match="cron activation receipt"):
