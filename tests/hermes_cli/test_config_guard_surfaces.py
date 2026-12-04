@@ -69,12 +69,13 @@ class TestCronRunJobGuard:
         from gateway.session_contract import SessionRef
         from gateway.session_cron import current_execution, execute
 
-        _write_corrupt_config(tmp_path)
         # Agent-backed run_job is now a client. Exercise the scheduler's guard
         # through its owner entry, without launching a daemon or bypassing it.
         persistence = storage_handle(tmp_path)
         ref = SessionRef("default", "cron-guard")
         seed_session(persistence, ref.session_id, "cron")
+        # Corrupt settings after seeding: storage selection itself now refuses unreadable ownership.
+        _write_corrupt_config(tmp_path)
         owner = SimpleNamespace(persistence=persistence, pending_results={}, sessions={
             ref.session_id: SimpleNamespace(source=SimpleNamespace(user_id="cron-owner"))})
         admission = {"admission_id": "guard-fire", "request_id": "guard-fire",

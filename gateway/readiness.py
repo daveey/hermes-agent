@@ -25,8 +25,13 @@ def _probe_state_db(home: Path) -> dict[str, Any]:
     the latch here is what makes readiness and ``/api/status`` agree with the session list
     (#72046). ``detail="corrupt"`` is the one reason string consumers key off."""
     from persistence_assembly import profile_scope, storage_health
+    from hermes_yaml import YAMLError
 
-    probe = storage_health(profile_scope(home=home)).probe()
+    try:
+        probe = storage_health(profile_scope(home=home)).probe()
+    except (OSError, ValueError, YAMLError) as exc:
+        # Unknown ownership is unavailable, never permission to probe a SQLite fallback.
+        return _check("unavailable", f"store selection refused ({type(exc).__name__})")
     return _check(probe.status, probe.detail)
 
 

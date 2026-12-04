@@ -5,6 +5,8 @@ import os
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from gateway.readiness import collect_runtime_readiness
 
 
@@ -56,6 +58,9 @@ def test_collect_runtime_readiness_degrades_on_invalid_config_and_stopped_gatewa
     assert result["checks"]["config"]["status"] == "degraded"
     assert result["checks"]["model"]["status"] == "degraded"
     assert result["checks"]["gateway"]["status"] == "degraded"
+    assert result["checks"]["state_db"]["status"] == "unavailable"
+    assert result["checks"]["session_store"]["status"] == "unavailable"
+    assert not (home / "state.db").exists()
     # Readiness is diagnostic data, not an exception or a destructive repair.
     assert (home / "config.yaml").read_text(encoding="utf-8") == "model: [unterminated"
 
@@ -91,5 +96,22 @@ def test_readiness_uses_running_session_store_state_over_independent_probe(
         },
     )
     assert recovered["checks"]["session_store"] == {"status": "ok"}
+
+
+@pytest.mark.parametrize("refusal", [PermissionError("private"), ValueError("private")])
+def test_state_probe_reports_selection_refusal_without_fallback(tmp_path, monkeypatch, refusal):
+    import persistence_assembly
+    from gateway.readiness import _probe_state_db
+
+    def refused(scope):
+        raise refusal
+
+    monkeypatch.setattr(persistence_assembly, "storage_health", refused)
+    result = _probe_state_db(tmp_path)
+    assert result == {
+        "status": "unavailable",
+        "detail": f"store selection refused ({type(refusal).__name__})",
+    }
+    assert not (tmp_path / "state.db").exists()
 
 
