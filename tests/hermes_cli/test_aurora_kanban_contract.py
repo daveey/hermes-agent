@@ -180,15 +180,11 @@ def assert_row_matches_projection_manifest(row: Mapping[str, Any]) -> None:
     if row.get("kanban_active"):
         assert "kanban_parked" in row, "kanban_parked must be present (even 0) when kanban_active is truthy"
         assert manifest.check(row["kanban_parked"], "integer")
+        assert "kanban_running" in row, "kanban_running must be present (even 0) when kanban_active is truthy"
+        assert manifest.check(row["kanban_running"], "integer")
     else:
         assert "kanban_parked" not in row
-
-    # Aurora extension field: kanban_running must be a strictly positive int (never bool).
-    if "kanban_running" in row:
-        val = row["kanban_running"]
-        assert isinstance(val, int) and not isinstance(val, bool) and val > 0, (
-            f"kanban_running must be positive int, got {val!r}"
-        )
+        assert "kanban_running" not in row
 
     # 4. Canonical outcome.status envelope invariants when stamped.
     outcome = row.get("outcome")
@@ -1862,6 +1858,78 @@ class TestAuroraKanbanContract(unittest.TestCase):
         live = row["kanban_active"] - row["kanban_parked"]
         queued = sum(1 for o in card_obs if o["state"] == "queued")
         self.assertEqual(live - queued, 1)
+
+    def test_exhaustive_aurora_status_partition_invariant(self) -> None:
+        """Every valid Aurora (status, block_kind, unmet_dependencies) combination maps to
+        exactly one bucket with zero double-counting and Blue (Running) == running count.
+        """
+        matrix = [
+            # (status, block_kind, unmet_dependencies, red, expected_bucket)
+            ("running", None, 0, False, "running"),
+            ("ready", None, 0, False, "queued"),
+            ("ready", None, 1, False, "parked"),
+            ("ready", None, 2, False, "parked"),
+            ("todo", None, 0, False, "parked"),
+            ("todo", "dependency", 1, False, "parked"),
+            ("scheduled", None, 0, False, "parked"),
+            ("triage", None, 0, False, "parked"),
+            ("blocked", "dependency", 1, False, "parked"),
+            ("blocked", "transient", 0, False, "parked"),
+            ("blocked", "capability", 0, False, "parked"),
+            ("blocked", "time", 0, False, "parked"),
+            ("blocked", "human", 0, True, "human_blocked"),
+            ("blocked", "needs_input", 0, True, "human_blocked"),
+            ("future_unknown_status", None, 0, False, "parked"),
+            ("done", None, 0, False, "terminal"),
+            ("archived", None, 0, False, "terminal"),
+            ("cancelled", None, 0, False, "terminal"),
+        ]
+        open_cards: list[dict[str, Any]] = []
+        for idx, (st, bk, unmet, red, expected) in enumerate(matrix):
+            card = {
+                "id": f"t_mat_{idx}",
+                "title": f"Matrix {st}/{bk}/{unmet}",
+                "status": st,
+                "block_kind": bk,
+                "lane": "default",
+                "owning_session_id": "sess-matrix",
+                "unmet_dependencies": unmet,
+                "red": red,
+                "blocking_question": "Approve?" if expected == "human_blocked" else "",
+                "updated_at": _iso(NOW_S - 60),
+                "metadata": {"board": "default"},
+            }
+            self.assertEqual(
+                ak.classify_aurora_card(card),
+                expected,
+                f"Misclassified ({st}, {bk}, {unmet}, red={red})",
+            )
+            if expected != "terminal":
+                open_cards.append(card)
+
+        cli = FakeAuroraClient(cards=open_cards)
+        row = _make_session_row("sess-matrix")
+        with patch.object(ak, "_aurora_wait_history_samples", return_value=[]):
+            ak.annotate_kanban_activity_aurora([row], client=cli, gateway="hub", profile="default")
+
+        assert_row_matches_projection_manifest(row)
+        expected_running = sum(1 for _, _, _, _, b in matrix if b == "running")
+        expected_queued = sum(1 for _, _, _, _, b in matrix if b == "queued")
+        expected_parked = sum(1 for _, _, _, _, b in matrix if b == "parked")
+        expected_human = sum(1 for _, _, _, _, b in matrix if b == "human_blocked")
+
+        self.assertEqual(row["kanban_running"], expected_running)
+        self.assertEqual(row["kanban_parked"], expected_parked)
+        self.assertEqual(row["kanban_blocked"], expected_human)
+        self.assertEqual(row["kanban_active"], expected_running + expected_queued + expected_parked)
+        queued_obs = [
+            o for o in row.get("execution_observations", [])
+            if o.get("identity", {}).get("kind") == "card" and o.get("state") == "queued"
+        ]
+        self.assertEqual(len(queued_obs), expected_queued)
+        # Partition conservation: Blue + Green + Grey + Red == total open cards (zero double-counting).
+        total_painted = row["kanban_running"] + len(queued_obs) + row["kanban_parked"] + row["kanban_blocked"]
+        self.assertEqual(total_painted, len(open_cards))
 
 
 if __name__ == "__main__":

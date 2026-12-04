@@ -42,27 +42,28 @@ export function sessionCardColours(
   const attention = hasFreshKanbanObservation(session) ? session.kanban_triage_attention : undefined
   const aged = attention?.count ?? 0
   const agedParked = attention?.parked ?? 0
-  const agedHeld = attention?.held ?? 0
   const parked = Math.max(0, (session.kanban_parked ?? 0) - agedParked)
-  const held = Math.max(0, (session.kanban_held ?? 0) - agedHeld)
-  const stalled = Math.max(0, (session.kanban_stalled ?? 0) - (attention?.stalled ?? 0))
-  const live = Math.max(0, (session.kanban_active ?? 0) - parked - held - aged)
+  const live = Math.max(0, (session.kanban_active ?? 0) - parked - aged)
   const work = sidebarCardWork(session)
   const queued = Math.min(live, work.queued)
-  const quiet = Math.min(Math.max(0, live - queued), work.quiet)
-  const parkedDeploy = Math.min(Math.max(0, parked - stalled), deployCardCount(session))
-  const liveDeploy = Math.min(live - queued - quiet, Math.max(0, deployCardCount(session) - parkedDeploy))
+  const hasExplicitRunning = typeof session.kanban_running === 'number'
+  const rawRunning = hasExplicitRunning
+    ? Math.max(0, session.kanban_running!)
+    : Math.max(0, live - queued)
+  const quiet = Math.min(rawRunning, work.quiet)
+  const parkedDeploy = Math.min(parked, deployCardCount(session))
+  const liveDeploy = Math.min(Math.max(0, rawRunning - quiet), Math.max(0, deployCardCount(session) - parkedDeploy))
 
   const counts: Record<CardColour, number> = {
     red: (session.needs_you?.length ?? session.kanban_blocked ?? 0) + aged,
-    pink: held,
-    orange: stalled + quiet,
+    pink: 0,
+    orange: quiet,
     green: queued,
-    amber: session.kanban_attention ?? 0,
+    amber: 0,
     deploy: parkedDeploy + liveDeploy,
-    blue: live - queued - quiet - liveDeploy,
-    grey: Math.max(0, parked - stalled) - parkedDeploy + executionUnknown + Number(Boolean(session.kanban_unknown)),
-    violet: session.kanban_unseen ?? 0,
+    blue: Math.max(0, rawRunning - quiet - liveDeploy),
+    grey: Math.max(0, parked - parkedDeploy) + executionUnknown + Number(Boolean(session.kanban_unknown)),
+    violet: 0,
     unknown: 0
   }
 

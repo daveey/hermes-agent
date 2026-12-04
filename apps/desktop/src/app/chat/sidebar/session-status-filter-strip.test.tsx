@@ -126,4 +126,14 @@ describe('SessionStatusFilterStrip', () => {
     $sidebarSessionsPreCardFilter.set([])
     expect(render(<SessionStatusFilterStrip panes={['sessions']} />).container.firstChild).toBeNull()
   })
+
+  it('uses explicit kanban_running directly so unclassified active cards never inflate Blue (Running)', () => {
+    const s1 = makeSession({ id: 's1', kanban_active: 10, kanban_parked: 4, kanban_running: 1 })
+    const s2 = makeSession({ id: 's2', kanban_active: 5, kanban_parked: 2, kanban_running: 0 })
+
+    const { totals } = aggregateCardFilterCounts([s1, s2])
+
+    expect(totals.blue).toBe(1)
+    expect(totals.grey).toBe(6)
+  })
 })

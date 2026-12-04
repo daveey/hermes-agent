@@ -1688,16 +1688,6 @@ def _stamp_external_wait_outcome(
     )
 
 
-def _is_parked_active_card(card: Mapping[str, Any]) -> bool:
-    """True when a non-human-ask open card is parked (neither running nor claimable)."""
-    status = str(card.get("status") or "")
-    if status in ("scheduled", "triage", "todo", "blocked"):
-        return True
-    if status == "ready" and int(card.get("unmet_dependencies") or 0) > 0:
-        return True
-    return False
-
-
 def _stamp_queued_card_observations(
     row: dict[str, Any],
     queued_cards: list[dict[str, Any]],
@@ -1789,22 +1779,32 @@ def _annotate_single_row(
     row["kanban_observed_at"] = now
     row.pop("kanban_unknown", None)
     owned = _collect_row_owned_cards(row, by_sid)
-    running_cards = [c for c in owned if c.get("status") == "running"]
-    blocked_cards = [c for c in owned if ak._is_human_ask_card(c)]
-    active_cards = [c for c in owned if not ak._is_human_ask_card(c)]
-    parked_cards = [c for c in active_cards if _is_parked_active_card(c)]
-    queued_cards = [
-        c for c in active_cards
-        if c.get("status") == "ready" and int(c.get("unmet_dependencies") or 0) == 0
-    ]
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "running": [],
+        "queued": [],
+        "parked": [],
+        "human_blocked": [],
+    }
+    for c in owned:
+        bucket = ak.classify_aurora_card(c)
+        if bucket in buckets:
+            buckets[bucket].append(c)
+
+    running_cards = buckets["running"]
+    queued_cards = buckets["queued"]
+    parked_cards = buckets["parked"]
+    blocked_cards = buckets["human_blocked"]
+    active_count = len(running_cards) + len(queued_cards) + len(parked_cards)
     waiting_ids = sorted(str(c["id"]) for c in owned if c.get("id"))
 
-    if active_cards:
-        row["kanban_active"] = len(active_cards)
+    if active_count:
+        row["kanban_active"] = active_count
         row["kanban_parked"] = len(parked_cards)
+        row["kanban_running"] = len(running_cards)
     else:
         row.pop("kanban_active", None)
         row.pop("kanban_parked", None)
+        row.pop("kanban_running", None)
 
     if waiting_ids:
         row["kanban_waiting_on"] = waiting_ids[:50]
@@ -1812,11 +1812,6 @@ def _annotate_single_row(
         row.pop("kanban_waiting_on", None)
 
     _stamp_queued_card_observations(row, queued_cards, now=now, gw=gw, prof=prof)
-
-    if running_cards:
-        row["kanban_running"] = len(running_cards)
-    else:
-        row.pop("kanban_running", None)
 
     timed_list, ext_cards, ext_count, ext_unknown, ext_down = _collect_timed_and_external(
         owned,

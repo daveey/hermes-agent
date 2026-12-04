@@ -45,10 +45,6 @@ export interface SessionActivityFields {
    *  Additive: absent or empty means "no evidence" and the legacy stamps above decide alone. Capacity diagnostics
    *  are separate fields, never work state. Entries are untrusted JSON until projected. */
   execution_observations?: unknown[]
-  /** [daveey] How many of `kanban_active`/`kanban_blocked` are cards on another
-   *  gateway known only from a stale hermes-hub replica (last-known status).
-   *  Absent when zero. */
-  kanban_remote_stale?: number
   /** [daveey] Open card ids (queued/running + waiting on a human) the chat waits on, over the lineage. */
   kanban_waiting_on?: string[]
   /** [daveey] Kanban tasks of this conversation (created or subscribed) that
@@ -64,15 +60,11 @@ export interface SessionActivityFields {
    *  non-human kind, or todo behind an unfinished parent. Stamped (even 0) whenever `kanban_active` is, so its
    *  absence means a backend that predates it. */
   kanban_parked?: number
-  /** [daveey] How many of `kanban_active` are queued behind a card blocked on a human ask (painted red). Absent
-   *  when zero. */
-  kanban_held?: number
+  /** [daveey] Authoritative count of `kanban_active` cards currently in `running` status. Stamped (even 0)
+   *  whenever `kanban_active` is, so Desktop reads Blue (Running) directly instead of deriving it by subtraction. */
+  kanban_running?: number
   /** Backend-authored overdue triage attention; never a human request. */
   kanban_triage_attention?: { count: number; refs: string[]; parked: number; held: number; stalled: number }
-  /** [daveey] How many of `kanban_parked` wait on something only an agent can end (transient/capability block,
-   *  triage, continuation exhausted, a park with no named producer) and have waited over 2 h. Painted amber
-   *  "stalled", distinct from grey waiting and red needs-you. Absent when zero. */
-  kanban_stalled?: number
   /** [daveey] Parked cards in state external_running OR external_unknown (subset of kanban_parked). Absent → today. */
   kanban_external?: number
   /** [daveey] Subset of kanban_external whose last poll is unknown. */
@@ -101,17 +93,6 @@ export interface SessionActivityFields {
     task_id: string
     title?: string
   }[]
-  /** [daveey] Finished kanban cards (created or subscribed) whose result this
-   *  conversation has not been handed — it was not loaded in any backend when
-   *  they completed. Paints the row green (unread) until the gateway's
-   *  unloaded-session sweeper writes the notice into the transcript. Absent
-   *  when zero. */
-  kanban_unseen?: number
-  /** [daveey] Done kanban cards (last 24 h) whose handoff admits dropped,
-   *  deferred or unrun work with no follow-up card, per a plugin-registered
-   *  check. Paints the row amber ("needs attention") instead of green. Absent
-   *  when zero. */
-  kanban_attention?: number
   /** [daveey] True while this conversation's standing `/goal` is still
    *  active (running between turns or parked on a judge `wait` timer). The
    *  goal loop resumes it unasked, so the sidebar paints it like a background

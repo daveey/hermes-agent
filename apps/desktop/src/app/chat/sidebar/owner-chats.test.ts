@@ -39,10 +39,9 @@ describe('ownerChatPolicy', () => {
   it('detects open cards across kanban count fields and needs_you', () => {
     expect(sessionHasOpenCards(makeSession('kanban_owner_idle'))).toBe(false)
     expect(sessionHasOpenCards(makeSession('kanban_owner_a', { kanban_active: 1 }))).toBe(true)
+    expect(sessionHasOpenCards(makeSession('kanban_owner_r', { kanban_running: 1 }))).toBe(true)
     expect(sessionHasOpenCards(makeSession('kanban_owner_b', { kanban_blocked: 1 }))).toBe(true)
-    expect(sessionHasOpenCards(makeSession('kanban_owner_h', { kanban_held: 1 }))).toBe(true)
     expect(sessionHasOpenCards(makeSession('kanban_owner_p', { kanban_parked: 1 }))).toBe(true)
-    expect(sessionHasOpenCards(makeSession('kanban_owner_s', { kanban_stalled: 1 }))).toBe(true)
     expect(sessionHasOpenCards(makeSession('kanban_owner_n', { needs_you: [{ id: 'x' }] }))).toBe(true)
   })
 

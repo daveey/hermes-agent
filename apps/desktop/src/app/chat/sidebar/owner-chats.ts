@@ -3,9 +3,8 @@ import type { SessionInfo } from '@/hermes'
 type SessionKanbanFields = SessionInfo & {
   kanban_active?: number | null
   kanban_blocked?: number | null
-  kanban_held?: number | null
   kanban_parked?: number | null
-  kanban_stalled?: number | null
+  kanban_running?: number | null
   needs_you?: readonly unknown[] | null
 }
 
@@ -14,16 +13,15 @@ export function isKanbanOwnerSession(row: SessionInfo): boolean {
   return row.id.startsWith('kanban_owner_') || row._lineage_root_id?.startsWith('kanban_owner_') === true
 }
 
-/** True when a session currently carries live open/blocked/held/parked kanban work. */
+/** True when a session currently carries live open/blocked/parked/running kanban work. */
 export function sessionHasOpenCards(row: SessionInfo): boolean {
   const s = row as SessionKanbanFields
 
   return (
     (s.kanban_active ?? 0) > 0 ||
+    (s.kanban_running ?? 0) > 0 ||
     (s.kanban_blocked ?? 0) > 0 ||
-    (s.kanban_held ?? 0) > 0 ||
     (s.kanban_parked ?? 0) > 0 ||
-    (s.kanban_stalled ?? 0) > 0 ||
     (s.needs_you?.length ?? 0) > 0
   )
 }

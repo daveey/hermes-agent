@@ -62,7 +62,8 @@ def _classify_fleet_cards(
         lease_exp_ms = ak._parse_iso_epoch_ms(card.get("lease_expires_at"))
         lease_live = bool(lease_owner) and (lease_exp_ms is None or lease_exp_ms > now_ms)
 
-        if status == "running" or lease_live:
+        bucket = ak.classify_aurora_card(card)
+        if bucket == "running" or lease_live:
             holder = str(lease_owner or "unassigned")
             running_by_worker.setdefault(holder, []).append({
                 "board": lane,
@@ -72,7 +73,7 @@ def _classify_fleet_cards(
             })
             continue
 
-        if status in ak.TERMINAL_STATUSES or status in ("blocked", "triage", "todo", "review"):
+        if bucket in ("terminal", "human_blocked") or status in ("blocked", "triage", "todo", "review"):
             continue
 
         if status == "scheduled":
@@ -438,17 +439,10 @@ def _classify_lane_card(
 ) -> tuple[str, str, dict[str, Any] | None]:
     """Return ``(status_bucket, counter_kind, attention_row_or_none)`` for one open card."""
     ak = _ak()
-    st = str(card.get("status") or "todo")
-    if st == "running":
+    bucket = ak.classify_aurora_card(card)
+    if bucket == "running":
         return "run", "running", None
-    if st == "blocked" or card.get("red"):
-        bk = str(card.get("block_kind") or "").strip().lower()
-        if bk == "dependency" or int(card.get("unmet_dependencies") or 0) > 0:
-            return "dep", "not_ready", None
-        if bk == "time":
-            return "park", "not_ready", None
-        if bk in ak._NONHUMAN_BLOCK_KINDS or ("red" in card and card.get("red") is False):
-            return "other", "not_ready", None
+    if bucket == "human_blocked":
         board_slug = ak._card_board_slug(card)
         linked_sids = ak._card_linked_sessions(card)
         links = [{"chat_gateway": gw, "chat_profile": prof, "chat_session": sid} for sid in linked_sids]
@@ -462,16 +456,18 @@ def _classify_lane_card(
             "target": {"gateway": gw, "profile": prof, "board": board_slug},
         }
         return "you", "blocked", attn
-    if st == "ready":
-        if int(card.get("unmet_dependencies") or 0) > 0:
-            return "dep", "not_ready", None
+    if bucket == "queued":
         if paused or capped or concurrency_capped or (req_approval and not card.get("human_approved", True)):
             return "gate", "held", None
         return "worker", "ready", None
+    st = str(card.get("status") or "todo")
+    bk = str(card.get("block_kind") or "").strip().lower()
+    if bk == "dependency" or int(card.get("unmet_dependencies") or 0) > 0:
+        return "dep", "not_ready", None
+    if st == "scheduled" or (st == "blocked" and bk == "time"):
+        return "park", "not_ready", None
     if st == "triage":
         return "triage", "not_ready", None
-    if st == "scheduled":
-        return "park", "not_ready", None
     return "other", "not_ready", None
 
 

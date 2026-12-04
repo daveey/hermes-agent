@@ -1486,6 +1486,24 @@ def _is_human_ask_card(card: Mapping[str, Any]) -> bool:
     return bool(card.get("red")) or (st == "blocked" and bk in ("", "human", "needs_input"))
 
 
+def classify_aurora_card(card: Mapping[str, Any]) -> str:
+    """Canonical Aurora card bucket shared by sidebar, panel, and fleet views.
+
+    Returns one of: ``terminal``, ``human_blocked``, ``running``, ``queued``, ``parked``.
+    Defaults unknown non-running statuses to ``parked`` so they never inflate Running.
+    """
+    st = str(card.get("status") or "")
+    if st in TERMINAL_STATUSES:
+        return "terminal"
+    if _is_human_ask_card(card):
+        return "human_blocked"
+    if st == "running":
+        return "running"
+    if st == "ready" and int(card.get("unmet_dependencies") or 0) == 0:
+        return "queued"
+    return "parked"
+
+
 def _cached_open_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
     global _OPEN_CARDS_CACHE
     now = time.monotonic()
