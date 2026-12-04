@@ -90,7 +90,8 @@ async def _clear_marker(authority, live, ref, row, *, retry=False):
     while True:
         if retry:
             await asyncio.sleep(5)
-            if authority.retiring or authority.sessions.get(ref.session_id) is not live:
+            if (authority.retiring or authority.runner._draining
+                    or authority.sessions.get(ref.session_id) is not live):
                 return
         async with live.mutation_lock:
             entry = _entry(authority, live)
@@ -145,7 +146,10 @@ async def restore_resume(authority, ref):
     from gateway.run import _auto_continue_freshness_window
     deadline = time.monotonic() + _auto_continue_freshness_window()
     try:
-        while live.resume_pending and time.monotonic() < deadline:
+        while (live.resume_pending and not authority.retiring and not authority.runner._draining
+               and authority.sessions.get(ref.session_id) is live
+               and _entry(authority, live) is entry and entry.resume_reason == reason
+               and time.monotonic() < deadline):
             try:
                 saved = await _restored_row(authority, ref, failed_id)
                 if saved is not None:
@@ -157,9 +161,10 @@ async def restore_resume(authority, ref):
     finally:
         # Failed reads must neither strand a live pending signal nor re-arm Stop.
         # Invalid/unknown originals retain durable custody for explicit resolution.
+        cancelled = not live.resume_pending
         if _entry(authority, live) is entry and entry.resume_reason == reason:
             _publish(live, ref, False)
-        if not live.resume_pending and authority.pending_stops.get(ref.session_id) is not None:
+        if cancelled and authority.pending_stops.get(ref.session_id) is not None:
             await _clear_marker(authority, live, ref, {'admission_id': failed_id})
 
 

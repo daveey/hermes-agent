@@ -326,6 +326,47 @@ async def test_cleanup_outage_does_not_hold_normal_fifo(interrupted, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', ['retire', 'drain', 'replaced_marker'])
+async def test_restore_read_retry_yields_to_owner_lifecycle(interrupted, monkeypatch, boundary):
+    authority, _, ref, _, calls = interrupted
+    live = authority.sessions[ref.session_id]
+    failed = Mock(side_effect=StoreUnavailable('connection refused'))
+    monkeypatch.setattr(authority.persistence.admissions, 'get', failed)
+    task = asyncio.create_task(recovery.restore_resume(authority, ref))
+    await async_wait_until(lambda: failed.call_count > 0, timeout=10)
+    if boundary == 'retire':
+        authority.retiring = True
+    elif boundary == 'drain':
+        authority.runner._draining = True
+    else:
+        await authority.runner.async_session_store.mark_resume_pending(live.route, reason='persistence_unreachable:new')
+    await asyncio.wait_for(task, 10)
+    assert failed.call_count == 1
+    assert calls == ['original']
+    assert authority.runner.session_store._entries[live.route].resume_pending
+    assert live.resume_pending == (boundary == 'replaced_marker')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', ['retire', 'drain'])
+async def test_cleanup_retry_yields_to_owner_shutdown(interrupted, monkeypatch, boundary):
+    from gateway.session_runtime_workers import mutation_tasks
+    authority, _, ref, row, _ = interrupted
+    live = authority.sessions[ref.session_id]
+    failed = Mock(side_effect=StoreUnavailable('connection refused'))
+    monkeypatch.setattr(authority.runner.session_store, 'clear_resume_pending', failed)
+    await recovery._clear_marker(authority, live, ref, row)
+    if boundary == 'retire':
+        authority.retiring = True
+    else:
+        authority.runner._draining = True
+    await asyncio.wait_for(asyncio.gather(*list(mutation_tasks(authority))), 10)
+    assert failed.call_count == 1
+    assert not live.resume_pending
+    assert authority.runner.session_store._entries[live.route].resume_pending
+
+
+@pytest.mark.asyncio
 async def test_startup_publication_on_fresh_owner_resumes_once(interrupted, tmp_path):
     from gateway.session_local_startup import recover_local_sessions_async
     from gateway.session_runtime_workers import mutation_tasks
