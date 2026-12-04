@@ -182,9 +182,12 @@ def assert_row_matches_projection_manifest(row: Mapping[str, Any]) -> None:
         assert manifest.check(row["kanban_parked"], "integer")
         assert "kanban_running" in row, "kanban_running must be present (even 0) when kanban_active is truthy"
         assert manifest.check(row["kanban_running"], "integer")
+        assert "kanban_queued" in row, "kanban_queued must be present (even 0) when kanban_active is truthy"
+        assert manifest.check(row["kanban_queued"], "integer")
     else:
         assert "kanban_parked" not in row
         assert "kanban_running" not in row
+        assert "kanban_queued" not in row
 
     # 4. Canonical outcome.status envelope invariants when stamped.
     outcome = row.get("outcome")
@@ -1844,20 +1847,15 @@ class TestAuroraKanbanContract(unittest.TestCase):
         self.assertEqual(row["kanban_active"], 6)
         self.assertEqual(row["kanban_parked"], 4)
         self.assertEqual(row["kanban_running"], 1)
+        self.assertEqual(row["kanban_queued"], 1)
         self.assertEqual(row["kanban_blocked"], 1)
         self.assertEqual(len(row["needs_you"]), 1)
-        # Claimable ready card gets a queued execution_observation; existing turn obs is preserved.
+        # Existing turn observation is preserved untouched (no synthetic card observations needed).
         obs = row.get("execution_observations", [])
-        card_obs = [o for o in obs if o.get("identity", {}).get("kind") == "card"]
-        turn_obs = [o for o in obs if o.get("identity", {}).get("kind") == "turn"]
-        self.assertEqual(len(turn_obs), 1)
-        self.assertEqual(len(card_obs), 1)
-        self.assertEqual(card_obs[0]["state"], "queued")
-        self.assertEqual(card_obs[0]["identity"]["work_id"], "t_ready_claimable_1")
-        # Desktop Blue = kanban_active - kanban_parked - queued == 1 (exact running count).
-        live = row["kanban_active"] - row["kanban_parked"]
-        queued = sum(1 for o in card_obs if o["state"] == "queued")
-        self.assertEqual(live - queued, 1)
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["identity"]["kind"], "turn")
+        # Desktop Blue = kanban_running == 1; Green = kanban_queued == 1.
+        self.assertEqual(row["kanban_active"] - row["kanban_parked"] - row["kanban_queued"], 1)
 
     def test_exhaustive_aurora_status_partition_invariant(self) -> None:
         """Every valid Aurora (status, block_kind, unmet_dependencies) combination maps to
@@ -1919,17 +1917,35 @@ class TestAuroraKanbanContract(unittest.TestCase):
         expected_human = sum(1 for _, _, _, _, b in matrix if b == "human_blocked")
 
         self.assertEqual(row["kanban_running"], expected_running)
+        self.assertEqual(row["kanban_queued"], expected_queued)
         self.assertEqual(row["kanban_parked"], expected_parked)
         self.assertEqual(row["kanban_blocked"], expected_human)
         self.assertEqual(row["kanban_active"], expected_running + expected_queued + expected_parked)
-        queued_obs = [
-            o for o in row.get("execution_observations", [])
-            if o.get("identity", {}).get("kind") == "card" and o.get("state") == "queued"
-        ]
-        self.assertEqual(len(queued_obs), expected_queued)
         # Partition conservation: Blue + Green + Grey + Red == total open cards (zero double-counting).
-        total_painted = row["kanban_running"] + len(queued_obs) + row["kanban_parked"] + row["kanban_blocked"]
+        total_painted = row["kanban_running"] + row["kanban_queued"] + row["kanban_parked"] + row["kanban_blocked"]
         self.assertEqual(total_painted, len(open_cards))
+
+    def test_list_all_open_cards_paginates_and_deduplicates(self) -> None:
+        """list_all_open_cards fetches all pages past page_size and deduplicates overlapping ids."""
+        pages = {
+            0: [{"id": "t_1", "status": "running"}, {"id": "t_2", "status": "ready"}],
+            2: [{"id": "t_2", "status": "ready"}, {"id": "t_3", "status": "blocked"}],
+            4: [{"id": "t_4", "status": "scheduled"}],
+        }
+
+        class PagedClient:
+            def __init__(self) -> None:
+                self.offsets: list[int] = []
+
+            def list_cards(self, *, include_terminal: bool = False, limit: int = 500, offset: int = 0) -> list[dict[str, Any]]:
+                assert include_terminal is False
+                self.offsets.append(offset)
+                return list(pages.get(offset, []))
+
+        cli = PagedClient()
+        cards = ak.list_all_open_cards(cli, page_size=2)
+        self.assertEqual([c["id"] for c in cards], ["t_1", "t_2", "t_3", "t_4"])
+        self.assertEqual(cli.offsets, [0, 2, 4])
 
 
 if __name__ == "__main__":

@@ -21,14 +21,11 @@ import { useWaitClock } from './use-wait-clock'
 
 const COLOURS = {
   red: 'bg-red-500',
-  pink: 'bg-pink-500',
   orange: 'bg-orange-500',
   green: 'bg-emerald-500',
-  amber: 'bg-amber-500',
   deploy: 'bg-[#a371f7]',
   blue: 'bg-sky-400 dark:bg-sky-500',
   grey: 'bg-zinc-400 dark:bg-zinc-500',
-  violet: 'bg-violet-500',
   unknown: 'bg-zinc-400 dark:bg-zinc-500'
 } as const
 
@@ -45,7 +42,9 @@ export function sessionCardColours(
   const parked = Math.max(0, (session.kanban_parked ?? 0) - agedParked)
   const live = Math.max(0, (session.kanban_active ?? 0) - parked - aged)
   const work = sidebarCardWork(session)
-  const queued = Math.min(live, work.queued)
+  const queued = typeof session.kanban_queued === 'number'
+    ? Math.max(0, session.kanban_queued)
+    : Math.min(live, work.queued)
   const hasExplicitRunning = typeof session.kanban_running === 'number'
   const rawRunning = hasExplicitRunning
     ? Math.max(0, session.kanban_running!)
@@ -56,14 +55,11 @@ export function sessionCardColours(
 
   const counts: Record<CardColour, number> = {
     red: (session.needs_you?.length ?? session.kanban_blocked ?? 0) + aged,
-    pink: 0,
     orange: quiet,
     green: queued,
-    amber: 0,
     deploy: parkedDeploy + liveDeploy,
     blue: Math.max(0, rawRunning - quiet - liveDeploy),
     grey: Math.max(0, parked - parkedDeploy) + executionUnknown + Number(Boolean(session.kanban_unknown)),
-    violet: 0,
     unknown: 0
   }
 
@@ -81,7 +77,7 @@ function backgroundCardColours(session: SessionInfo): ReturnType<typeof sessionC
   }
 
   const count = colours
-    .filter(item => item.colour !== 'amber' && item.colour !== 'violet' && item.colour !== 'red')
+    .filter(item => item.colour !== 'red')
     .reduce((sum, item) => sum + item.count, 0)
 
   return [
@@ -170,7 +166,7 @@ export function CardSquares({
 
       return [
         ...(count - aged > 0 ? [`${enSessionRowStatus.cardColours[colour]} ${count - aged}`] : []),
-        ...(aged > 0 ? [`${enSessionRowStatus.cardColours.amber} ${aged}`] : [])
+        ...(aged > 0 ? [`Needs attention ${aged}`] : [])
       ]
     })
     .join(' · ')

@@ -42,13 +42,10 @@ export const enSessionRowStatus = {
   cardColours: {
     deploy: 'Waiting on deploy',
     red: 'Needs you',
-    pink: 'Held',
     orange: 'Stuck',
-    amber: 'Needs attention',
     blue: 'Running',
     grey: 'Waiting',
-    green: 'Waiting for a worker',
-    violet: 'Done, not yet seen'
+    green: 'Waiting for a worker'
   },
   kanbanUnknown: count =>
     `${count} work ${count === 1 ? 'item has' : 'items have'} unknown current status: evidence is missing, expired or unverified. This does not mean done; no new check was requested.`,
@@ -56,10 +53,6 @@ export const enSessionRowStatus = {
     [open > 0 ? `Waiting on ${open} ${open === 1 ? 'card' : 'cards'}` : '', blocked > 0 ? `${blocked} blocked` : '']
       .filter(Boolean)
       .join(', '),
-  kanbanAttention: count =>
-    `${count} done ${count === 1 ? 'card says' : 'cards say'} part of the work was dropped, with no follow-up card`,
-  kanbanStalled: count =>
-    `${count} ${count === 1 ? 'card has' : 'cards have'} stalled: waiting over 2 h on something only an agent can do, with nothing producing it`,
   outcomeDone: 'Done',
   outcomeCrons: names => `Keeps running: ${names.join(', ')}`,
   outcomeWatches: cards => `Still watching: ${cards.map(watchLabel).join(', ')}`,

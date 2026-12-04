@@ -387,10 +387,12 @@ class AuroraKanbanClient:
         owning_session_id: str | None = None,
         include_terminal: bool = False,
         limit: int = 500,
+        offset: int = 0,
         tenant: str | None = None,
         include_archived: bool = False,
     ) -> list[dict[str, Any]]:
         clamped_limit = max(1, min(int(limit), 500))
+        clamped_offset = max(0, int(offset))
         cache_key = (
             self._cache_scope(),
             status or "",
@@ -398,6 +400,7 @@ class AuroraKanbanClient:
             owning_session_id or "",
             bool(include_terminal),
             clamped_limit,
+            clamped_offset,
             tenant or "",
             bool(include_archived),
         )
@@ -410,6 +413,8 @@ class AuroraKanbanClient:
                 "include_terminal": include_terminal,
                 "limit": clamped_limit,
             }
+            if clamped_offset > 0:
+                query["offset"] = clamped_offset
             if tenant:
                 query["tenant"] = tenant
             if include_archived:
@@ -433,6 +438,7 @@ class AuroraKanbanClient:
                 and not owning_session_id
                 and not tenant
                 and not include_terminal
+                and clamped_offset == 0
                 and len(card_list) < clamped_limit
             ):
                 _CARD_STAMP_CACHE.invalidate(
@@ -1504,12 +1510,55 @@ def classify_aurora_card(card: Mapping[str, Any]) -> str:
     return "parked"
 
 
+def list_all_open_cards(
+    cli: AuroraKanbanClient,
+    *,
+    page_size: int = 500,
+    max_pages: int = 20,
+) -> list[dict[str, Any]]:
+    """Fetch all non-terminal Aurora cards across pages (avoiding silent limit=500 truncation)."""
+    clamped_page = max(1, min(int(page_size), 500))
+    first = cli.list_cards(include_terminal=False, limit=clamped_page)
+    if len(first) < clamped_page:
+        return first
+    out: list[dict[str, Any]] = list(first)
+    seen: set[str] = {str(c.get("id") or "") for c in first if c.get("id")}
+    offset = clamped_page
+    for _ in range(max(0, int(max_pages) - 1)):
+        try:
+            page = cli.list_cards(include_terminal=False, limit=clamped_page, offset=offset)
+        except TypeError:
+            # Test fakes or legacy adapters that do not accept ``offset``.
+            break
+        if not page:
+            return out
+        added = 0
+        for c in page:
+            cid = str(c.get("id") or "")
+            if cid and cid in seen:
+                continue
+            if cid:
+                seen.add(cid)
+            out.append(c)
+            added += 1
+        if len(page) < clamped_page or added == 0:
+            return out
+        offset += clamped_page
+    _log.warning(
+        "aurora_kanban: open cards reached pagination cap (%d pages * %d = %d cards); results may be truncated",
+        max_pages,
+        clamped_page,
+        len(out),
+    )
+    return out
+
+
 def _cached_open_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
     global _OPEN_CARDS_CACHE
     now = time.monotonic()
     if _OPEN_CARDS_CACHE is not None and (now - _OPEN_CARDS_CACHE[0]) < _OPEN_CARDS_CACHE_TTL_S:
         return _OPEN_CARDS_CACHE[1]
-    cards = cli.list_cards(include_terminal=False, limit=500)
+    cards = list_all_open_cards(cli)
     _OPEN_CARDS_CACHE = (now, cards)
     return cards
 
@@ -1534,8 +1583,6 @@ from hermes_cli.aurora_kanban_fleet import (
     update_lane_from_plugin,
 )
 from hermes_cli.aurora_kanban_panel import (
-    _CARD_ONLY_STUCK_REASONS,
-    _NON_RETAINED_CARD_STUCK_REASONS,
     _aurora_delivery_wait,
     _aurora_panel_human_request,
     _aurora_scheduled_until,
@@ -1543,12 +1590,16 @@ from hermes_cli.aurora_kanban_panel import (
     _aurora_wait_history_samples,
     _aurora_waited_since,
     _enrich_panel_task,
+    _panel_parent_ref,
+    session_card_detail_for_panel,
+    session_tasks_for_panel,
+)
+from hermes_cli.aurora_kanban_sidebar import (
+    _CARD_ONLY_STUCK_REASONS,
+    _NON_RETAINED_CARD_STUCK_REASONS,
     _is_card_ask_item,
     _is_explicit_card_ask_item,
-    _panel_parent_ref,
     _reconcile_stale_card_stuck_outcome,
     _resolve_gateway_profile,
     annotate_kanban_activity_aurora,
-    session_card_detail_for_panel,
-    session_tasks_for_panel,
 )

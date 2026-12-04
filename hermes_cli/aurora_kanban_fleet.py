@@ -728,7 +728,7 @@ def get_lanes_held(lane: str | None = None, *, client: AuroraKanbanClient | None
     cards = cli.list_cards(status="ready", lane=lane, include_terminal=False, limit=200)
     held_rows: list[dict[str, Any]] = []
     for c in cards:
-        if int(c.get("unmet_dependencies") or 0) > 0:
+        if ak.classify_aurora_card(c) != "queued":
             continue
         ln = str(c.get("lane") or "default")
         meta = lanes_by_name.get(ln, {})

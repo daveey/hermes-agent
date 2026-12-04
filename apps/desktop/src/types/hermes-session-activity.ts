@@ -63,6 +63,9 @@ export interface SessionActivityFields {
   /** [daveey] Authoritative count of `kanban_active` cards currently in `running` status. Stamped (even 0)
    *  whenever `kanban_active` is, so Desktop reads Blue (Running) directly instead of deriving it by subtraction. */
   kanban_running?: number
+  /** [daveey] Authoritative count of claimable `ready` cards waiting for a worker (`unmet_dependencies == 0`).
+   *  Stamped (even 0) whenever `kanban_active` is, so Desktop reads Green (Waiting for a worker) directly. */
+  kanban_queued?: number
   /** Backend-authored overdue triage attention; never a human request. */
   kanban_triage_attention?: { count: number; refs: string[]; parked: number; held: number; stalled: number }
   /** [daveey] Parked cards in state external_running OR external_unknown (subset of kanban_parked). Absent → today. */

@@ -4,17 +4,12 @@ export interface SessionRowStatusCopy {
   cardColours: {
     deploy: string
     red: string
-    pink: string
     orange: string
-    amber: string
     blue: string
     grey: string
     green: string
-    violet: string
   }
   kanbanTasks: (open: number, blocked: number) => string
-  kanbanAttention: (count: number) => string
-  kanbanStalled: (count: number) => string
   kanbanUnknown: (count: number) => string
   outcomeDone: string
   outcomeCrons: (names: string[]) => string

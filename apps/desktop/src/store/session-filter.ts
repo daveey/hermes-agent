@@ -5,14 +5,11 @@ import { Codecs, persistentAtom } from '@/lib/persisted'
 
 export const CARD_FILTER_CATEGORIES = [
   'red',
-  'pink',
   'orange',
   'green',
-  'amber',
   'deploy',
   'blue',
-  'grey',
-  'violet'
+  'grey'
 ] as const
 
 export type CardFilterCategory = (typeof CARD_FILTER_CATEGORIES)[number]
@@ -67,6 +64,7 @@ export function sessionHasOpenCards(session: SessionInfo): boolean {
   return (
     (session.kanban_active ?? 0) > 0 ||
     (session.kanban_running ?? 0) > 0 ||
+    (session.kanban_queued ?? 0) > 0 ||
     (session.kanban_blocked ?? 0) > 0 ||
     (session.kanban_parked ?? 0) > 0 ||
     (session.needs_you?.length ?? 0) > 0

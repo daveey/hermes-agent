@@ -250,6 +250,7 @@ ANNOTATION_FAMILIES: dict[str, tuple[FieldSpec, ...]] = {
             "kanban_active", "kanban_blocked")),
         _count("kanban_parked", _KANBAN, "present (even 0) iff kanban_active is truthy"),
         _count("kanban_running", _KANBAN, "present (even 0) iff kanban_active is truthy"),
+        _count("kanban_queued", _KANBAN, "present (even 0) iff kanban_active is truthy"),
         FieldSpec("kanban_waiting_on", "array<string>", CONDITIONAL, _KANBAN, "absent when empty; capped"),
         FieldSpec("kanban_blocked_on", "array<string>", CONDITIONAL,
                   "kanban_activity_identity.stamp_blocked_owners", "absent when empty; capped"),

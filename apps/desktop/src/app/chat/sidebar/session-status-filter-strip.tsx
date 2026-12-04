@@ -22,15 +22,12 @@ import {
 import { sessionCardColours } from './session-row-card-squares'
 
 const COLOUR_WORDS: Record<CardFilterCategory, string> = {
-  amber: 'Yellow',
   blue: 'Blue',
   deploy: 'Purple',
   green: 'Green',
   grey: 'Grey',
   orange: 'Orange',
-  pink: 'Pink',
-  red: 'Red',
-  violet: 'Violet'
+  red: 'Red'
 }
 
 const plural = (n: number, word: string) => `${n} ${n === 1 ? word : `${word}s`}`
@@ -62,15 +59,12 @@ export function aggregateCardFilterCounts(sessions: readonly SessionInfo[]): {
   totals: Record<CardFilterCategory, number>
 } {
   const totals: Record<CardFilterCategory, number> = {
-    amber: 0,
     blue: 0,
     deploy: 0,
     green: 0,
     grey: 0,
     orange: 0,
-    pink: 0,
-    red: 0,
-    violet: 0
+    red: 0
   }
 
   let noCardsCount = 0
