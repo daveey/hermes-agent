@@ -196,11 +196,13 @@ KANBAN_COMPLETE_SCHEMA = _schema(
             "enum": list(COMPLETION_OUTCOME_VALUES),
             "description": (
                 "Structured outcome for whether THIS card fulfilled its own assignment "
-                "(defaults to \"passed\"). Use \"failed\", \"partial\", or \"unverified\" "
-                "only when this card could not finish its own work (e.g. broken check, "
-                "incomplete slice, rejected landing). For code-review, audit, or diagnosis "
-                "cards that successfully delivered their verdict (including REQUEST_CHANGES), "
-                "use \"passed\" — record the verdict in the summary/metadata instead."
+                "(defaults to \"passed\"). Prefer the two canonical values: \"passed\" "
+                "(this card finished its assignment) or \"failed\" (this card could not "
+                "finish its work, e.g. broken check or rejected landing); \"partial\" and "
+                "\"unverified\" are legacy aliases kept only for compatibility. For "
+                "code-review, audit, or diagnosis cards that successfully delivered their "
+                "verdict (including REQUEST_CHANGES), use \"passed\" — record the verdict "
+                "in the summary/metadata instead."
             ),
         },
     },
