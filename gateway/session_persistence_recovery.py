@@ -93,6 +93,7 @@ async def _clear_marker(authority, live, ref, row):
         await authority.runner.async_session_store.clear_resume_pending(live.route)
     except (OSError, *STORE_FAILURES):
         logger.debug('Recovery marker clear deferred by persistence', exc_info=True)
+        return
     _publish(live, ref, False)
 
 
@@ -137,6 +138,50 @@ async def restore_resume(authority, ref):
     await enqueue_resume(authority, live, ref, admission_row(saved))
 
 
+async def _handoff_existing(authority, live, ref, row, existing):
+    if existing.status != 'queued':
+        return
+    if _stopped(authority, live, ref, row):
+        await authority._refuse_head(ref, existing.admission_id, 'interrupted')
+    else:
+        authority._schedule(ref)
+
+
+async def _enqueue_attempt(authority, live, ref, row, identity, text):
+    from gateway.session_automation import admit_route_wake
+    store = authority_persistence(authority)
+    async with live.mutation_lock:
+        rows = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id, pending_only=False)
+        entry = _entry(authority, live)
+        existing = next((item for item in rows if item.request_id == identity
+                         and item.principal_id == 'automation:' + live.route), None)
+        if existing is not None:
+            # Admission may have committed while its ACK was lost. Repair the scheduler
+            # handoff, not the write, including on restored startup with no active drain.
+            await _handoff_existing(authority, live, ref, row, existing)
+            return True
+        if (_stopped(authority, live, ref, row)
+                or entry is None or entry.suspended or not entry.resume_pending
+                or entry.resume_reason != 'persistence_unreachable:' + row['admission_id'] or any(
+                    item.status in ('queued', 'unknown') or (
+                        item.seq > row['seq'] and is_viewer_input({
+                            'request_id': item.request_id, 'payload': item.payload})) for item in rows)):
+            return True
+        adapter = authority.runner._adapter_for_source(live.source)
+        if adapter is None or not await admit_route_wake(
+                authority.runner, adapter, live.source, text, 'persistence-resume',
+                {'completion_resumes_parent': True}, request_id=row['admission_id']):
+            return False
+        # Stop can arrive while the remote admission commits. The drain cannot claim
+        # under mutation_lock until this cancellation settles.
+        if _stopped(authority, live, ref, row):
+            admitted = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id, pending_only=False)
+            for item in admitted:
+                if item.request_id == identity and item.principal_id == 'automation:' + live.route:
+                    await _handoff_existing(authority, live, ref, row, item)
+        return True
+
+
 async def enqueue_resume(authority, live, ref, row):
     """Commit one deduplicated continuation after the interrupted result committed.
 
@@ -144,30 +189,15 @@ async def enqueue_resume(authority, live, ref, row):
     retries are reads/writes of the same identity; they are not new model attempts.
     """
     from gateway.run import build_resume_recovery_note, _auto_continue_freshness_window
-    from gateway.session_automation import admit_route_wake
+    from gateway.session_automation import route_wake_identity
     deadline = time.monotonic() + _auto_continue_freshness_window()
     text = build_resume_recovery_note('restart_interrupted', '')
-    store = authority_persistence(authority)
+    identity = route_wake_identity(authority.runner, live.source, 'persistence-resume', row['admission_id'])
     try:
-        while time.monotonic() < deadline and not _stopped(authority, live, ref, row):
+        while time.monotonic() < deadline:
             try:
-                async with live.mutation_lock:
-                    entry = _entry(authority, live)
-                    rows = await asyncio.to_thread(
-                        store.admissions.list, session_id=ref.session_id, pending_only=False)
-                    if (entry is None or entry.suspended or not entry.resume_pending
-                            or entry.resume_reason != 'persistence_unreachable:' + row['admission_id'] or any(
-                            item.status in ('queued', 'unknown') or (
-                                item.seq > row['seq'] and is_viewer_input({
-                                    'request_id': item.request_id, 'payload': item.payload}))
-                            for item in rows)):
-                        return
-                    adapter = authority.runner._adapter_for_source(live.source)
-                    if adapter is not None and await admit_route_wake(
-                            authority.runner, adapter, live.source, text, 'persistence-resume',
-                            {'completion_resumes_parent': True}, request_id=row['admission_id']):
-                        await authority.runner.async_session_store.clear_resume_pending(live.route)
-                        return
+                if await _enqueue_attempt(authority, live, ref, row, identity, text):
+                    return
             except (OSError, *STORE_FAILURES):
                 logger.debug('Recovery admission waits for persistence', exc_info=True)
             except AuthorityRefusal:

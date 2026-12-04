@@ -1,0 +1,165 @@
+"""Recovery scheduling at Stop, lost-ACK and fresh-owner boundaries."""
+import asyncio
+import threading
+from unittest.mock import Mock
+
+import pytest
+import pytest_asyncio
+
+from gateway.config import GatewayConfig
+from gateway.run import GatewayRunner
+from gateway.session_authority import admission_row, initialize_session_authority
+from gateway.session_contract import SessionActor, Submission
+from gateway.session_local import create_local_session
+from gateway import session_persistence_recovery as recovery
+from persistence.core.errors import StoreUnavailable
+from tests.waiting import async_wait_until
+
+
+@pytest_asyncio.fixture
+async def interrupted(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
+    authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
+    actor = SessionActor('human', 'default', frozenset({
+        'session:create', 'session:submit', 'session:read', 'session:control'}), 'desktop')
+    ref = create_local_session(authority, actor, dict(request_id='chat', source='gui', model='fixture', toolsets=[]))
+    await authority.attach(actor, ref)
+    calls = []
+
+    async def execute(owner, target, row):
+        calls.append(row['request_id'])
+        if len(calls) == 1:
+            owner.pending_results[row['admission_id']] = {'result': {
+                'failure_reason': 'session_persistence_failed:unreachable', 'failed': True,
+                'interrupted': True, 'resume_pending': True, 'error': 'connection refused'}, 'usage': {}}
+        return ''
+
+    async def defer(*args):
+        return False
+
+    monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
+    # Freeze the cut after the known result settled but before its continuation admitted.
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, 'prepare_resume', defer)
+        receipt = await authority.submit(actor, Submission('original', ref, {'text': 'work'}, 'queue'))
+        await asyncio.wait_for(authority.sessions[ref.session_id].task, 10)
+    live = authority.sessions[ref.session_id]
+    await runner.async_session_store.mark_resume_pending(
+        live.route, reason='persistence_unreachable:' + receipt.admission_id)
+    live.resume_pending = True
+    row = admission_row(authority.persistence.admissions.get(admission_id=receipt.admission_id))
+    yield authority, actor, ref, row, calls
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', ['read', 'admit'])
+async def test_stop_during_remote_boundary_suppresses_resume(interrupted, monkeypatch, boundary):
+    authority, actor, ref, row, calls = interrupted
+    live = authority.sessions[ref.session_id]
+    entered, release = threading.Event(), threading.Event()
+    original = getattr(authority.persistence.admissions, 'list' if boundary == 'read' else 'admit')
+
+    blocked_once = False
+
+    def blocked(*args, **kwargs):
+        nonlocal blocked_once
+        result = original(*args, **kwargs)
+        if not blocked_once:
+            blocked_once = True
+            entered.set()
+            assert release.wait(10)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority.persistence.admissions, 'list' if boundary == 'read' else 'admit', blocked)
+        task = asyncio.create_task(recovery.enqueue_resume(authority, live, ref, row))
+        try:
+            await async_wait_until(entered.is_set, timeout=10)
+            await authority.interrupt(actor, ref, row['generation'])
+        finally:
+            release.set()
+        await asyncio.wait_for(task, 10)
+    if live.task is not None:
+        await asyncio.wait_for(live.task, 10)
+    rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+    assert calls == ['original']
+    assert len(rows) == (1 if boundary == 'read' else 2)
+    if boundary == 'admit':
+        assert rows[1].outcome == 'cancelled'
+    assert not live.resume_pending
+
+
+@pytest.mark.asyncio
+async def test_lost_admission_ack_repairs_scheduler_without_second_attempt(interrupted, monkeypatch):
+    authority, _, ref, _, calls = interrupted
+    original = authority.persistence.admissions.admit
+    writes = []
+
+    def lost_ack(**kwargs):
+        result = original(**kwargs)
+        writes.append(result[0].admission_id)
+        raise StoreUnavailable('response lost after commit')
+
+    # No live FIFO is draining at this restored-marker cut. The failed ACK never
+    # reaches admit_automation's after callback, so recovery must schedule the row.
+    monkeypatch.setattr(authority.persistence.admissions, 'admit', lost_ack)
+    await asyncio.wait_for(recovery.restore_resume(authority, ref), 15)
+    await asyncio.wait_for(authority.sessions[ref.session_id].task, 10)
+    assert len(writes) == 1
+    assert len(calls) == 2
+    await recovery.restore_resume(authority, ref)
+    assert len(calls) == 2
+    assert not authority.runner.session_store._entries[authority.sessions[ref.session_id].route].resume_pending
+
+
+@pytest.mark.asyncio
+async def test_failed_marker_clear_keeps_cache_retryable(interrupted, monkeypatch):
+    authority, _, ref, _, _ = interrupted
+    live = authority.sessions[ref.session_id]
+    store = authority.runner.session_store
+    entry = store._entries[live.route]
+    before = (entry.resume_reason, entry.last_resume_marked_at)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, '_save', Mock(side_effect=StoreUnavailable('backend unreachable')))
+        with pytest.raises(StoreUnavailable):
+            await authority.runner.async_session_store.clear_resume_pending(live.route)
+    assert entry.resume_pending
+    assert (entry.resume_reason, entry.last_resume_marked_at) == before
+    assert await authority.runner.async_session_store.clear_resume_pending(live.route)
+    assert not entry.resume_pending
+
+
+@pytest.mark.asyncio
+async def test_startup_publication_on_fresh_owner_resumes_once(interrupted, tmp_path):
+    from gateway.session_local_startup import recover_local_sessions_async
+    from gateway.session_runtime_workers import mutation_tasks
+    authority, _, ref, row, calls = interrupted
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
+    restarted = await initialize_session_authority(runner, profile_id='default', instance_id='successor')
+    try:
+        assert restarted is not authority
+        restored = restarted.sessions[ref.session_id]
+        entry = runner.session_store._entries[restored.route]
+        assert entry.resume_pending, entry.to_dict()
+        assert entry.resume_reason.startswith('persistence_unreachable:'), entry.to_dict()
+        saved = restarted.persistence.admissions.get(admission_id=row['admission_id'])
+        assert saved.status == 'terminal' and saved.outcome == 'interrupted', saved
+        await recover_local_sessions_async(restarted, schedule=True)
+        pending = list(mutation_tasks(restarted))
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), 10)
+        await async_wait_until(lambda: len(calls) == 2, timeout=10)
+        await asyncio.wait_for(restarted.sessions[ref.session_id].task, 10)
+        await recover_local_sessions_async(restarted, schedule=True)
+        pending = list(mutation_tasks(restarted))
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), 10)
+        assert len(calls) == 2
+        rows = restarted.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+        assert len(rows) == 2 and rows[1].outcome == 'completed'
+    finally:
+        for handle in restarted.orphan_closes.values():
+            handle.cancel()
+        runner.session_store.close_all_db_handles()

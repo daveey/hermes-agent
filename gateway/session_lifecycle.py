@@ -311,13 +311,24 @@ class SessionLifecycleMixin:
 
     def clear_resume_pending(self, session_key: str) -> bool:
         """Clear the resume-pending flag after a successful resumed turn; True if cleared."""
-        def _apply(entry: SessionEntry):
-            if not entry.resume_pending:
+        from persistence.core.errors import STORE_FAILURES
+        # Keep the cached marker retryable when persistence refuses the clear. Mutating
+        # first and swallowing the failed save makes every later clear a false no-op.
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None or not entry.resume_pending:
                 return False
+            before = (entry.resume_reason, entry.last_resume_marked_at)
             entry.resume_pending = False
             entry.resume_reason = None
             entry.last_resume_marked_at = None
-        return self._update_entry(session_key, _apply)
+            try:
+                self._save()
+            except (OSError, *STORE_FAILURES):
+                entry.resume_pending = True
+                entry.resume_reason, entry.last_resume_marked_at = before
+                raise
+            return True
 
     def prune_old_entries(self, max_age_days: int) -> int:
         """Drop routing entries idle (by ``updated_at``) for more than max_age_days; suspended

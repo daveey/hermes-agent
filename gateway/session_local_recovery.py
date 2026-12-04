@@ -305,6 +305,13 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             # cold restore). An untoggled entry stays None and keeps following the launch policy.
             if current is not None:
                 entry.yolo = current.yolo
+                # Recovery is route state, not part of the frozen creation receipt.
+                # Replacing it with that receipt silently loses a committed pending
+                # continuation at cold startup (or revives an explicitly suspended route).
+                entry.resume_pending = current.resume_pending
+                entry.resume_reason = current.resume_reason
+                entry.last_resume_marked_at = current.last_resume_marked_at
+                entry.suspended = current.suspended
             entry.origin = source
             store._entries[route] = entry
         adapter.policies[chat_id] = policy

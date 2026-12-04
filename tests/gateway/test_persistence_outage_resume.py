@@ -54,7 +54,7 @@ def cp_processes():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('ending', ['resume', 'cleanup_error', 'stop', 'superseded', 'retry_fails'])
+@pytest.mark.parametrize('ending', ['resume', 'remote_writes', 'cleanup_error', 'stop', 'superseded', 'retry_fails'])
 async def test_kill_cp_mid_tool_then_restore_resumes_exactly_once(tmp_path, monkeypatch, cp_processes, ending):
     from agent.tool_dispatch_helpers import make_tool_result_message
     from agent.tool_executor import _flush_session_db_after_tool_progress
@@ -70,6 +70,24 @@ async def test_kill_cp_mid_tool_then_restore_resumes_exactly_once(tmp_path, monk
     transport = AuroraTransport(base_url=f'http://127.0.0.1:{port}', timeout=0.2)
     health = AuroraStorageHealth(ProfileScope(tmp_path, 'default'), transport)
     monkeypatch.setattr(authority.persistence, 'health', health)
+    # Compose remote write availability with real durable custody: marker, terminal
+    # result and continuation commits cannot slip through the killed transport.
+    # This is a transport-gated SQLite adapter, NOT a deployed Aurora/Postgres CP.
+    persisted = []
+
+    def gated(fn, path):
+        def commit(*args, **kwargs):
+            transport.request('POST', path, body={})
+            result = fn(*args, **kwargs)
+            persisted.append(path)
+            return result
+        return commit
+
+    if ending == 'remote_writes':
+        monkeypatch.setattr(runner.session_store, '_save', gated(runner.session_store._save, '/route'))
+        for name in ('settle', 'admit'):
+            repository = authority.persistence.admissions
+            monkeypatch.setattr(repository, name, gated(getattr(repository, name), '/' + name))
     # Warm a positive probe: recovery must not accept it after the listener dies.
     assert health.probe().status == 'ok'
     agent = _make_agent()
@@ -137,6 +155,10 @@ async def test_kill_cp_mid_tool_then_restore_resumes_exactly_once(tmp_path, monk
             assert calls == ['turn', 'effect']
         assert not live.resume_pending
         assert not runner.session_store._entries[live.route].resume_pending
+        if ending == 'remote_writes':
+            assert persisted.count('/admit') == 2
+            assert persisted.count('/settle') == 2
+            assert persisted.index('/route') < persisted.index('/settle')
         # Repeated scheduling/health success cannot create a third continuation.
         authority._schedule(ref)
         await asyncio.wait_for(live.task, 5)
