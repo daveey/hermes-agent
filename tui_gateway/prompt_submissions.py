@@ -88,6 +88,10 @@ def _submission_record(session: dict, submission_id: str) -> dict | None:
                     root, event_kind=EVENT_KIND, after_id=after, limit=1000, include_lineage=True)
                 for row in rows:
                     metadata = dict(row.metadata or {})
+                    # CP's deployed append contract has no consumed state. A completed
+                    # stop is an admitted non-turn operation with its exact replay result.
+                    if metadata.get("state") == "admitted" and metadata.get("work") == {"voice_stopped": True}:
+                        metadata["state"] = "consumed"
                     identity = metadata.get("submission_id", row.dedupe_key)
                     if isinstance(identity, str):
                         records[identity] = {"state": "admitted", **metadata}
@@ -120,7 +124,8 @@ def _submission_transition(session: dict, submission_id: str, state: str,
     """
     key = str(session.get("session_key") or "")
     nonce = uuid.uuid4().hex
-    metadata = {"submission_id": submission_id, "state": state, "nonce": nonce}
+    wire_state = "admitted" if state == "consumed" else state
+    metadata = {"submission_id": submission_id, "state": wire_state, "nonce": nonce}
     if work is not None:
         metadata["work"] = work
     # Replay and refusal compete for ONE successor of a handoff token. A stale read in

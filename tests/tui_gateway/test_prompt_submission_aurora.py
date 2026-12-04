@@ -33,6 +33,10 @@ def journal(live, monkeypatch, tmp_path):
             if fault["operation"] == method:
                 raise StoreUnavailable("journal fault")
             if method == "POST":
+                # Frozen deployed CP AppendSubmissionEventRequest contract: unknown states
+                # are rejected BEFORE any event is appended (HTTP 422 in production).
+                assert body["metadata"]["state"] in (
+                    "reserved", "admitted", "refused", "forwarded", "owner_terminal")
                 assert body["event_kind"] == "prompt.submission"
                 existing = next((r for r in rows if r["payload"]["dedupe_key"] == body["dedupe_key"]), None)
                 if existing is None:
@@ -137,7 +141,8 @@ def test_aurora_consumed_stop_replays_cold_and_allows_fresh_identity(live, journ
                             lambda *_: calls.append("consume") or True)
     first = _submit(sid, "stop", "aurora-stop")
     assert first.get("result") == {"voice_stopped": True}, first
-    assert journal.rows[-1]["payload"]["state"] == "consumed"
+    assert journal.rows[-1]["payload"]["state"] == "admitted"
+    assert journal.rows[-1]["payload"]["work"] == {"voice_stopped": True}
     for cold in (False, True):
         if cold:
             for name in list(session):
