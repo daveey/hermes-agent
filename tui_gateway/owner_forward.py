@@ -185,13 +185,15 @@ class _Relay:
                 raise OwnerRefused("the gateway refused it") from exc
             raise OwnerUnconfirmed("the gateway did not confirm it") from exc
 
-    def _owner_state(self, admission_id: str, status: str) -> None:
+    def _owner_state(self, admission_id: str, status: str, text: str | None = None) -> None:
         if not self.identified:
             return
         from tui_gateway import server
         with self.session["history_lock"]:
             self.session.setdefault("_submission_owner_observed", set()).add(self.request_id)
-        server._submission_owner_pending(self.sid, self.session, self.request_id, admission_id, status)
+            if not isinstance(text, str):
+                text = self.session.get("_submission_owner_pending", {}).get(self.request_id, {}).get("user", self.text)
+        server._submission_owner_pending(self.sid, self.session, self.request_id, admission_id, status, text)
 
     def _pending(self, params: dict, admission_id: str) -> None:
         """The owner's pending list as this wire's ``pending_submissions``, this admission only: the
@@ -203,7 +205,7 @@ class _Relay:
             row = next((row for row in rows if isinstance(row, dict) and row.get("admission_id") == admission_id), None)
             # An absent row may be a buffered pre-admission snapshot, not a terminal verdict.
             if row is not None:
-                self._owner_state(admission_id, row.get("status"))
+                self._owner_state(admission_id, row.get("status"), row.get("user"))
             return
         listed = [{"admission_id": admission_id, "status": "queued", "user": self.text, "input_id": self.request_id}
                   for row in rows if isinstance(row, dict) and row.get("admission_id") == admission_id

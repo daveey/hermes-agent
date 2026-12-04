@@ -1,4 +1,5 @@
 """Public admission regressions from the exact-head review of PR 5351."""
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,91 @@ from tests.tui_gateway.test_prompt_submission_aurora import journal as journal  
 from tests.tui_gateway.test_prompt_submission_identity import live as live  # noqa: PLC0414
 from tests.tui_gateway.test_prompt_submission_identity import _submit
 from tui_gateway import owner_forward, server
+
+
+def test_concurrent_public_submits_cannot_publish_a_stale_retirement(live, monkeypatch):
+    sid, _, session, _, emitted = live
+    captured_a = threading.Event()
+    release_a = threading.Event()
+    publishing_b = threading.Event()
+    emit = server._emit
+    publish = server._submission_publish
+    replies = {}
+
+    def delayed_emit(event, target, payload=None):
+        if event == "session.info" and isinstance(payload, dict):
+            ids = [r["input_id"] for r in payload.get("pending_submissions", [])]
+            if ids == ["a"]:
+                captured_a.set()
+                assert release_a.wait(5)
+        return emit(event, target, payload)
+
+    def observed_publish(target, context):
+        if threading.current_thread().name == "submit-b":
+            publishing_b.set()
+        return publish(target, context)
+
+    monkeypatch.setattr(server, "_emit", delayed_emit)
+    monkeypatch.setattr(server, "_submission_publish", observed_publish)
+    a = threading.Thread(target=lambda: replies.update(a=_submit(sid, "A", "a")))
+    b = threading.Thread(name="submit-b", target=lambda: replies.update(b=_submit(sid, "B", "b", queued=True)))
+    a.start()
+    try:
+        assert captured_a.wait(5)
+        b.start()
+        assert publishing_b.wait(5)
+        # On the old handler B overtakes A. A serialized publisher instead waits here.
+        b.join(0.5)
+    finally:
+        release_a.set()
+        a.join(5)
+        if b.ident is not None:
+            b.join(5)
+    assert not a.is_alive() and not b.is_alive()
+    assert replies["a"]["result"]["status"] == "started"
+    assert replies["b"]["result"]["status"] == "queued"
+    server._submission_publish(sid, session)
+    snapshots = [[r["input_id"] for r in payload["pending_submissions"]]
+                 for event, _, payload in emitted if event == "session.info"
+                 and isinstance(payload, dict) and "pending_submissions" in payload]
+    assert snapshots == [["a"], ["a", "b"]], snapshots
+    assert snapshots[-1] == [r["input_id"] for r in server._submission_snapshot(session)["pending_submissions"]]
+
+
+@pytest.mark.parametrize("owner_text", [None, "normalized owner message"])
+def test_identified_forwarding_retains_text_in_resume_snapshots(live, monkeypatch, tmp_path, owner_text):
+    sid, key, session, _, emitted = live
+    monkeypatch.setattr(server, "_ensure_active_session_slot",
+                        lambda *_: SimpleNamespace(ledger_status="started", reason="SESSION_OWNER_BUSY"))
+    monkeypatch.setattr(owner_forward, "forwardable", lambda *_: True)
+    relays = []
+
+    def owner(target, context, text, *, submission_id):
+        relay = owner_forward._Relay(target, context, key, tmp_path, None, text, server._emit,
+                                     submission_id=submission_id)
+        relays.append(relay)
+        relay._owner_state("owner-b", "queued")
+        row = {"admission_id": "owner-b", "status": "queued"}
+        if owner_text is not None:
+            row["user"] = owner_text
+        relay._pending({"payload": {"pending": [row]}}, "owner-b")
+        return {"status": "queued", "admission_id": "owner-b"}
+
+    monkeypatch.setattr(owner_forward, "forward_prompt", owner)
+    assert _submit(sid, "\x1b[200~actual pending message\x1b[201~", "b")["result"]["status"] == "queued"
+    expected = owner_text or "actual pending message"
+    pending = server._submission_snapshot(session)["pending_submissions"]
+    assert pending == [{"admission_id": "owner-b", "input_id": "b", "status": "queued", "user": expected}]
+    # A reconnect has no composer queue; both resume and pushed frames supply the text.
+    frames = [p["pending_submissions"] for event, _, p in emitted
+              if event == "session.info" and isinstance(p, dict) and "pending_submissions" in p]
+    assert frames[-1] == pending
+    relays[-1]._owner_state("owner-b", "started")
+    assert server._submission_snapshot(session)["pending_submissions"][0] == {**pending[0], "status": "started"}
+    assert _submit(sid, "actual pending message", "b")["result"]["status"] == "queued"
+    assert server._submission_snapshot(session)["pending_submissions"][0]["user"] == expected
+    relays[-1]._owner_state("owner-b", "terminal")
+    assert server._submission_snapshot(session) == {"pending_submissions": []}
 
 
 def test_owner_replay_uses_the_original_normalized_payload(live, monkeypatch):

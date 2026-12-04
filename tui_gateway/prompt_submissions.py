@@ -279,7 +279,8 @@ def _submission_owner_replay(rid, sid: str, session: dict, submission_id: str, p
     return _submission_admitted(sid, session, submission_id, response, forward_token=token)
 
 
-def _submission_owner_pending(sid: str, session: dict, submission_id: str, admission_id: str, status: str) -> None:
+def _submission_owner_pending(sid: str, session: dict, submission_id: str, admission_id: str, status: str,
+                              text: str | None = None) -> None:
     """Retain owner-held work independently of local running/queue absence."""
     with session["history_lock"]:
         states = session.setdefault("_submission_owner_states", {})
@@ -292,8 +293,9 @@ def _submission_owner_pending(sid: str, session: dict, submission_id: str, admis
         if status == "terminal":
             pending.pop(submission_id, None)
         elif status in {"queued", "started"}:
+            user = text if isinstance(text, str) else pending.get(submission_id, {}).get("user", "")
             pending[submission_id] = {"admission_id": admission_id, "input_id": submission_id,
-                                      "status": status, "user": ""}
+                                      "status": status, "user": user}
         token = session.get("_submission_forward_tokens", {}).get(submission_id)
     if status == "terminal" and token:
         _submission_transition(session, submission_id, "owner_terminal", token)
@@ -421,19 +423,22 @@ def _submission_publish(sid: str, session: dict) -> None:
     """Push changed snapshots; resume also reads them independently of this global push cache."""
     if "_submission_ledger" not in session:
         return
-    with session["history_lock"]:
-        if not session.get("running"):
-            session.pop("_turn_submission_ids", None)
-        snapshot = _submission_snapshot(session, locked=True)
-        if not snapshot:
-            return
-        listed = snapshot["pending_submissions"]
-        if listed == session.get("_submission_listed"):
-            return
-        session["_submission_listed"] = listed
-    with contextlib.suppress(Exception):
-        _emit("session.info", sid, {"stored_session_id": str(session.get("session_key") or ""),
-                                    "pending_submissions": listed})
+    # A later capture must not overtake an earlier delivery: clients treat absence
+    # as retirement. Do not hold history_lock while emitting to external listeners.
+    with session.setdefault("_submission_publish_lock", threading.RLock()):
+        with session["history_lock"]:
+            if not session.get("running"):
+                session.pop("_turn_submission_ids", None)
+            snapshot = _submission_snapshot(session, locked=True)
+            if not snapshot:
+                return
+            listed = snapshot["pending_submissions"]
+            if listed == session.get("_submission_listed"):
+                return
+            session["_submission_listed"] = listed
+        with contextlib.suppress(Exception):
+            _emit("session.info", sid, {"stored_session_id": str(session.get("session_key") or ""),
+                                        "pending_submissions": listed})
 
 
 def register(server) -> None:
