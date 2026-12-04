@@ -402,12 +402,12 @@ def _submission_correction_lock(session: dict):
     return session.setdefault("_submission_correction_lock", threading.RLock())
 
 
-def _submission_try_steer(session: dict, agent, text: str, identity: str) -> bool:
+def _submission_try_steer(session: dict, agent, text: str, identity: str, method: str = "steer") -> bool:
     """Ticket canonical corrections; older agents without exact settlement queue instead."""
     if not callable(getattr(agent, "withdraw_steer", None)):
         return False
     ticket = object()
-    if not agent.steer(text, ticket=ticket):
+    if not getattr(agent, method)(text, ticket=ticket):
         return False
     session.setdefault("_submission_steers", []).append((agent, ticket, text, identity))
     return True

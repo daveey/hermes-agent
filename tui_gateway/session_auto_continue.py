@@ -185,7 +185,8 @@ def _ac_inflight_original(session: dict) -> str:
 
 def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[str] | None = None,
                     turn_author: dict | None = None, submission_id: str | None = None) -> dict | None:
-    envelope = _enqueue_prompt_envelope(session, text, transport, image_paths, turn_author)
+    envelope = _enqueue_prompt_envelope(session, text, transport, image_paths, turn_author,
+                                        **({"identified": True} if submission_id else {}))
     if envelope is not None and submission_id:
         # A merge carries every admission it absorbed: each identity stays pending until the envelope runs.
         envelope.setdefault("submission_ids", []).append(submission_id)
@@ -193,7 +194,7 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
 
 
 def _enqueue_prompt_envelope(session: dict, text: Any, transport: Any, image_paths: list[str] | None,
-                             turn_author: dict | None) -> dict | None:
+                             turn_author: dict | None, *, identified: bool = False) -> dict | None:
     """Queue a message for the next turn. Text-only arrivals share a slot and merge losslessly (like the
     consecutive-user merge in ``repair_message_sequence``); image-bearing and authored ones stay separate
     envelopes so attachment chronology and the sender survive. ``transport`` is pinned so the drained turn
@@ -205,8 +206,8 @@ def _enqueue_prompt_envelope(session: dict, text: Any, transport: Any, image_pat
     # See #84417.
     _drop_queued_duplicates_of_inflight_user(session)
     text_only = not image_paths and isinstance(text, str)
-    # A text-only self-copy of the live prompt would restart it on drain; an authored copy is another sender's message.
-    if text_only and not turn_author and text.strip() == _ac_inflight_original(session) != "":
+    # Legacy self-copies would restart the live prompt. An identity or author names distinct work.
+    if text_only and not identified and not turn_author and text.strip() == _ac_inflight_original(session) != "":
         return None
     queued = {"text": text, "transport": transport, **({"image_paths": image_paths} if image_paths else {}),
               **({"turn_author": turn_author} if turn_author else {})}
@@ -227,7 +228,7 @@ def _enqueue_prompt_envelope(session: dict, text: Any, transport: Any, image_pat
 def _sanitize_queued_entry_vs_inflight_user(entry: Any, original: str) -> dict | None:
     """Drop (``None``) a text-only self-duplicate of the live user text, or rewrite a merged slot
     ``"{original}\\n\\n{later}"`` to ``later`` so the correction survives without re-firing the original. Image-bearing
-    and authored envelopes are left alone: chronology and the sender's own words are kept.
+    and authored/identified envelopes are left alone: chronology and the sender's own words are kept.
 
     Returns ``None`` to drop the envelope, or a (possibly rewritten) dict to keep. A merged slot
     ``"{original}\\n\\n{later}"`` (from ``_enqueue_prompt``'s consecutive text merge) is rewritten to just
@@ -236,7 +237,8 @@ def _sanitize_queued_entry_vs_inflight_user(entry: Any, original: str) -> dict |
     if not isinstance(entry, dict):
         return None
     text = entry.get("text")
-    if not original or entry.get("image_paths") or entry.get("turn_author") or not isinstance(text, str):
+    if (not original or entry.get("submission_ids") or entry.get("image_paths")
+            or entry.get("turn_author") or not isinstance(text, str)):
         return entry
     # A lossless text-merge may have glued the live original onto a later follow-up: keep the remainder.
     rest = next((text[len(original + sep):] for sep in ("\n\n", "\n") if text.startswith(original + sep)), text).strip()
@@ -297,8 +299,8 @@ def _ac_try_correction(rid, session: dict, agent: Any, method: str, plain_text: 
     self-duplicates so the live turn's original text is not re-fired after settle, and return the ``status`` reply.
     None → caller falls through to the queue path."""
     try:
-        if submission_id and method == "steer":
-            accepted = _submission_try_steer(session, agent, plain_text, submission_id)
+        if submission_id:
+            accepted = _submission_try_steer(session, agent, plain_text, submission_id, method)
         else:
             accepted = getattr(agent, method)(plain_text)
         if not accepted:
@@ -574,7 +576,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     dispatch_failed = False
     try:
         if not use_compute_host:
-            _run_prompt_submit(rid, sid, session, queued["text"], **kwargs, **author_kwargs)
+            dispatch_failed = _run_prompt_submit(rid, sid, session, queued["text"], **kwargs, **author_kwargs) is False
         elif (resp := _submit_prompt_to_compute_host(rid, sid, session, queued["text"], **kwargs)).get("error"):
             with session["history_lock"]:
                 session["running"] = False
@@ -586,6 +588,10 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         _notif_release_claim(session, claim)
         dispatch_failed = True
     if dispatch_failed:
+        # No worker/finalizer may have started. Retire only this claim and publish
+        # its settled state even when inline followups return without another info.
+        _notif_release_claim(session, claim)
+        _submission_publish(sid, session)
         with session["history_lock"]:
             drain_next = bool(session.get("queued_prompt")) and not session.get("_turn_cancel_requested")
         if drain_next:
