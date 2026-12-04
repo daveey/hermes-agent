@@ -72,9 +72,11 @@ class _StoredClient(ak.AuroraKanbanClient):
     def __init__(self, card):
         self.card = copy.deepcopy(card)
         self.patches = []
+        self.reads = 0
 
     def get_card(self, cid):
         assert cid == self.card["id"]
+        self.reads += 1
         return {"card": copy.deepcopy(self.card)}
 
     def update_card(self, cid, body):
@@ -109,6 +111,8 @@ def test_canonical_update_invalidates_removed_requirement_but_keeps_new_labels()
                          "required_capabilities": ["capability:terminal"],
                          "metadata": {"kanban_requirements": {"requires": ["terminal"], "runs_on": []}}})
     result = ak.patch_card("t_existing", {"required_capabilities": ["linux"]}, client=cli)
+    assert cli.reads == 0
+    assert cli.card["metadata"]["kanban_requirements"] == {"requires": [], "runs_on": ["linux"]}
     assert result["task"]["requires"] == []
     assert result["task"]["runs_on"] == ["linux"]
 
@@ -157,6 +161,11 @@ def test_direct_creation_single_input_classes(aurora, fields, caps, tools):
     result = ak.create_card_from_fields(title="Synthetic", client=ak.AuroraKanbanClient(aurora.url), **fields)
     assert result["card"]["required_capabilities"] == caps
     assert result["task"]["requires"] == tools
+    stamp = result["card"]["metadata"].get("kanban_requirements")
+    if "required_capabilities" in fields:
+        assert stamp is None
+    else:
+        assert stamp == {"requires": tools, "runs_on": fields.get("runs_on", [])}
 
 
 def test_requirement_edit_refuses_a_concurrent_version_change():
@@ -171,4 +180,27 @@ def test_requirement_edit_refuses_a_concurrent_version_change():
     with pytest.raises(AssertionError):
         ak.patch_card("t_existing", {"requires": ["terminal"]}, client=cli)
     assert cli.patches == []
+    assert cli.card["required_capabilities"] == ["linux"]
+
+
+def test_stale_provenance_is_filtered_and_server_added_labels_are_retained():
+    card = {"id": "t_stamped", "required_capabilities": ["linux", "capability:hub-write"],
+            "metadata": {"kanban_requirements": {"requires": ["terminal"], "runs_on": []}}}
+    task = ak.translate_card(card)
+    assert task["requires"] == []
+    assert task["runs_on"] == ["linux", "capability:hub-write"]
+
+
+def test_native_card_without_capabilities_is_valid():
+    task = ak.translate_card({"id": "t_empty"})
+    assert task["requires"] == []
+    assert task["runs_on"] == []
+
+
+def test_unrelated_edit_does_not_read_or_rewrite_requirements():
+    cli = _StoredClient({"id": "t_existing", "version": 3,
+                         "required_capabilities": ["linux"], "metadata": {}})
+    ak.patch_card("t_existing", {"title": "Renamed"}, client=cli)
+    assert cli.reads == 0
+    assert cli.patches == [{"actor": "user", "title": "Renamed"}]
     assert cli.card["required_capabilities"] == ["linux"]
