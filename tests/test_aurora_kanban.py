@@ -692,7 +692,8 @@ def test_lanes_attention_and_session_ask_coverage() -> None:
 
     s_linked, s_clean = sessions
     assert s_linked["kanban_blocked"] == 1
-    assert s_linked["kanban_active"] == 2  # t_ask_linked + t_ask_dep
+    assert s_linked["kanban_active"] == 1  # t_ask_dep only; human-ask t_ask_linked is in kanban_blocked
+    assert s_linked["kanban_parked"] == 1  # t_ask_dep is dependency-blocked, not running
     assert s_linked["needs_you"] == [{"kind": "card", "ref": "default/t_ask_linked", "question": "Approve rollout?"}]
     st = s_linked["outcome"]["status"]
     assert st["status_version"] == 1

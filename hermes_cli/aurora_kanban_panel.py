@@ -1688,6 +1688,93 @@ def _stamp_external_wait_outcome(
     )
 
 
+def _is_parked_active_card(card: Mapping[str, Any]) -> bool:
+    """True when a non-human-ask open card is parked (neither running nor claimable)."""
+    status = str(card.get("status") or "")
+    if status in ("scheduled", "triage", "todo", "blocked"):
+        return True
+    if status == "ready" and int(card.get("unmet_dependencies") or 0) > 0:
+        return True
+    return False
+
+
+def _stamp_queued_card_observations(
+    row: dict[str, Any],
+    queued_cards: list[dict[str, Any]],
+    *,
+    now: float,
+    gw: str,
+    prof: str,
+) -> None:
+    """Stamp v1 queued ``execution_observations`` for claimable ready cards on a session row."""
+    existing = row.get("execution_observations")
+    non_card_obs = [
+        o for o in (existing if isinstance(existing, list) else ())
+        if not (isinstance(o, Mapping) and isinstance(o.get("identity"), Mapping) and o["identity"].get("kind") == "card")
+    ]
+    if not queued_cards:
+        if non_card_obs:
+            row["execution_observations"] = non_card_obs
+        else:
+            row.pop("execution_observations", None)
+        return
+
+    ak = _ak()
+    card_obs: list[dict[str, Any]] = []
+    try:
+        from hermes_cli.execution_observations import project as _project_obs
+
+        session_id = str(row.get("id") or "")
+        for c in queued_cards:
+            cid = str(c.get("id") or "")
+            if not cid:
+                continue
+            obs_at = min(ak._parse_iso_epoch_s(c.get("updated_at")) or now, now)
+            rev = f"aurora/{cid}/ready/{int(obs_at)}"
+            card_obs.append(
+                _project_obs(
+                    {
+                        "version": 1,
+                        "identity": {
+                            "kind": "card",
+                            "work_id": cid,
+                            "gateway": gw,
+                            "profile": prof,
+                            "board": ak._card_board_slug(c),
+                            "generation": max(1, int(c.get("run_count") or 0) + 1),
+                        },
+                        "owner": {
+                            "gateway": gw,
+                            "profile": prof,
+                            "session": session_id,
+                        },
+                        "state": "queued",
+                        "source": "kanban.card",
+                        "source_revision": rev,
+                        "evidence_refs": [rev],
+                        "observed_at": now,
+                        "valid_until": now + 180.0,
+                        "last_activity": obs_at,
+                        "last_activity_kind": "heartbeat",
+                        "last_progress": None,
+                        "last_progress_kind": None,
+                        "last_progress_ref": None,
+                        "wait": None,
+                    },
+                    now=now,
+                    source_class="sidebar",
+                )
+            )
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        _log.debug("aurora_kanban: queued execution_observations projection skipped", exc_info=True)
+
+    merged = non_card_obs + card_obs
+    if merged:
+        row["execution_observations"] = merged
+    else:
+        row.pop("execution_observations", None)
+
+
 def _annotate_single_row(
     row: dict[str, Any],
     *,
@@ -1704,17 +1791,27 @@ def _annotate_single_row(
     owned = _collect_row_owned_cards(row, by_sid)
     running_cards = [c for c in owned if c.get("status") == "running"]
     blocked_cards = [c for c in owned if ak._is_human_ask_card(c)]
-    parked_cards = [c for c in owned if c.get("status") in ("scheduled", "triage")]
+    active_cards = [c for c in owned if not ak._is_human_ask_card(c)]
+    parked_cards = [c for c in active_cards if _is_parked_active_card(c)]
+    queued_cards = [
+        c for c in active_cards
+        if c.get("status") == "ready" and int(c.get("unmet_dependencies") or 0) == 0
+    ]
     waiting_ids = sorted(str(c["id"]) for c in owned if c.get("id"))
 
-    if owned:
-        row["kanban_active"] = len(owned)
-        row["kanban_waiting_on"] = waiting_ids[:50]
+    if active_cards:
+        row["kanban_active"] = len(active_cards)
         row["kanban_parked"] = len(parked_cards)
     else:
         row.pop("kanban_active", None)
-        row.pop("kanban_waiting_on", None)
         row.pop("kanban_parked", None)
+
+    if waiting_ids:
+        row["kanban_waiting_on"] = waiting_ids[:50]
+    else:
+        row.pop("kanban_waiting_on", None)
+
+    _stamp_queued_card_observations(row, queued_cards, now=now, gw=gw, prof=prof)
 
     if running_cards:
         row["kanban_running"] = len(running_cards)

@@ -355,7 +355,9 @@ class TestAuroraKanbanContract(unittest.TestCase):
         row = rows[0]
         assert_row_matches_projection_manifest(row)
         self.assertEqual(row["kanban_blocked"], 1)
-        self.assertEqual(row["kanban_active"], 1)
+        self.assertNotIn("kanban_active", row)
+        self.assertNotIn("kanban_parked", row)
+        self.assertEqual(row["kanban_waiting_on"], ["t_ask_0001"])
         self.assertEqual(len(row["needs_you"]), 1)
         self.assertEqual(row["needs_you"][0]["kind"], "card")
         self.assertEqual(row["needs_you"][0]["ref"], "default/t_ask_0001")
@@ -1736,6 +1738,130 @@ class TestAuroraKanbanContract(unittest.TestCase):
 
         facts = stranded_census.facts(card, deps=[], deps_unknown=False, now=NOW_S)
         self.assertEqual(facts.get("probe"), "curl -fsS https://vendor.example/healthz")
+
+    def test_parked_and_queued_cards_never_inflate_running_count(self) -> None:
+        """Dependency-blocked, todo, ready-with-unmet-deps, claimable ready, and human-ask cards
+        must not inflate Desktop's Blue: Running count (kanban_active - kanban_parked - queued).
+        """
+        cards = [
+            {
+                "id": "t_run_1",
+                "title": "Actually running",
+                "status": "running",
+                "lane": "default",
+                "owning_session_id": "sess-mix",
+                "unmet_dependencies": 0,
+                "red": False,
+                "updated_at": _iso(NOW_S - 60),
+                "metadata": {"board": "default"},
+            },
+            {
+                "id": "t_dep_blk_1",
+                "title": "Blocked on dependency",
+                "status": "blocked",
+                "block_kind": "dependency",
+                "lane": "default",
+                "owning_session_id": "sess-mix",
+                "unmet_dependencies": 1,
+                "red": False,
+                "updated_at": _iso(NOW_S - 120),
+                "metadata": {"board": "default"},
+            },
+            {
+                "id": "t_transient_blk_1",
+                "title": "Blocked on transient external error",
+                "status": "blocked",
+                "block_kind": "transient",
+                "lane": "default",
+                "owning_session_id": "sess-mix",
+                "unmet_dependencies": 0,
+                "red": False,
+                "updated_at": _iso(NOW_S - 180),
+                "metadata": {"board": "default"},
+            },
+            {
+                "id": "t_todo_1",
+                "title": "Todo behind parent",
+                "status": "todo",
+                "lane": "default",
+                "owning_session_id": "sess-mix",
+                "unmet_dependencies": 1,
+                "red": False,
+                "updated_at": _iso(NOW_S - 240),
+                "metadata": {"board": "default"},
+            },
+            {
+                "id": "t_ready_unmet_1",
+                "title": "Ready with unmet dep",
+                "status": "ready",
+                "lane": "default",
+                "owning_session_id": "sess-mix",
+                "unmet_dependencies": 1,
+                "red": False,
+                "updated_at": _iso(NOW_S - 200),
+                "metadata": {"board": "default"},
+            },
+            {
+                "id": "t_ready_claimable_1",
+                "title": "Ready waiting for worker",
+                "status": "ready",
+                "lane": "default",
+                "owning_session_id": "sess-mix",
+                "unmet_dependencies": 0,
+                "red": False,
+                "updated_at": _iso(NOW_S - 90),
+                "metadata": {"board": "default"},
+            },
+            {
+                "id": "t_human_ask_1",
+                "title": "Waiting on human approval",
+                "status": "blocked",
+                "block_kind": "human",
+                "lane": "default",
+                "owning_session_id": "sess-mix",
+                "unmet_dependencies": 0,
+                "red": True,
+                "blocking_question": "Approve deploy?",
+                "updated_at": _iso(NOW_S - 300),
+                "metadata": {"board": "default"},
+            },
+        ]
+        cli = FakeAuroraClient(cards=cards)
+        existing_turn_obs = {
+            "version": 1,
+            "identity": {"kind": "turn", "work_id": "turn_1", "gateway": "hub", "profile": "default"},
+            "owner": {"gateway": "hub", "profile": "default", "session": "sess-mix"},
+            "state": "running",
+            "source": "turn.lease",
+            "source_revision": "turn_1",
+            "evidence_refs": ["turn_1"],
+            "observed_at": NOW_S - 10,
+            "valid_until": NOW_S + 170,
+        }
+        row = _make_session_row("sess-mix")
+        row["execution_observations"] = [existing_turn_obs]
+        with patch.object(ak, "_aurora_wait_history_samples", return_value=[]):
+            ak.annotate_kanban_activity_aurora([row], client=cli, gateway="hub", profile="default")
+
+        assert_row_matches_projection_manifest(row)
+        # 6 non-human cards in kanban_active: 1 running + 4 parked + 1 claimable ready.
+        self.assertEqual(row["kanban_active"], 6)
+        self.assertEqual(row["kanban_parked"], 4)
+        self.assertEqual(row["kanban_running"], 1)
+        self.assertEqual(row["kanban_blocked"], 1)
+        self.assertEqual(len(row["needs_you"]), 1)
+        # Claimable ready card gets a queued execution_observation; existing turn obs is preserved.
+        obs = row.get("execution_observations", [])
+        card_obs = [o for o in obs if o.get("identity", {}).get("kind") == "card"]
+        turn_obs = [o for o in obs if o.get("identity", {}).get("kind") == "turn"]
+        self.assertEqual(len(turn_obs), 1)
+        self.assertEqual(len(card_obs), 1)
+        self.assertEqual(card_obs[0]["state"], "queued")
+        self.assertEqual(card_obs[0]["identity"]["work_id"], "t_ready_claimable_1")
+        # Desktop Blue = kanban_active - kanban_parked - queued == 1 (exact running count).
+        live = row["kanban_active"] - row["kanban_parked"]
+        queued = sum(1 for o in card_obs if o["state"] == "queued")
+        self.assertEqual(live - queued, 1)
 
 
 if __name__ == "__main__":
