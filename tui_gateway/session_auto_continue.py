@@ -516,6 +516,9 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         queue_generation = int(session.get("_queued_prompt_generation", 0))
         _ac_set_queue(session, session.get("queued_prompts") or [])
         session["running"] = True
+        # Queue removal and turn custody are one history-locked transfer: off-lock dispatch
+        # selection must never expose this accepted envelope as terminal or absent.
+        session["_turn_submission_ids"] = list(queued.get("submission_ids") or ())
         session["_notif_turn_claim"] = claim = object()  # the exception release below frees only this claim
         queued_transport = queued.get("transport")
         # The queuer's transport is pinned so the drained turn reaches the client that sent it — but
@@ -555,8 +558,6 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             session["_submit_user_row"] = dispatch_row
         else:
             session.pop("_submit_user_row", None)
-        # The envelope's admissions are now this turn's (``pending_submissions`` lists them as started).
-        session["_turn_submission_ids"] = list(queued.get("submission_ids") or ())
     _submission_publish(sid, session)
     # The compute-host frame has no author field, so only the inline runner receives it.
     author_kwargs = {"turn_author": queued["turn_author"]} if queued.get("turn_author") else {}
