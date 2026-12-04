@@ -71,6 +71,7 @@ def _submission_status(session: dict, submission_id: str) -> str:
 def _submission_record(session: dict, submission_id: str) -> dict | None:
     """Latest durable transition, or None on unavailable storage (never proof of absence)."""
     key = str(session.get("session_key") or "")
+    session["_submission_reconciliation_unknown"] = True
     if not key:
         return None
     try:
@@ -78,16 +79,22 @@ def _submission_record(session: dict, submission_id: str) -> dict | None:
             if persistence is None:
                 return None
             root = persistence.lineage.conversation_root(key) or key
-            after, found = 0, {}
+            after, records = 0, {}
             while True:
                 rows = persistence.messages.session_events(
                     root, event_kind=EVENT_KIND, after_id=after, limit=1000, include_lineage=True)
                 for row in rows:
                     metadata = dict(row.metadata or {})
-                    if metadata.get("submission_id", row.dedupe_key) == submission_id:
-                        found = {"state": "admitted", **metadata}
+                    identity = metadata.get("submission_id", row.dedupe_key)
+                    if isinstance(identity, str):
+                        records[identity] = {"state": "admitted", **metadata}
                 if len(rows) < 1000:
-                    return found
+                    with session["history_lock"]:
+                        forwarded = {i: r.get("nonce", "") for i, r in records.items() if r["state"] == "forwarded"}
+                        session["_submission_forward_tokens"] = forwarded
+                        session["_submission_owner_unresolved"] = set(forwarded) - session.get("_submission_owner_states", {}).keys()
+                        session["_submission_reconciliation_unknown"] = False
+                    return records.get(submission_id, {})
                 after = rows[-1].id
     except Exception:
         logger.warning("prompt submission journal read failed for %s", key, exc_info=True)
@@ -145,7 +152,7 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
                 return _err(rid, 4009, "submission identity store unavailable; nothing dispatched")
             if record.get("state") == "reserved":
                 return _err(rid, 4009, "submission admission unresolved; refusing duplicate dispatch")
-            if record.get("state") == "forwarded":
+            if record.get("state") in {"forwarded", "owner_terminal"}:
                 ledger[submission_id] = "forwarded"
             elif record.get("state") != "admitted":
                 work = {"text": (params or {}).get("text", ""), "queued": bool((params or {}).get("queued"))}
@@ -178,10 +185,14 @@ def _submission_forward(session: dict, submission_id: str | None) -> bool:
         return True
     with _RESERVE_LOCK:
         nonce = session.get("_submission_reservations", {}).get(submission_id)
-        if not nonce or _submission_transition(session, submission_id, "forwarded", nonce) is None:
+        forwarded = _submission_transition(session, submission_id, "forwarded", nonce) if nonce else None
+        if forwarded is None:
             return False
         session["_submission_reservations"].pop(submission_id, None)
         _submission_ledger(session)[submission_id] = "forwarded"
+        with session["history_lock"]:
+            session.setdefault("_submission_forward_tokens", {})[submission_id] = forwarded["nonce"]
+            session.setdefault("_submission_owner_unresolved", set()).add(submission_id)
     return True
 
 
@@ -204,12 +215,16 @@ def _submission_owner_pending(sid: str, session: dict, submission_id: str, admis
         if status not in rank or rank.get(states.get(submission_id), -1) > rank[status]:
             return
         states[submission_id] = status
+        session.setdefault("_submission_owner_unresolved", set()).discard(submission_id)
         pending = session.setdefault("_submission_owner_pending", {})
         if status == "terminal":
             pending.pop(submission_id, None)
         elif status in {"queued", "started"}:
             pending[submission_id] = {"admission_id": admission_id, "input_id": submission_id,
                                       "status": status, "user": ""}
+        token = session.get("_submission_forward_tokens", {}).get(submission_id)
+    if status == "terminal" and token:
+        _submission_transition(session, submission_id, "owner_terminal", token)
     _submission_publish(sid, session)
 
 
@@ -230,13 +245,6 @@ def _submission_admitted(sid: str, session: dict, submission_id: str, response: 
             _submission_owner_pending(sid, session, submission_id, result.get("admission_id") or submission_id, status)
         result.update(status=status, submission_id=submission_id)
         return response
-    if status == "started":
-        with session["history_lock"]:
-            ids = session.setdefault("_turn_submission_ids", [])
-            if legacy == "streaming":
-                ids[:] = []  # a fresh turn: whatever the last one carried has settled
-            if submission_id not in ids:
-                ids.append(submission_id)
     if result.get("forwarded") is not True:
         # A forwarded prompt is journaled by the owner's ledger under this same identity.
         nonce = session.get("_submission_reservations", {}).pop(submission_id, "")
@@ -273,6 +281,9 @@ def _submission_publish(sid: str, session: dict) -> None:
     if "_submission_ledger" not in session:
         return
     with session["history_lock"]:
+        # No authoritative absence until every durable forwarded identity has an owner observation.
+        if session.get("_submission_reconciliation_unknown") or session.get("_submission_owner_unresolved"):
+            return
         if not session.get("running"):
             session.pop("_turn_submission_ids", None)
         listed = _submission_pending(session)

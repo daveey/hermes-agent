@@ -12,6 +12,9 @@ from tests.tui_gateway.test_prompt_submission_identity import _submit, _user_row
 def test_crash_after_dispatch_before_receipt_cannot_dispatch_again(live, monkeypatch):
     sid, key, session, db, _ = live
     settle = server._submission_admitted
+    observed = []
+    monkeypatch.setattr(server, "_run_after_agent_ready",
+                        lambda *_: observed.append(server._submission_journaled(session, "crash-id")))
 
     def crash(*args):
         raise RuntimeError("cold crash before receipt")
@@ -19,6 +22,8 @@ def test_crash_after_dispatch_before_receipt_cannot_dispatch_again(live, monkeyp
     monkeypatch.setattr(server, "_submission_admitted", crash)
     with pytest.raises(RuntimeError, match="cold crash"):
         _submit(sid, "crash boundary", "crash-id")
+    session["_run_thread"].join(5)
+    assert observed == [True], "the real dispatch must observe the durable reservation"
     monkeypatch.setattr(server, "_submission_admitted", settle)
     session.pop("_submission_ledger", None)
     session["running"] = False

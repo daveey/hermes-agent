@@ -831,6 +831,8 @@ def _lock_in_submit_turn(
             if err is not None:
                 return err, {}
         session["running"] = True
+        identity = _submission_id_param(params)
+        session["_turn_submission_ids"] = [identity] if identity else []
         session.pop("_notif_turn_claim", None)  # a stale dispatcher claim never releases this turn
         session["_turn_cancel_requested"] = False
         session["last_active"] = time.time()

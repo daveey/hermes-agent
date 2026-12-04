@@ -463,6 +463,7 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
             return None  # turn ended since prompt.submit's busy check; caller retries on the idle session
         # Typed while the turn ran, in any busy mode: the running turn no longer counts as unattended.
         session["_turn_user_input"] = True
+        turn_submission_ids = session.setdefault("_turn_submission_ids", [])
         image_paths = list(session.get("attached_images", []))
         if image_paths:
             session["attached_images"] = []  # claim now so a later paste isn't consumed when the turn yields
@@ -476,6 +477,9 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
         method, status = {"steer": ("steer", "steered"), "interrupt": ("redirect", "redirected")}.get(mode, (None, None))
         if (method and supported[mode]
                 and (resp := _ac_try_correction(rid, session, agent, method, plain_text, status)) is not None):
+            with session["history_lock"]:
+                if submission_id and session.get("running") and session.get("_turn_submission_ids") is turn_submission_ids:
+                    turn_submission_ids.append(submission_id)
             return resp
     # Queue before asking the live turn to stop. Never call a provider/compute-host method under history_lock: an
     # interrupt can wait behind the op it cancels.
