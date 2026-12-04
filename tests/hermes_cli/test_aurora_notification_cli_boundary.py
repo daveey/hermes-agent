@@ -7,6 +7,22 @@ import pytest
 from hermes_cli import aurora_kanban, aurora_kanban_dispatch, kanban_parser
 from hermes_cli.aurora_notifications import client as producer, command
 from tests.hermes_cli.test_aurora_notification_bindings import KEY, Client
+from hermes_cli import control_plane
+
+
+@pytest.mark.parametrize('action', ['notify-subscribe', 'notify-unsubscribe'])
+@pytest.mark.parametrize('enabled,url', [(True, ''), (False, 'https://cp.example'), (True, 'https://cp.example')])
+def test_parser_matches_dispatch_activation(monkeypatch, capsys, action, enabled, url):
+    monkeypatch.setattr(aurora_kanban, 'is_enabled', lambda: enabled)
+    monkeypatch.setattr(control_plane, 'configured_url', lambda: url)
+    monkeypatch.setattr(command, 'get_session_env', lambda name: None)
+    monkeypatch.setattr(command, 'get_active_profile_name', lambda: 'default')
+    monkeypatch.setattr(producer, 'get_secret_str', lambda name: json.dumps(KEY))
+    args = parse([action, 'card-a', '--session-id', 'session-a', '--json'])
+    client = Client()
+    assert aurora_kanban_dispatch.try_cli_dispatch(action, args, client=client) == 0
+    assert json.loads(capsys.readouterr().out)['binding']['session_id'] == 'session-a'
+    assert len(client.calls) == 1
 
 
 def parse(argv):
@@ -47,6 +63,7 @@ def test_supplied_conflicting_target_rejected(monkeypatch, capsys, flag):
 @pytest.mark.parametrize('action', ['notify-subscribe', 'notify-unsubscribe'])
 def test_sqlite_still_requires_legacy_address(monkeypatch, action):
     monkeypatch.setattr(aurora_kanban, 'is_enabled', lambda: False)
+    monkeypatch.setattr(control_plane, 'configured_url', lambda: '')
     with pytest.raises(SystemExit) as error:
         parse([action, 'card-a', '--session-id', 'session-a'])
     assert error.value.code == 2

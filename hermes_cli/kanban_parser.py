@@ -44,8 +44,15 @@ def _add_commands(sub: argparse._SubParsersAction, specs) -> None:
         p = sub.add_parser(name, **parser_kw)
         for flags, kw in args:
             if name in ("notify-subscribe", "notify-unsubscribe") and flags[0] in ("--platform", "--chat-id"):
+                from hermes_cli import control_plane
                 from hermes_cli.aurora_kanban import is_enabled
-                kw = {**kw, "required": not is_enabled()}
+                from hermes_cli.config_backend import ConfigBackendUnavailable
+                try:
+                    aurora_enabled = bool(is_enabled() or control_plane.configured_url())
+                except ConfigBackendUnavailable:
+                    # Parser construction must not break unrelated local commands.
+                    aurora_enabled = False
+                kw = {**kw, "required": not aurora_enabled}
             p.add_argument(*flags, **kw)
         if children:
             dest, child_specs = children
