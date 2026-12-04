@@ -360,6 +360,8 @@ def _schedule_fields(
     awaiting_why: Any = None,
     check_every: Any = None,
     clock_only: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+    tid: str = "",
 ) -> dict[str, Any]:
     """PATCH/schedule fields for a park: honored wake + escalation deadline written together."""
     from hermes_cli import aurora_actionability_stamp as stamp
@@ -376,6 +378,8 @@ def _schedule_fields(
         awaiting_why=awaiting_why,
         check_every=check_every,
         clock_only=clock_only,
+        env=env,
+        tid=tid,
     )
     meta.setdefault("awaiting", None)
     meta["clock_only"] = bool(clock_only)
@@ -755,9 +759,60 @@ def _tool_complete(
     return json.dumps(out)
 
 
+def _has_nonempty_wait_selector(wait_dict: Mapping[str, Any]) -> bool:
+    for key in ("target", "ref", "repo", "pr_number", "gh_run_id", "git_sha", "target_card_id"):
+        val = wait_dict.get(key)
+        if val in (None, "", False):
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        if isinstance(val, int) and int(val) < 1:
+            continue
+        return True
+    return False
+
+
+def _has_non_clock_continue_wait(
+    raw_wait: Any,
+    awaiting: Optional[Mapping[str, Any]],
+    *,
+    tid: str = "",
+) -> bool:
+    """Return True when ``wait`` or ``awaiting`` supplies a native Aurora CP non-clock wake trigger."""
+    from hermes_cli.aurora_structural import (
+        CARD_WAIT_KINDS,
+        CLOCK_WAIT_KINDS,
+        CP_WAITS_ENDPOINT_KINDS,
+        _parse_wait_input,
+    )
+
+    non_clock_kinds = CP_WAITS_ENDPOINT_KINDS - CLOCK_WAIT_KINDS - {"named_probe"}
+    wait_dict = _parse_wait_input(raw_wait)
+    if isinstance(wait_dict, Mapping):
+        kind = str(wait_dict.get("kind") or "").strip().lower()
+        if kind in non_clock_kinds and _has_nonempty_wait_selector(wait_dict):
+            if kind in CARD_WAIT_KINDS:
+                tcid = str(wait_dict.get("target_card_id") or wait_dict.get("target") or wait_dict.get("ref") or "").strip()
+                if not tcid or (tid and tcid == tid):
+                    return False
+            return True
+    if isinstance(awaiting, Mapping):
+        akind = str(awaiting.get("kind") or "").strip().lower()
+        aref = str(awaiting.get("ref") or "").strip()
+        if akind in non_clock_kinds and aref:
+            if akind in CARD_WAIT_KINDS and tid and aref == tid:
+                return False
+            return True
+    return False
+
+
 def _parse_continue_args(
     a: Mapping[str, Any],
+    *,
+    tid: str = "",
 ) -> tuple[str, int, str, Optional[int], Any] | str:
+    from hermes_cli.aurora_structural import clean_wake_check
+
     checkpoint = _redact_opt(a.get("checkpoint") or a.get("summary"))
     if not checkpoint:
         return "checkpoint is required — describe what is done, current state, and exact next steps"
@@ -772,12 +827,6 @@ def _parse_continue_args(
             return f"resume_after_seconds must be between 0 and {_CONTINUE_MAX_RESUME_S}"
     if a.get("clock_only") is not None and not isinstance(a.get("clock_only"), bool):
         return "clock_only must be true or false"
-    wake_check = str(a.get("wake_check") or "").strip()
-    if after > _CONTINUE_UNPROBED_MAX_S and not wake_check and not a.get("clock_only"):
-        return (
-            f"resume_after_seconds over {_CONTINUE_UNPROBED_MAX_S} needs wake_check "
-            "(or clock_only for a pure time wait)"
-        )
     raw_every = a.get("check_every") if a.get("check_every") is not None else a.get("wake_every_seconds")
     check_every: Optional[int] = None
     if raw_every is not None:
@@ -785,6 +834,20 @@ def _parse_continue_args(
             return "check_every must be an integer number of seconds"
         check_every = max(120, min(raw_every, 21600))
     awaiting = _ak()._normalize_awaiting(a.get("awaiting"), a.get("awaiting_why"))
+    wake_check = str(a.get("wake_check") or "").strip()
+    eff_wc = clean_wake_check(wake_check)
+    if (
+        after > _CONTINUE_UNPROBED_MAX_S
+        and not eff_wc
+        and not a.get("clock_only")
+        and not _has_non_clock_continue_wait(a.get("wait"), awaiting, tid=tid)
+    ):
+        return (
+            f"resume_after_seconds over {_CONTINUE_UNPROBED_MAX_S} requires a typed non-clock wait "
+            "(prefer wait={'kind': 'merge_queue'|'github_pr_checks'|'github_run'|'git_ancestor'|'card_state', "
+            "'target': ...} or call kanban_wait directly; otherwise needs wake_check or clock_only=True "
+            "for a pure time wait)"
+        )
     return checkpoint, after, wake_check, check_every, awaiting
 
 
@@ -802,33 +865,53 @@ def _tool_continue(
         CARD_WAIT_KINDS,
         clean_wake_check,
         normalize_and_validate_wait,
+        project_cp_schedule_wait,
+        reject_ephemeral_wake_check,
     )
     from hermes_cli.run_exit_envelope import write_run_exit_envelope
 
-    parsed = _parse_continue_args(a)
+    parsed = _parse_continue_args(a, tid=tid)
     if isinstance(parsed, str):
         return _err(parsed)
     checkpoint, after, wake_check, check_every, awaiting = parsed
     if not tid:
         return _err("task_id is required")
+    if default_tid and tid != default_tid:
+        return _err(f"kanban_continue only ends this worker's own run ({default_tid}), not {tid}", task_id=tid)
     run_id = str(env.get("HERMES_CONTROL_PLANE_RUN_ID") or "").strip() if is_dispatcher_owned_worker_context() else ""
     lease_token = (
         str(env.get("HERMES_CONTROL_PLANE_LEASE_TOKEN") or "").strip() if is_dispatcher_owned_worker_context() else ""
     )
-    refusal = _continue_refusal(tid, default_tid, run_id, cli)
-    if refusal is not None:
-        return _err(refusal, task_id=tid)
+    if not run_id:
+        return _err(
+            "kanban_continue ends a worker run; no HERMES_CONTROL_PLANE_RUN_ID is set, so there is no run to "
+            "checkpoint. Use kanban_schedule or kanban_move instead; nothing was changed",
+            task_id=tid,
+        )
     eff_wc = clean_wake_check(wake_check)
+    if eff_wc:
+        reject_ephemeral_wake_check(eff_wc, env=env)
+    clock_only = a.get("clock_only") is True
     parked = bool(after or eff_wc or a.get("wait") is not None or a.get("awaiting") is not None)
-    normalized_wait: Optional[dict[str, Any]] = None
+    cp_wait: Optional[dict[str, Any]] = None
     if parked:
         normalized_wait = normalize_and_validate_wait(
             raw_wait=a.get("wait"),
             raw_awaiting=a.get("awaiting"),
             normalized_awaiting=awaiting,
             wake_check=eff_wc,
-            clock_only=a.get("clock_only") is True,
+            clock_only=clock_only,
+            env=env,
         )
+        cp_wait = project_cp_schedule_wait(
+            normalized_wait,
+            eff_wc=eff_wc,
+            clock_only=clock_only,
+            tid=tid,
+        )
+    refusal = _continue_refusal(tid, default_tid, run_id, cli)
+    if refusal is not None:
+        return _err(refusal, task_id=tid)
     now = datetime.now(UTC)
     now_s = int(now.timestamp())
     continuation: dict[str, Any] = {"run_id": run_id, "at": now.isoformat(), "resume_after_seconds": after}
@@ -836,12 +919,12 @@ def _tool_continue(
         continuation["metadata"] = _redact_metadata(dict(a["metadata"]))
     if awaiting is not None:
         continuation["awaiting"] = awaiting
-    if normalized_wait is not None:
-        continuation["wait"] = normalized_wait
+    if cp_wait is not None:
+        continuation["wait"] = cp_wait
     _post_comment(cli, tid, f"Continue checkpoint (run {run_id}):\n\n{checkpoint}", author=actor)
     fence = _run_fence(run_id, lease_token)
     wake_at: Optional[str] = None
-    if parked and normalized_wait is not None:
+    if parked and cp_wait is not None:
         wake_at = (
             (now + timedelta(seconds=after)).strftime("%Y-%m-%dT%H:%M:%SZ")
             if after
@@ -849,9 +932,9 @@ def _tool_continue(
         )
         meta: dict[str, Any] = {
             "continuation": continuation,
-            "wait": normalized_wait,
+            "wait": cp_wait,
             "awaiting": dict(awaiting) if isinstance(awaiting, Mapping) and awaiting else None,
-            "clock_only": bool(a.get("clock_only") is True),
+            "clock_only": clock_only,
             "scheduled_until": wake_at,
             stamp.KEY: stamp.policy("scheduled", kind="continued", now=now_s, wake_at=stamp.epoch(wake_at)),
         }
@@ -866,12 +949,12 @@ def _tool_continue(
             payload["wake_check"] = eff_wc
             meta["wake_check"] = eff_wc
             payload["wake_every_seconds"] = check_every or 900
-        if normalized_wait["kind"] in CARD_WAIT_KINDS and normalized_wait.get("target_card_id"):
-            woc: dict[str, Any] = {"card_id": normalized_wait["target_card_id"]}
-            if normalized_wait.get("until_statuses"):
-                woc["until_statuses"] = list(normalized_wait["until_statuses"])
-            if normalized_wait.get("from_statuses"):
-                woc["from_statuses"] = list(normalized_wait["from_statuses"])
+        if cp_wait["kind"] in CARD_WAIT_KINDS and cp_wait.get("target_card_id"):
+            woc: dict[str, Any] = {"card_id": cp_wait["target_card_id"]}
+            if cp_wait.get("until_statuses"):
+                woc["until_statuses"] = list(cp_wait["until_statuses"])
+            if cp_wait.get("from_statuses"):
+                woc["from_statuses"] = list(cp_wait["from_statuses"])
             payload["wake_on_card"] = woc
             meta["wake_on_card"] = woc
         res = cli.schedule_card(tid, payload)
@@ -891,7 +974,15 @@ def _tool_continue(
             actor=actor,
         )
     landed = str(((res or {}).get("card") or {}).get("status") or ("scheduled" if parked else "ready"))
-    when = f" after {after}s" if after else " when its wake_check passes" if eff_wc else " now"
+    when = (
+        f" after {after}s"
+        if after
+        else " when its wake_check passes"
+        if eff_wc
+        else f" when {cp_wait['kind']} is satisfied"
+        if (parked and cp_wait is not None)
+        else " now"
+    )
     return json.dumps({
         "ok": True,
         "source": "aurora",
@@ -1029,6 +1120,8 @@ def _tool_schedule(
         awaiting_why=a.get("awaiting_why"),
         check_every=a.get("check_every"),
         clock_only=a.get("clock_only") is True,
+        env=env,
+        tid=tid,
     )
     meta = dict(sched_fields["metadata"])
     if isinstance(a.get("watch"), bool):

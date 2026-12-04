@@ -1146,7 +1146,12 @@ def test_aurora_kanban_continue_delayed_resume_and_wake_check_schedule() -> None
     cont = sched["metadata"]["continuation"]
     assert cont["resume_after_seconds"] == 1200
     assert cont["awaiting"] == {"kind": "ci", "ref": "softmax-universe/daveey-hermes#1"}
-    assert cont["wait"] == {"kind": "ci", "target": "softmax-universe/daveey-hermes#1", "repo": "softmax-universe/daveey-hermes"}
+    assert cont["wait"] == {
+        "kind": "ci",
+        "target": "softmax-universe/daveey-hermes#1",
+        "repo": "softmax-universe/daveey-hermes",
+        "pr_number": 1,
+    }
     assert cont["metadata"] == {"pr": 1}
     assert sched["metadata"]["actionability_deadline"]["policy"] == "scheduled-wake-grace-v1"
     assert sched["metadata"]["scheduled_until"] == sched["scheduled_until"]

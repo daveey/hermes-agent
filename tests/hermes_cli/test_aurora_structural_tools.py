@@ -743,3 +743,444 @@ def test_depend_on_stale_lease_precheck_and_domain_404_not_swallowed() -> None:
     )
     assert hold_404["ok"] is False and hold_404["status"] == 404
     assert [p for _m, p, _b in cp_dom.calls] == ["/v1/cards/t_card1/holds"]
+
+
+@pytest.mark.parametrize(
+    "ephemeral_cmd",
+    [
+        "python3 /tmp/hermes-work/8f3a1b2c-1111-4222-8333-444455556666/work/wake.py",
+        "grep -q MERGED /Users/daveey/Library/Caches/hermes-worker/work/8f3a1b2c-1111/work/land.log",
+        "bash /home/ubuntu/.hermes/kanban/workspaces/t_card1/probe.sh",
+        "python3 ~/.hermes/kanban/workspaces/t_card1/check_ci.py",
+        "python3 $HERMES_WORKER_WORK_ROOT/run1/wake.py",
+    ],
+)
+def test_ephemeral_worker_scratch_wake_check_rejected_across_tools_and_cli(
+    ephemeral_cmd: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from argparse import Namespace
+    from hermes_cli import aurora_kanban_dispatch as akd
+
+    cp = StructuralFakeCP()
+    env = _leased_env()
+
+    out_wait = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_wait",
+            {
+                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
+                "wake_check": ephemeral_cmd,
+                "deadline_at": "2026-12-03T12:00:00Z",
+            },
+            client=cp,
+            env=env,
+        )
+        or "{}"
+    )
+    assert out_wait["ok"] is False
+    assert out_wait["status"] == 400
+    assert out_wait["code"] == "ephemeral_wake_check_path"
+    assert "hermes-hub" in out_wait["error"]
+    assert "merge_queue" in out_wait["error"]
+
+    out_sched = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_schedule",
+            {
+                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
+                "wake_check": ephemeral_cmd,
+                "deadline_at": "2026-12-03T12:00:00Z",
+                "reason": "Wait on merge queue",
+            },
+            client=cp,
+            env=env,
+        )
+        or "{}"
+    )
+    assert out_sched["ok"] is False
+    assert out_sched["status"] == 400
+    assert out_sched["code"] == "ephemeral_wake_check_path"
+
+    out_cont = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_continue",
+            {
+                "checkpoint": "Waiting on merge queue",
+                "resume_after_seconds": 3600,
+                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
+                "wake_check": ephemeral_cmd,
+            },
+            client=cp,
+            env=env,
+        )
+        or "{}"
+    )
+    assert out_cont["ok"] is False
+    assert out_cont["status"] == 400
+    assert out_cont["code"] == "ephemeral_wake_check_path"
+    assert cp.calls == []
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:8780")
+    cli_args = Namespace(
+        task_id="t_card1",
+        reason=["Wait", "for", "PR"],
+        wake_check=ephemeral_cmd,
+        wait="merge_queue:softmax-universe/babybear#1513",
+        until="2026-12-03T12:00:00Z",
+        json=False,
+    )
+    rc = akd.try_cli_dispatch("schedule", cli_args, client=cp)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "ephemeral_wake_check_path" in captured.err
+    assert cp.calls == []
+
+
+def test_reject_ephemeral_wake_check_honors_custom_worker_work_root() -> None:
+    from hermes_cli.aurora_structural import reject_ephemeral_wake_check
+
+    cp = StructuralFakeCP()
+    custom_env = {**_leased_env(), "HERMES_WORKER_WORK_ROOT": "/var/lib/hermes-worker/custom-work"}
+    out = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_wait",
+            {
+                "wait": {"kind": "github_pr_checks", "target": "softmax-universe/babybear#1513"},
+                "wake_check": "python3 /var/lib/hermes-worker/custom-work/run-99/wake.py",
+                "deadline_at": "2026-12-03T12:00:00Z",
+            },
+            client=cp,
+            env=custom_env,
+        )
+        or "{}"
+    )
+    assert out["ok"] is False
+    assert out["code"] == "ephemeral_wake_check_path"
+    assert cp.calls == []
+
+    # Generic /tmp in HERMES_WORKER_WORK_ROOT must NOT reject unrelated self-contained commands.
+    reject_ephemeral_wake_check("test -f /tmp/persistent-probe-ok", env={"HERMES_WORKER_WORK_ROOT": "/tmp"})
+
+
+def test_normalize_and_validate_wait_populates_structured_github_targets() -> None:
+    from hermes_cli.aurora_structural import normalize_and_validate_wait
+
+    mq_shorthand = normalize_and_validate_wait(
+        raw_wait={"kind": "merge_queue", "target": "owner/repo#123@deadbeef"}
+    )
+    assert mq_shorthand == {
+        "kind": "merge_queue",
+        "repo": "owner/repo",
+        "pr_number": 123,
+        "git_sha": "deadbeef",
+        "target": "owner/repo#123@deadbeef",
+    }
+
+    mq_url = normalize_and_validate_wait(
+        raw_wait={"kind": "merge_queue", "target": "https://github.com/owner/repo/pull/123"}
+    )
+    assert mq_url == {
+        "kind": "merge_queue",
+        "repo": "owner/repo",
+        "pr_number": 123,
+        "target": "https://github.com/owner/repo/pull/123",
+    }
+
+    pr_checks_url = normalize_and_validate_wait(
+        raw_wait={"kind": "github_pr_checks", "target": "https://github.com/owner/repo/pull/123/commits/abc1234"}
+    )
+    assert pr_checks_url == {
+        "kind": "github_pr_checks",
+        "repo": "owner/repo",
+        "pr_number": 123,
+        "git_sha": "abc1234",
+        "target": "https://github.com/owner/repo/pull/123/commits/abc1234",
+    }
+
+    pr_checks_short = normalize_and_validate_wait(
+        raw_wait={"kind": "github_pr_checks", "target": "owner/repo#123@sha999"}
+    )
+    assert pr_checks_short == {
+        "kind": "github_pr_checks",
+        "repo": "owner/repo",
+        "pr_number": 123,
+        "git_sha": "sha999",
+        "target": "owner/repo#123@sha999",
+    }
+
+    gh_run_url = normalize_and_validate_wait(
+        raw_wait={"kind": "github_run", "target": "https://github.com/owner/repo/actions/runs/456"}
+    )
+    assert gh_run_url == {
+        "kind": "github_run",
+        "repo": "owner/repo",
+        "gh_run_id": 456,
+        "target": "https://github.com/owner/repo/actions/runs/456",
+    }
+
+    ci_pr_url = normalize_and_validate_wait(
+        raw_wait={"kind": "ci", "target": "https://github.com/owner/repo/pull/123@cafebabe"}
+    )
+    assert ci_pr_url == {
+        "kind": "ci",
+        "repo": "owner/repo",
+        "pr_number": 123,
+        "git_sha": "cafebabe",
+        "target": "https://github.com/owner/repo/pull/123@cafebabe",
+    }
+
+    ci_run_url = normalize_and_validate_wait(
+        raw_wait={"kind": "ci", "target": "https://github.com/owner/repo/actions/runs/456"}
+    )
+    assert ci_run_url == {
+        "kind": "ci",
+        "repo": "owner/repo",
+        "gh_run_id": 456,
+        "target": "https://github.com/owner/repo/actions/runs/456",
+    }
+
+    deploy_sha = normalize_and_validate_wait(
+        raw_wait={"kind": "deploy", "target": "owner/repo#123@feedface"}
+    )
+    assert deploy_sha == {
+        "kind": "deploy",
+        "repo": "owner/repo",
+        "git_sha": "feedface",
+        "target": "owner/repo#123@feedface",
+    }
+    assert "pr_number" not in deploy_sha and "gh_run_id" not in deploy_sha
+
+
+def test_sqlite_cli_and_tools_reject_ephemeral_wake_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import importlib
+    from hermes_cli import control_plane, kanban as kanban_cli, kanban_db as kb, kanban_db_connect as kbc
+
+    importlib.import_module("tools.kanban_tools")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_URL", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_CP_URL", raising=False)
+    monkeypatch.setattr(control_plane, "_section", lambda config: {})
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="SQLite task", assignee="worker")
+    finally:
+        conn.close()
+
+    wait_err = json.loads(
+        registry.dispatch(
+            "kanban_wait",
+            {
+                "task_id": tid,
+                "wait": {"kind": "merge_queue", "target": "owner/repo#123"},
+                "wake_check": "python3 /tmp/hermes-work/run1/wake.py",
+                "deadline_at": "2026-12-03T12:00:00Z",
+            },
+        )
+    )
+    assert wait_err["code"] == "ephemeral_wake_check_path"
+
+    sched_err = json.loads(
+        registry.dispatch(
+            "kanban_schedule",
+            {
+                "task_id": tid,
+                "wait": {"kind": "merge_queue", "target": "owner/repo#123"},
+                "wake_check": "python3 /tmp/hermes-work/run1/wake.py",
+                "deadline_at": "2026-12-03T12:00:00Z",
+            },
+        )
+    )
+    assert sched_err["code"] == "ephemeral_wake_check_path"
+
+    slash_out = kanban_cli.run_slash(
+        f"schedule {tid} --wake-check 'python3 /tmp/hermes-work/run1/wake.py' --wait merge_queue:owner/repo#123"
+    )
+    assert "ephemeral_wake_check_path" in slash_out
+
+
+def _assert_cp_create_wait_payload_compatible(wait_dict: Mapping[str, Any]) -> None:
+    """Verify ``metadata.wait`` conforms to Aurora CP ``CreateWaitPayload`` (``ConfigDict(extra='forbid')``)."""
+    from hermes_cli.aurora_structural import CP_WAITS_ENDPOINT_KINDS, _CP_WAIT_KIND_FIELDS
+
+    base_keys = {
+        "kind",
+        "expected_run_id",
+        "lease_token",
+        "target",
+        "wake_deadline_at",
+        "scheduled_until",
+        "wake_check",
+        "wake_every_seconds",
+        "predicate",
+        "note",
+        "actor",
+        "session_id",
+    }
+    kind = wait_dict["kind"]
+    assert kind in CP_WAITS_ENDPOINT_KINDS, f"Unsupported CP wait kind: {kind!r}"
+    allowed_keys = base_keys | set(_CP_WAIT_KIND_FIELDS[kind])
+    extra = set(wait_dict.keys()) - allowed_keys
+    assert not extra, f"Forbidden extra keys on CreateWaitPayload({kind!r}): {sorted(extra)}"
+
+
+def test_continue_and_schedule_metadata_wait_strict_cp_contract_and_no_orphan_comments() -> None:
+    cp = StructuralFakeCP()
+    env = _leased_env()
+
+    # 1. Unprobed external/chat awaiting or self-card wait must fail BEFORE posting checkpoint comment
+    for bad_args in (
+        {
+            "checkpoint": "Waiting on external job",
+            "resume_after_seconds": 14400,
+            "awaiting": {"kind": "external", "ref": "https://example.com/job/1"},
+        },
+        {
+            "checkpoint": "Waiting on chat",
+            "resume_after_seconds": 14400,
+            "awaiting": {"kind": "chat", "why": "user reply"},
+        },
+        {
+            "checkpoint": "Short external without wake_check",
+            "resume_after_seconds": 600,
+            "awaiting": {"kind": "external", "ref": "https://example.com/job/1"},
+        },
+        {
+            "checkpoint": "Self card wait",
+            "resume_after_seconds": 14400,
+            "wait": {"kind": "card_state", "target_card_id": "t_card1"},
+        },
+        {
+            "checkpoint": "Self card wait via gateway ref",
+            "resume_after_seconds": 600,
+            "awaiting": {"kind": "card", "ref": "hub:t_card1"},
+        },
+    ):
+        out_bad = json.loads(ak.try_tool_dispatch("kanban_continue", bad_args, client=cp, env=env) or "{}")
+        assert out_bad["ok"] is False, bad_args
+        assert cp.calls == [], f"Expected zero HTTP calls for {bad_args}, got {cp.calls}"
+
+    # Self-card wait also rejected on kanban_wait and kanban_schedule with zero HTTP calls
+    for tool_name, self_args in (
+        (
+            "kanban_wait",
+            {"wait": {"kind": "card_state", "target_card_id": "t_card1"}, "deadline_at": "2026-12-03T12:00:00Z"},
+        ),
+        (
+            "kanban_schedule",
+            {"wait": {"kind": "card", "target": "t_card1"}, "deadline_at": "2026-12-03T12:00:00Z"},
+        ),
+    ):
+        self_out = json.loads(ak.try_tool_dispatch(tool_name, self_args, client=cp, env=env) or "{}")
+        assert self_out["ok"] is False and self_out["code"] == "self_card_wait"
+        assert cp.calls == []
+
+    # 2. awaiting={"kind": "card", "ref": "hub:t_123", "board": "infra"} packs gateway/board into predicate
+    out_card = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_continue",
+            {
+                "checkpoint": "Waiting on remote card",
+                "resume_after_seconds": 14400,
+                "awaiting": {"kind": "card", "ref": "hub:t_123", "board": "infra"},
+            },
+            client=cp,
+            env=env,
+        )
+        or "{}"
+    )
+    assert out_card["ok"] is True
+    sched_card = next(b for _m, p, b in cp.calls if p == "/v1/cards/t_card1/schedule")
+    wait_card = sched_card["metadata"]["wait"]
+    _assert_cp_create_wait_payload_compatible(wait_card)
+    assert wait_card == {
+        "kind": "card",
+        "target": "t_123",
+        "target_card_id": "t_123",
+        "predicate": {"gateway": "hub", "board": "infra"},
+    }
+
+    # 3. wait with top-level args packs args into predicate["args"] on /schedule
+    cp2 = StructuralFakeCP()
+    out_mq = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_continue",
+            {
+                "checkpoint": "Waiting on merge queue with args",
+                "resume_after_seconds": 3600,
+                "wait": {
+                    "kind": "merge_queue",
+                    "target": "owner/repo#123",
+                    "args": {"lane": "priority"},
+                },
+            },
+            client=cp2,
+            env=env,
+        )
+        or "{}"
+    )
+    assert out_mq["ok"] is True
+    sched_mq = next(b for _m, p, b in cp2.calls if p == "/v1/cards/t_card1/schedule")
+    wait_mq = sched_mq["metadata"]["wait"]
+    _assert_cp_create_wait_payload_compatible(wait_mq)
+    assert wait_mq["predicate"] == {"args": {"lane": "priority"}}
+    assert "args" not in wait_mq
+
+    # 4. Legacy external awaiting WITH a valid wake_check maps metadata.wait to named_probe while preserving awaiting
+    cp3 = StructuralFakeCP()
+    out_ext = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_continue",
+            {
+                "checkpoint": "Waiting on vendor webhook",
+                "resume_after_seconds": 3600,
+                "awaiting": {"kind": "external", "ref": "https://example.com/job/1"},
+                "wake_check": "curl -fsS https://example.com/job/1",
+            },
+            client=cp3,
+            env=env,
+        )
+        or "{}"
+    )
+    assert out_ext["ok"] is True
+    sched_ext = next(b for _m, p, b in cp3.calls if p == "/v1/cards/t_card1/schedule")
+    wait_ext = sched_ext["metadata"]["wait"]
+    _assert_cp_create_wait_payload_compatible(wait_ext)
+    assert wait_ext == {
+        "kind": "named_probe",
+        "probe_name": "https://example.com/job/1",
+        "target": "https://example.com/job/1",
+    }
+    assert sched_ext["metadata"]["awaiting"] == {"kind": "external", "ref": "https://example.com/job/1"}
+
+
+def test_mixed_case_github_urls_parse_cleanly() -> None:
+    from hermes_cli.aurora_structural import normalize_and_validate_wait
+
+    mixed_pr = normalize_and_validate_wait(
+        raw_wait={"kind": "github_pr_checks", "target": "https://GitHub.com/Owner/Repo/Pull/123@deadbeef"}
+    )
+    assert mixed_pr == {
+        "kind": "github_pr_checks",
+        "repo": "Owner/Repo",
+        "pr_number": 123,
+        "git_sha": "deadbeef",
+        "target": "https://GitHub.com/Owner/Repo/Pull/123@deadbeef",
+    }
+
+    mixed_run = normalize_and_validate_wait(
+        raw_wait={"kind": "github_run", "target": "HTTPS://WWW.GITHUB.COM/Owner/Repo.GIT/Actions/Runs/456"}
+    )
+    assert mixed_run == {
+        "kind": "github_run",
+        "repo": "Owner/Repo",
+        "gh_run_id": 456,
+        "target": "HTTPS://WWW.GITHUB.COM/Owner/Repo.GIT/Actions/Runs/456",
+    }

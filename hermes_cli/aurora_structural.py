@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import json
+import os
 import re
 from typing import Any, Mapping, Sequence
 import urllib.parse
@@ -70,6 +71,24 @@ CLOCK_WAIT_KINDS: frozenset[str] = frozenset({"clock", "timer"})
 CARD_WAIT_KINDS: frozenset[str] = frozenset({"card", "card_state"})
 CI_DELIVERY_WAIT_KINDS: frozenset[str] = frozenset({"ci", "github_pr_checks", "github_run", "merge_queue"})
 DEPLOY_DELIVERY_WAIT_KINDS: frozenset[str] = frozenset({"deploy", "release_sha", "git_ancestor"})
+
+VALID_AUTHOR_KINDS: frozenset[str] = frozenset({"human", "agent", "system"})
+
+_CP_WAIT_KIND_FIELDS: dict[str, tuple[str, ...]] = {
+    "clock": (),
+    "timer": (),
+    "ci": ("repo", "pr_number", "git_sha", "gh_run_id"),
+    "deploy": ("repo", "git_sha"),
+    "card": ("target_card_id", "until_statuses", "from_statuses"),
+    "card_state": ("target_card_id", "until_statuses", "from_statuses"),
+    "card_comment": ("target_card_id", "author_kinds"),
+    "github_pr_checks": ("repo", "pr_number", "git_sha"),
+    "github_run": ("gh_run_id", "repo", "git_sha"),
+    "merge_queue": ("repo", "pr_number", "git_sha"),
+    "release_sha": ("git_sha", "repo"),
+    "git_ancestor": ("repo", "git_sha", "branch"),
+    "named_probe": ("probe_name", "repo"),
+}
 
 _STALE_WAIT_REASON_RE = re.compile(
     r"(?:\bdeferred\b|\bquota\b|\btransient\s+auth\b|\bcooldown\b)",
@@ -193,6 +212,74 @@ def clean_wake_check(raw: Any) -> str:
     return s
 
 
+_EPHEMERAL_WAKE_CHECK_MARKERS: tuple[str, ...] = (
+    "/tmp/hermes-work/",  # no-tmp: ok — denylist detecting ephemeral EC2 worker scratch path
+    "/Library/Caches/hermes-worker/work/",
+    "/.hermes/kanban/workspaces/",
+)
+_GENERIC_WORK_ROOTS: frozenset[str] = frozenset(
+    # no-tmp: ok — guard preventing generic /tmp root from matching all commands via HERMES_WORKER_WORK_ROOT
+    {"", "/", "/tmp", "/private", "/private/tmp", "/var", "/var/tmp", "/Users", "/home"}
+)
+_REPO_SLUG_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+
+
+def _contains_path_prefix(cmd: str, prefix_with_slash: str) -> bool:
+    trimmed = prefix_with_slash.rstrip("/")
+    if not trimmed:
+        return False
+    return (
+        prefix_with_slash in cmd
+        or cmd.endswith(trimmed)
+        or any(f"{trimmed}{sep}" in cmd for sep in (" ", "\t", "\n", "'", '"', ";", "&", "|", ")"))
+    )
+
+
+def reject_ephemeral_wake_check(
+    cmd: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Reject ``wake_check`` commands that reference per-run ephemeral worker scratch directories.
+
+    Strictly checks ephemeral worker workspace roots; never regex-parses ``cmd`` to infer
+    ``wait.kind`` or ``wait.target``.
+    """
+    cleaned = clean_wake_check(cmd)
+    if not cleaned:
+        return
+
+    matched: str | None = None
+    for marker in _EPHEMERAL_WAKE_CHECK_MARKERS:
+        if _contains_path_prefix(cleaned, marker):
+            matched = marker
+            break
+
+    if matched is None:
+        if "$HERMES_WORKER_WORK_ROOT" in cleaned or "${HERMES_WORKER_WORK_ROOT}" in cleaned:
+            matched = "$HERMES_WORKER_WORK_ROOT"
+        else:
+            src_env = os.environ if env is None else env
+            raw_root = str(src_env.get("HERMES_WORKER_WORK_ROOT") or "").strip()
+            norm_root = raw_root.rstrip("/")
+            if norm_root.startswith("/") and norm_root not in _GENERIC_WORK_ROOTS:
+                dynamic_marker = f"{norm_root}/"
+                if _contains_path_prefix(cleaned, dynamic_marker):
+                    matched = dynamic_marker
+
+    if matched is not None:
+        raise _bad_request(
+            "ephemeral_wake_check_path",
+            f"ephemeral_wake_check_path: wake_check references per-run worker scratch directory ({matched!r}). "
+            # no-tmp: ok — error text explaining why ephemeral /tmp/hermes-work worker paths are invalid
+            "Per-run worker scratch paths (/tmp/hermes-work/..., .../Library/Caches/hermes-worker/work/..., "
+            "and ~/.hermes/kanban/workspaces/...) are deleted when the run exits and do not exist on hermes-hub "
+            "where wake_runner executes. Omit wake_check when using a typed structural wait "
+            "(merge_queue, github_pr_checks, github_run, git_ancestor, card_state, card_comment), "
+            "or use a self-contained command / persistent hub path.",
+        )
+
+
 def parse_iso_deadline(raw: Any, *, field_name: str = "deadline_at") -> str:
     """Validate an ISO-8601 timestamp (supporting ``Z`` and ``[+-]HH:MM`` offsets) and return normalized ISO text."""
     if raw is None or isinstance(raw, bool):
@@ -277,28 +364,129 @@ def _validate_card_comment_wait(data: Mapping[str, Any], eff_wc: str) -> dict[st
         out["target_card_id"] = tcid
     authors = _clean_status_list(data.get("author_kinds"))
     if authors:
+        invalid_authors = [a for a in authors if a not in VALID_AUTHOR_KINDS]
+        if invalid_authors:
+            raise _bad_request(
+                "invalid_author_kinds",
+                f"card_comment author_kinds must be a subset of {sorted(VALID_AUTHOR_KINDS)} (got {invalid_authors!r})",
+            )
         out["author_kinds"] = authors
     return out
 
 
+_GITHUB_URL_PREFIXES = (
+    "https://github.com/",
+    "http://github.com/",
+    "https://www.github.com/",
+    "http://www.github.com/",
+)
+
+
+def _split_url_sha_suffix(text: str) -> tuple[str, str]:
+    idx = text.lower().find("github.com/")
+    if idx < 0:
+        return text, ""
+    after_host = text[idx + len("github.com/") :]
+    if "@" not in after_host:
+        return text, ""
+    cand_url, cand_sha = text.rsplit("@", 1)
+    cand_sha = cand_sha.split("?", 1)[0].split("#", 1)[0].strip()
+    if cand_sha and "/" not in cand_sha and not any(ch.isspace() for ch in cand_sha):
+        return cand_url, cand_sha
+    return text, ""
+
+
+def _parse_github_url_wait_target(text: str) -> dict[str, Any]:
+    url_part, sha_suffix = _split_url_sha_suffix(text)
+    parsed = urllib.parse.urlparse(url_part)
+    segs = [s for s in parsed.path.strip("/").split("/") if s]
+    out: dict[str, Any] = {}
+    if len(segs) >= 2:
+        repo_leaf = segs[1][:-4] if segs[1].lower().endswith(".git") else segs[1]
+        repo_cand = f"{segs[0]}/{repo_leaf}"
+        if _REPO_SLUG_RE.match(repo_cand):
+            out["repo"] = repo_cand
+        seg2 = segs[2].lower() if len(segs) >= 3 else ""
+        if len(segs) >= 4 and seg2 in ("pull", "pulls") and segs[3].isdigit() and int(segs[3]) >= 1:
+            out["pr_number"] = int(segs[3])
+            if len(segs) >= 6 and segs[4].lower() in ("commits", "commit") and segs[5]:
+                out["git_sha"] = segs[5]
+        elif len(segs) >= 5 and seg2 == "actions" and segs[3].lower() == "runs" and segs[4].isdigit() and int(segs[4]) >= 1:
+            out["gh_run_id"] = int(segs[4])
+        elif len(segs) >= 4 and seg2 in ("commit", "commits") and segs[3]:
+            out["git_sha"] = segs[3]
+    if sha_suffix:
+        out["git_sha"] = sha_suffix
+    return out
+
+
+def _parse_github_shorthand_wait_target(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    left = text
+    if "@" in left:
+        left_part, sha_part = left.rsplit("@", 1)
+        left = left_part.strip()
+        sha_part = sha_part.strip()
+        if sha_part:
+            out["git_sha"] = sha_part
+
+    if "#" in left:
+        r_part, p_part = left.rsplit("#", 1)
+        r_part, p_part = r_part.strip(), p_part.strip()
+        if r_part and _REPO_SLUG_RE.match(r_part):
+            out["repo"] = r_part
+        if p_part.isdigit() and int(p_part) >= 1:
+            out["pr_number"] = int(p_part)
+    elif ":" in left:
+        r_part, run_part = left.rsplit(":", 1)
+        r_part, run_part = r_part.strip(), run_part.strip()
+        if r_part and _REPO_SLUG_RE.match(r_part):
+            out["repo"] = r_part
+        if run_part.isdigit() and int(run_part) >= 1:
+            out["gh_run_id"] = int(run_part)
+    elif left.isdigit() and int(left) >= 1:
+        out["bare_run_id"] = int(left)
+    elif _REPO_SLUG_RE.match(left):
+        out["repo"] = left
+    return out
+
+
+def _parse_github_wait_target(raw_target: str) -> dict[str, Any]:
+    """Extract structured ``repo`` / ``pr_number`` / ``gh_run_id`` / ``git_sha`` from an explicit ``wait.target``.
+
+    Supports GitHub PR/run/commit URLs and ``owner/repo#pr@sha``, ``owner/repo:run_id@sha``, ``owner/repo@sha``
+    shorthands. Never inspects ``wake_check`` or ``schedule_reason``.
+    """
+    text = raw_target.strip()
+    if not text:
+        return {}
+    if text.lower().startswith(_GITHUB_URL_PREFIXES):
+        return _parse_github_url_wait_target(text)
+    if "://" in text or any(ch.isspace() for ch in text):
+        return {}
+    return _parse_github_shorthand_wait_target(text)
+
+
 def _validate_ci_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
     raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    parsed = _parse_github_wait_target(raw_target)
     raw_repo = str(data.get("repo") or "").strip()
-    tgt = raw_target or raw_repo
+    repo = raw_repo or str(parsed.get("repo") or "")
+    tgt = raw_target or repo
     if not tgt:
         raise _bad_request("missing_wait_target", "ci wait requires explicit non-empty wait.target (or repo)")
     out: dict[str, Any] = {"kind": "ci", "target": tgt}
-    if raw_repo:
-        out["repo"] = raw_repo
-    elif "/" in tgt and "://" not in tgt:
+    if repo:
+        out["repo"] = repo
+    elif "/" in tgt and "://" not in tgt and not any(ch.isspace() for ch in tgt):
         out["repo"] = tgt.split("#", 1)[0].split("@", 1)[0].split(":", 1)[0].strip()
-    pr_num = _pos_int(data.get("pr_number"))
+    pr_num = _pos_int(data.get("pr_number")) or parsed.get("pr_number")
     if pr_num is not None:
         out["pr_number"] = pr_num
-    raw_sha = str(data.get("git_sha") or "").strip()
+    raw_sha = str(data.get("git_sha") or "").strip() or str(parsed.get("git_sha") or "")
     if raw_sha:
         out["git_sha"] = raw_sha
-    run_id = _pos_int(data.get("gh_run_id"))
+    run_id = _pos_int(data.get("gh_run_id")) or parsed.get("gh_run_id")
     if run_id is not None:
         out["gh_run_id"] = run_id
     return out
@@ -306,8 +494,9 @@ def _validate_ci_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
 
 def _validate_deploy_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
     raw_target = str(data.get("target") or data.get("ref") or "").strip()
-    raw_repo = str(data.get("repo") or "").strip()
-    raw_sha = str(data.get("git_sha") or "").strip()
+    parsed = _parse_github_wait_target(raw_target)
+    raw_repo = str(data.get("repo") or "").strip() or str(parsed.get("repo") or "")
+    raw_sha = str(data.get("git_sha") or "").strip() or str(parsed.get("git_sha") or "")
     tgt = raw_target or raw_repo or raw_sha
     if not tgt:
         raise _bad_request(
@@ -323,8 +512,12 @@ def _validate_deploy_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, An
 
 
 def _split_repo_hash_pr(raw_target: str, repo: str, pr_num: int | None) -> tuple[str, int | None]:
-    if (not repo or pr_num is None) and raw_target and "#" in raw_target:
-        r_part, p_part = raw_target.rsplit("#", 1)
+    parsed = _parse_github_wait_target(raw_target)
+    repo = repo or str(parsed.get("repo") or "")
+    if pr_num is None and parsed.get("pr_number") is not None:
+        pr_num = int(parsed["pr_number"])
+    if (not repo or pr_num is None) and raw_target and "#" in raw_target and "://" not in raw_target:
+        r_part, p_part = raw_target.split("@", 1)[0].rsplit("#", 1)
         repo = repo or r_part.strip()
         if pr_num is None and p_part.strip().isdigit():
             pr_num = int(p_part.strip())
@@ -333,6 +526,7 @@ def _split_repo_hash_pr(raw_target: str, repo: str, pr_num: int | None) -> tuple
 
 def _validate_github_pr_checks_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
     raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    parsed = _parse_github_wait_target(raw_target)
     repo, pr_num = _split_repo_hash_pr(
         raw_target,
         str(data.get("repo") or "").strip(),
@@ -349,7 +543,7 @@ def _validate_github_pr_checks_wait(data: Mapping[str, Any], _eff_wc: str) -> di
         "pr_number": pr_num,
         "target": raw_target or f"{repo}#{pr_num}",
     }
-    raw_sha = str(data.get("git_sha") or "").strip()
+    raw_sha = str(data.get("git_sha") or "").strip() or str(parsed.get("git_sha") or "")
     if raw_sha:
         out["git_sha"] = raw_sha
     return out
@@ -357,10 +551,9 @@ def _validate_github_pr_checks_wait(data: Mapping[str, Any], _eff_wc: str) -> di
 
 def _validate_github_run_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
     raw_target = str(data.get("target") or data.get("ref") or "").strip()
-    raw_repo = str(data.get("repo") or "").strip()
-    run_num = _pos_int(data.get("gh_run_id"))
-    if run_num is None and raw_target.isdigit():
-        run_num = int(raw_target)
+    parsed = _parse_github_wait_target(raw_target)
+    raw_repo = str(data.get("repo") or "").strip() or str(parsed.get("repo") or "")
+    run_num = _pos_int(data.get("gh_run_id")) or parsed.get("gh_run_id") or parsed.get("bare_run_id")
     if run_num is None:
         raise _bad_request("missing_wait_target", "github_run wait requires gh_run_id >= 1")
     out: dict[str, Any] = {
@@ -370,7 +563,7 @@ def _validate_github_run_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str
     }
     if raw_repo:
         out["repo"] = raw_repo
-    raw_sha = str(data.get("git_sha") or "").strip()
+    raw_sha = str(data.get("git_sha") or "").strip() or str(parsed.get("git_sha") or "")
     if raw_sha:
         out["git_sha"] = raw_sha
     return out
@@ -378,8 +571,11 @@ def _validate_github_run_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str
 
 def _validate_merge_queue_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
     raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    parsed = _parse_github_wait_target(raw_target)
     raw_repo = str(data.get("repo") or "").strip()
-    repo = raw_repo or (raw_target.split("#", 1)[0].strip() if raw_target else "")
+    repo = raw_repo or str(parsed.get("repo") or "")
+    if not repo and raw_target and "://" not in raw_target:
+        repo = raw_target.split("#", 1)[0].split("@", 1)[0].strip()
     if not repo:
         raise _bad_request("missing_wait_target", "merge_queue wait requires repo or target")
     _, pr_num = _split_repo_hash_pr(raw_target, repo, _pos_int(data.get("pr_number")))
@@ -390,16 +586,20 @@ def _validate_merge_queue_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[st
     }
     if pr_num is not None:
         out["pr_number"] = pr_num
-    raw_sha = str(data.get("git_sha") or "").strip()
+    raw_sha = str(data.get("git_sha") or "").strip() or str(parsed.get("git_sha") or "")
     if raw_sha:
         out["git_sha"] = raw_sha
     return out
 
 
 def _split_repo_at_sha(raw_target: str, repo: str, sha: str) -> tuple[str, str]:
-    if (not repo or not sha) and raw_target and "@" in raw_target:
-        r_part, s_part = raw_target.split("@", 1)
-        repo = repo or r_part.strip()
+    parsed = _parse_github_wait_target(raw_target)
+    repo = repo or str(parsed.get("repo") or "")
+    sha = sha or str(parsed.get("git_sha") or "")
+    if (not repo or not sha) and raw_target and "@" in raw_target and "://" not in raw_target:
+        r_part, s_part = raw_target.rsplit("@", 1)
+        r_clean = r_part.split("#", 1)[0].split(":", 1)[0].strip()
+        repo = repo or r_clean
         sha = sha or s_part.strip()
     return repo, sha
 
@@ -523,19 +723,24 @@ def normalize_and_validate_wait(
     wake_check: Any = None,
     until: str = "",
     clock_only: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Strictly validate and normalize a structured ``wait`` object at write time (HTTP 400 on violation)."""
     if until:
         parse_iso_deadline(until, field_name="scheduled_until")
 
-    eff_wc = clean_wake_check(wake_check)
+    wait_in = _parse_wait_input(raw_wait) or _awaiting_to_wait_dict(raw_awaiting, normalized_awaiting)
+    eff_wc = clean_wake_check(
+        wake_check if wake_check is not None and str(wake_check).strip() else (wait_in or {}).get("wake_check")
+    )
+    if eff_wc:
+        reject_ephemeral_wake_check(eff_wc, env=env)
     if clock_only and eff_wc:
         raise _bad_request(
             "wake_check_requires_explicit_wait_target",
             "clock_only cannot be combined with wake_check; supply explicit non-clock wait.kind and wait.target",
         )
 
-    wait_in = _parse_wait_input(raw_wait) or _awaiting_to_wait_dict(raw_awaiting, normalized_awaiting)
     raw_kind = str((wait_in or {}).get("kind") or "").strip().lower()
     if not raw_kind:
         if eff_wc:
@@ -563,6 +768,68 @@ def normalize_and_validate_wait(
     for k_extra in ("gateway", "board"):
         if data.get(k_extra):
             out[k_extra] = str(data[k_extra]).strip()
+    return out
+
+
+def _resolve_cp_wait_kind_and_source(
+    normalized_wait: Mapping[str, Any],
+    *,
+    eff_wc: str,
+    clock_only: bool,
+) -> tuple[str, dict[str, Any]]:
+    raw_kind = str(normalized_wait.get("kind") or "").strip().lower()
+    if raw_kind in CP_WAITS_ENDPOINT_KINDS:
+        return raw_kind, dict(normalized_wait)
+    if eff_wc:
+        probe = str(normalized_wait.get("target") or normalized_wait.get("note") or raw_kind).strip()
+        return "named_probe", {
+            **dict(normalized_wait),
+            "kind": "named_probe",
+            "probe_name": probe,
+            "target": str(normalized_wait.get("target") or probe).strip(),
+        }
+    if clock_only:
+        return "clock", {**dict(normalized_wait), "kind": "clock"}
+    supported = sorted(CP_WAITS_ENDPOINT_KINDS - CLOCK_WAIT_KINDS)
+    raise _bad_request(
+        "invalid_wait_kind",
+        f"wait kind {raw_kind!r} has no native Aurora poller and requires wake_check "
+        f"(or clock_only=True for a pure time wait); prefer a typed wait kind {supported}",
+    )
+
+
+def project_cp_schedule_wait(
+    normalized_wait: Mapping[str, Any],
+    *,
+    eff_wc: str = "",
+    clock_only: bool = False,
+    tid: str = "",
+) -> dict[str, Any]:
+    """Project a client-normalized ``wait`` dict into an exact Aurora CP ``CreateWaitPayload``-valid dict."""
+    raw_kind = str(normalized_wait.get("kind") or "").strip().lower()
+    if tid and raw_kind in CARD_WAIT_KINDS and str(normalized_wait.get("target_card_id") or "").strip() == tid:
+        raise _bad_request("self_card_wait", f"{raw_kind} wait target_card_id cannot equal card_id ({tid})")
+
+    eff_kind, source = _resolve_cp_wait_kind_and_source(normalized_wait, eff_wc=eff_wc, clock_only=clock_only)
+    out: dict[str, Any] = {"kind": eff_kind}
+    if source.get("target"):
+        out["target"] = str(source["target"]).strip()
+    if source.get("note"):
+        out["note"] = _redact(source["note"])[:600]
+    for key in _CP_WAIT_KIND_FIELDS.get(eff_kind, ()):
+        if key in source and source[key] is not None and source[key] != "":
+            out[key] = source[key]
+
+    predicate: dict[str, Any] = {}
+    if isinstance(source.get("predicate"), Mapping):
+        predicate.update(_redact_dict(source["predicate"]))
+    if isinstance(source.get("args"), Mapping) and source["args"]:
+        predicate["args"] = _redact_dict(source["args"])
+    for routing_k in ("gateway", "board"):
+        if source.get(routing_k):
+            predicate[routing_k] = str(source[routing_k]).strip()
+    if predicate:
+        out["predicate"] = predicate
     return out
 
 
@@ -979,20 +1246,7 @@ def _build_cp_wait_request_body(
     if predicate:
         body["predicate"] = predicate
 
-    allowed_per_kind: dict[str, tuple[str, ...]] = {
-        "ci": ("repo", "pr_number", "git_sha", "gh_run_id"),
-        "deploy": ("repo", "git_sha"),
-        "card": ("target_card_id", "until_statuses", "from_statuses"),
-        "card_state": ("target_card_id", "until_statuses", "from_statuses"),
-        "card_comment": ("target_card_id", "author_kinds"),
-        "github_pr_checks": ("repo", "pr_number", "git_sha"),
-        "github_run": ("gh_run_id", "repo", "git_sha"),
-        "merge_queue": ("repo", "pr_number", "git_sha"),
-        "release_sha": ("git_sha", "repo"),
-        "git_ancestor": ("repo", "git_sha", "branch"),
-        "named_probe": ("probe_name", "repo"),
-    }
-    for key in allowed_per_kind.get(kind, ()):
+    for key in _CP_WAIT_KIND_FIELDS.get(kind, ()):
         if key in normalized_wait and normalized_wait[key] is not None:
             body[key] = normalized_wait[key]
     return body
@@ -1014,11 +1268,17 @@ def _fallback_schedule_wait(
     ak = _ak()
     from hermes_cli import aurora_actionability_stamp as stamp
 
+    cp_wait = project_cp_schedule_wait(
+        normalized_wait,
+        eff_wc=eff_wc,
+        clock_only=normalized_wait["kind"] in CLOCK_WAIT_KINDS,
+        tid=tid,
+    )
     now_s = int(datetime.now(UTC).timestamp())
     meta: dict[str, Any] = {
-        "wait": dict(normalized_wait),
+        "wait": cp_wait,
         "scheduled_until": deadline_at,
-        "clock_only": normalized_wait["kind"] in CLOCK_WAIT_KINDS,
+        "clock_only": cp_wait["kind"] in CLOCK_WAIT_KINDS,
         stamp.KEY: stamp.policy("scheduled", kind="scheduled", now=now_s, wake_at=stamp.epoch(deadline_at)),
     }
     sched_body: dict[str, Any] = {
@@ -1079,9 +1339,15 @@ def tool_wait(
 
     deadline_at = parse_iso_deadline(a.get("deadline_at"), field_name="deadline_at")
     eff_wc = clean_wake_check(a.get("wake_check") or raw_wait.get("wake_check"))
-    normalized_wait = dict(normalize_and_validate_wait(raw_wait=raw_wait, wake_check=eff_wc, until=deadline_at))
+    if eff_wc:
+        reject_ephemeral_wake_check(eff_wc, env=eff_env)
+    normalized_wait = dict(
+        normalize_and_validate_wait(raw_wait=raw_wait, wake_check=eff_wc, until=deadline_at, env=eff_env)
+    )
     if normalized_wait["kind"] not in CP_WAITS_ENDPOINT_KINDS:
         raise _bad_request("invalid_wait_kind", f"kanban_wait does not support kind {normalized_wait['kind']!r}")
+    if normalized_wait["kind"] in CARD_WAIT_KINDS and str(normalized_wait.get("target_card_id") or "").strip() == tid:
+        raise _bad_request("self_card_wait", f"{normalized_wait['kind']} wait target_card_id cannot equal card_id ({tid})")
     if isinstance(normalized_wait.get("args"), Mapping) and normalized_wait["args"]:
         normalized_wait["args"] = _redact_dict(normalized_wait["args"])
     if normalized_wait.get("note"):

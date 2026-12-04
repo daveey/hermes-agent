@@ -15,6 +15,7 @@ from hermes_cli.aurora_structural import (
     normalize_and_validate_wait,
     normalize_ask_choices,
     parse_iso_deadline,
+    reject_ephemeral_wake_check,
 )
 from tools.kanban_tools_schemas import (
     KANBAN_ASK_HUMAN_SCHEMA,
@@ -43,18 +44,21 @@ def resolve_sqlite_schedule_reason_and_wait(
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Validate optional ``deadline_at``/``until``/``wait`` on SQLite ``kanban_schedule`` and fold deadline into ``reason``."""
     raw_until = str(args.get("deadline_at") or args.get("scheduled_until") or args.get("until") or "").strip()
+    raw_wc = args.get("wake_check") or args.get("check_cmd") or args.get("check")
+    if raw_wc is not None:
+        reject_ephemeral_wake_check(str(raw_wc))
     try:
         resolved_until = parse_iso_deadline(raw_until, field_name="deadline_at") if raw_until else ""
         norm_wait: dict[str, Any] | None = None
-        if args.get("wait") is not None or args.get("wake_check") is not None or resolved_until:
+        if args.get("wait") is not None or raw_wc is not None or resolved_until:
             norm_wait = normalize_and_validate_wait(
                 raw_wait=args.get("wait"),
-                wake_check=args.get("wake_check"),
+                wake_check=raw_wc,
                 until=resolved_until,
                 clock_only=args.get("clock_only") is True,
             )
-    except AuroraKanbanError as exc:
-        raise ValueError(str(exc)) from exc
+    except AuroraKanbanError:
+        raise
     eff_reason = base_reason
     if resolved_until and "SCHEDULED_UNTIL=" not in (eff_reason or ""):
         prefix = f"SCHEDULED_UNTIL={resolved_until}"

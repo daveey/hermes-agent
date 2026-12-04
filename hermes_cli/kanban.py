@@ -1019,6 +1019,15 @@ def _cmd_block(args: argparse.Namespace) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
+    from hermes_cli.aurora_kanban import AuroraKanbanError
+    from hermes_cli.aurora_structural import reject_ephemeral_wake_check
+
+    wake_check = getattr(args, "wake_check", None) or getattr(args, "check", None)
+    if wake_check:
+        try:
+            reject_ephemeral_wake_check(str(wake_check))
+        except AuroraKanbanError as exc:
+            return _err(f"kanban schedule: {exc}", 2)
     reason = _joined_words(args.reason)
     author = _profile_author()
     ids = _bulk_ids(args)

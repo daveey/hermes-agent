@@ -367,6 +367,7 @@ def _cli_schedule(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
             awaiting_why=getattr(args, "awaiting_why", None),
             check_every=getattr(args, "check_every", None),
             clock_only=bool(getattr(args, "clock_only", False)),
+            tid=tid,
         )
     except ak.AuroraKanbanError as exc:
         return _cli_err(f"kanban schedule: {exc}")

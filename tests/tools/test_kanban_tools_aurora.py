@@ -637,3 +637,134 @@ def test_gateway_kanban_watchers_skip_sqlite_when_aurora_kanban_enabled_without_
     assert runner._kanban_dispatcher_boot() is None
     asyncio.run(runner._kanban_notifier_watcher(interval=1.0))
     assert not list(no_sqlite.rglob("kanban.db"))
+
+
+def test_aurora_continue_accepts_typed_non_clock_wait_without_wake_check(aurora_server, monkeypatch, no_sqlite):
+    import tools.kanban_tools
+    from tools.registry import registry
+
+    assert tools.kanban_tools._TOOLS
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", aurora_server.url)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aaa")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", aurora_server.run_id)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", aurora_server.lease_token)
+
+    # 1. resume_after_seconds=3600 + merge_queue wait with NO wake_check succeeds cleanly
+    res_3600 = json.loads(
+        registry.dispatch(
+            "kanban_continue",
+            {
+                "checkpoint": "Queued PR #1513 on merge train",
+                "resume_after_seconds": 3600,
+                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
+            },
+        )
+    )
+    assert res_3600["ok"] is True and res_3600["status"] == "scheduled"
+    sched_1 = [
+        extra["body"]
+        for m, p, _q, extra in aurora_server.requests
+        if m == "POST" and p == "/v1/cards/t_aaa/schedule"
+    ][-1]
+    assert "wake_check" not in sched_1
+    assert sched_1["metadata"]["wait"] == {
+        "kind": "merge_queue",
+        "repo": "softmax-universe/babybear",
+        "pr_number": 1513,
+        "target": "softmax-universe/babybear#1513",
+    }
+
+    # 2. resume_after_seconds=14400 (> _CONTINUE_UNPROBED_MAX_S=7200) + non-clock wait with NO wake_check also succeeds!
+    aurora_server.cards["t_aaa"]["status"] = "running"
+    aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
+    res_14400 = json.loads(
+        registry.dispatch(
+            "kanban_continue",
+            {
+                "checkpoint": "Waiting on long merge train",
+                "resume_after_seconds": 14400,
+                "wait": {"kind": "merge_queue", "target": "https://github.com/softmax-universe/babybear/pull/1513@abc1234"},
+            },
+        )
+    )
+    assert res_14400["ok"] is True and res_14400["status"] == "scheduled"
+    sched_2 = [
+        extra["body"]
+        for m, p, _q, extra in aurora_server.requests
+        if m == "POST" and p == "/v1/cards/t_aaa/schedule"
+    ][-1]
+    assert "wake_check" not in sched_2
+    assert sched_2["metadata"]["wait"] == {
+        "kind": "merge_queue",
+        "repo": "softmax-universe/babybear",
+        "pr_number": 1513,
+        "git_sha": "abc1234",
+        "target": "https://github.com/softmax-universe/babybear/pull/1513@abc1234",
+    }
+
+    # 3. resume_after_seconds=14400 + non-clock awaiting also succeeds without wake_check
+    aurora_server.cards["t_aaa"]["status"] = "running"
+    aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
+    res_awaiting = json.loads(
+        registry.dispatch(
+            "kanban_continue",
+            {
+                "checkpoint": "Waiting on PR #1507 CI",
+                "resume_after_seconds": 14400,
+                "awaiting": {"kind": "ci", "ref": "https://github.com/softmax-universe/babybear/pull/1507"},
+            },
+        )
+    )
+    assert res_awaiting["ok"] is True and res_awaiting["status"] == "scheduled"
+
+    # 4. resume_after_seconds=14400 with NO typed wait, NO wake_check, and NO clock_only fails recommending typed wait / kanban_wait
+    aurora_server.cards["t_aaa"]["status"] = "running"
+    aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
+    reqs_before = len(aurora_server.requests)
+    res_missing = json.loads(
+        registry.dispatch(
+            "kanban_continue",
+            {
+                "checkpoint": "Unprobed long sleep",
+                "resume_after_seconds": 14400,
+            },
+        )
+    )
+    assert res_missing["ok"] is False
+    assert "kanban_wait" in res_missing["error"]
+    assert "merge_queue" in res_missing["error"]
+    assert len(aurora_server.requests) == reqs_before
+
+    # 5. Ephemeral worker wake_check rejected over live registry.dispatch across kanban_wait, kanban_schedule, kanban_continue
+    for tool_name, payload in (
+        (
+            "kanban_wait",
+            {
+                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
+                "wake_check": "python3 /tmp/hermes-work/deadbeef/work/wake.py",
+                "deadline_at": "2026-12-03T12:00:00Z",
+            },
+        ),
+        (
+            "kanban_schedule",
+            {
+                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
+                "wake_check": "cat /Users/daveey/Library/Caches/hermes-worker/work/deadbeef/work/land.log",
+                "deadline_at": "2026-12-03T12:00:00Z",
+            },
+        ),
+        (
+            "kanban_continue",
+            {
+                "checkpoint": "Waiting",
+                "resume_after_seconds": 3600,
+                "wait": {"kind": "merge_queue", "target": "softmax-universe/babybear#1513"},
+                "wake_check": "python3 /tmp/hermes-work/deadbeef/work/wake.py",
+            },
+        ),
+    ):
+        err_out = json.loads(registry.dispatch(tool_name, payload))
+        assert err_out["ok"] is False, tool_name
+        assert err_out["code"] == "ephemeral_wake_check_path", tool_name
+        assert err_out["status"] == 400, tool_name
+    assert len(aurora_server.requests) == reqs_before

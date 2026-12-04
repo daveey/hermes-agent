@@ -927,9 +927,13 @@ def _handle_schedule(args: dict, **kw) -> str:
     raw_reason = args.get("reason")
     _check(raw_reason is None or isinstance(raw_reason, str), "reason must be a string")
     reason = _redact(raw_reason.strip()) if raw_reason and raw_reason.strip() else None
-    reason, norm_wait = _structural.resolve_sqlite_schedule_reason_and_wait(
-        args, base_reason=reason, redact_fn=_redact
-    )
+    try:
+        reason, norm_wait = _structural.resolve_sqlite_schedule_reason_and_wait(
+            args, base_reason=reason, redact_fn=_redact
+        )
+    except _structural.AuroraKanbanError as exc:
+        code = exc.detail.get("code") if isinstance(exc.detail, dict) else "invalid_wait"
+        return tool_error(str(exc), ok=False, code=code, status=exc.status or 400)
     with _board(args.get("board")) as (kb, conn):
         # The goal loop treats ``scheduled`` as terminal like ``blocked``, so
         # parking would bypass the completion judge (see kanban_block, #38696).

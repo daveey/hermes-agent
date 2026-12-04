@@ -1281,6 +1281,8 @@ def _build_schedule_metadata(
     awaiting_why: Any = None,
     check_every: Any = None,
     clock_only: bool = False,
+    env: Mapping[str, str] | None = None,
+    tid: str = "",
 ) -> dict[str, Any]:
     """Build structured Aurora schedule metadata with strict write-time wait validation.
 
@@ -1290,6 +1292,8 @@ def _build_schedule_metadata(
         CARD_WAIT_KINDS,
         clean_wake_check,
         normalize_and_validate_wait,
+        project_cp_schedule_wait,
+        reject_ephemeral_wake_check,
     )
 
     resolved_until = str(until or "").strip()
@@ -1300,6 +1304,8 @@ def _build_schedule_metadata(
             resolved_until = f"{date_s}T{hhmm_s}:{sec_s}{tz_s}"
 
     eff_wc = clean_wake_check(wake_check)
+    if eff_wc:
+        reject_ephemeral_wake_check(eff_wc, env=env)
     normalized_wait = normalize_and_validate_wait(
         raw_wait=wait,
         raw_awaiting=raw_awaiting,
@@ -1307,9 +1313,16 @@ def _build_schedule_metadata(
         wake_check=eff_wc,
         until=resolved_until,
         clock_only=clock_only,
+        env=env,
+    )
+    cp_wait = project_cp_schedule_wait(
+        normalized_wait,
+        eff_wc=eff_wc,
+        clock_only=clock_only,
+        tid=tid,
     )
 
-    meta: dict[str, Any] = {"wait": normalized_wait}
+    meta: dict[str, Any] = {"wait": cp_wait}
     if awaiting:
         meta["awaiting"] = dict(awaiting)
     why = str(awaiting_why or "").strip()
@@ -1326,12 +1339,12 @@ def _build_schedule_metadata(
         meta["schedule_reason"] = reason
     if eff_wc:
         meta["wake_check"] = eff_wc
-    if normalized_wait["kind"] in CARD_WAIT_KINDS and normalized_wait.get("target_card_id"):
-        woc: dict[str, Any] = {"card_id": normalized_wait["target_card_id"]}
-        if normalized_wait.get("until_statuses"):
-            woc["until_statuses"] = list(normalized_wait["until_statuses"])
-        if normalized_wait.get("from_statuses"):
-            woc["from_statuses"] = list(normalized_wait["from_statuses"])
+    if cp_wait["kind"] in CARD_WAIT_KINDS and cp_wait.get("target_card_id"):
+        woc: dict[str, Any] = {"card_id": cp_wait["target_card_id"]}
+        if cp_wait.get("until_statuses"):
+            woc["until_statuses"] = list(cp_wait["until_statuses"])
+        if cp_wait.get("from_statuses"):
+            woc["from_statuses"] = list(cp_wait["from_statuses"])
         meta["wake_on_card"] = woc
     if wake_every is not None:
         try:
