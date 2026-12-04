@@ -85,16 +85,25 @@ async def prepare_resume(authority, live, ref, row):
 
 
 async def _clear_marker(authority, live, ref, row):
-    entry = _entry(authority, live)
-    if entry is not None and entry.resume_pending and entry.resume_reason != (
-            'persistence_unreachable:' + row['admission_id']):
-        return  # another failure/reset owns the route now
-    try:
-        await authority.runner.async_session_store.clear_resume_pending(live.route)
-    except (OSError, *STORE_FAILURES):
-        logger.debug('Recovery marker clear deferred by persistence', exc_info=True)
-        return
-    _publish(live, ref, False)
+    from gateway.run import _auto_continue_freshness_window
+    deadline = time.monotonic() + _auto_continue_freshness_window()
+    while True:
+        async with live.mutation_lock:
+            entry = _entry(authority, live)
+            if entry is not None and entry.resume_pending and entry.resume_reason != (
+                    'persistence_unreachable:' + row['admission_id']):
+                return  # another failure/reset owns the route now
+            # The allowance is consumed, even if durable cleanup temporarily fails.
+            # Do not keep painting an admitted/completed continuation interrupted.
+            _publish(live, ref, False)
+            try:
+                await authority.runner.async_session_store.clear_resume_pending(live.route)
+                return
+            except (OSError, *STORE_FAILURES):
+                logger.debug('Recovery marker clear deferred by persistence', exc_info=True)
+        if time.monotonic() >= deadline or authority.retiring:
+            return
+        await asyncio.sleep(5)
 
 
 def schedule_restored_resume(authority, live, ref):
@@ -121,20 +130,25 @@ async def restore_resume(authority, ref):
     if not reason.startswith('persistence_unreachable:') or not _is_fresh_gateway_interruption(
             entry.last_resume_marked_at):
         return
+    # Publish before the first remote read: an idle fresh owner must latch Stop
+    # while validating the durable marker, not re-arm it after the read returns.
+    _publish(live, ref, True)
     store = authority_persistence(authority)
     failed_id = reason.partition(':')[2]
     saved = await asyncio.to_thread(store.admissions.get, admission_id=failed_id)
     if (saved is None or saved.target_session_id != ref.session_id
             or saved.status != 'terminal' or saved.outcome != 'interrupted'):
+        _publish(live, ref, False)
         return
     result = await asyncio.to_thread(store.admissions.settled_result, admission_id=failed_id)
     if result is None:
+        _publish(live, ref, False)
         return
     value = (result.result or {}).get('result') or {}
     if (value.get('failure_reason') != 'session_persistence_failed:unreachable'
             or value.get('resume_pending') is not True):
+        _publish(live, ref, False)
         return
-    _publish(live, ref, True)
     await enqueue_resume(authority, live, ref, admission_row(saved))
 
 

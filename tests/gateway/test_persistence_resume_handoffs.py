@@ -154,6 +154,119 @@ async def test_legacy_restart_marker_does_not_wrap_canonical_fifo(interrupted, t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', ['get', 'settled_result'])
+async def test_fresh_owner_stop_during_restore_reads(interrupted, tmp_path, monkeypatch, boundary):
+    _, actor, ref, _, calls = interrupted
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
+    restarted = await initialize_session_authority(runner, profile_id='default', instance_id='successor')
+    entered, release = threading.Event(), threading.Event()
+    original = getattr(restarted.persistence.admissions, boundary)
+
+    def blocked(*args, **kwargs):
+        result = original(*args, **kwargs)
+        entered.set()
+        assert release.wait(10)
+        return result
+
+    try:
+        live = restarted.sessions[ref.session_id]
+        assert not live.resume_pending
+        with monkeypatch.context() as patch:
+            patch.setattr(restarted.persistence.admissions, boundary, blocked)
+            task = asyncio.create_task(recovery.restore_resume(restarted, ref))
+            try:
+                await async_wait_until(entered.is_set, timeout=10)
+                await restarted.interrupt(actor, ref, restarted._handle(ref).execution_generation)
+            finally:
+                release.set()
+            await asyncio.wait_for(task, 10)
+        if live.task is not None:
+            await asyncio.wait_for(live.task, 10)
+        assert calls == ['original']
+        assert not live.resume_pending
+        assert not runner.session_store._entries[live.route].resume_pending
+    finally:
+        release.set()
+        for handle in restarted.orphan_closes.values():
+            handle.cancel()
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_recovery_retries_marker_clear_and_reconciles_live_state(interrupted, monkeypatch):
+    from gateway.session_local import local_session_info
+    authority, _, ref, _, calls = interrupted
+    live = authority.sessions[ref.session_id]
+    store = authority.runner.session_store
+    original = store.clear_resume_pending
+    clears = []
+
+    def fail_once(route):
+        clears.append(route)
+        if len(clears) == 1:
+            raise StoreUnavailable('connection refused during marker clear')
+        return original(route)
+
+    monkeypatch.setattr(store, 'clear_resume_pending', fail_once)
+    task = asyncio.create_task(recovery.restore_resume(authority, ref))
+    await async_wait_until(lambda: len(clears) == 1, timeout=10)
+    assert not live.resume_pending
+    assert not local_session_info(authority, ref)['resume_pending']
+    await asyncio.wait_for(task, 15)
+    await asyncio.wait_for(live.task, 10)
+    assert len(calls) == 2
+    assert len(clears) >= 2
+    assert not store._entries[live.route].resume_pending
+    assert not live.resume_pending
+    assert not local_session_info(authority, ref)['resume_pending']
+    await recovery.restore_resume(authority, ref)
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_clear_retry_preserves_a_successor_marker(interrupted, monkeypatch):
+    authority, _, ref, row, _ = interrupted
+    live = authority.sessions[ref.session_id]
+    store = authority.runner.session_store
+    original = store.clear_resume_pending
+    clears = []
+
+    def fail_once(route):
+        clears.append(route)
+        raise StoreUnavailable('connection refused')
+
+    monkeypatch.setattr(store, 'clear_resume_pending', fail_once)
+    task = asyncio.create_task(recovery._clear_marker(authority, live, ref, row))
+    await async_wait_until(lambda: bool(clears), timeout=10)
+    await authority.runner.async_session_store.mark_resume_pending(live.route, reason='persistence_unreachable:new')
+    live.resume_pending = True
+    monkeypatch.setattr(store, 'clear_resume_pending', original)
+    await asyncio.wait_for(task, 10)
+    assert len(clears) == 1
+    assert store._entries[live.route].resume_reason == 'persistence_unreachable:new'
+    assert live.resume_pending
+
+
+@pytest.mark.asyncio
+async def test_clear_failure_is_bounded_and_later_success_cannot_leave_live_stuck(interrupted, monkeypatch):
+    from gateway.session_local import local_session_info
+    authority, _, ref, row, _ = interrupted
+    live = authority.sessions[ref.session_id]
+    store = authority.runner.session_store
+    monkeypatch.setattr('gateway.run._auto_continue_freshness_window', lambda: 0)
+    with monkeypatch.context() as patch:
+        failed = Mock(side_effect=StoreUnavailable('connection refused'))
+        patch.setattr(store, 'clear_resume_pending', failed)
+        await asyncio.wait_for(recovery._clear_marker(authority, live, ref, row), 10)
+        assert failed.call_count == 1
+    assert store._entries[live.route].resume_pending
+    assert not local_session_info(authority, ref)['resume_pending']
+    await authority.runner.async_session_store.clear_resume_pending(live.route)
+    assert not store._entries[live.route].resume_pending
+    assert not live.resume_pending
+
+
+@pytest.mark.asyncio
 async def test_startup_publication_on_fresh_owner_resumes_once(interrupted, tmp_path):
     from gateway.session_local_startup import recover_local_sessions_async
     from gateway.session_runtime_workers import mutation_tasks
