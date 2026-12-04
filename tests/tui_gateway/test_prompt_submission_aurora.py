@@ -79,7 +79,8 @@ def test_identity_submission_works_with_actual_aurora_message_repository(live, j
     assert journal.rows[0]["payload"]["state"] == "reserved"
     session.pop("_submission_ledger", None)
     session["running"] = False
-    assert _submit(sid, "Aurora once", "aurora-id")["result"]["status"] == "terminal"
+    assert _submit(sid, "Aurora once", "aurora-id")["error"]["code"] == 4009
+    assert "pending_submissions" not in server._fallback_session_info(session)
     assert len(_user_rows(db, key, "Aurora once")) == 1
 
 

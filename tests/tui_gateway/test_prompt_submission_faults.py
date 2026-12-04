@@ -94,7 +94,8 @@ def test_identity_store_failure_never_dispatches_and_retries_after_restart(live,
     assert _submit(sid, "fault guarded", "fault-id")["result"]["status"] == "started"
     session.pop("_submission_ledger", None)
     session["running"] = False
-    assert _submit(sid, "fault guarded", "fault-id")["result"]["status"] == "terminal"
+    assert _submit(sid, "fault guarded", "fault-id")["error"]["code"] == 4009
+    assert "pending_submissions" not in server._fallback_session_info(session)
     assert len(_user_rows(db, key, "fault guarded")) == 1
 
 

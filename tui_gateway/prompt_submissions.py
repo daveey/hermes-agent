@@ -12,9 +12,12 @@ deduplicate. This module gives the sidecar the same identity contract:
   duplicate execution rather than guessing whether work ran. The reservation retains text/queue intent;
 - forwarding durably selects the owner before handoff, so replays (including after restart) consult
   its ledger with the same identity, never dispatch locally or infer terminal from local absence;
-- receipts carry the canonical admission statuses (``started`` / ``queued`` / ``terminal``), and
-  ``session.info`` frames list the session's pending ones as ``pending_submissions`` (unfenced: the
-  sidecar has no replay epoch, so Desktop applies its absence rule).
+- receipts carry the canonical admission statuses (``started`` / ``queued`` / ``terminal``); terminal
+  is inferred only for admissions retained by this live context. A cold durable admission proves
+  acceptance, not completion, so it refuses replay as unresolved instead of claiming terminal;
+- ``session.info`` frames list pending admissions as ``pending_submissions`` only when every retained
+  identity can be reconciled (unfenced: Desktop treats absence as authoritative). Crash reservations
+  and foreign-context admissions with no local live binding withhold that field.
 
 Clients that send no ``submission_id`` (Ink TUI, relays, hosted rooms) are untouched.
 """
@@ -93,7 +96,14 @@ def _submission_record(session: dict, submission_id: str) -> dict | None:
                         forwarded = {i: r.get("nonce", "") for i, r in records.items() if r["state"] == "forwarded"}
                         session["_submission_forward_tokens"] = forwarded
                         session["_submission_owner_unresolved"] = set(forwarded) - session.get("_submission_owner_states", {}).keys()
-                        session["_submission_reconciliation_unknown"] = False
+                        # A retained crash reservation is not proof that work was absent.
+                        # Only this context's live reservation can be reconciled locally.
+                        local = session.get("_submission_reservations", {})
+                        session["_submission_reconciliation_unknown"] = any(
+                            (r["state"] == "reserved" and local.get(i) != r.get("nonce"))
+                            or (r["state"] == "admitted" and _submission_ledger(session).get(i) != "admitted"
+                                and _submission_status(session, i) == "terminal")
+                            for i, r in records.items())
                     return records.get(submission_id, {})
                 after = rows[-1].id
     except Exception:
@@ -173,6 +183,10 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
                 ledger[submission_id] = "admitting"
                 return None
             else:
+                # Durable acceptance is not completion evidence. A different serving
+                # process cannot observe this turn through its own empty local state.
+                if _submission_status(session, submission_id) == "terminal":
+                    return _err(rid, 4009, "submission accepted by another context; completion unconfirmed")
                 ledger[submission_id] = "admitted"
     if ledger.get(submission_id) == "forwarded":
         return _submission_owner_replay(rid, sid, session, submission_id, params or {})
@@ -315,7 +329,8 @@ def _submission_snapshot(session: dict, *, locked: bool = False) -> dict:
             return _submission_snapshot(session, locked=True)
         finally:
             lock.release()
-    if session.get("_submission_reconciliation_unknown") or session.get("_submission_owner_unresolved"):
+    if (session.get("_submission_reconciliation_unknown") or session.get("_submission_owner_unresolved")
+            or "admitting" in session["_submission_ledger"].values()):
         return {}
     return {"pending_submissions": _submission_pending(session)}
 

@@ -115,7 +115,8 @@ def test_the_durable_journal_answers_a_replay_after_the_sidecar_lost_its_memory(
     session.pop("_submission_ledger")  # a restarted sidecar resumes the session without it
 
     replay = _submit(sid, "survives restart", "sub-r", rid="r2")
-    assert replay["result"] == {"status": "terminal", "submission_id": "sub-r", "session_id": sid}, replay
+    assert replay["error"]["code"] == 4009, replay
+    assert "pending_submissions" not in server._fallback_session_info(session)
     assert len(_user_rows(db, key, "survives restart")) == 1
 
 
