@@ -25,3 +25,14 @@ def test_resume_omits_pending_absence_when_owner_reconciliation_unknown(live, un
     response = server.handle_request({"id": "resume", "method": "session.resume", "params": {"session_id": key}})
     assert "pending_submissions" not in response["result"]["info"]
     assert "pending_submissions" not in server._session_info(None, session)
+
+
+def test_session_info_omits_snapshot_during_an_uncommitted_history_update(live):
+    sid, _, session, _, _ = live
+    assert _submit(sid, "first", "first-id")["result"]["status"] == "started"
+    # A producer may be between clearing unresolved and filling owner pending. Info readers
+    # include callers already holding this non-reentrant lock: do not wait or publish partial absence.
+    with session["history_lock"]:
+        session["running"] = False
+        info = server._session_info(None, session)
+        assert "pending_submissions" not in info

@@ -301,12 +301,20 @@ def _submission_pending(session: dict) -> list[dict]:
     return rows
 
 
-def _submission_snapshot(session: dict) -> dict:
+def _submission_snapshot(session: dict, *, locked: bool = False) -> dict:
     """Unfenced pending projection, or no field when absence cannot be authoritative."""
     if "_submission_ledger" not in session:
         return {}
-    # Like the other session-info fields this is readable by callers already holding history_lock.
-    # Never acquire that non-reentrant lock here; publication holds it around snapshot + cache update.
+    if not locked:
+        # Info also runs inside callers' non-reentrant history lock. Omission is safer
+        # than either deadlocking there or publishing another writer's partial absence.
+        lock = session["history_lock"]
+        if not lock.acquire(blocking=False):
+            return {}
+        try:
+            return _submission_snapshot(session, locked=True)
+        finally:
+            lock.release()
     if session.get("_submission_reconciliation_unknown") or session.get("_submission_owner_unresolved"):
         return {}
     return {"pending_submissions": _submission_pending(session)}
@@ -319,7 +327,7 @@ def _submission_publish(sid: str, session: dict) -> None:
     with session["history_lock"]:
         if not session.get("running"):
             session.pop("_turn_submission_ids", None)
-        snapshot = _submission_snapshot(session)
+        snapshot = _submission_snapshot(session, locked=True)
         if not snapshot:
             return
         listed = snapshot["pending_submissions"]
