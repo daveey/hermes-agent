@@ -456,7 +456,11 @@ KANBAN_CREATE_SCHEMA = _schema(
         "orchestrator workers to fan out — decompose work into child "
         "tasks with specific assignees, link them into a pipeline, "
         "then complete your own task. The dispatcher picks up the new "
-        "tasks on its next tick and spawns the assigned profiles."
+        "tasks on its next tick and spawns the assigned profiles. "
+        "Do not spawn orphan standalone cards per code-review round; keep "
+        "implementation, review, CI, and landing in one PR-owning card (or attach "
+        "bounded review/QA sub-cards to the parent card so parent completion "
+        "cleanly supersedes them)."
     ),
     {
         "title": _prop("string", "Short task title (required)."),
