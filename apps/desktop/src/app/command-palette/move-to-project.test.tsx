@@ -13,6 +13,7 @@ import { makeSessionInfo } from '@/test/session-info'
 
 const createProjectAndMoveSession = vi.fn(async () => undefined)
 const moveSessionToProject = vi.fn(async () => undefined)
+const openProjectCreate = vi.fn()
 const goToProject = vi.fn()
 
 vi.mock('@/hermes', async importActual => ({
@@ -25,6 +26,7 @@ vi.mock('@/store/projects', async importActual => ({
   ...(await importActual<typeof ProjectsStore>()),
   goToProject: (...args: unknown[]) => goToProject(...args),
   moveSessionToProject: (...args: unknown[]) => moveSessionToProject(...(args as [])),
+  openProjectCreate: (...args: unknown[]) => openProjectCreate(...args),
   refreshProjectTree: async () => undefined
 }))
 
@@ -66,6 +68,7 @@ describe('⌘P / ⌘⇧P: move the current session to a project', () => {
     $selectedStoredSessionId.set(null)
     createProjectAndMoveSession.mockClear()
     moveSessionToProject.mockClear()
+    openProjectCreate.mockClear()
     goToProject.mockClear()
   })
 
@@ -111,6 +114,16 @@ describe('⌘P / ⌘⇧P: move the current session to a project', () => {
     fireEvent.click(row)
 
     expect(moveSessionToProject).toHaveBeenCalledWith('chat-1', '/repos/fabric', 'default')
+  })
+
+  it('offers "New project" when the move-to-project page opens with empty search', async () => {
+    renderPalette()
+    act(() => openMoveToProjectPalette({ profile: 'default', sessionId: 'chat-1' }))
+
+    const row = await screen.findByText('New project')
+    fireEvent.click(row)
+
+    expect(openProjectCreate).toHaveBeenCalledWith({ moveSession: { profile: 'default', sessionId: 'chat-1' } })
   })
 
   it('offers "Create project" when typing a new name in the move-to-project page', async () => {

@@ -887,7 +887,7 @@ interface WorkspaceMovePayload {
   git_repo_root?: null | string
 }
 
-function patchSessionWorkspace(
+export function patchSessionWorkspace(
   sessionId: string,
   cwd: null | string | undefined,
   gitBranch: null | string | undefined,
@@ -1291,7 +1291,7 @@ const reconcileProjects = (): void => {
 // Map a ProjectInfo (list shape) onto a minimal overview tree node so a created
 // project paints instantly. The backend seeds each folder as an (empty) repo, so
 // the next tree refresh fills in repos/counts; this is just the optimistic stub.
-function projectInfoToTreeNode(project: ProjectInfo): SidebarProjectTree {
+export function projectInfoToTreeNode(project: ProjectInfo): SidebarProjectTree {
   return {
     id: project.id,
     label: project.name || project.id,
@@ -1601,15 +1601,21 @@ export async function setActiveProject(id: null | string): Promise<void> {
 // A single dialog mounted in the sidebar reads this atom, so a project node's
 // menu can open create / rename / add-folder flows without prop threading
 // (mirrors $profileCreateRequest).
+export interface ProjectDialogMoveTarget {
+  profile?: null | string
+  sessionId: string
+}
+
 export interface ProjectDialogState {
   mode: 'add-folder' | 'create' | 'rename'
+  moveSession?: ProjectDialogMoveTarget
   projectId?: string
   name?: string
 }
 
 export const $projectDialog = atom<null | ProjectDialogState>(null)
 
-export function openProjectCreate(): void {
+export function openProjectCreate(options?: { moveSession?: ProjectDialogMoveTarget }): void {
   if ($projectsRpcAvailable.get() === false) {
     notify({
       kind: 'warning',
@@ -1619,7 +1625,7 @@ export function openProjectCreate(): void {
     return
   }
 
-  $projectDialog.set({ mode: 'create' })
+  $projectDialog.set({ mode: 'create', ...(options?.moveSession ? { moveSession: options.moveSession } : {}) })
 }
 
 /** Clear the armed "New project" drag placement — on dialog close, so a later

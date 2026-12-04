@@ -20,7 +20,7 @@ import { useI18n } from '@/i18n'
 import { isSubmitEnter } from '@/lib/ime'
 import { type ProjectIdeaTemplate, randomIdeaTemplates } from '@/lib/project-idea-templates'
 import { cn } from '@/lib/utils'
-import { notifyError } from '@/store/notifications'
+import { notify, notifyError } from '@/store/notifications'
 import {
   $newProjectDropPlacement,
   $projectDialog,
@@ -30,6 +30,7 @@ import {
   createProject,
   enterProject,
   generateProjectIdea,
+  moveSessionToProject,
   pickProjectFolders,
   renameProject
 } from '@/store/projects'
@@ -163,6 +164,8 @@ export function ProjectDialog() {
     // A project owns sessions by folder (cwd-prefix), so creation requires at
     // least one — a folder-less project couldn't hold a session anyway.
     if (mode === 'create' && trimmed && folders.length) {
+      const moveSession = state?.moveSession
+
       // The arm is consumed exactly on SUCCESS (before the close): a failed
       // create leaves the dialog open for a retry that still lands where it
       // was dropped; the open-state effect discards it on cancel/teardown.
@@ -172,10 +175,17 @@ export function ProjectDialog() {
           folders,
           idea: idea.trim() || undefined,
           name: trimmed,
-          use: true
+          use: !moveSession
         })
 
-        if (created) {
+        if (created && moveSession) {
+          try {
+            await moveSessionToProject(moveSession.sessionId, created.id, moveSession.profile)
+            notify({ durationMs: 2_000, kind: 'success', message: p.movedTo(created.name || trimmed) })
+          } catch (err) {
+            notifyError(err, p.moveFailed)
+          }
+        } else if (created) {
           enterProject(created.id)
         }
       }, clearNewProjectDropPlacement)

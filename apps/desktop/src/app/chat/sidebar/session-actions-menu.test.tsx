@@ -47,6 +47,7 @@ vi.mock('@/i18n', () => ({
           moveNoProjects: 'No other projects',
           movedTo: (name: string) => `Moved to ${name}`,
           moveToProject: 'Move to project',
+          newButton: 'New project',
           noColor: 'No color'
         },
         row: {
@@ -85,6 +86,7 @@ vi.mock('@/store/notifications', () => ({ notify: vi.fn(), notifyError: vi.fn() 
 vi.mock('@/store/projects', () => ({
   $projectTree: atom<unknown[]>([]),
   moveSessionToProject: vi.fn(),
+  openProjectCreate: vi.fn(),
   projectIdForCwd: vi.fn(() => null),
   projectRootCwd: vi.fn(() => ''),
   refreshProjectTree: vi.fn(() => Promise.resolve())
@@ -448,6 +450,10 @@ describe('SessionActionsMenu', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Move to project' }))
 
     await waitFor(() => expect(refreshProjectTree).toHaveBeenCalledTimes(1))
+    const newProject = await screen.findByRole('menuitem', { name: 'New project' })
+    fireEvent.click(newProject)
+    const { openProjectCreate } = await import('@/store/projects')
+    expect(openProjectCreate).toHaveBeenCalledWith({ moveSession: { profile: undefined, sessionId: 's1' } })
   })
 
   it('shows per-agent projects and New project… in redesign Move to project submenu', async () => {

@@ -39,22 +39,35 @@ vi.mock('@/i18n', () => ({
 // interactions under test.
 // vi.mock factories are hoisted above the rest of the file, so the atom must
 // be created inside vi.hoisted to exist by the time the factory runs.
-const { $newProjectDropPlacement, $projectDialog, addProjectFolders, createProject, enterProject, pickProjectFolders } =
-  vi.hoisted(() => {
-    const { atom } = require('nanostores') as typeof Nanostores
+const {
+  $newProjectDropPlacement,
+  $projectDialog,
+  addProjectFolders,
+  createProject,
+  enterProject,
+  moveSessionToProject,
+  pickProjectFolders
+} = vi.hoisted(() => {
+  const { atom } = require('nanostores') as typeof Nanostores
 
-    return {
-      // Where a "New project" DRAG armed its drop (null = plain click).
-      $newProjectDropPlacement: atom<{ anchor: string; before?: null | string; dir: string } | null>(null),
-      $projectDialog: atom<{ mode: 'create' | 'rename' | 'add-folder'; name?: string; projectId?: string } | null>({
-        mode: 'create'
-      }),
-      addProjectFolders: vi.fn(),
-      createProject: vi.fn(),
-      enterProject: vi.fn(),
-      pickProjectFolders: vi.fn()
-    }
-  })
+  return {
+    // Where a "New project" DRAG armed its drop (null = plain click).
+    $newProjectDropPlacement: atom<{ anchor: string; before?: null | string; dir: string } | null>(null),
+    $projectDialog: atom<{
+      mode: 'create' | 'rename' | 'add-folder'
+      moveSession?: { profile?: null | string; sessionId: string }
+      name?: string
+      projectId?: string
+    } | null>({
+      mode: 'create'
+    }),
+    addProjectFolders: vi.fn(),
+    createProject: vi.fn(),
+    enterProject: vi.fn(),
+    moveSessionToProject: vi.fn(),
+    pickProjectFolders: vi.fn()
+  }
+})
 
 vi.mock('@/store/projects', () => ({
   $newProjectDropPlacement,
@@ -65,13 +78,15 @@ vi.mock('@/store/projects', () => ({
   createProject,
   enterProject,
   generateProjectIdea: vi.fn(),
+  moveSessionToProject,
   pickProjectFolders,
   renameProject: vi.fn()
 }))
 
 beforeEach(() => {
   vi.clearAllMocks()
-  createProject.mockResolvedValue({ id: 'p_created' })
+  createProject.mockResolvedValue({ id: 'p_created', name: 'My project' })
+  moveSessionToProject.mockResolvedValue(undefined)
   addProjectFolders.mockResolvedValue(undefined)
   pickProjectFolders.mockResolvedValue(['/Users/test/my-folder'])
 })
@@ -181,6 +196,28 @@ describe('ProjectDialog', () => {
     await waitFor(() => expect(createProject).toHaveBeenCalledOnce())
 
     expect(createProject.mock.calls[0]?.[0]).toMatchObject({ dropPlacement: undefined })
+  })
+
+  it('moves the target session instead of entering when opened with moveSession', async () => {
+    $projectDialog.set({ mode: 'create', moveSession: { profile: 'default', sessionId: 'sess-9' } })
+    render(<ProjectDialog />)
+    await fillCreateForm()
+
+    await waitFor(() => expect(moveSessionToProject).toHaveBeenCalledWith('sess-9', 'p_created', 'default'))
+    expect(createProject.mock.calls[0]?.[0]).toMatchObject({ use: false })
+    expect(enterProject).not.toHaveBeenCalled()
+  })
+
+  it('closes the dialog and surfaces a move error if moveSessionToProject fails after create succeeds', async () => {
+    const { closeProjectDialog } = vi.mocked(await import('@/store/projects'))
+
+    moveSessionToProject.mockRejectedValueOnce(new Error('session busy'))
+    $projectDialog.set({ mode: 'create', moveSession: { profile: 'default', sessionId: 'sess-9' } })
+    render(<ProjectDialog />)
+    await fillCreateForm()
+
+    await waitFor(() => expect(moveSessionToProject).toHaveBeenCalledWith('sess-9', 'p_created', 'default'))
+    await waitFor(() => expect(closeProjectDialog).toHaveBeenCalledOnce())
   })
 })
 

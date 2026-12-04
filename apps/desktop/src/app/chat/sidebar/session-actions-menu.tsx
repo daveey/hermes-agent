@@ -46,6 +46,7 @@ import {
   $projectTree,
   applyRenamedSessionTitle,
   moveSessionToProject,
+  openProjectCreate,
   projectIdForCwd,
   projectRootCwd,
   refreshProjectTree
@@ -265,25 +266,35 @@ function MoveToProjectItems({ kit, sessionId, profile }: { kit: MenuKit; session
     void refreshProjectTree()
   }, [])
 
-  if (targets.length === 0) {
-    return <kit.Item disabled>{p.moveNoProjects}</kit.Item>
-  }
-
   return (
     <>
-      {targets.map(node => (
-        <kit.Item
-          key={node.id}
-          onSelect={() => {
-            triggerHaptic('selection')
-            moveSessionToProject(sessionId, node.id, profile)
-              .then(() => notify({ durationMs: 2_000, kind: 'success', message: p.movedTo(node.label) }))
-              .catch(err => notifyError(err, p.moveFailed))
-          }}
-        >
-          {node.label}
-        </kit.Item>
-      ))}
+      {targets.length === 0 ? (
+        <kit.Item disabled>{p.moveNoProjects}</kit.Item>
+      ) : (
+        targets.map(node => (
+          <kit.Item
+            key={node.id}
+            onSelect={() => {
+              triggerHaptic('selection')
+              moveSessionToProject(sessionId, node.id, profile)
+                .then(() => notify({ durationMs: 2_000, kind: 'success', message: p.movedTo(node.label) }))
+                .catch(err => notifyError(err, p.moveFailed))
+            }}
+          >
+            {node.label}
+          </kit.Item>
+        ))
+      )}
+      <kit.Separator />
+      <kit.Item
+        onSelect={() => {
+          triggerHaptic('selection')
+          openProjectCreate({ moveSession: { profile, sessionId } })
+        }}
+      >
+        <Codicon className="size-3.5 text-muted-foreground" name="add" />
+        <span>{p.newButton}</span>
+      </kit.Item>
     </>
   )
 }

@@ -7,7 +7,7 @@ import { sessionTitle } from '@/lib/chat-runtime'
 import { type IconComponent, Plus } from '@/lib/icons'
 import { $moveToProjectTarget, type MoveToProjectTarget } from '@/store/command-palette'
 import { notify, notifyError } from '@/store/notifications'
-import { moveSessionToProject, moveToProjectTargets, refreshProjectTree } from '@/store/projects'
+import { moveSessionToProject, moveToProjectTargets, openProjectCreate, refreshProjectTree } from '@/store/projects'
 import { createProjectAndMoveSession } from '@/store/projects-create-and-move'
 import { $selectedStoredSessionId, sessionMatchesStoredId } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
@@ -50,8 +50,9 @@ function buildMoveToProjectPage(params: {
   const typedKey = typed.toLowerCase()
   const typedIsNew = Boolean(typed) && !projectTree.some(node => node.label.trim().toLowerCase() === typedKey)
 
-  const createItems: MovePaletteItem[] =
-    target && typedIsNew
+  const createItems: MovePaletteItem[] = !target
+    ? []
+    : typedIsNew
       ? [
           {
             icon: Plus,
@@ -65,7 +66,17 @@ function buildMoveToProjectPage(params: {
             }
           }
         ]
-      : []
+      : !typed
+        ? [
+            {
+              icon: Plus,
+              id: 'move-to-project-new',
+              keywords: ['create', 'new', 'project'],
+              label: p.newButton,
+              run: () => openProjectCreate({ moveSession: { profile: target.profile, sessionId: target.sessionId } })
+            }
+          ]
+        : []
 
   return {
     title: p.moveToProject,

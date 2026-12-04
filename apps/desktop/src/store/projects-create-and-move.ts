@@ -6,13 +6,14 @@ import {
   $projects,
   $projectTree,
   moveSessionToProject,
+  patchSessionWorkspace,
+  projectInfoToTreeNode,
   projectRootCwd,
   refreshProjects,
   refreshProjectTree,
   withMoveFollowSuppressed
 } from '@/store/projects'
 import { DUPLICATE_FOLDER_RE, labelKey, newProjectFolder } from '@/store/projects-move-paths'
-import { sessionMatchesStoredId, setSessions } from '@/store/session'
 import type { ProjectInfo, ProjectsPayload } from '@/types/hermes'
 
 export { newProjectFolder }
@@ -51,20 +52,7 @@ function registerProjectOptimistically(project: ProjectInfo): void {
   }
 
   if (!$projectTree.get().some(node => node.id === project.id)) {
-    $projectTree.set([
-      {
-        color: project.color ?? null,
-        icon: project.icon ?? null,
-        id: project.id,
-        isAuto: false,
-        label: project.name || project.id,
-        path: projectPath(project) || null,
-        previewSessions: [],
-        repos: [],
-        sessionCount: 0
-      },
-      ...$projectTree.get()
-    ])
+    $projectTree.set([projectInfoToTreeNode(project), ...$projectTree.get()])
   }
 }
 
@@ -125,15 +113,7 @@ async function fallbackMoveSession(
     return
   }
 
-  const moved = res.cwd || cwd
-
-  setSessions(prev =>
-    prev.map(s =>
-      sessionMatchesStoredId(s, sessionId)
-        ? { ...s, cwd: moved, git_branch: res.branch ?? null, git_repo_root: res.git_repo_root ?? null }
-        : s
-    )
-  )
+  patchSessionWorkspace(sessionId, res.cwd || cwd, res.branch ?? null, res.git_repo_root ?? null)
   void refreshProjectTree()
 }
 
