@@ -13,7 +13,7 @@ def test_refused_input_reports_a_failed_terminal_outcome():
     import contextvars
     import logging
     import time
-    from tui_gateway import prompt_turn
+    from tui_gateway import prompt_submissions, prompt_turn
     from tui_gateway.session_lifecycle import _start_session_work
 
     agent = SimpleNamespace(session_id="chat")
@@ -32,6 +32,9 @@ def test_refused_input_reports_a_failed_terminal_outcome():
         "_record_turn_marker": lambda *args, **kwargs: "marker",
         "_prepare_turn_input": lambda *args: None,
         "_release_turn_scopes": noop, "_post_turn_housekeeping": noop,
+        # Real settlement helpers: this fixture has no canonical steer admissions.
+        "_submission_correction_lock": prompt_submissions._submission_correction_lock,
+        "_submission_requeue_steers": prompt_submissions._submission_requeue_steers,
         "_clear_inflight_turn": noop,
         # Hosted room member sessions drop their bot_room slot at turn end (#106847); a canonical chat is not one.
         "_release_hosted_room_turn_slot": noop,
