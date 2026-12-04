@@ -691,6 +691,27 @@ def _pending_approval_request_payload(session_key: str) -> dict | None:
     return _approval_request_payload(approval) if approval else None
 
 
+def _has_live_approval_recipient(sid: str) -> bool:
+    """True when *sid* has a live interactive transport that can receive an approval prompt.
+
+    In ``hermes serve`` / ``serve --isolated`` / dashboard mode (``_stdio_is_rpc_channel=False``),
+    detached sessions (``_detached_ws_transport``), empty ``FanoutTransport``s, dead WS peers, or
+    headless ``_stdio_transport`` fallbacks have zero active UI recipients; failing fast prevents
+    the approval wait from hanging silently until ``approvals.timeout`` (300s).
+    """
+    session = _sessions.get(sid)
+    if session is None:
+        return _stdio_is_rpc_channel
+    transport = session.get("transport")
+    if transport is None:
+        # Minimal unit-test stubs omit ``transport`` while monkeypatching ``server_requests.send_async``;
+        # real sessions always bind a transport at creation/resume.
+        return True
+    if _session_has_live_transport(session):
+        return True
+    return _stdio_is_rpc_channel and (transport is _stdio_transport or isinstance(transport, StdioTransport))
+
+
 def _emit_approval_request(sid: str, data: dict | None) -> None:
     """Send an ``approval`` server request with the command redacted: a credential-shaped value
     would otherwise echo verbatim to the TUI (third egress alongside chat platforms and the SSE/API stream).
@@ -704,6 +725,12 @@ def _emit_approval_request(sid: str, data: dict | None) -> None:
     payload = _approval_request_payload(data)
     request_id = str(payload.get("request_id") or "")
     session_key = str((_sessions.get(sid) or {}).get("session_key") or "")
+
+    if not _has_live_approval_recipient(sid):
+        logger.warning(
+            "Approval prompt not delivered: no live interactive UI client attached (request_id=%s, session=%s)",
+            request_id, sid)
+        raise RuntimeError(f"no live interactive UI client attached for session {sid}")
 
     def on_result(result: dict | None) -> None:
         if result is None:

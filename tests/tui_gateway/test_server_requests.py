@@ -108,3 +108,39 @@ def test_an_error_answer_is_logged_with_its_code(wire, caplog, code):
         assert _answer_with_error(code, "handler crashed: TypeError") == [None]
 
     assert any(str(code) in r.getMessage() and "handler crashed" in r.getMessage() for r in caplog.records)
+
+
+def test_send_async_approval_raises_and_clears_open_when_write_returns_false(wire, monkeypatch):
+    """If the underlying transport drops the approval frame (returns False), send_async must
+    raise so `_await_gateway_decision` fails fast as `notify_failed` and leaves no open request."""
+    monkeypatch.setattr(server_requests, "_write", lambda frame: False)
+    with pytest.raises(RuntimeError, match="zero active UI recipients"):
+        server_requests.send_async("approval", "s-dropped", {"request_id": "r1", "command": "rm", "description": ""},
+                                   lambda result: None)
+    assert server_requests.open_requests("s-dropped") == []
+
+
+def test_send_clarify_with_write_returning_false_stays_open_for_replay_and_cancel(wire, monkeypatch):
+    """Non-approval blocking `send()` (e.g. `clarify`) on a detached transport (`write() -> False`)
+    must stay in `open_requests` for reconnect replay and remain cancellable via `cancel(sid)`."""
+    from tests.waiting import wait_until
+
+    monkeypatch.setattr(server_requests, "_write", lambda frame: False)
+    out: list = []
+    worker = threading.Thread(
+        target=lambda: out.append(
+            server_requests.send(
+                "clarify",
+                "s-detached-clarify",
+                {"questions": [{"question": "Proceed?"}]},
+                timeout=10,
+            )
+        )
+    )
+    worker.start()
+    open_reqs = wait_until(lambda: server_requests.open_requests("s-detached-clarify"))
+    assert len(open_reqs) == 1 and open_reqs[0]["method"] == "clarify"
+    assert server_requests.cancel("s-detached-clarify") == 1
+    worker.join(timeout=10)
+    assert out == [None]
+    assert server_requests.open_requests("s-detached-clarify") == []

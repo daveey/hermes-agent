@@ -146,7 +146,21 @@ def _relay_compute_host_rpc(message: dict) -> bool:
         return True
     if isinstance(message, dict) and isinstance(message.get("id"), str) and message.get("method") not in (None, "event"):
         # A server request minted by the child: remember it against its session until it is answered/withdrawn.
-        session = _sessions.get(str((params or {}).get("session_id") or "")) if isinstance(params, dict) else None
+        sid = str((params or {}).get("session_id") or "") if isinstance(params, dict) else ""
+        session = _sessions.get(sid) if sid else None
+        if message["method"] == "approval" and sid and not _has_live_approval_recipient(sid):
+            # No live UI client can receive this approval prompt: fail the child's wait immediately
+            # instead of parking it for the full approvals.timeout (300s).
+            try:
+                _get_compute_host_supervisor().respond(
+                    sid,
+                    {"frame": {"jsonrpc": "2.0", "id": message["id"],
+                               "error": {"code": -32000,
+                                         "message": "no live interactive UI client attached for approval"}}},
+                    wait=False)
+            except Exception:
+                logger.debug("compute-host no-recipient approval reply failed sid=%s", sid, exc_info=True)
+            return False
         if session is not None:
             from tui_gateway.server_requests import can_replay_request
 
@@ -162,7 +176,26 @@ def _relay_compute_host_rpc(message: dict) -> bool:
             with _history_lock(session):
                 if _open_request_matches(session, payload.get("id")):
                     session.pop("_compute_host_open_request", None)
-    return write_json(message)
+    delivered = write_json(message)
+    if (delivered is False and isinstance(message, dict) and isinstance(message.get("id"), str)
+            and message.get("method") == "approval"):
+        sid = str((params or {}).get("session_id") or "") if isinstance(params, dict) else ""
+        session = _sessions.get(sid) if sid else None
+        if session is not None:
+            with _history_lock(session):
+                if _open_request_matches(session, message["id"]):
+                    session.pop("_compute_host_open_request", None)
+        if sid:
+            try:
+                _get_compute_host_supervisor().respond(
+                    sid,
+                    {"frame": {"jsonrpc": "2.0", "id": message["id"],
+                               "error": {"code": -32000,
+                                         "message": "approval prompt delivery had zero active UI recipients"}}},
+                    wait=False)
+            except Exception:
+                logger.debug("compute-host undelivered approval reply failed sid=%s", sid, exc_info=True)
+    return delivered
 
 
 def _history_lock(session: dict):

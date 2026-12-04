@@ -979,6 +979,203 @@ class TestProtectedInstructionFiles:
 
         assert rendered["choices"] == ["once", "deny"]
 
+    # ---- denial/timeout retry guard --------------------------------------
+
+    def test_denied_protected_write_fails_fast_on_retry_in_same_turn(self, tmp_path, approvals):
+        """Once a protected-file write is denied in a turn, retrying the same canonical path
+        must fail closed immediately without re-prompting."""
+        from approval import context as approval_context
+        from tools.file_tools_write_guards import clear_protected_write_denials
+
+        target = tmp_path / "AGENTS.md"
+        session_key = "protected-retry-deny-session"
+        clear_protected_write_denials(session_key)
+        sk_tok = approval_context.set_current_session_key(session_key)
+        obs_tok = approval_context.set_current_observability_context(turn_id="turn-1")
+        try:
+            approvals["answer"] = "deny"
+            first = self._write(target, "attempt 1")
+            assert first.get("error") and "BLOCKED" in first["error"]
+            assert len(approvals["calls"]) == 1
+
+            # Second attempt to the exact same path (via non-normalized spelling) must not prompt again.
+            second = self._write(tmp_path / "." / "AGENTS.md", "attempt 2")
+            assert second.get("error") and "BLOCKED" in second["error"]
+            assert "already denied" in second["error"]
+            assert len(approvals["calls"]) == 1
+            assert not target.exists()
+        finally:
+            approval_context.reset_current_observability_context(obs_tok)
+            approval_context.reset_current_session_key(sk_tok)
+            clear_protected_write_denials(session_key)
+
+    def test_timed_out_protected_write_fails_fast_on_retry_in_same_turn(self, tmp_path, monkeypatch):
+        """Once a gateway protected-file approval times out in a turn, a repeat write/patch to
+        that file fails closed immediately without burning another 300s timeout."""
+        import approval.gate as A
+        from approval import context as approval_context
+        from approval import gateway_wait as wait_mod
+        from tools.file_tools_write_guards import clear_protected_write_denials
+
+        target = tmp_path / "AGENTS.md"
+        session_key = "protected-retry-timeout-session"
+        clear_protected_write_denials(session_key)
+        monkeypatch.setattr(wait_mod._ctx, "_fire_approval_hook", lambda name, **kw: None)
+        monkeypatch.setattr(wait_mod, "_poll_event", lambda event, sk, **_kw: "timeout")
+        notify_calls = []
+
+        sk_tok = approval_context.set_current_session_key(session_key)
+        obs_tok = approval_context.set_current_observability_context(turn_id="turn-timeout-1")
+        A.register_gateway_notify(session_key, lambda data: notify_calls.append(data))
+        try:
+            first = self._write(target, "attempt 1")
+            assert first.get("error") and "Silence is not consent" in first["error"]
+            assert len(notify_calls) == 1
+
+            second = self._write(target, "attempt 2")
+            assert second.get("error") and "BLOCKED" in second["error"]
+            assert "already timed out" in second["error"]
+            assert "Silence is not consent" in second["error"]
+            assert len(notify_calls) == 1
+            assert not target.exists()
+        finally:
+            A.unregister_gateway_notify(session_key)
+            approval_context.reset_current_observability_context(obs_tok)
+            approval_context.reset_current_session_key(sk_tok)
+            clear_protected_write_denials(session_key)
+
+    def test_protected_write_denial_resets_on_new_turn_and_clear_session(self, tmp_path, approvals):
+        """Starting a new turn or clearing the session lifts the prior turn's retry guard."""
+        import approval.gate as A
+        from approval import context as approval_context
+        from tools.file_tools_write_guards import clear_protected_write_denials
+
+        target = tmp_path / "AGENTS.md"
+        session_key = "protected-retry-reset-session"
+        clear_protected_write_denials(session_key)
+        sk_tok = approval_context.set_current_session_key(session_key)
+        try:
+            obs1 = approval_context.set_current_observability_context(turn_id="turn-1")
+            try:
+                approvals["answer"] = "deny"
+                res1 = self._write(target, "v1")
+                assert res1.get("error") and "BLOCKED" in res1["error"]
+                assert len(approvals["calls"]) == 1
+            finally:
+                approval_context.reset_current_observability_context(obs1)
+
+            # New turn allows a fresh prompt and approval succeeds.
+            obs2 = approval_context.set_current_observability_context(turn_id="turn-2")
+            try:
+                approvals["answer"] = "once"
+                res2 = self._write(target, "v2")
+                assert not res2.get("error"), res2
+                assert target.read_text(encoding="utf-8") == "v2"
+                assert len(approvals["calls"]) == 2
+            finally:
+                approval_context.reset_current_observability_context(obs2)
+
+            # Deny again, then clear_session lifts the guard even within the same turn_id.
+            obs3 = approval_context.set_current_observability_context(turn_id="turn-3")
+            try:
+                approvals["answer"] = "deny"
+                self._write(target, "v3")
+                assert len(approvals["calls"]) == 3
+                A.clear_session(session_key)
+                approvals["answer"] = "once"
+                res4 = self._write(target, "v4")
+                assert not res4.get("error"), res4
+                assert target.read_text(encoding="utf-8") == "v4"
+                assert len(approvals["calls"]) == 4
+            finally:
+                approval_context.reset_current_observability_context(obs3)
+        finally:
+            approval_context.reset_current_session_key(sk_tok)
+            clear_protected_write_denials(session_key)
+
+    def test_protected_write_denial_scoped_to_path_and_session(self, tmp_path, approvals):
+        """A denial for one protected file/session does not block a different file or session."""
+        from approval import context as approval_context
+        from tools.file_tools_write_guards import clear_protected_write_denials
+
+        agents = tmp_path / "AGENTS.md"
+        soul = tmp_path / "SOUL.md"
+        clear_protected_write_denials("sess-a")
+        clear_protected_write_denials("sess-b")
+        try:
+            sk_a = approval_context.set_current_session_key("sess-a")
+            obs_a = approval_context.set_current_observability_context(turn_id="t1")
+            try:
+                approvals["answer"] = "deny"
+                self._write(agents, "a")
+                assert len(approvals["calls"]) == 1
+                # Different file in same session still prompts.
+                approvals["answer"] = "once"
+                res_soul = self._write(soul, "s")
+                assert not res_soul.get("error"), res_soul
+                assert len(approvals["calls"]) == 2
+            finally:
+                approval_context.reset_current_observability_context(obs_a)
+                approval_context.reset_current_session_key(sk_a)
+
+            # Same file in a different session still prompts.
+            sk_b = approval_context.set_current_session_key("sess-b")
+            obs_b = approval_context.set_current_observability_context(turn_id="t1")
+            try:
+                approvals["answer"] = "once"
+                res_b = self._write(agents, "b")
+                assert not res_b.get("error"), res_b
+                assert len(approvals["calls"]) == 3
+            finally:
+                approval_context.reset_current_observability_context(obs_b)
+                approval_context.reset_current_session_key(sk_b)
+        finally:
+            clear_protected_write_denials("sess-a")
+            clear_protected_write_denials("sess-b")
+
+    def test_delegated_child_cannot_wipe_or_bypass_parent_protected_write_denial(self, tmp_path, approvals):
+        """A `delegate_task` subagent running under the parent's session must neither wipe
+        the parent's denial on `_bind_turn_identity` nor bypass it with its own `turn_id`."""
+        from types import SimpleNamespace
+        from agent.delegation_context import delegated_child_context
+        from agent.turn_context import _bind_turn_identity
+        from approval import context as approval_context
+        from tools.file_tools_write_guards import clear_protected_write_denials
+
+        target = tmp_path / "AGENTS.md"
+        session_key = "protected-retry-delegated-session"
+        clear_protected_write_denials(session_key)
+        sk_tok = approval_context.set_current_session_key(session_key)
+        obs_parent = approval_context.set_current_observability_context(turn_id="turn-parent")
+        try:
+            approvals["answer"] = "deny"
+            parent_first = self._write(target, "parent attempt")
+            assert parent_first.get("error") and "BLOCKED" in parent_first["error"]
+            assert len(approvals["calls"]) == 1
+
+            # Delegated child starts its own turn under the same session_key.
+            child_agent = SimpleNamespace(session_id="child-sess", _relay_pending_turn_id=None, _process_owner_task_ids=set())
+            with delegated_child_context("child-sess"):
+                _bind_turn_identity(child_agent, "child-task", None, None, None, None)
+                obs_child = approval_context.set_current_observability_context(turn_id="turn-child")
+                try:
+                    approvals["answer"] = "once"
+                    child_res = self._write(target, "child bypass attempt")
+                    assert child_res.get("error") and "already denied" in child_res["error"]
+                    assert len(approvals["calls"]) == 1
+                    assert not target.exists()
+                finally:
+                    approval_context.reset_current_observability_context(obs_child)
+
+            # Parent turn's denial is still intact after child finishes.
+            parent_retry = self._write(target, "parent retry")
+            assert parent_retry.get("error") and "already denied" in parent_retry["error"]
+            assert len(approvals["calls"]) == 1
+        finally:
+            approval_context.reset_current_observability_context(obs_parent)
+            approval_context.reset_current_session_key(sk_tok)
+            clear_protected_write_denials(session_key)
+
 
 class TestProfileHomeExemptsHermesRoot:
     """issue #60: under ``hermes -p <name>`` (``HERMES_HOME=<root>/profiles/<name>``)

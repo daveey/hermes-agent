@@ -177,7 +177,7 @@ def _emit_cancel(req: ServerRequest, reason: str) -> None:
     _emit("request.cancel", req.sid, {"id": req.id, "method": req.method, "reason": reason})
 
 
-def _register(req: ServerRequest) -> None:
+def _register(req: ServerRequest, *, drop_if_undelivered: bool = False) -> bool:
     from tui_gateway.contracts import registry as contracts
 
     contract = contracts.SERVER_REQUESTS.get(req.method)
@@ -194,15 +194,25 @@ def _register(req: ServerRequest) -> None:
     with _lock:
         req.writing = True
         _open[req.id] = req
+    delivered: Any = None
+    raised = False
     try:
-        (req.transport.write if req.transport is not None else _write)(frame)
+        delivered = (req.transport.write if req.transport is not None else _write)(frame)
+    except BaseException:
+        raised = True
+        raise
     finally:
         with _lock:
             req.writing = False
             withdrawn = req.withdrawn
+            if (raised or (drop_if_undelivered and delivered is False)) and _open.get(req.id) is req:
+                _open.pop(req.id, None)
+    if drop_if_undelivered and delivered is False:
+        return False
     if withdrawn is not None:
         # cancel() landed between publish and write: its request.cancel must follow the frame, not precede it.
         _emit_cancel(req, withdrawn)
+    return delivered is not False
 
 
 def send(method: str, sid: str, params: dict, *, timeout: float | None,
@@ -256,7 +266,8 @@ def send_async(method: str, sid: str, params: dict, on_result: Callable[[dict | 
         on_result(None)
         return lambda reason: None
     req = ServerRequest(sid, method, params, on_result=on_result)
-    _register(req)
+    if not _register(req, drop_if_undelivered=(method == "approval")) and method == "approval":
+        raise RuntimeError(f"approval prompt for session {sid} had zero active UI recipients")
 
     def settle(reason: str) -> None:
         with _lock:

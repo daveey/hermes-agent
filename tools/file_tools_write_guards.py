@@ -12,11 +12,15 @@ whole-file overwrite of content this task never saw or that changed since.
 
 import fnmatch
 import os
+import threading
 import unicodedata
 from pathlib import Path
 
+from agent.delegation_context import is_delegated_child_context
 from agent.file_safety import deny_key, get_nt_namespace_error
+from approval.context import _approval_turn_id
 from hermes_constants import get_hermes_home, named_profile_home
+from terminal_backends.hosted_scope import hosted_scope, sandbox_lexical_path
 from tools import file_state
 from tools.binary_extensions import (
     has_binary_extension,
@@ -263,8 +267,87 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
 _APPROVAL_UNAVAILABLE = "requires approval but the approval subsystem is unavailable."
 _NO_HUMAN = "requires approval but no interactive user or gateway is present to approve it."
 
+# In-memory guard preventing an agent from retrying a write/patch to the same
+# protected agent-instruction file after approval already timed out or was denied
+# in the current turn/session. Keyed by ``(session_key, canonical_path)`` ->
+# ``(turn_id, reason_kind)`` where ``reason_kind`` is ``"timeout"`` | ``"denied"``.
+_PROTECTED_DENIAL_LOCK = threading.Lock()
+_MAX_PROTECTED_DENIALS = 4096
+_PROTECTED_WRITE_DENIALS: dict[tuple[str, str], tuple[str, str]] = {}
 
-def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default") -> str | None:
+
+def _canonical_protected_path(filepath: str, task_id: str = "default") -> str:
+    """Canonical key for a protected instruction file path, matching symlinks and
+    case-insensitive filesystems so retry variants hit the same guard entry."""
+    hosted = hosted_scope() is not None
+    try:
+        normalized = os.path.normpath(_expand_tilde(filepath, task_id))
+    except ValueError:
+        if not hosted:
+            raise
+        normalized = os.path.normpath(filepath)
+    try:
+        anchored = str(_resolve_path_for_task(filepath, task_id))
+        lexical = sandbox_lexical_path(anchored)
+        resolved = lexical if lexical is not None else os.path.realpath(anchored)
+    except (OSError, ValueError, RuntimeError):
+        resolved = normalized if hosted else os.path.realpath(normalized)
+    return deny_key(resolved)
+
+
+def _current_approval_turn_id() -> str:
+    return _approval_turn_id.get() or ""
+
+
+def clear_protected_write_denials(session_key: str | None = None) -> None:
+    """Clear recorded protected-file write denials/timeouts for *session_key* (or all)."""
+    with _PROTECTED_DENIAL_LOCK:
+        if session_key is None:
+            _PROTECTED_WRITE_DENIALS.clear()
+            return
+        for key in [k for k in _PROTECTED_WRITE_DENIALS if k[0] == session_key]:
+            _PROTECTED_WRITE_DENIALS.pop(key, None)
+
+
+def _lookup_protected_write_denial(session_key: str, canonical_paths: list[str], turn_id: str) -> str | None:
+    """Return prior denial kind (``"timeout"`` | ``"denied"``) if any target path was
+    already denied or timed out in the same session and turn; evicts entries from prior turns.
+    Delegated children honor an existing parent-turn denial without evicting it on turn_id mismatch."""
+    delegated = is_delegated_child_context()
+    with _PROTECTED_DENIAL_LOCK:
+        for cpath in canonical_paths:
+            entry = _PROTECTED_WRITE_DENIALS.get((session_key, cpath))
+            if entry is None:
+                continue
+            stored_turn_id, reason_kind = entry
+            if delegated or stored_turn_id == turn_id:
+                return reason_kind
+            _PROTECTED_WRITE_DENIALS.pop((session_key, cpath), None)
+    return None
+
+
+def _record_protected_write_denial(session_key: str, canonical_paths: list[str], turn_id: str, reason_kind: str) -> None:
+    with _PROTECTED_DENIAL_LOCK:
+        if len(_PROTECTED_WRITE_DENIALS) >= _MAX_PROTECTED_DENIALS:
+            # Evict oldest quarter to keep memory bounded in long-lived daemons.
+            for old_key in list(_PROTECTED_WRITE_DENIALS)[:_MAX_PROTECTED_DENIALS // 4]:
+                _PROTECTED_WRITE_DENIALS.pop(old_key, None)
+        for cpath in canonical_paths:
+            _PROTECTED_WRITE_DENIALS[(session_key, cpath)] = (turn_id, reason_kind)
+
+
+def _clear_protected_write_denials_for_paths(session_key: str, canonical_paths: list[str]) -> None:
+    with _PROTECTED_DENIAL_LOCK:
+        for cpath in canonical_paths:
+            _PROTECTED_WRITE_DENIALS.pop((session_key, cpath), None)
+
+
+def _request_protected_instruction_approval(
+    reasons: list[str],
+    task_id: str = "default",
+    *,
+    canonical_paths: list[str] | None = None,
+) -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
@@ -297,6 +380,15 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     # is registered for this session, or a background child's lease carries one
     # past its parent turn (#133514). One-operation only — no scope buttons.
     session_key = get_current_session_key()
+    turn_id = _current_approval_turn_id()
+    if canonical_paths:
+        prior = _lookup_protected_write_denial(session_key, canonical_paths, turn_id)
+        if prior == "timeout":
+            return blocked.format(
+                why="already timed out without a user response earlier in this turn. Silence is not consent.")
+        if prior is not None:
+            return blocked.format(why="was already denied by the user earlier in this turn.")
+
     notify_cb = _approval._gateway_notify_cb(session_key)
 
     if notify_cb is not None:
@@ -343,7 +435,11 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         timed = choice == "timeout"
     # Any tapped scope is a one-operation grant; nothing is persisted.
     if not timed and choice in {"once", "session", "always"}:
+        if canonical_paths:
+            _clear_protected_write_denials_for_paths(session_key, canonical_paths)
         return None
+    if canonical_paths:
+        _record_protected_write_denial(session_key, canonical_paths, turn_id, "timeout" if timed else "denied")
     return timed_out if timed else denied
 
 
@@ -353,11 +449,16 @@ def _check_protected_instruction_write(paths: list[str], task_id: str = "default
     enabled, extra = _protected_instruction_config()
     if not enabled:
         return None
-    reasons = [r for r in (_protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra)
-                           for p in paths) if r]
+    reasons: list[str] = []
+    canonical_paths: list[str] = []
+    for p in paths:
+        r = _protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra)
+        if r:
+            reasons.append(r)
+            canonical_paths.append(_canonical_protected_path(p, task_id))
     if not reasons:
         return None
-    return _request_protected_instruction_approval(reasons, task_id)
+    return _request_protected_instruction_approval(reasons, task_id, canonical_paths=canonical_paths)
 
 
 # Approval key -> (prompt noun, why it is gated). One key per class so an approve-always for one

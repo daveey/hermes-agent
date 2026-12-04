@@ -651,6 +651,14 @@ def _bind_turn_identity(
     # (concurrent turns interleave transcript writes). Cleared in _persist_session.
     from agent.agent_runtime_helpers import note_turn_start
     note_turn_start(agent, turn_id)
+    try:
+        from agent.delegation_context import is_delegated_child_context
+        from approval.context import get_current_session_key
+        from tools.file_tools_write_guards import clear_protected_write_denials
+        if not is_delegated_child_context() and not getattr(agent, "_turn_origin", None):
+            clear_protected_write_denials(get_current_session_key())
+    except ImportError:
+        logger.debug("protected-write denial reset skipped at turn start", exc_info=True)
     return effective_task_id, turn_id
 
 
