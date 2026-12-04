@@ -189,6 +189,46 @@ def test_unentered_and_unregistered_consumer_never_executes(runtime):
             consumer.poll()
 
 
+def test_renewal_refusal_during_claim_prevents_delivery_and_preserves_retry(runtime, monkeypatch):
+    store, queue = runtime
+    effects = []
+    claim_started, renewal_failed = threading.Event(), threading.Event()
+    original_claim = queue.claim
+
+    def delayed_claim(**kwargs):
+        claimed = original_claim(**kwargs)
+        claim_started.set()
+        assert renewal_failed.wait(5)
+        return claimed
+
+    with InlineCompletionConsumer(store, session_id="s", deliver=effects.append) as consumer:
+        register(consumer)
+
+        def refuse_renewal(credential, stop):
+            assert claim_started.wait(5)
+            consumer._renewal_error = AuthorityRefusal("inline_owner_missing_or_expired")
+            renewal_failed.set()
+
+        monkeypatch.setattr(consumer, "_renew_loop", refuse_renewal)
+        monkeypatch.setattr(queue, "claim", delayed_claim)
+        queue.admit()
+        with pytest.raises(AuthorityRefusal, match="inline_owner_missing_or_expired"):
+            consumer.poll()
+        assert effects == []
+        record = json.loads(consumer.journal.read_text())["claims"]["receipt"]
+        assert record["phase"] == "claiming"
+        assert queue.status.state == "claimed"
+        assert queue.status.claim_id == record["claim_id"]
+        path = consumer.journal
+
+    # A recovered live credential retries only the same claim, not a new admission.
+    with InlineCompletionConsumer(store, session_id="s", deliver=effects.append) as successor:
+        assert successor.poll() == 1
+        assert json.loads(path.read_text())["claims"]["receipt"]["claim_id"] == record["claim_id"]
+    assert len(effects) == 1
+    assert queue.status.state == "acked"
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_independent_renewal_runs_while_delivery_holds_drain_lock(runtime, monkeypatch, fails):
     store, queue = runtime

@@ -193,6 +193,9 @@ class InlineCompletionConsumer:
                 return False
             if not isinstance(claimed, ClaimedCompletion):
                 raise UncertainCompletion(receipt.receipt_id)
+            # A delayed claim response can outlive a known ownership refusal.
+            # Preserve claiming custody so recovery can retry the same claim only.
+            self._check_renewal()
             record["phase"] = "executing"
             self._save()  # crash from here through callback return is uncertain
             with bind_profile_scope(self.store.scope.profile_dir):
