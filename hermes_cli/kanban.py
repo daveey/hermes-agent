@@ -162,6 +162,8 @@ def kanban_command(args: argparse.Namespace) -> int:
             return aurora_rc
         return _err(f"kanban: {action!r} is not available on the Aurora control plane", 2)
 
+    if action in {"origin-create", "origin-adopt"}:
+        return _err("kanban: origin publication requires the configured Aurora control plane", 2)
     if action == "stranded":
         return _cmd_stranded_unavailable(args)
 

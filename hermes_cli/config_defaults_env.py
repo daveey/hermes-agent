@@ -110,6 +110,12 @@ _msg = _category("messaging", password=False, advanced=False)
 _skill = _category("skill", password=True, advanced=True)
 _setting = _category("setting", password=False, advanced=False)
 
+CARD_PUBLICATION_CREDENTIALS = {
+    "HERMES_CP_CARD_PUBLISHER_TOKEN": _setting(
+        "Scoped control-plane card publication credential for trusted courier intake",
+        "Card publisher token", password=True, advanced=True),
+}
+
 
 def _base_url(name, prompt_name=None):
     """Provider ``*_BASE_URL`` override entry (advanced, not a secret)."""

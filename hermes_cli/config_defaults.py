@@ -2664,13 +2664,13 @@ DEFAULT_CONFIG = {
 }
 
 
-from hermes_cli.config_defaults_env import OptionalEnvVars, _base_url, _env, _msg, _prov, _setting, _skill, _tool
+from hermes_cli.config_defaults_env import CARD_PUBLICATION_CREDENTIALS, OptionalEnvVars, _base_url, _env, _msg, _prov, _setting, _skill, _tool
 
 
 # Optional environment variables that enhance functionality. Feeds the dashboard keys page and setup
 # checklists; category: provider|tool|skill|messaging|setting, advanced=True hides from checklists,
 # tools=[...] lists the model tools the key unlocks. Provider entries: config_provider_env (on first read).
-OPTIONAL_ENV_VARS = OptionalEnvVars({
+OPTIONAL_ENV_VARS = OptionalEnvVars({**CARD_PUBLICATION_CREDENTIALS,
     # ── Provider (handled in provider selection, not shown in checklists) ──
     "NOUS_BASE_URL": _base_url("Nous Portal"),
     "HERMES_ANON_API_SECRET": _env(

@@ -293,6 +293,7 @@ class AuroraKanbanClient:
         *,
         query: Mapping[str, Any] | None = None,
         body: Mapping[str, Any] | None = None,
+        publisher_token: str | None = None,
     ) -> dict[str, Any]:
         if _pytest_live_aurora_blocked() and _is_live_control_plane_url(self.base_url):
             raise AuroraKanbanError(
@@ -312,6 +313,8 @@ class AuroraKanbanClient:
         method_up = method.upper()
         data = None if body is None else json.dumps(body).encode("utf-8")
         headers = {"Accept": "application/json"}
+        if publisher_token:
+            headers["X-Hermes-Publisher-Token"] = publisher_token
         if data is not None:
             headers["Content-Type"] = "application/json"
         if self.api_token:

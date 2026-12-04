@@ -191,6 +191,10 @@ _BOARD_SPECS = [
 
 # Top-level ``hermes kanban <action>`` records, in ``--help`` order.
 _SPECS = [
+    _cmd("origin-create", [_arg("--request-file", required=True), _json_flag()],
+         help="Trusted courier: create with authoritative Aurora origin evidence (no local fallback)"),
+    _cmd("origin-adopt", [_arg("--request-file", required=True), _json_flag()],
+         help="Trusted courier: bind an already qualified Aurora card (no local fallback)"),
     _cmd("stranded", [
         _json_flag(),
         _arg("--limit", type=int, default=100, help="Displayed rows (1..1000); counts cover the complete census"),
