@@ -19,7 +19,7 @@ the owning lineage's activity watermark, including the visible compression tip,
 so an unopened idle chat gets its normal unread dot. No transcript message, turn,
 turn lease, worker admission or automatic wake is created. Opening/marking the
 chat read uses the existing read watermark; UI polling does not re-badge history.
-The Desktop `ChatView` does not mount the inline `SessionNoticeSurface` strip.
+The Desktop `ChatView` does not render an inline notice strip.
 
 At the next actual user turn (not internal notifications, process/delegation
 completions, auto-continuations or bot-authored inputs), the bound Aurora
@@ -47,11 +47,11 @@ it does not rewrite old source events or invent historical archive notices.
 Core gates:
 
 - `scripts/run_tests.sh tests/hermes_cli/test_session_notices.py tests/agent/test_gateway_turn_sidecar.py`
-- Desktop UI tests: `src/app/chat/session-notices.test.tsx` and `index.test.tsx`.
+- Desktop UI test: `src/app/chat/index.test.tsx` (asserts `ChatView` does not mount a notice strip or poll notices).
 - Opt-in composed proof: `tests/hermes_cli/test_session_notices_composed.py`, with
   `HERMES_NOTICE_CP_ROOT` and a disposable localhost PostgreSQL database named
   `notice_*` in `HERMES_NOTICE_TEST_DATABASE_URL`. Its interpreter must include
   both core test dependencies and the control-plane dev dependencies. It executes
-  the real CP, authenticated gateway, production adapter and actual mounted ChatView
-  in fresh Node interpreters. The archive case also checks unread derivation and
-  next-turn context. Never use production credentials/database for this fixture.
+  the real CP, authenticated gateway, and production adapter. The archive case
+  also checks unread derivation and next-turn context. Never use production
+  credentials/database for this fixture.

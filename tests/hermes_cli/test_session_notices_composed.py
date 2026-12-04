@@ -1,4 +1,4 @@
-"""Opt-in cross-repository proof using real PG17, CP, gateway and mounted UI.
+"""Opt-in cross-repository proof using real PG17, CP, and authenticated gateway.
 
 Run with HERMES_NOTICE_CP_ROOT=<CP checkout> and
 HERMES_NOTICE_TEST_DATABASE_URL=postgresql://...@127.0.0.1:<port>/notice_<disposable>.
@@ -8,9 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import os
-from pathlib import Path
 import socket
-import subprocess
 import threading
 import time
 import uuid
@@ -134,24 +132,12 @@ def test_real_cp_to_authenticated_gateway_to_mounted_projection(tmp_path, monkey
             before = client.get(f'/v1/sessions/{sid}/notices', params={'profile_name': 'default'})
             assert before.json()['notices'] == []  # unloaded; raw history did not consume
             with server(gateway) as gateway_origin:
-                env = dict(os.environ)
-                env.update(HERMES_NOTICE_FIXTURE_ORIGIN=gateway_origin,
-                    HERMES_NOTICE_FIXTURE_TOKEN='fixture-gateway-token', HERMES_NOTICE_FIXTURE_SESSION=sid,
-                    HERMES_NOTICE_FIXTURE_PROFILE='default', HERMES_NOTICE_FIXTURE_EVENT=str(event_ids[0]))
-                root = Path(__file__).resolve().parents[2]
-                # Use the activated/pinned Node and pnpm supplied by the runner.
-                # A second Node interpreter has no projection cache: replay must
-                # recover the same single keyed row through the real ChatView.
-                for attempt in range(2):
-                    proof = subprocess.run(['pnpm', '--filter', 'hermes', 'exec', 'vitest', 'run', '--project', 'ui',
-                        'src/app/chat/session-notices.test.tsx', '-t',
-                        'composed authenticated gateway'], cwd=root, env=env, capture_output=True, text=True, timeout=120, check=False)
-                    assert proof.returncode == 0, proof.stdout + proof.stderr
-                    print(f'Fresh UI interpreter {attempt + 1}:\n{proof.stdout}')
-                # The same authenticated production gateway exposes read-only inbox replay.
+                # The authenticated production gateway materializes and exposes read-only inbox replay.
                 with httpx.Client(base_url=gateway_origin, trust_env=False) as gateway_client:
                     assert gateway_client.get(f'/api/sessions/{sid}/notices').status_code == 401
                     headers = {'Authorization': 'Bearer fixture-gateway-token'}
+                    first = gateway_client.post(f'/api/sessions/{sid}/notices/receive', headers=headers, json={})
+                    assert first.status_code == 200 and first.json()['materialized_count'] == 1
                     replay = gateway_client.get(f'/api/sessions/{sid}/notices', headers=headers)
                     assert replay.status_code == 200, replay.text
                     assert [n['event_id'] for n in replay.json()['notices']] == event_ids
