@@ -762,6 +762,32 @@ def enrich_card_active_run(card: Mapping[str, Any], runs_raw: Any) -> dict[str, 
     return out
 
 
+def _requirement_label(name: str) -> str:
+    """Worker registrations name configured tools ``capability:<tool>`` (not bare tool names)."""
+    return name if ":" in name else f"capability:{name}"
+
+
+def _requirements_payload(runs_on: Any, requires: Any) -> tuple[list[str], dict[str, Any]]:
+    """Aurora admits one capability subset; retain the two input meanings in metadata."""
+    placement = _parse_caps_arg(runs_on)
+    tools = _parse_caps_arg(requires)
+    caps = list(dict.fromkeys([*placement, *map(_requirement_label, tools)]))
+    return caps, {"runs_on": placement, "requires": tools}
+
+
+def _card_requirements(card: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    caps = list(card.get("required_capabilities") or ())
+    meta = card.get("metadata") or {}
+    stored = meta.get("kanban_requirements") if isinstance(meta, Mapping) else None
+    if not isinstance(stored, Mapping):
+        # Legacy/native cards have no provenance: do not claim that placement was a tool requirement.
+        return caps, []
+    tools = [r for r in _parse_caps_arg(stored.get("requires")) if _requirement_label(r) in caps]
+    tool_labels = set(map(_requirement_label, tools))
+    explicit_placement = _parse_caps_arg(stored.get("runs_on"))
+    return [c for c in caps if c not in tool_labels or c in explicit_placement], tools
+
+
 def translate_card(
     card: Mapping[str, Any],
     *,
@@ -788,6 +814,7 @@ def translate_card(
     lane = str(card.get("lane") or "default")
     tenant = card.get("tenant") or lane
     caps = list(card.get("required_capabilities") or ())
+    placement, requirements = _card_requirements(card)
     blocking_q = card.get("blocking_question")
     blocking_choices = card.get("blocking_choices")
     stored_hr = _parse_human_request_arg(meta.get("human_request"))
@@ -843,8 +870,8 @@ def translate_card(
         "workspace_kind": card.get("workspace_kind") or "scratch",
         "branch_name": card.get("branch_name") or None,
         "skills": list(card.get("skills") or ()),
-        "runs_on": caps,
-        "requires": caps,
+        "runs_on": placement,
+        "requires": requirements,
         "required_capabilities": caps,
         "model_tier": card.get("model_tier") or None,
         "model_override": card.get("model_override") or None,
@@ -1032,6 +1059,8 @@ def create_card_from_fields(
     created_by: str = "user",
     assignee: str | None = None,
     required_capabilities: list[str] | tuple[str, ...] | None = None,
+    runs_on: list[str] | tuple[str, ...] | None = None,
+    requires: list[str] | tuple[str, ...] | None = None,
     skills: list[str] | tuple[str, ...] | None = None,
     model_override: str | None = None,
     provider_override: str | None = None,
@@ -1056,6 +1085,10 @@ def create_card_from_fields(
     cli = client or AuroraKanbanClient()
     meta = dict(metadata or {})
     meta.setdefault("aurora_native", True)
+    caps = list(required_capabilities or ())
+    if runs_on is not None or requires is not None:
+        caps, requirement_meta = _requirements_payload([*caps, *(runs_on or ())], requires)
+        meta["kanban_requirements"] = requirement_meta
     if isinstance(human_request, Mapping) and human_request:
         meta["human_request"] = dict(human_request)
     payload: dict[str, Any] = {
@@ -1067,7 +1100,7 @@ def create_card_from_fields(
         "created_by": created_by or "user",
         "human_approved": True,
         "assignee": assignee,
-        "required_capabilities": list(required_capabilities or ()),
+        "required_capabilities": caps,
         "skills": list(skills or ()),
         "model_override": model_override,
         "provider_override": provider_override,
@@ -1123,6 +1156,30 @@ def post_card_comment(
     }
 
 
+def _patch_requirements(
+    cli: AuroraKanbanClient, card_id: str, fields: Mapping[str, Any], body: dict[str, Any],
+) -> None:
+    """Merge a partial compatibility edit under the server's existing version fence."""
+    aliases = {k for k in ("runs_on", "requires") if fields.get(k) is not None}
+    if not aliases and fields.get("required_capabilities") is None:
+        return
+    placement, requirements = [], []
+    if aliases:
+        current = cli.get_card(card_id)["card"]
+        placement, requirements = _card_requirements(current)
+        body["expected_version"] = current["version"]
+    if fields.get("required_capabilities") is not None:
+        placement = _parse_caps_arg(fields["required_capabilities"])
+        requirements = []
+    if "runs_on" in aliases:
+        placement = _parse_caps_arg(fields["runs_on"])
+    if "requires" in aliases:
+        requirements = _parse_caps_arg(fields["requires"])
+    caps, stamp = _requirements_payload(placement, requirements)
+    body["required_capabilities"] = caps
+    body["metadata"] = {**(body.get("metadata") or {}), "kanban_requirements": stamp}
+
+
 def patch_card(
     card_id: str,
     fields: Mapping[str, Any],
@@ -1144,8 +1201,6 @@ def patch_card(
         "assignee": "assignee",
         "human_approved": "human_approved",
         "required_capabilities": "required_capabilities",
-        "runs_on": "required_capabilities",
-        "requires": "required_capabilities",
         "skills": "skills",
         "model_tier": "model_tier",
         "model_override": "model_override",
@@ -1169,6 +1224,7 @@ def patch_card(
             if dst_k == "blocking_question" and isinstance(val, dict):
                 val = val.get("action") or val.get("question") or json.dumps(val)
             body[dst_k] = val
+    _patch_requirements(cli, card_id, fields, body)
     if "human_request" in fields and fields["human_request"] is not None:
         hr_dict = _parse_human_request_arg(fields["human_request"])
         if hr_dict is not None:

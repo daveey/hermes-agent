@@ -35,6 +35,32 @@ legacy-card custody handoff. A legacy card absent from Aurora must be reconciled
 its existing authorized owner; absence from this report does not prove data loss.
 Without configured Aurora, this command refuses rather than certifying a local board.
 
+### Aurora tool requirements and placement
+
+On Aurora, `create --runs-on capability:hub-write --requires terminal` declares
+two independent constraints. `runs_on` contains machine/placement labels;
+`requires` contains configured tool names. Creation through either the CLI or
+`kanban_create` preserves both. Bare tool names are encoded using the worker's
+`capability:<name>` vocabulary; already-qualified labels are not prefixed again.
+
+Aurora persists and admits their deduplicated union in `required_capabilities`
+(in this example, `capability:hub-write` and `capability:terminal`). A worker
+must advertise every label; terminal is not assumed universally available.
+The input distinction is stored in `metadata.kanban_requirements`, so translated
+`task.runs_on` and `task.requires` read back separately. The native `card`
+continues to expose the full admission set. Native/older cards without this
+metadata report their capabilities as `runs_on` and an empty `requires`, not a
+fabricated tool declaration. Readback never reports a stored tool whose admission
+label has since been removed.
+
+For an existing card, `edit CARD --requires terminal` adds/replaces its tool
+requirements without removing placement, and `move CARD --runs-on linux` replaces
+placement without removing tools. These compatibility edits read the current card
+and use Aurora's `expected_version` fence; a conflict must be re-read and retried,
+not blindly replayed. An explicit native `required_capabilities` replacement is
+the whole admission set and resets the compatibility provenance. Do not create a
+second landing card merely to repair an existing card's declared requirements.
+
 ### Completion checkpoints before the iteration cap
 
 Dispatcher-owned workers get one checkpoint notice near 90% of their finite iteration

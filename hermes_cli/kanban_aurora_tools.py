@@ -595,7 +595,7 @@ def _tool_create(
     lane = str(a.get("lane") or a.get("board") or a.get("tenant") or "default").strip() or "default"
     parents = _coerce_list(a.get("parents") if a.get("parents") is not None else a.get("depends_on"))
     skills = _coerce_list(a.get("skills"))
-    caps = _coerce_list(a.get("runs_on") if a.get("runs_on") is not None else a.get("requires"))
+    caps, requirement_meta = _ak()._requirements_payload(a.get("runs_on"), a.get("requires"))
     raw_status = a.get("status") or a.get("initial_status")
     if a.get("triage"):
         status = "triage"
@@ -614,6 +614,7 @@ def _tool_create(
         metadata["human_request"] = hr
     metadata.update(_create_stamp(status, parents))
     metadata.setdefault("aurora_native", True)
+    metadata["kanban_requirements"] = requirement_meta
 
     owning_sid = _ak()._resolve_create_owning_session(
         a.get("session_id"),

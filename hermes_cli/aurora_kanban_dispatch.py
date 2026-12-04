@@ -152,7 +152,8 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     else:
         status = str(raw_st)
     priority = int(getattr(args, "priority", 0) or 0)
-    caps = ak._parse_caps_arg(getattr(args, "runs_on", None)) or ak._parse_caps_arg(getattr(args, "requires", None))
+    placement = ak._parse_caps_arg(getattr(args, "runs_on", None))
+    requirements = ak._parse_caps_arg(getattr(args, "requires", None))
     parents = list(getattr(args, "parent", None) or getattr(args, "parents", None) or ())
     skills = ak._parse_caps_arg(getattr(args, "skills", None) or getattr(args, "skill", None))
     ws_kind = str(getattr(args, "workspace_kind", None) or getattr(args, "workspace", None) or "scratch")
@@ -193,7 +194,8 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
         priority=priority,
         created_by=actor,
         assignee=getattr(args, "assignee", None),
-        required_capabilities=caps,
+        runs_on=placement,
+        requires=requirements,
         skills=skills,
         model_override=getattr(args, "model_override", None) or getattr(args, "model", None),
         provider_override=getattr(args, "provider_override", None) or getattr(args, "provider", None),
@@ -272,7 +274,7 @@ def _cli_move(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     if new_st:
         fields["status"] = new_st
     if caps:
-        fields["required_capabilities"] = caps
+        fields["runs_on"] = caps
     if not tid or not fields:
         return _cli_err("kanban move: task_id and target status or capabilities are required")
     res = ak.patch_card(tid, fields, actor=_cli_actor(args), client=cli)
@@ -458,7 +460,7 @@ def _cli_edit(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
             fields[dst] = val
     raw_requires = getattr(args, "requires", None)
     if raw_requires is not None:
-        fields["required_capabilities"] = ak._parse_caps_arg(raw_requires)
+        fields["requires"] = ak._parse_caps_arg(raw_requires)
     if not fields:
         return _cli_err("kanban edit: no fields specified to update")
     res = ak.patch_card(tid, fields, actor=_cli_actor(args), client=cli)

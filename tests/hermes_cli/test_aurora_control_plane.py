@@ -94,7 +94,7 @@ def aurora():
             if u.path == "/v1/cards":
                 cid = f"t_new{len(state.cards)}"
                 state.cards[cid] = {"id": cid, "status": body.get("status", "todo"), **body}
-                return self._send(201, {"task": state.cards[cid]})
+                return self._send(201, {"card": state.cards[cid], "task": state.cards[cid]})
             if u.path == "/v1/state/actions":
                 state.version += 1
                 return self._send(200, {"ok": True, "version": state.version})
