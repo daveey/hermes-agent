@@ -1198,11 +1198,12 @@ _CP_CREATE_WAIT_SPEC_ALLOWLISTS: dict[str, frozenset[str]] = {
     "card": frozenset({"target_card_id", "until_statuses", "from_statuses"}),
     "card_state": frozenset({"target_card_id", "until_statuses", "from_statuses"}),
     "card_comment": frozenset({"target_card_id", "author_kinds", "body_prefixes", "exclude_body_prefixes"}),
+    "github_pr_merged": frozenset({"repo", "pr_number"}),
     "github_pr_checks": frozenset({"repo", "pr_number", "git_sha"}),
     "github_run": frozenset({"gh_run_id", "repo", "git_sha"}),
     "merge_queue": frozenset({"repo", "pr_number", "git_sha", "gh_run_id"}),
     "release_sha": frozenset({"git_sha", "repo"}),
-    "git_ancestor": frozenset({"repo", "git_sha", "branch"}),
+    "git_ancestor": frozenset({"repo", "git_sha", "branch", "pr_number"}),
     "named_probe": frozenset({"probe_name", "repo"}),
 }
 
@@ -1214,6 +1215,7 @@ _CP_CREATE_WAIT_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "card": ("target_card_id",),
     "card_state": ("target_card_id",),
     "card_comment": (),
+    "github_pr_merged": ("repo", "pr_number"),
     "github_pr_checks": ("repo", "pr_number"),
     "github_run": ("gh_run_id",),
     "merge_queue": ("repo",),
@@ -1258,6 +1260,7 @@ _SAMPLE_WAITS_BY_KIND: dict[str, dict[str, Any]] = {
         "exclude_body_prefixes": ["WIP:"],
         "predicate": {"after_comment_id": 42},
     },
+    "github_pr_merged": {"kind": "github_pr_merged", "target": "example/project#42"},
     "github_pr_checks": {
         "kind": "github_pr_checks",
         "target": "softmax-universe/daveey-hermes#5263@deadbeef",
@@ -1279,6 +1282,7 @@ _SAMPLE_WAITS_BY_KIND: dict[str, dict[str, Any]] = {
     "git_ancestor": {
         "kind": "git_ancestor",
         "target": "softmax-universe/daveey-hermes@fedcba987654",
+        "pr_number": 42,
         "branch": "main",
     },
     "named_probe": {

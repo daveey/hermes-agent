@@ -46,6 +46,7 @@ VALID_WAIT_KINDS: frozenset[str] = frozenset(
         "card",
         "card_state",
         "card_comment",
+        "github_pr_merged",
         "github_pr_checks",
         "github_run",
         "merge_queue",
@@ -65,6 +66,7 @@ CP_WAITS_ENDPOINT_KINDS: frozenset[str] = frozenset(
         "card",
         "card_state",
         "card_comment",
+        "github_pr_merged",
         "github_pr_checks",
         "github_run",
         "merge_queue",
@@ -88,11 +90,12 @@ _CP_WAIT_KIND_FIELDS: dict[str, tuple[str, ...]] = {
     "card": ("target_card_id", "until_statuses", "from_statuses"),
     "card_state": ("target_card_id", "until_statuses", "from_statuses"),
     "card_comment": ("target_card_id", "author_kinds", "body_prefixes", "exclude_body_prefixes"),
+    "github_pr_merged": ("repo", "pr_number"),
     "github_pr_checks": ("repo", "pr_number", "git_sha"),
     "github_run": ("gh_run_id", "repo", "git_sha"),
     "merge_queue": ("repo", "pr_number", "git_sha", "gh_run_id"),
     "release_sha": ("git_sha", "repo"),
-    "git_ancestor": ("repo", "git_sha", "branch"),
+    "git_ancestor": ("repo", "git_sha", "branch", "pr_number"),
     "named_probe": ("probe_name", "repo"),
 }
 
@@ -463,6 +466,30 @@ def _split_repo_hash_pr(raw_target: str, repo: str, pr_num: int | None) -> tuple
     return repo, pr_num
 
 
+def _optional_pr_number(data: Mapping[str, Any]) -> int | None:
+    value = data.get("pr_number")
+    if value is not None and _pos_int(value) is None:
+        raise _bad_request("invalid_wait_target", "wait.pr_number must be an integer >= 1")
+    return _pos_int(value)
+
+
+def _validate_github_pr_merged_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
+    raw_target = str(data.get("target") or data.get("ref") or "").strip()
+    repo = str(data.get("repo") or "").strip()
+    pr_num = _optional_pr_number(data)
+    if raw_target:
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)", raw_target)
+        if not match:
+            raise _bad_request("invalid_wait_target", "github_pr_merged target must be owner/repo#N")
+        target_repo, target_pr = match.group(1), int(match.group(2))
+        if (repo and repo != target_repo) or (pr_num is not None and pr_num != target_pr):
+            raise _bad_request("invalid_wait_target", "github_pr_merged target conflicts with repo/pr_number")
+        repo, pr_num = target_repo, target_pr
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or pr_num is None:
+        raise _bad_request("missing_wait_target", "github_pr_merged requires repo and pr_number >= 1")
+    return {"kind": "github_pr_merged", "repo": repo, "pr_number": pr_num, "target": f"{repo}#{pr_num}"}
+
+
 def _validate_github_pr_checks_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[str, Any]:
     raw_target = str(data.get("target") or data.get("ref") or "").strip()
     parsed = _parse_github_wait_target(raw_target)
@@ -581,6 +608,9 @@ def _validate_git_ancestor_wait(data: Mapping[str, Any], _eff_wc: str) -> dict[s
         "git_sha": sha,
         "target": raw_target or f"{repo}@{sha}",
     }
+    pr_num = _optional_pr_number(data)
+    if pr_num is not None:
+        out["pr_number"] = pr_num
     if data.get("branch"):
         out["branch"] = str(data["branch"]).strip()
     return out
@@ -624,6 +654,7 @@ _KIND_VALIDATORS = {
     "card_comment": _validate_card_comment_wait,
     "ci": _validate_ci_wait,
     "deploy": _validate_deploy_wait,
+    "github_pr_merged": _validate_github_pr_merged_wait,
     "github_pr_checks": _validate_github_pr_checks_wait,
     "github_run": _validate_github_run_wait,
     "merge_queue": _validate_merge_queue_wait,

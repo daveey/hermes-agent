@@ -28,6 +28,7 @@ WAIT_KIND_ENUM: list[str] = [
     "card",
     "card_state",
     "card_comment",
+    "github_pr_merged",
     "github_pr_checks",
     "github_run",
     "merge_queue",
@@ -40,7 +41,7 @@ STRUCTURAL_WAIT_OBJECT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
         "Typed structural wait condition. Non-clock waits (ci, deploy, card/card_state, github_pr_checks, "
-        "github_run, merge_queue, release_sha, git_ancestor, named_probe) require explicit target / target fields; "
+        "github_pr_merged, github_run, merge_queue, release_sha, git_ancestor, named_probe) require explicit target / target fields; "
         "wake_check is never regex-parsed to infer wait targets."
     ),
     "required": ["kind"],
@@ -49,7 +50,7 @@ STRUCTURAL_WAIT_OBJECT_SCHEMA: dict[str, Any] = {
         "kind": {
             "type": "string",
             "enum": WAIT_KIND_ENUM,
-            "description": "Canonical wait kind.",
+            "description": "Canonical wait kind. github_pr_merged waits for merged=true, independent of branch.",
         },
         "target": {
             "type": "string",
@@ -93,7 +94,7 @@ STRUCTURAL_WAIT_OBJECT_SCHEMA: dict[str, Any] = {
         "pr_number": {
             "type": "integer",
             "minimum": 1,
-            "description": "Pull request number for github_pr_checks or merge_queue waits.",
+            "description": "Pull request number for github_pr_merged, github_pr_checks or merge_queue; optional on git_ancestor to test actual merge-commit ancestry on the requested branch.",
         },
         "git_sha": {
             "type": "string",
