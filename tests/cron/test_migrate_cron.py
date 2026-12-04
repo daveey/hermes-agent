@@ -121,6 +121,147 @@ def test_catch_up_does_not_resurrect_pruned_deliveries(tmp_path, monkeypatch, st
         ("old" if status is None else "healthy") if apply else None)
 
 
+@pytest.mark.parametrize("status", ["delivered", "unknown", "suppressed", "failed"])
+@pytest.mark.parametrize("tombstone_home", ["source", "destination", "unpruned"])
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("destination_terminal", [False, True])
+def test_catch_up_reconciles_previously_imported_pending(
+        tmp_path, monkeypatch, status, tombstone_home, apply, destination_terminal):
+    from cron import delivery_queue, executions, incidents, notepad
+
+    home = tmp_path / "home"
+    (home / "cron").mkdir(parents=True)
+    remote = tmp_path / "destination.db"
+    source = home / "cron" / "deliveries.db"
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
+    with sqlite3.connect(home / "cron" / "executions.db") as conn:
+        executions._initialize_schema(conn)
+        incidents._initialize_schema(conn)
+    for path in (source, remote):
+        with sqlite3.connect(path) as conn:
+            delivery_queue._initialize_schema(conn)
+            if path == remote:
+                executions._initialize_schema(conn)
+                incidents._initialize_schema(conn)
+                notepad._initialize_schema(conn)
+    with sqlite3.connect(source) as conn:
+        conn.execute("INSERT INTO deliveries (execution_id,job_json,content,status,created_at) "
+                     "VALUES ('old','{}','previously imported','pending','2026-01-01T00:00:00Z')")
+    factory = lambda _: sqlite3.connect(remote)
+    migration.migrate(home, apply=True, source_quiesced=True, connection_factory=factory)
+    with sqlite3.connect(remote) as conn:
+        if destination_terminal:
+            conn.execute("UPDATE deliveries SET status='delivered', finished_at='2026-01-03T00:00:00Z', "
+                         "error='retained metadata'")
+        conn.execute("INSERT INTO deliveries (execution_id,job_json,content,status,created_at) "
+                     "VALUES ('remote-only','{}','authoritative','pending','2026-02-01T00:00:00Z')")
+    # Model a still-running old source writer finishing after the strict initial import.
+    with sqlite3.connect(source) as conn:
+        conn.execute("UPDATE deliveries SET status=?, finished_at='2026-01-02T00:00:00Z'", (status,))
+        monkeypatch.setattr(delivery_queue, "MAX_TERMINAL_DELIVERIES", int(tombstone_home == "unpruned"))
+        delivery_queue._prune_terminal_unlocked(conn)
+        assert conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == int(tombstone_home == "unpruned")
+        conn.execute("INSERT INTO deliveries (execution_id,job_json,content,status,created_at) "
+                     "VALUES ('healthy','{}','new work','pending','2026-01-02T00:00:00Z')")
+        tombstone = ("old", status, "2026-01-02T00:00:00Z")
+        assert conn.execute("SELECT * FROM delivery_tombstones").fetchall() == (
+            [] if tombstone_home == "unpruned" else [tombstone])
+    if tombstone_home == "destination":
+        with sqlite3.connect(remote) as conn:
+            conn.execute("INSERT INTO delivery_tombstones VALUES (?,?,?)", tombstone)
+        with sqlite3.connect(source) as conn:
+            conn.execute("DELETE FROM delivery_tombstones")
+    with sqlite3.connect(remote) as conn:
+        original = {table: conn.execute(f"SELECT * FROM {table}").fetchall()
+                    for tables in migration.STORES.values() for table in tables}
+    config = migration.primary_config(home)
+    (home / "cron-aurora-primary.json").write_text(json.dumps({"version": 1, "scope": config.scope}))
+    result = migration.migrate(home, apply=apply, source_quiesced=apply, catch_up=True,
+                               connection_factory=factory)
+    with sqlite3.connect(remote) as conn:
+        actual = {table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in original}
+        if not apply:
+            assert actual == original
+        else:
+            assert conn.execute("SELECT execution_id FROM deliveries ORDER BY execution_id").fetchall() == [
+                ("healthy",), *([("old",)] if destination_terminal else []), ("remote-only",)]
+            assert conn.execute("SELECT * FROM delivery_tombstones").fetchall() == (
+                [tombstone] if not destination_terminal or tombstone_home == "destination" else [])
+            if destination_terminal:
+                assert conn.execute("SELECT * FROM deliveries WHERE execution_id='old'").fetchall() == [
+                    original["deliveries"][0]]
+    assert result["fresh_transaction_verified"]
+    assert result["reconciled_deliveries"] == int(not destination_terminal)
+    def connect():
+        conn = sqlite3.connect(remote)
+        conn.row_factory = sqlite3.Row
+        return conn
+    monkeypatch.setattr(delivery_queue, "_connect", connect)
+    claimed = delivery_queue.claim_next()
+    assert claimed["execution_id"] == ("healthy" if apply else "remote-only" if destination_terminal else "old")
+
+
+def test_destination_terminal_classification_preserves_all_outcomes():
+    statuses = ("pending", "delivering", "delivered", "unknown", "suppressed", "failed")
+    rows = {(status,): (status, status) for status in statuses}
+    assert migration.terminal_delivery_keys(rows, ("execution_id", "status")) == {
+        (status,) for status in statuses[2:]}
+
+
+def test_reconciliation_batches_are_atomic_and_preserve_unrelated_rows(tmp_path):
+    remote = tmp_path / "destination.db"
+    with sqlite3.connect(remote) as conn:
+        conn.execute("CREATE TABLE deliveries (execution_id TEXT PRIMARY KEY, value TEXT)")
+        rows = {(str(i),): (str(i), "payload") for i in range(205)}
+        conn.executemany("INSERT INTO deliveries VALUES (?,?)", rows.values())
+    original = {"deliveries": rows, "delivery_tombstones": {}}
+    source = {"delivery_tombstones": {key: (key[0], "delivered", None) for key in list(rows)[:201]}}
+    for apply in (False, True):
+        with sqlite3.connect(remote) as conn:
+            retained = migration.reconcile_deliveries(conn, source, original, set())
+            assert retained["deliveries"] == {key: rows[key] for key in list(rows)[201:]}
+            assert dict(conn.execute("SELECT * FROM deliveries")) == dict(retained["deliveries"].values())
+            if apply:
+                conn.commit()
+            else:
+                conn.rollback()
+        with sqlite3.connect(remote) as conn:
+            assert dict(conn.execute("SELECT * FROM deliveries")) == dict(
+                (retained if apply else original)["deliveries"].values())
+    assert len(original["deliveries"]) == 205
+
+
+def test_failure_after_reconciliation_rolls_back_delete_and_import(stores, monkeypatch):
+    home, remote = stores
+    source = home / "cron" / "deliveries.db"
+    with sqlite3.connect(source) as conn:
+        conn.execute("CREATE TABLE deliveries (execution_id TEXT NOT NULL, value TEXT, status TEXT, "
+                     "PRIMARY KEY (execution_id))")
+        conn.execute("CREATE TABLE delivery_tombstones (execution_id TEXT NOT NULL, value TEXT, "
+                     "PRIMARY KEY (execution_id))")
+        conn.execute("INSERT INTO delivery_tombstones VALUES ('old','terminal receipt')")
+    with sqlite3.connect(remote) as conn:
+        conn.execute("ALTER TABLE deliveries ADD COLUMN status TEXT")
+        conn.execute("INSERT INTO deliveries VALUES ('old','pending payload','pending')")
+        original = {table: conn.execute(f"SELECT * FROM {table}").fetchall()
+                    for tables in migration.STORES.values() for table in tables}
+    config = migration.primary_config(home)
+    (home / "cron-aurora-primary.json").write_text(json.dumps({"version": 1, "scope": config.scope}))
+    real_insert = migration.insert_rows
+    def fail_after_insert(conn, spec, rows):
+        assert conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == 0
+        real_insert(conn, spec, rows)
+        assert conn.execute("SELECT COUNT(*) FROM delivery_tombstones").fetchone()[0] == 1
+        raise RuntimeError("injected post-delete failure")
+    monkeypatch.setattr(migration, "insert_rows", fail_after_insert)
+    with pytest.raises(RuntimeError, match="injected post-delete"):
+        migration.migrate(home, apply=True, source_quiesced=True, catch_up=True,
+                          connection_factory=lambda _: sqlite3.connect(remote))
+    with sqlite3.connect(remote) as conn:
+        assert {table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in original} == original
+
+
 def test_catch_up_requires_activation(stores):
     home, remote = stores
     with pytest.raises(sqlite3.OperationalError, match="activation receipt"):

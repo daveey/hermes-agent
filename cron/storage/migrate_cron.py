@@ -71,12 +71,44 @@ def catch_up_source(source_rows, original):
     return source_rows | {"deliveries": retained}
 
 
+def terminal_delivery_keys(rows, columns):
+    return {key for key, values in rows.items()
+            if dict(zip(columns, values))["status"] in {"delivered", "unknown", "suppressed", "failed"}}
+
+
+def terminal_receipts(source_rows, spec, retained_terminal):
+    # Terminal payloads not yet pruned carry the same no-replay evidence as
+    # tombstones. Compact them during catch-up too, rather than retaining a
+    # conflicting pending destination copy until source retention runs.
+    receipts = {key: row for key, row in source_rows["delivery_tombstones"].items() if key not in retained_terminal}
+    for key, values in source_rows["deliveries"].items():
+        row = dict(zip(spec["deliveries"][0], values))
+        if key not in retained_terminal and row["status"] in {"delivered", "unknown", "suppressed", "failed"}:
+            receipt = {"execution_id": row["execution_id"], "terminal_status": row["status"],
+                       "finished_at": row["finished_at"]}
+            receipts.setdefault(key, tuple(receipt[column] for column in spec["delivery_tombstones"][0]))
+    return source_rows | {"delivery_tombstones": receipts}
+
+
 def insert_rows(conn, spec, source_rows):
     for table, (columns, _keys, _rows) in spec.items():
         sql = f'INSERT INTO {table} ({",".join(columns)}) VALUES ({",".join("?" for _ in columns)}) ON CONFLICT DO NOTHING'
         values = list(source_rows[table].values())
         for start in range(0, len(values), 100):
             conn.executemany(sql, values[start:start + 100])
+
+
+def reconcile_deliveries(conn, source_rows, original, retained_terminal):
+    # A terminal receipt is monotonic, even if the initial import copied the
+    # pending row before the old source writer finished/pruned it. Match normal
+    # queue retention: keep the receipt, remove the obsolete payload atomically.
+    tombstones = source_rows["delivery_tombstones"].keys() | original["delivery_tombstones"].keys()
+    obsolete = (original["deliveries"].keys() & tombstones) - retained_terminal
+    keys = sorted(obsolete)
+    for start in range(0, len(keys), 100):
+        conn.executemany("DELETE FROM deliveries WHERE execution_id=?", keys[start:start + 100])
+    return original | {"deliveries": {key: row for key, row in original["deliveries"].items()
+                                      if key not in obsolete}}
 
 
 def migrate(home, *, apply=False, source_quiesced=False, catch_up=False, connection_factory=Connection):
@@ -124,13 +156,17 @@ def migrate(home, *, apply=False, source_quiesced=False, catch_up=False, connect
             if columns != remote_columns:
                 raise RuntimeError(f"schema mismatch {table}")
         original = destination(conn, spec)
+        retained = original
         source_rows = {table: rows for table, (_columns, _keys, rows) in spec.items()}
         if catch_up:
+            retained_terminal = terminal_delivery_keys(original["deliveries"], spec["deliveries"][0])
+            source_rows = terminal_receipts(source_rows, spec, retained_terminal)
             source_rows = catch_up_source(source_rows, original)
+            retained = reconcile_deliveries(conn, source_rows, original, retained_terminal)
         tombstoned_deliveries = len(spec["deliveries"][2]) - len(source_rows["deliveries"])
         insert_rows(conn, spec, source_rows)
         # After activation Aurora owns existing keys: retain newer values and extra rows.
-        expected = ({table: rows | original[table] for table, rows in source_rows.items()}
+        expected = ({table: rows | retained[table] for table, rows in source_rows.items()}
                     if catch_up else source_rows)
         if destination(conn, spec) != expected:
             raise RuntimeError("key/count/value parity failed; refusing conflicting or extra destination rows")
@@ -153,6 +189,7 @@ def migrate(home, *, apply=False, source_quiesced=False, catch_up=False, connect
         "mode": "apply" if apply else "rollback", "scope": config.scope,
         "absent": absent, "absent_tables": absent_tables, "catch_up": catch_up,
         "tombstoned_deliveries": tombstoned_deliveries,
+        "reconciled_deliveries": len(original["deliveries"]) - len(retained["deliveries"]),
         "retained_conflicts": {table: sum(key in original[table] and original[table][key] != row
                                           for key, row in rows.items())
                                for table, rows in source_rows.items()},

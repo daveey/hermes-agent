@@ -31,6 +31,15 @@ Online procedure (no service stop or Desktop reconnect fence):
    only missing keys, reports retained conflicts, and verifies the resulting union
    in a fresh transaction. Delivery keys tombstoned at either source or destination
    are not restored; `tombstoned_deliveries` counts those skipped source rows.
+   Terminal receipts also supersede previously imported destination payloads:
+   catch-up removes those obsolete delivery rows in the same CP writer transaction
+   as the tombstone import, reporting `reconciled_deliveries`. This exception to
+   retained destination values prevents replay of a pending copy after an old
+   source writer terminalizes/prunes it. Rollback restores the entire prior state.
+   Unpruned source terminal rows are compacted into equivalent terminal receipts
+   as well; waiting for source retention must not leave an old pending copy live.
+   Already-terminal destination payloads remain authoritative and unchanged;
+   stale source receipts cannot replace their outcomes or metadata.
    Do not use its union counts as preactivation parity.
 5. Verify each live store selects the Aurora adapter. Record all per-table counts,
    absent sources, source fences, lsof open-file inventory and activation receipts.
