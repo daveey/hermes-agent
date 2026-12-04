@@ -145,10 +145,13 @@ def _connect() -> sqlite3.Connection:
     path = _path()
     from cron.storage import connect_primary
 
-    primary = connect_primary(path)
-    if primary is not None:
-        return primary
-    conn = open_db(path, db_label="cron/deliveries.db", synchronous_full=True, initialize=_initialize_schema)
+    from cron.storage.fence import constructor
+
+    with constructor(path):
+        primary = connect_primary(path)
+        if primary is not None:
+            return primary
+        conn = open_db(path, db_label="cron/deliveries.db", synchronous_full=True, initialize=_initialize_schema)
     try:
         path.chmod(0o600)
     except OSError:
@@ -312,6 +315,20 @@ def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False
     return cur.rowcount == 1
 
 
+def _with_source_activity(function):
+    from functools import wraps
+
+    @wraps(function)
+    def leased(*args, **kwargs):
+        from cron.storage.fence import activity
+
+        with activity(_path().parent.parent):
+            return function(*args, **kwargs)
+
+    return leased
+
+
+@_with_source_activity
 def recover_abandoned() -> int:
     """Fence dead delivery owners as unknown; never replay uncertain sends.
 
@@ -367,10 +384,12 @@ def recover_abandoned() -> int:
     return len(fenced)
 
 
+@_with_source_activity
 def drain(
     send: Callable[[dict, str, bool], Optional[str]], *, limit: int = 20
 ) -> int:
     """Deliver pending rows through *send*, terminalizing every claimed row."""
+
     recover_abandoned()
     processed = 0
     for _ in range(max(0, limit)):

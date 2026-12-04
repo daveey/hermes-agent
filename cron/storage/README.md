@@ -59,7 +59,7 @@ Deploy this source through normal core delivery before touching root stores. Ver
 installed AND loaded constructors for all cron callers, including gateway schedulers,
 external workers and fallback daemons. An old pre-selector runtime can still lazily
 create an absent optional SQLite file: absence of FDs is not proof it cannot do so.
-Do not quarantine under such a runtime; let normal delivery/natural retirement replace
+Do not prepare or quarantine under such a runtime; let normal delivery/natural retirement replace
 it. Triggers fence retained handles to existing tables, including cached statements
 and WAL readers attempting read-to-write upgrades. They are not a sandbox against
 arbitrary SQLite DDL or an operator removing fences.
@@ -79,6 +79,13 @@ It acquires write locks across every existing source, rechecks terminal executio
 AND delivery states, installs INSERT/UPDATE/DELETE fences on all existing tables,
 and publishes `cron-source-fenced.json`. Missing optional originals remain absent;
 updated constructors refuse to recreate them after this fence even with CRON=0.
+Owning-home constructors hold cross-process shared leases through local opening and
+schema initialization. Preparation takes the exclusive lease without waiting:
+an already-selected constructor causes `draining`, not an unfenced late original.
+Delivery drain/recovery holds the shared lease through post-send execution AND job
+write-back; terminal send status alone is not settlement. Queued execution/job
+outcomes also keep preparation draining after failed write-back. Repair those via
+idempotent outcome settlement before freeze, never by sending again.
 Failed or interrupted preparation stays closed; rerun preparation to finish fences.
 
 `activate` serializes operators with an online lock; it verifies exact fence SQL,
@@ -86,7 +93,12 @@ uses the existing B9 importer for committed full-key/count/value parity and data
 atomically fsyncs a `catching-up` receipt (live constructors refuse it), runs mandatory
 B9 catch-up preserving terminal/tombstone anti-replay, then atomically publishes
 `phase: ready` with both reports. Failure leaves fences and pending receipt intact;
-retry activate, do not delete the receipt or unfreeze SQLite. A failure before pending
+retry activate, do not delete the receipt or unfreeze SQLite. Pending receipts bind
+all source values, schemas and optional-file/table absence. A natural WAL checkpoint
+between retries may change physical placement: exact logical-manifest equivalence
+is required to recover, while each observation/import still checks its own physical
+data_fence. Changed values/schema/absence or missing/conflicting triggers refuse.
+A failure before pending
 publication is recovered by repeating strict parity/import (no conflicting overwrite).
 Legacy B1/B9 version-1 receipts without phase remain valid.
 

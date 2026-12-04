@@ -70,11 +70,14 @@ def _connect() -> sqlite3.Connection:
     path = _db_path()
     from cron.storage import connect_primary
 
-    primary = connect_primary(path)
-    if primary is not None:
-        return primary
-    _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
+    from cron.storage.fence import constructor
+
+    with constructor(path):
+        primary = connect_primary(path)
+        if primary is not None:
+            return primary
+        _ensure_cron_dir(path.parent)
+        return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:

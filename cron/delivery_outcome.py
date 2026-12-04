@@ -78,6 +78,14 @@ def settled_outcome(execution_id: str) -> Optional[str]:
 
 def settle_queued_delivery(job_id: Optional[str], execution_id: Optional[str]) -> bool:
     """Apply the queue's terminal outcome for *execution_id*; False while still in flight."""
+    from cron.storage.fence import activity
+    from hermes_constants import get_hermes_home
+
+    with activity(get_hermes_home()):
+        return _settle_queued_delivery(job_id, execution_id)
+
+
+def _settle_queued_delivery(job_id, execution_id):
     if not job_id or not execution_id:
         return False
     terminal = _terminal(str(execution_id))

@@ -63,12 +63,15 @@ def _connect() -> sqlite3.Connection:
     path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
     from cron.storage import connect_primary
 
-    primary = connect_primary(path)
-    if primary is not None:
-        return primary
-    _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", busy_timeout_ms=LEDGER_BUSY_TIMEOUT_MS,
-                   synchronous_full=True, initialize=_initialize_schema)
+    from cron.storage.fence import constructor
+
+    with constructor(path):
+        primary = connect_primary(path)
+        if primary is not None:
+            return primary
+        _ensure_cron_dir(path.parent)
+        return open_db(path, db_label="cron/executions.db", busy_timeout_ms=LEDGER_BUSY_TIMEOUT_MS,
+                       synchronous_full=True, initialize=_initialize_schema)
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
