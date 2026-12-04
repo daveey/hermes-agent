@@ -13,6 +13,8 @@ from typing import Literal
 from agent.secret_scope import get_secret_str
 
 _NAME = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,199}')
+# The v1 credential is dot-delimited; scope names may contain dots, key IDs may not.
+_KEY_ID = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9_:-]{0,199}')
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,8 @@ class ProducerKey:
             key = cls(**value)
         except (TypeError, ValueError):
             raise ValueError('notification producer credential missing or invalid') from None
+        if not isinstance(key.key_id, str) or not _KEY_ID.fullmatch(key.key_id):
+            raise ValueError('notification producer key ID invalid (dots are not supported)')
         if (key.profile != profile or not isinstance(key.secret, str) or len(key.secret) < 32
                 or any(not isinstance(v, str) or not _NAME.fullmatch(v)
                        for v in (key.key_id, key.gateway, key.profile))):

@@ -43,6 +43,9 @@ def _add_commands(sub: argparse._SubParsersAction, specs) -> None:
     for name, parser_kw, args, children in specs:
         p = sub.add_parser(name, **parser_kw)
         for flags, kw in args:
+            if name in ("notify-subscribe", "notify-unsubscribe") and flags[0] in ("--platform", "--chat-id"):
+                from hermes_cli.aurora_kanban import is_enabled
+                kw = {**kw, "required": not is_enabled()}
             p.add_argument(*flags, **kw)
         if children:
             dest, child_specs = children

@@ -16,7 +16,7 @@ def command(args, client, as_json):
                       ('thread_id', 'HERMES_SESSION_THREAD_ID')):
         current = get_session_env(env)
         supplied = getattr(args, attr, None)
-        if current and str(supplied or '') != str(current):
+        if supplied is not None and current and str(supplied) != str(current):
             raise ValueError('notification target differs from current session')
     profile = get_active_profile_name()
     if getattr(args, 'notifier_profile', None) not in (None, profile):

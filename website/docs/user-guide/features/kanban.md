@@ -1341,6 +1341,11 @@ Under Aurora, `notify-subscribe` and `notify-unsubscribe` call the authenticated
 notification-binding producer, never the SQLite subscription store. The active
 profile needs the secret `HERMES_CP_NOTIFICATION_PRODUCER_KEY`, a JSON credential
 with `key_id`, `gateway`, `profile`, and a random `secret` of at least 32 characters.
+The v1 wire format is dot-delimited: `key_id` must match
+`[A-Za-z0-9_-][A-Za-z0-9_:-]{0,199}` (no dots). Gateway/profile names may contain dots.
+Aurora accepts an explicit `--session-id` outside a turn or the current SID inside
+one without `--platform`/`--chat-id`; supplied address flags must match current
+chat context. SQLite still requires those legacy address flags.
 The CP administrator provisions the matching gateway/profile key in
 `HERMES_CP_NOTIFICATION_PRODUCER_KEYS`. A generic CP bearer is insufficient.
 The trusted gateway signs the exact SID/card/kind/binding/action; CP checks that
