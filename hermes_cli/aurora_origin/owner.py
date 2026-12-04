@@ -12,6 +12,7 @@ import re
 import sys
 from pathlib import Path
 
+from agent.delegation_context import is_delegated_child_context, is_delegated_child_process_context
 from agent.secret_scope import get_secret_str
 from hermes_cli.profiles import get_active_profile_name
 
@@ -36,6 +37,8 @@ def receive(request, client, *, action, profile, publisher_token):
     The CP publication credential, not envelope metadata, authorizes its owner.
     Unknown create options and unsupported self-work provenance fail before I/O.
     """
+    if is_delegated_child_context() or is_delegated_child_process_context():
+        raise ValueError('origin_delegated_mutation_forbidden')
     if not publisher_token:
         raise ValueError('origin_publisher_credential_required')
     if not isinstance(request, dict) or not isinstance(request.get('args'), dict):

@@ -84,6 +84,28 @@ def test_adopt_uses_canonical_version_and_preserves_handoff_boundary():
     assert client.calls[0][2]['expected_version'] == 7
 
 
+def test_delegated_context_refuses_direct_owner_and_cli(monkeypatch):
+    import argparse
+    from agent.delegation_context import delegated_child_context
+    from hermes_cli import kanban
+    client = Client()
+    with delegated_child_context():
+        with pytest.raises(ValueError, match='origin_delegated_mutation_forbidden'):
+            receive(request(), client, action='origin-create', profile='work', publisher_token='test')
+        for action in ('origin-create', 'origin-adopt'):
+            assert kanban.kanban_command(argparse.Namespace(kanban_action=action)) != 0
+    assert client.calls == []
+
+
+def test_no_config_refuses_before_any_local_board_initialization(monkeypatch):
+    import argparse
+    from hermes_cli import aurora_kanban, control_plane, kanban
+    monkeypatch.setattr(aurora_kanban, 'is_enabled', lambda: False)
+    monkeypatch.setattr(control_plane, 'configured_url', lambda: '')
+    for action in ('origin-create', 'origin-adopt'):
+        assert kanban.kanban_command(argparse.Namespace(kanban_action=action)) == 2
+
+
 def test_parser_registers_both_courier_verbs():
     import argparse
     from hermes_cli.kanban_parser import build_parser
