@@ -19,6 +19,7 @@ import { findGroup, group, split } from '@/components/pane-shell/tree/model'
 import { $activeTreeGroup, $hoveredTreeGroup, $layoutTree } from '@/components/pane-shell/tree/store'
 import { registry } from '@/contrib/registry'
 import { isMacPlatform } from '@/lib/platform'
+import { resetAllBindings, setBinding } from '@/store/keybinds'
 
 // ⌘1…⌘9 is one chord with two meanings: the Nth tab of the zone under the
 // pointer (else the focused zone, else the workspace's) when that zone is a
@@ -74,12 +75,13 @@ beforeEach(() => {
 
 afterEach(() => {
   unmountKeybinds?.()
+  resetAllBindings()
   $layoutTree.set(null)
   $activeTreeGroup.set(null)
   $hoveredTreeGroup.set(null)
 })
 
-describe('⌘N over a tab strip is a tab switch, elsewhere a profile switch', () => {
+describe('⌘N over a tab strip is a tab switch; profile switch only when user-bound', () => {
   it('activates the Nth tab of the hovered zone and leaves the profile alone', () => {
     $layoutTree.set(
       split('row', [
@@ -96,7 +98,23 @@ describe('⌘N over a tab strip is a tab switch, elsewhere a profile switch', ()
     expect(switchProfileToSlot).not.toHaveBeenCalled()
   })
 
-  it('falls through to the profile switch when no zone is a tab strip', () => {
+  it('does not switch profiles by default when no zone is a tab strip (fork)', () => {
+    $layoutTree.set(
+      split('row', [
+        group(['workspace'], { active: 'workspace', id: 'left' }),
+        group(['b'], { active: 'b', id: 'right' })
+      ])
+    )
+    $activeTreeGroup.set('right')
+    $hoveredTreeGroup.set('right')
+
+    press(2)
+
+    expect(switchProfileToSlot).not.toHaveBeenCalled()
+  })
+
+  it('falls through to a user-bound profile switch when no zone is a tab strip', () => {
+    setBinding('profile.switch.2', ['mod+2'])
     $layoutTree.set(
       split('row', [
         group(['workspace'], { active: 'workspace', id: 'left' }),
@@ -112,6 +130,7 @@ describe('⌘N over a tab strip is a tab switch, elsewhere a profile switch', ()
   })
 
   it('falls through when the strip has no Nth tab', () => {
+    setBinding('profile.switch.3', ['mod+3'])
     $layoutTree.set(split('row', [group(['workspace', 'a'], { active: 'workspace', id: 'left' })]))
     $hoveredTreeGroup.set('left')
 

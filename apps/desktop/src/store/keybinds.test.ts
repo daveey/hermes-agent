@@ -80,6 +80,13 @@ describe('keybinds store persist vs late-registered contributed actions', () => 
 
     const chord = (combo: string) => $comboIndex.get().get(combo) ?? []
 
+    // Fork: profile switchers ship unbound, so ⌘2 is the tab slot alone.
+    expect(chord('mod+2')).not.toContain('profile.switch.2')
+
+    // A user who binds the profile switcher back onto ⌘N gets the layering.
+    setBinding('profile.switch.2', ['mod+2'])
+    setBinding('profile.switch.11', ['mod+alt+2'])
+
     // Off macOS `ctrl+2` (session.slot.2) folds onto the same canonical chord;
     // the contract is the tab slot leads and the profile switch follows it.
     expect(chord('mod+2').slice(0, 2)).toEqual(['view.tabSlot.2', 'profile.switch.2'])

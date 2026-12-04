@@ -112,15 +112,18 @@ describe('KEYBIND_ACTIONS', () => {
 })
 
 describe('view.tabSlot.N layers over profile.switch.N on ⌘1…⌘9 (#92569)', () => {
-  it('both actions ship on mod+N; the tab slot passes through, the profile switch does not', () => {
-    // Over a tab strip the chord is "tab N"; with no eligible strip the tab
-    // action declines and the same chord is "profile N". Two actions, one
-    // chord: rebinding either changes only that one.
+  it('tab slots ship on mod+N; profile switchers ship unbound (fork)', () => {
+    // Fork: ⌘N is "tab N" only — a ⌘N away from a tab strip must not flip
+    // the window to another profile. Profile switchers stay rebindable.
     for (let slot = 1; slot <= 9; slot += 1) {
       expect(defaultBindings()[`view.tabSlot.${slot}`]).toEqual([`mod+${slot}`])
-      expect(defaultBindings()[`profile.switch.${slot}`]).toEqual([`mod+${slot}`])
+      expect(defaultBindings()[`profile.switch.${slot}`]).toEqual([])
       expect(keybindAction(`view.tabSlot.${slot}`)).toMatchObject({ category: 'view', passthrough: true })
       expect(keybindAction(`profile.switch.${slot}`)?.passthrough).toBeUndefined()
+    }
+
+    for (let slot = 10; slot <= 18; slot += 1) {
+      expect(defaultBindings()[`profile.switch.${slot}`]).toEqual([])
     }
   })
 

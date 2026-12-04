@@ -125,10 +125,13 @@ function comboForSlot(slot: number): string {
   return slot <= 9 ? `mod+${slot}` : `mod+alt+${slot - 9}`
 }
 
+// Fork: positional profile switchers ship UNBOUND (rebindable in Settings →
+// Keyboard). ⌘1…⌘9 stay tab-slot jumps only, so a ⌘N pressed away from a tab
+// strip no longer flips the whole window to another profile.
 const PROFILE_SWITCH_ACTIONS: KeybindActionMeta[] = Array.from({ length: PROFILE_SLOT_COUNT }, (_, i) => ({
   id: `profile.switch.${i + 1}`,
   category: 'profiles' as const,
-  defaults: [comboForSlot(i + 1)]
+  defaults: []
 }))
 
 // Positional tab-slot jumps — activate the Nth visible tab of the zone under
@@ -181,7 +184,8 @@ export const KEYBIND_ACTIONS: readonly KeybindActionMeta[] = [
 
   // ── Profiles ─────────────────────────────────────────────────────────────
   // Tab-slot actions BEFORE profile switchers: they claim ⌘1…⌘9 first and
-  // pass through to the profile switch when no tab strip is eligible.
+  // pass through to a profile switch only if the user binds one to the same
+  // chord (profile switchers ship unbound on the fork).
   ...TAB_SLOT_ACTIONS,
   { id: 'profile.default', category: 'profiles', defaults: ['mod+d'] },
   ...PROFILE_SWITCH_ACTIONS,
