@@ -179,12 +179,14 @@ class InlineCompletionConsumer:
                 raise UncertainCompletion(receipt.receipt_id)
             record = {"claim_id": str(uuid4()), "phase": "claiming"}
             claims[receipt.receipt_id] = record
-            self._save()  # before a possibly committed/lost claim response
         if record["phase"] == "executing":
             raise UncertainCompletion(receipt.receipt_id)
         if record["phase"] == "acked":
             return False
         if record["phase"] == "claiming":
+            # A previous save may have failed with the record still in memory.
+            # Every claim attempt needs durable identity before a lost response.
+            self._save()
             claimed = self.store.completions.claim(credential=credential,
                 producer_id=receipt.producer_id, claim_id=record["claim_id"])
             if claimed.state == "acked":
@@ -199,6 +201,8 @@ class InlineCompletionConsumer:
             record["phase"] = "executing"
             self._save()  # crash from here through callback return is uncertain
             with bind_profile_scope(self.store.scope.profile_dir):
+                # Journal fsync may have blocked while renewal refused ownership.
+                self._check_renewal()
                 self.deliver(claimed)
             record["phase"] = "delivered"
             self._save()
