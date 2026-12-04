@@ -8,6 +8,11 @@ import {
   MESSAGING_SESSION_SOURCE_IDS,
   normalizeSessionSource
 } from '@/lib/session-source'
+import { $connectionsRegistry } from '@/store/connection-registry-state'
+import {
+  $foreignGatewayProjectTrees,
+  flattenForeignGatewayProjectSessions
+} from '@/store/foreign-gateway-projects'
 import { gatewayActivationEpoch } from '@/store/gateway'
 import { currentGatewaySwitchToken, isCurrentGatewaySwitch } from '@/store/gateway-switch'
 import { captureIaPinCounts } from '@/store/ia-pin-metrics'
@@ -15,6 +20,9 @@ import {
   $pinnedSessionIds,
   $sessionsLimit,
   $sidebarFiltersActive,
+  $sidebarGrouping,
+  $sidebarSearchActive,
+  $sidebarShowArchived,
   bumpSessionsLimit,
   raiseSessionsLimit,
   SIDEBAR_FILTERED_PAGE_SIZE,
@@ -22,6 +30,7 @@ import {
 } from '@/store/layout'
 import { messagingTotalsKey, normalizeProfileKey, sidebarProfileForScope } from '@/store/profile'
 import {
+  $cronSessions,
   $messagingSessions,
   $selectedStoredSessionId,
   $sessions,
@@ -169,6 +178,61 @@ interface UseSessionListActionsArgs {
   profileScope: string
 }
 
+function hasUnresolvedPinnedSession(): boolean {
+  const pinnedIds = $pinnedSessionIds.get()
+
+  if (!pinnedIds.length) {
+    return false
+  }
+
+  const knownIds = new Set<string>()
+
+  const add = (rows: readonly SessionInfo[]) => {
+    for (const session of rows) {
+      knownIds.add(session.id)
+
+      if (session._lineage_root_id) {
+        knownIds.add(session._lineage_root_id)
+      }
+    }
+  }
+
+  add($sessions.get())
+  add($cronSessions.get())
+  add($messagingSessions.get())
+  add(flattenForeignGatewayProjectSessions($foreignGatewayProjectTrees.get()))
+
+  return pinnedIds.some(id => !knownIds.has(id))
+}
+
+function shouldSkipForeignSidebarExclusions(): boolean {
+  return (
+    $sidebarGrouping.get() !== 'project' ||
+    $sidebarShowArchived.get() ||
+    $sidebarSearchActive.get() ||
+    hasUnresolvedPinnedSession()
+  )
+}
+
+function hydratedForeignConnectionsForSidebar(
+  sessionProfile: string,
+  activeRequestConnection: null | string
+): string[] {
+  if (sessionProfile !== 'all' || shouldSkipForeignSidebarExclusions()) {
+    return []
+  }
+
+  const foreignTrees = $foreignGatewayProjectTrees.get()
+
+  if (!foreignTrees.size) {
+    return []
+  }
+
+  const ownerConnectionId = activeRequestConnection || $connectionsRegistry.get()?.primary || null
+
+  return [...foreignTrees.keys()].filter(id => id !== ownerConnectionId)
+}
+
 /** Owns the sidebar's session-list fetching + paging: recents, cron runs/jobs,
  *  and the per-platform messaging slices. Returns the callbacks the controller
  *  wires into the sidebar and refresh effects. */
@@ -177,6 +241,7 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
   const loadMoreMessagingRequestRef = useRef<Record<string, number>>({})
   const refreshMessagingSessionsRequestRef = useRef(0)
   const refreshSessionsRequestRef = useRef(0)
+  const skippedForeignConnectionsRef = useRef(false)
 
   useLayoutEffect(() => {
     profileScopeRef.current = profileScope
@@ -409,7 +474,10 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
         let listServer: MessagingListServer | null = null
 
         const fetchPage = () => {
-          listServer = messagingListServerForFetch(sessionProfile, getApiRequestConnection())
+          const requestConnection = getApiRequestConnection()
+          listServer = messagingListServerForFetch(sessionProfile, requestConnection)
+          const excludeRegistryConnections = hydratedForeignConnectionsForSidebar(sessionProfile, requestConnection)
+          skippedForeignConnectionsRef.current = excludeRegistryConnections.length > 0
 
           return listSidebarSessions({
             recentsProfile: sessionProfile,
@@ -417,7 +485,8 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
             recentsExclude: SIDEBAR_EXCLUDED_SOURCES,
             cronLimit: CRON_SECTION_LIMIT,
             messagingLimit: MESSAGING_SECTION_LIMIT,
-            messagingExclude: MESSAGING_EXCLUDED_SOURCES
+            messagingExclude: MESSAGING_EXCLUDED_SOURCES,
+            ...(excludeRegistryConnections.length ? { excludeRegistryConnections } : {})
           })
         }
 
@@ -621,6 +690,34 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
       ),
     [refreshMessagingSessions, refreshSessions]
   )
+
+  // Leaving project-grouped mode, starting search, or adding an unresolved pin
+  // while foreign gateways were skipped for tree-hydrated recents immediately
+  // re-hydrates all gateways' rows.
+  useEffect(() => {
+    const onDedupeConditionChanged = () => {
+      if (
+        skippedForeignConnectionsRef.current &&
+        sidebarFetchProfile(profileScopeRef.current) === 'all' &&
+        shouldSkipForeignSidebarExclusions()
+      ) {
+        void refreshSessions()
+      }
+    }
+
+    const unsubs = [
+      $sidebarGrouping.listen(onDedupeConditionChanged),
+      $sidebarShowArchived.listen(onDedupeConditionChanged),
+      $sidebarSearchActive.listen(onDedupeConditionChanged),
+      $pinnedSessionIds.listen(onDedupeConditionChanged)
+    ]
+
+    return () => {
+      for (const unsub of unsubs) {
+        unsub()
+      }
+    }
+  }, [refreshSessions])
 
   return {
     loadMoreMessagingForPlatform,

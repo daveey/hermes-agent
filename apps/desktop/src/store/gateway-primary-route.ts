@@ -1,5 +1,7 @@
 import { atom } from 'nanostores'
 
+import type { HermesConnection } from '@/global'
+
 /** The window primary socket's own route, whichever gateway is in front. */
 export interface PrimaryGatewayRoute {
   /** Registry source the primary socket serves, when known. */
@@ -32,3 +34,42 @@ function routeAtom() {
  *  reports `local` beside a remote primary) and goes null on a reconnect blip, this keeps
  *  the last recorded primary until a new primary socket replaces it. */
 export const $primaryGatewayRoute = routeAtom()
+
+export function isNonLocalConnectionId(connectionId: null | string | undefined): connectionId is string {
+  return typeof connectionId === 'string' && connectionId.length > 0 && connectionId !== 'local'
+}
+
+export function remotePrimaryConnectionId(route = $primaryGatewayRoute.get()): null | string {
+  return isNonLocalConnectionId(route.connectionId) && route.mode === 'remote' ? route.connectionId : null
+}
+
+/** True when a descriptor rides the window primary socket — either via legacy `sharedPrimary`
+ *  or via registry `sharedRemote` on the active primary gateway connection. */
+export function isSharedPrimaryDescriptor(
+  descriptor: Pick<HermesConnection, 'connectionId' | 'sharedPrimary' | 'sharedRemote'> | null | undefined,
+  primaryConnectionId = $primaryGatewayRoute.get().connectionId
+): boolean {
+  if (!descriptor) {
+    return false
+  }
+
+  if (descriptor.sharedPrimary === true) {
+    return true
+  }
+
+  return Boolean(primaryConnectionId && descriptor.connectionId === primaryConnectionId && descriptor.sharedRemote === true)
+}
+
+/** Resolve a descriptor through `getConnectionFor` when registry-scoped, else `getConnection`. */
+export function lookupGatewayDescriptor(
+  desktop: Pick<Window['hermesDesktop'], 'getConnection' | 'getConnectionFor'>,
+  options: { connectionId?: null | string; profile?: null | string }
+): Promise<HermesConnection> {
+  const connectionId = options.connectionId?.trim() || null
+
+  if (connectionId && desktop.getConnectionFor) {
+    return desktop.getConnectionFor({ connectionId, profile: options.profile ?? undefined })
+  }
+
+  return desktop.getConnection(options.profile ?? undefined)
+}

@@ -4,7 +4,6 @@ import {
   isGatewayWebSocketUrl,
   isStableOpen,
   JSON_RPC_METHOD_NOT_FOUND,
-  LOCAL_CONNECTION_ID,
   reconnectBackoffDelayMs
 } from '@hermes/shared'
 import { useEffect, useRef, useState } from 'react'
@@ -66,7 +65,12 @@ import {
   setPrimaryGateway,
   setPrimaryGatewayConnection
 } from '@/store/gateway'
-import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
+import {
+  $primaryGatewayRoute,
+  isNonLocalConnectionId,
+  lookupGatewayDescriptor,
+  remotePrimaryConnectionId
+} from '@/store/gateway-primary-route'
 import { type GatewayReconnectOptions, reconnectGateway, registerGatewayReconnect } from '@/store/gateway-reconnect'
 import {
   $gatewaySwitching,
@@ -84,18 +88,10 @@ function resolveFallbackGatewayConnection(
   desktop: NonNullable<Window['hermesDesktop']>,
   fallbackProfile: string
 ): Promise<HermesConnection> {
-  const primaryRoute = $primaryGatewayRoute.get()
-
-  if (
-    primaryRoute.connectionId &&
-    primaryRoute.connectionId !== LOCAL_CONNECTION_ID &&
-    primaryRoute.mode === 'remote' &&
-    desktop.getConnectionFor
-  ) {
-    return desktop.getConnectionFor({ connectionId: primaryRoute.connectionId, profile: fallbackProfile })
-  }
-
-  return desktop.getConnection(fallbackProfile)
+  return lookupGatewayDescriptor(desktop, {
+    connectionId: remotePrimaryConnectionId(),
+    profile: fallbackProfile
+  })
 }
 
 import {
@@ -370,9 +366,7 @@ async function redialMovedProfile(
 
 /** A registered gateway on another machine, not this computer's own backend ("This device"). */
 function isOtherGateway(connection: HermesConnection | null): boolean {
-  return Boolean(
-    connection?.registryScoped && connection.connectionId && connection.connectionId !== LOCAL_CONNECTION_ID
-  )
+  return Boolean(connection?.registryScoped && isNonLocalConnectionId(connection.connectionId))
 }
 
 export function useGatewayBoot({
@@ -614,14 +608,15 @@ export function useGatewayBoot({
         // A registry primary needs both identity fields; a legacy primary uses
         // its explicit profile so a foreground secondary cannot retarget it.
         const lookupRevision = primaryRouteRevision
+        const registryScopedId = primaryConnection?.registryScoped ? primaryConnection.connectionId : null
 
         const conn = await withTimeout(
-          primaryConnection?.registryScoped && primaryConnection.connectionId
-            ? (desktop.getConnectionFor?.({
-                connectionId: primaryConnection.connectionId,
-                profile: primaryConnection.profile
-              }) ?? Promise.reject(new Error('Registry gateway connection is unavailable')))
-            : desktop.getConnection(primaryConnection?.profile),
+          registryScopedId && !desktop.getConnectionFor
+            ? Promise.reject(new Error('Registry gateway connection is unavailable'))
+            : lookupGatewayDescriptor(desktop, {
+                connectionId: registryScopedId,
+                profile: primaryConnection?.profile
+              }),
           RECONNECT_ATTEMPT_TIMEOUT_MS,
           'Timed out reconnecting to Hermes backend'
         )
@@ -830,11 +825,10 @@ export function useGatewayBoot({
 
       // Initial registry publication can precede boot. Resolve captured launch
       // intent explicitly rather than through that still-initializing mirror.
-      if (route?.connectionId && desktop.getConnectionFor) {
-        return desktop.getConnectionFor(route)
-      }
-
-      return desktop.getConnection(route?.profile ?? undefined)
+      return lookupGatewayDescriptor(desktop, {
+        connectionId: route?.connectionId,
+        profile: route?.profile
+      })
     }
 
     // The resolved descriptor reflects the explicit startup default. The

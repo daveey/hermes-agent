@@ -383,6 +383,14 @@ function sameRowMeta(a: SidebarRowMeta[], b: SidebarRowMeta[]): boolean {
 // flag both filters the list and drives the fetch.
 export const $sidebarShowArchived = persistentAtom(SIDEBAR_SHOW_ARCHIVED_STORAGE_KEY, false, Codecs.bool)
 
+// Non-empty sidebar search query: signals session list actions to lift
+// foreign-gateway exclusions so older foreign matches stay searchable.
+export const $sidebarSearchActive = atom(false)
+
+export function setSidebarSearchActive(active: boolean) {
+  $sidebarSearchActive.set(active)
+}
+
 export const $sidebarStatusFilter = persistentAtom<SessionStatusBucket[]>(
   SIDEBAR_STATUS_FILTER_STORAGE_KEY,
   [],

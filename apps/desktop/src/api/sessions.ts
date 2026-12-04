@@ -252,6 +252,7 @@ export interface SidebarSessionsRequest {
   cronLimit: number
   messagingLimit: number
   messagingExclude: string[]
+  excludeRegistryConnections?: readonly string[]
 }
 
 // The batched /sidebar endpoint shipped later than the per-slice route, so a
@@ -357,6 +358,10 @@ export async function listSidebarSessions(req: SidebarSessionsRequest): Promise<
 
   if (req.messagingExclude.length) {
     params.set('messaging_exclude', req.messagingExclude.join(','))
+  }
+
+  if (req.excludeRegistryConnections?.length) {
+    params.set('exclude_registry_connections', req.excludeRegistryConnections.join(','))
   }
 
   let result: SidebarSessionsResponse

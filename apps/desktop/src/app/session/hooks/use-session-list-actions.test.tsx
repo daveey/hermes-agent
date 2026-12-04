@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { SessionInfo, SidebarSessionsResponse } from '@/hermes'
 import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts } from '@/store/composer-queue'
+import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $cronJobs, setCronJobs } from '@/store/cron'
+import { $foreignGatewayProjectTrees, _resetForeignGatewayProjectTreesForTests } from '@/store/foreign-gateway-projects'
 import {
   $gatewaySwitching,
   beginGatewaySwitch,
@@ -13,6 +15,12 @@ import {
   recoverActiveSourceAfterFailedGatewaySwitch,
   registerGatewaySwitchLifecycle
 } from '@/store/gateway-switch'
+import {
+  $pinnedSessionIds,
+  setSidebarGrouping,
+  setSidebarSearchActive,
+  setSidebarShowArchived
+} from '@/store/layout'
 import {
   $cronSessions,
   $messagingPlatformTotals,
@@ -1385,5 +1393,127 @@ describe('refreshSessions lowers a loading flag it did not raise', () => {
     } finally {
       endGatewaySwitch(token)
     }
+  })
+})
+
+describe('foreign-gateway sidebar deduplication', () => {
+  afterEach(() => {
+    _resetForeignGatewayProjectTreesForTests()
+    $connectionsRegistry.set(null)
+    $pinnedSessionIds.set([])
+    setSidebarGrouping('project')
+    setSidebarSearchActive(false)
+    setSidebarShowArchived(false)
+  })
+
+  it('skips tree-hydrated foreign connections while project-grouped and re-fetches all on flat mode', async () => {
+    $connectionsRegistry.set({
+      connections: [
+        { id: 'local', kind: 'local', label: 'This device', tokenPreview: null, tokenSet: false },
+        { id: 'hermes-hub', kind: 'remote', label: 'Hub', tokenPreview: null, tokenSet: false }
+      ],
+      primary: 'local',
+      secureTokenStorage: true,
+      version: 2
+    } as NonNullable<typeof $connectionsRegistry.value>)
+    $foreignGatewayProjectTrees.set(new Map([['hermes-hub', []]]))
+    setSidebarGrouping('project')
+    setSidebarShowArchived(false)
+    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('a')] }))
+
+    const { result } = renderHook(() => useSessionListActions({ profileScope: 'all' }))
+
+    await act(async () => {
+      await result.current.refreshSessions()
+    })
+
+    expect(listSidebarSessions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        recentsProfile: 'all',
+        excludeRegistryConnections: ['hermes-hub']
+      })
+    )
+
+    // Switching back to flat list mode immediately re-fetches without skipping foreign gateways.
+    await act(async () => {
+      setSidebarGrouping('date')
+      await Promise.resolve()
+    })
+
+    expect(listSidebarSessions).toHaveBeenCalledTimes(2)
+    expect(listSidebarSessions.mock.calls[1][0].excludeRegistryConnections).toBeUndefined()
+  })
+
+  it('lifts foreign exclusion for active search or unresolved pins, while preserving exclusion when pinned row is in foreign tree', async () => {
+    const treePin = row('hub-tree-pin', { connection_id: 'hermes-hub', title: 'Tree pin' })
+    $connectionsRegistry.set({
+      connections: [
+        { id: 'local', kind: 'local', label: 'This device', tokenPreview: null, tokenSet: false },
+        { id: 'hermes-hub', kind: 'remote', label: 'Hub', tokenPreview: null, tokenSet: false }
+      ],
+      primary: 'local',
+      secureTokenStorage: true,
+      version: 2
+    } as NonNullable<typeof $connectionsRegistry.value>)
+    $foreignGatewayProjectTrees.set(
+      new Map([
+        [
+          'hermes-hub',
+          [
+            {
+              id: '/srv/app',
+              label: 'app',
+              path: '/srv/app',
+              repos: [],
+              sessionCount: 1,
+              previewSessions: [treePin],
+              sessionIds: [treePin.id]
+            }
+          ]
+        ]
+      ])
+    )
+    $pinnedSessionIds.set([treePin.id])
+    setSidebarGrouping('project')
+    setSidebarShowArchived(false)
+    listSidebarSessions.mockResolvedValue(sidebar({ sessions: [row('a')] }))
+
+    const { result } = renderHook(() => useSessionListActions({ profileScope: 'all' }))
+
+    await act(async () => {
+      await result.current.refreshSessions()
+    })
+
+    // Pin already resolved from foreign project tree keeps exclusion active.
+    expect(listSidebarSessions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        excludeRegistryConnections: ['hermes-hub']
+      })
+    )
+
+    // Active sidebar search lifts exclusion and triggers re-hydration.
+    await act(async () => {
+      setSidebarSearchActive(true)
+      await Promise.resolve()
+    })
+
+    expect(listSidebarSessions).toHaveBeenCalledTimes(2)
+    expect(listSidebarSessions.mock.calls[1][0].excludeRegistryConnections).toBeUndefined()
+
+    // Re-entering non-search grouped mode resumes exclusion cleanly, then an unresolved pin lifts it.
+    await act(async () => {
+      setSidebarSearchActive(false)
+      await result.current.refreshSessions()
+    })
+
+    expect(listSidebarSessions.mock.calls[2][0].excludeRegistryConnections).toEqual(['hermes-hub'])
+
+    await act(async () => {
+      $pinnedSessionIds.set([treePin.id, 'hub-deep-pin'])
+      await Promise.resolve()
+    })
+
+    expect(listSidebarSessions).toHaveBeenCalledTimes(4)
+    expect(listSidebarSessions.mock.calls[3][0].excludeRegistryConnections).toBeUndefined()
   })
 })

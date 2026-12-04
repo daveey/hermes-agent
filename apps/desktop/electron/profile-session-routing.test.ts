@@ -31,6 +31,7 @@ import {
   tagRegistrySessionResponse,
   tagRemoteSessionRows
 } from './profile-session-routing'
+import { excludeRegistrySessionSources, fetchSidebarSessionSlicesWithExclusions } from './registry-session-filter'
 
 beforeEach(() => {
   clearRegistrySessionRowsCache()
@@ -1923,4 +1924,51 @@ test('global remote without a primary override reuses the primary backend', asyn
   )
 
   assert.deepEqual(calls, ['primary'])
+})
+
+test('excludeRegistrySessionSources drops tree-hydrated foreign connections from sidebar fan-out', () => {
+  const sources = [
+    { connectionId: 'hermes-hub', kind: 'ssh' as const, backends: [] },
+    { connectionId: 'studio', kind: 'remote' as const, backends: [] }
+  ]
+
+  assert.equal(excludeRegistrySessionSources(sources, new URLSearchParams('recents_profile=all')), sources)
+
+  const filtered = excludeRegistrySessionSources(
+    sources,
+    new URLSearchParams('recents_profile=all&exclude_registry_connections=hermes-hub')
+  )
+
+  assert.deepEqual(
+    filtered.map(source => source.connectionId),
+    ['studio']
+  )
+})
+
+test('fetchSidebarSessionSlicesWithExclusions preserves cron and messaging pooled sources when recents excludes tree-hydrated gateways', async () => {
+  const sources = [
+    { connectionId: 'hermes-hub', kind: 'ssh' as const, backends: [] },
+    { connectionId: 'studio', kind: 'remote' as const, backends: [] }
+  ]
+
+  const searchParams = new URLSearchParams('recents_profile=all&exclude_registry_connections=hermes-hub')
+  const slices = buildSidebarSessionSliceParams(searchParams)
+  const seen: Record<string, string[]> = {}
+
+  const [recents, cron, messaging] = await fetchSidebarSessionSlicesWithExclusions(
+    sources,
+    searchParams,
+    slices,
+    async (sliceParams, sliceSources) => {
+      const tag = sliceParams.get('source') === 'cron' ? 'cron' : sliceParams.has('sources') ? 'recents' : 'messaging'
+      seen[tag] = sliceSources.map(source => source.connectionId)
+
+      return tag
+    }
+  )
+
+  assert.deepEqual([recents, cron, messaging], ['recents', 'cron', 'messaging'])
+  assert.deepEqual(seen.recents, ['studio'])
+  assert.deepEqual(seen.cron, ['hermes-hub', 'studio'])
+  assert.deepEqual(seen.messaging, ['hermes-hub', 'studio'])
 })

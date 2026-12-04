@@ -28,7 +28,7 @@ import { recordSecondaryWire } from '@/store/connection-wire'
 import { $gatewayActivationEpoch } from '@/store/gateway-activation-epoch'
 import { isMissingConnectionError, isMissingProfileError, isStalledDialError } from '@/store/gateway-dial-failures'
 import { isKeptRoute, keptRouteOpened } from '@/store/gateway-kept-routes'
-import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
+import { $primaryGatewayRoute, lookupGatewayDescriptor } from '@/store/gateway-primary-route'
 import type { RegistryConfig } from '@/store/gateway-registry-config'
 import { gatewayState } from '@/store/gateway-registry-state'
 import { publishRequestConnection } from '@/store/gateway-request-scope'
@@ -596,18 +596,13 @@ async function openSecondary(entry: Secondary): Promise<void> {
     //
     // Registry routes (including pooled conn:local entries) get the source-switch
     // budget for bring-up. Legacy pooled profiles keep the reconnect-class budget.
-    const conn =
-      entry.connectionId && desktop.getConnectionFor
-        ? await withTimeout(
-            desktop.getConnectionFor({ connectionId: entry.connectionId, profile: entry.profile }),
-            SOURCE_SWITCH_DIAL_TIMEOUT_MS,
-            `Timed out connecting to profile "${entry.profile}"`
-          )
-        : await withTimeout(
-            desktop.getConnection(entry.profile),
-            RECONNECT_ATTEMPT_TIMEOUT_MS,
-            `Timed out connecting to profile "${entry.profile}"`
-          )
+    const registryLookup = Boolean(entry.connectionId && desktop.getConnectionFor)
+
+    const conn = await withTimeout(
+      lookupGatewayDescriptor(desktop, { connectionId: entry.connectionId, profile: entry.profile }),
+      registryLookup ? SOURCE_SWITCH_DIAL_TIMEOUT_MS : RECONNECT_ATTEMPT_TIMEOUT_MS,
+      `Timed out connecting to profile "${entry.profile}"`
+    )
 
     entry.connection = conn
 

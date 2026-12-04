@@ -20,6 +20,11 @@ import { cn } from '@/lib/utils'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $activeConnectionId } from '@/store/connections'
 import { $cronJobs } from '@/store/cron'
+import {
+  $foreignGatewayProjectTrees,
+  flattenForeignGatewayProjectSessions,
+  mergeUniqueOwnerSessions
+} from '@/store/foreign-gateway-projects'
 import { $showsAdvancedChrome } from '@/store/interface-mode'
 import {
   $dismissedAutoProjectIds,
@@ -53,6 +58,7 @@ import {
   setSidebarPinsOpen,
   setSidebarProjectOrderIds,
   setSidebarRecentsOpen,
+  setSidebarSearchActive,
   setSidebarSessionOrderIds,
   setSidebarSessionOrderManual,
   setSidebarWorkspaceOrderIds,
@@ -409,6 +415,110 @@ function syncWindowProjectCwd(project: SidebarProjectTree): void {
   }
 }
 
+function useSidebarSessionPools(options: {
+  activeConnectionId: null | string
+  connectionsRegistry: DesktopConnectionsRegistry | null
+  cronSessions: SessionInfo[]
+  displayScope: string
+  filtersNarrow: boolean
+  messagingSessions: SessionInfo[]
+  pinnedSessionIds: readonly string[]
+  searchScope: string
+  sessionMatchesFilters: (session: SessionInfo) => boolean
+  showAllProfiles: boolean
+  showArchived: boolean
+  trimmedQuery: string
+  unconfirmedPinWrites: ReadonlySet<string>
+  visibleSessions: SessionInfo[]
+}) {
+  const {
+    activeConnectionId,
+    connectionsRegistry,
+    cronSessions,
+    displayScope,
+    filtersNarrow,
+    messagingSessions,
+    pinnedSessionIds,
+    searchScope,
+    sessionMatchesFilters,
+    showAllProfiles,
+    showArchived,
+    trimmedQuery,
+    unconfirmedPinWrites,
+    visibleSessions
+  } = options
+
+  const foreignTreesEnabled = showAllProfiles && !showArchived
+
+  const foreignTrees = useStore($foreignGatewayProjectTrees)
+  const ownerId = activeConnectionId || connectionsRegistry?.primary || null
+
+  useEffect(() => {
+    setSidebarSearchActive(Boolean(trimmedQuery))
+
+    return () => setSidebarSearchActive(false)
+  }, [trimmedQuery])
+
+  const sortedSessions = useMemo(
+    () => [...visibleSessions].sort((a, b) => sessionTime(b) - sessionTime(a)),
+    [visibleSessions]
+  )
+
+  const foreignTreeSessions = useMemo(() => {
+    if (!foreignTreesEnabled || !foreignTrees.size) {
+      return []
+    }
+
+    const scoped = filterSessionsByProfileScope(flattenForeignGatewayProjectSessions(foreignTrees, ownerId), displayScope)
+
+    return filtersNarrow ? scoped.filter(sessionMatchesFilters) : scoped
+  }, [foreignTreesEnabled, foreignTrees, ownerId, displayScope, filtersNarrow, sessionMatchesFilters])
+
+  const ordinaryPool = useMemo(
+    () => mergeUniqueOwnerSessions(visibleSessions, foreignTreeSessions, ownerId),
+    [visibleSessions, foreignTreeSessions, ownerId]
+  )
+
+  const visibleCron = useMemo(() => filterSessionsByProfileScope(cronSessions, displayScope), [cronSessions, displayScope])
+  const visibleMessaging = useMemo(
+    () => filterSessionsByProfileScope(messagingSessions, displayScope),
+    [messagingSessions, displayScope]
+  )
+
+  const sessionByAnyId = useMemo(
+    () => buildSessionByAnyId(ordinaryPool, visibleCron, visibleMessaging),
+    [ordinaryPool, visibleCron, visibleMessaging]
+  )
+
+  const pinnedSessions = useMemo(
+    () =>
+      resolvePinnedSessions(
+        pinnedSessionIds,
+        sessionByAnyId,
+        [...ordinaryPool, ...cronSessions, ...messagingSessions],
+        unconfirmedPinWrites
+      ),
+    [pinnedSessionIds, sessionByAnyId, ordinaryPool, cronSessions, messagingSessions, unconfirmedPinWrites]
+  )
+
+  const searchCandidates = useMemo(
+    () =>
+      foreignTreeSessions.length
+        ? mergeUniqueOwnerSessions(sortedSessions, foreignTreeSessions, ownerId).sort((a, b) => sessionTime(b) - sessionTime(a))
+        : sortedSessions,
+    [sortedSessions, foreignTreeSessions, ownerId]
+  )
+
+  const { searchPending, serverMatches } = useServerSessionSearch(trimmedQuery, searchScope)
+
+  const searchResults = useMemo(
+    () => mergeSearchResults(searchCandidates, trimmedQuery, serverMatches, sessionByAnyId, searchPending),
+    [searchCandidates, trimmedQuery, serverMatches, sessionByAnyId, searchPending]
+  )
+
+  return { pinnedSessions, searchPending, searchResults, sessionByAnyId, sortedSessions, visibleCron, visibleMessaging }
+}
+
 export function ChatSidebar({
   currentView: routeView,
   onLoadMoreSessions,
@@ -597,46 +707,30 @@ export function ChatSidebar({
     visibleSessions
   } = useSidebarCardFilters(scopedSessions, sessionMatchesFilters, coreFiltersNarrow)
 
-  // Recents by activity (last_active || started_at). User send stamps
-  // last_active immediately. Ordering by status doesn't sort here — it re-slots
-  // rows *inside* whatever dividers are on, via sortOrderIds below — so the
-  // date buckets stay chronological either way.
-  const sortedSessions = useMemo(
-    () => [...visibleSessions].sort((a, b) => sessionTime(b) - sessionTime(a)),
-    [visibleSessions]
-  )
-
-  const visibleCronSessions = useMemo(
-    () => filterSessionsByProfileScope(cronSessions, displayScope),
-    [cronSessions, displayScope]
-  )
-
-  const visibleMessagingSessions = useMemo(
-    () => filterSessionsByProfileScope(messagingSessions, displayScope),
-    [messagingSessions, displayScope]
-  )
-
-  // Index sessions by every id a pin might be stored under — recents, cron,
-  // AND messaging, since all three can be pinned (see session-index.ts).
-  const sessionByAnyId = useMemo(
-    () => buildSessionByAnyId(visibleSessions, visibleCronSessions, visibleMessagingSessions),
-    [visibleSessions, visibleCronSessions, visibleMessagingSessions]
-  )
-
-  // Local pin ids first (hand-picked order), then server-flagged pins the
-  // local set doesn't know about — a backend `pinned=1` row must never be
-  // invisible just because localStorage is cold or was clobbered (#85969) —
-  // minus the rows whose flag our own in-flight pin write already contradicts.
-  const pinnedSessions = useMemo(
-    () =>
-      resolvePinnedSessions(
-        pinnedSessionIds,
-        sessionByAnyId,
-        [...visibleSessions, ...cronSessions, ...messagingSessions],
-        unconfirmedPinWrites
-      ),
-    [pinnedSessionIds, sessionByAnyId, visibleSessions, cronSessions, messagingSessions, unconfirmedPinWrites]
-  )
+  const {
+    pinnedSessions,
+    searchPending,
+    searchResults,
+    sessionByAnyId,
+    sortedSessions,
+    visibleCron: visibleCronSessions,
+    visibleMessaging: visibleMessagingSessions
+  } = useSidebarSessionPools({
+    activeConnectionId,
+    connectionsRegistry,
+    cronSessions,
+    displayScope,
+    filtersNarrow,
+    messagingSessions,
+    pinnedSessionIds,
+    searchScope,
+    sessionMatchesFilters: activeSessionMatchesFilters,
+    showAllProfiles,
+    showArchived,
+    trimmedQuery,
+    unconfirmedPinWrites,
+    visibleSessions
+  })
 
   // Every id a pin is reachable under: the raw stored ids, plus BOTH identities
   // of each session we resolved one to. A pin is stored on the durable lineage
@@ -674,13 +768,6 @@ export function ChatSidebar({
     (session: SessionInfo) =>
       ownerChatPolicy.hiddenFromProjects(session, isPinnedSession, filtersNarrow, activeSessionMatchesFilters),
     [isPinnedSession, filtersNarrow, activeSessionMatchesFilters]
-  )
-
-  const { searchPending, serverMatches } = useServerSessionSearch(trimmedQuery, searchScope)
-
-  const searchResults = useMemo(
-    () => mergeSearchResults(sortedSessions, trimmedQuery, serverMatches, sessionByAnyId, searchPending),
-    [sortedSessions, trimmedQuery, serverMatches, sessionByAnyId, searchPending]
   )
 
   const unpinnedAgentSessions = useMemo(

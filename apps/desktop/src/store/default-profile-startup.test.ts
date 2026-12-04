@@ -155,4 +155,13 @@ describe('startup default route', () => {
     expect($connection.get()).toMatchObject({ connectionId: 'local', profile: 'personal' })
     expect($freshSessionRequestOptions.get()).toEqual({ preserveRoute: true })
   })
+
+  it('falls through to registry launch preference when defaultRoute points to a removed connection', async () => {
+    window.hermesDesktop.profile.getDefault = async () => ({ connectionId: 'removed-box', profile: 'research' })
+
+    await initializeConnectionsRegistry()
+
+    expect(ensureGatewayForAgent).toHaveBeenCalledWith('lab', 'default', expect.anything())
+    expect($connection.get()).toMatchObject({ connectionId: 'lab', profile: 'default' })
+  })
 })

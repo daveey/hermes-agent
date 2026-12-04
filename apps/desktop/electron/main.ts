@@ -231,7 +231,6 @@ import {
   registerDesktopProfilePreferenceIpc,
   resolveDesktopConnectionRequest,
   resolveDesktopWindowLaunch,
-  syncDefaultRouteToConnectionsRegistry,
   validateRouteAgainstConnections
 } from './desktop-profile'
 import { registryPrimaryBootRoute, resolveDesktopRemoteRoute, v1SshTerminalPoolKey } from './desktop-remote-route'
@@ -532,6 +531,7 @@ import {
   probeCachedConnectionInstallId,
   rememberConnectionInstallId
 } from './registry-backend-identity'
+import { fetchSidebarSessionSlicesWithExclusions } from './registry-session-filter'
 import { collectRegistrySessionSources } from './registry-session-sources'
 import { releaseHolderRetry } from './release-holder-consent'
 import * as remoteLifecycle from './remote-lifecycle'
@@ -8338,16 +8338,6 @@ async function saveRegistryConnection(input: any = {}) {
 const desktopProfilePreferences = createDesktopProfilePreferences(DESKTOP_PROFILE_CONFIG_PATH, {
   validateRoute: validateDesktopProfileRoute,
   onDefaultChanged: route => {
-    syncDefaultRouteToConnectionsRegistry(route, {
-      assertCanMutatePrimary: assertCanMutateManagedPrimaryRouting,
-      log: rememberLog,
-      onSaved: connectionId => broadcastConnectionsChanged({ connectionId, reason: 'saved' }),
-      readRegistry: readDesktopConnectionsRegistry,
-      setLastUsed: setLastUsedConnection,
-      setPrimary: setPrimaryConnection,
-      writeRegistry: writeDesktopConnectionsRegistry
-    })
-
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.webContents.isDestroyed()) {
         win.webContents.send('hermes:profile:default:changed', route)
@@ -12974,7 +12964,7 @@ function createWindow() {
   const createdMainWindow = mainWindow
   minimizeToTray.registerWindow(createdMainWindow, { closeToTray: true })
   registerChatWindow(createdMainWindow)
-  const defaultRoute = desktopProfilePreferences.getDefault()
+  const defaultRoute = desktopProfilePreferences.reconcileWithRegistry(readDesktopConnectionsRegistry().connections)
 
   if (defaultRoute) {
     recordWindowConnectionRoute(mainWindow.webContents, {
@@ -14034,6 +14024,7 @@ ipcMain.handle('hermes:connections:set-primary', async (_event, id) => {
   assertCanMutateManagedPrimaryRouting()
   const registry = setPrimaryConnection(readDesktopConnectionsRegistry(), String(id || ''))
   writeDesktopConnectionsRegistry(registry)
+  desktopProfilePreferences.reconcilePrimaryConnection(registry.primary)
 
   return { ok: true, registry: sanitizeConnectionsRegistry(registry) }
 })
@@ -14913,6 +14904,10 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
       })
   })
 
+  if (!key && nextRegistry.primary !== previousRegistry.primary) {
+    desktopProfilePreferences.reconcilePrimaryConnection(nextRegistry.primary)
+  }
+
   return sanitizeDesktopConnectionConfig(config, payload?.profile)
 })
 
@@ -15022,25 +15017,35 @@ async function interceptSessionRequestForRemote(request, registryConnectionId = 
 
   const { pathname, searchParams } = parsed
 
-  if (method === 'GET' && pathname === '/api/profiles/sessions') {
+  // List endpoints (/api/profiles/sessions + batched /api/profiles/sessions/sidebar):
+  // when remote overrides or connected registry gateways exist, merge/assemble
+  // across sources; otherwise fall through to the primary backend's fast path.
+  if (method === 'GET' && (pathname === '/api/profiles/sessions' || pathname === '/api/profiles/sessions/sidebar')) {
     const remoteProfiles = configuredRemoteProfileNames()
 
-    const registrySources = await pooledRegistrySessionSources(
+    const pooledSources = await pooledRegistrySessionSources(
       shouldIncludeLocalRegistrySessionSource(registryConnectionId, !globalRemoteActive())
     )
 
-    if (remoteProfiles.length === 0 && registrySources.length === 0) {
+    if (!hasPinnedRegistrySessionSource(registryConnectionId, request?.profile, pooledSources, !globalRemoteActive())) {
+      return undefined
+    }
+
+    if (remoteProfiles.length === 0 && pooledSources.length === 0) {
       return undefined // no remote profiles and no connected registry gateways → local fast path
     }
 
-    if (
-      !hasPinnedRegistrySessionSource(registryConnectionId, request?.profile, registrySources, !globalRemoteActive())
-    ) {
-      // Do not manufacture a partial all-gateways response while the selected
-      // registry backend is still dialing or has just gone idle. The caller
-      // falls back to the direct pinned route, which is slower but complete
-      // for the gateway the renderer actually selected.
-      return undefined
+    if (pathname === '/api/profiles/sessions/sidebar') {
+      const slices = buildSidebarSessionSliceParams(searchParams)
+
+      const [recents, cron, messaging] = await fetchSidebarSessionSlicesWithExclusions(
+        pooledSources,
+        searchParams,
+        slices,
+        (sliceParams, sources) => fetchProfilesSessionSlice(sliceParams, remoteProfiles, sources, registryConnectionId)
+      )
+
+      return assembleSidebarSessionSlices(recents, cron, messaging)
     }
 
     const requested = (searchParams.get('profile') || 'all').trim() || 'all'
@@ -15049,41 +15054,7 @@ async function interceptSessionRequestForRemote(request, registryConnectionId = 
       return profileHasRemoteOverride(requested) ? remoteSessionList(requested, searchParams) : undefined
     }
 
-    return mergeRemoteProfileSessions(searchParams, remoteProfiles, registrySources, registryConnectionId)
-  }
-
-  // Batched sidebar slices. With no remote profiles the local batched endpoint
-  // (one DB open per profile) serves it directly — take the fast path. When
-  // remotes exist, fan the three slices back out to the per-slice
-  // /api/profiles/sessions path (which already merges remote rows correctly) and
-  // reassemble; local profiles fall back to three primary reads there, but
-  // remote correctness is preserved.
-  if (method === 'GET' && pathname === '/api/profiles/sessions/sidebar') {
-    const remoteProfiles = configuredRemoteProfileNames()
-
-    const registrySources = await pooledRegistrySessionSources(
-      shouldIncludeLocalRegistrySessionSource(registryConnectionId, !globalRemoteActive())
-    )
-
-    if (remoteProfiles.length === 0 && registrySources.length === 0) {
-      return undefined // local fast path → batched endpoint's single DB open
-    }
-
-    if (
-      !hasPinnedRegistrySessionSource(registryConnectionId, request?.profile, registrySources, !globalRemoteActive())
-    ) {
-      return undefined
-    }
-
-    const { recents: recentsSp, cron: cronSp, messaging: messagingSp } = buildSidebarSessionSliceParams(searchParams)
-
-    const [recents, cron, messaging] = await Promise.all([
-      fetchProfilesSessionSlice(recentsSp, remoteProfiles, registrySources, registryConnectionId),
-      fetchProfilesSessionSlice(cronSp, remoteProfiles, registrySources, registryConnectionId),
-      fetchProfilesSessionSlice(messagingSp, remoteProfiles, registrySources, registryConnectionId)
-    ])
-
-    return assembleSidebarSessionSlices(recents, cron, messaging)
+    return mergeRemoteProfileSessions(searchParams, remoteProfiles, pooledSources, registryConnectionId)
   }
 
   // Per-session read/mutation. Owner is in ?profile= (reads) or request.profile
@@ -16450,6 +16421,7 @@ gatewayConnectionsStore.watch({
     for (const change of changes) {
       if (change.reason === 'removed') {
         void clearRemovedOauthJars(change.connectionId, before, after)
+        desktopProfilePreferences.connectionRemoved(change.connectionId)
       }
 
       if (change.reason !== 'saved') {
@@ -16458,6 +16430,10 @@ gatewayConnectionsStore.watch({
       }
 
       broadcastConnectionsChanged(change)
+    }
+
+    if (before.primary !== after.primary) {
+      desktopProfilePreferences.reconcilePrimaryConnection(after.primary)
     }
   },
   onTokens: () => _nativeTokens.clear()

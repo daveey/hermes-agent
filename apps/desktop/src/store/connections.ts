@@ -564,9 +564,9 @@ export async function initializeConnectionsRegistry(): Promise<DesktopConnection
         profile: defaultRoute.profile,
         userOpenSince
       })
-    }
 
-    return $connectionsRegistry.get() ?? registry
+      return $connectionsRegistry.get() ?? registry
+    }
   }
 
   const lastUsed = registry.connections.some(connection => connection.id === registry.lastUsed)

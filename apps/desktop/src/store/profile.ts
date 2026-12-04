@@ -28,7 +28,12 @@ import {
   openGatewayForAgent,
   openGatewayForProfile
 } from '@/store/gateway'
-import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
+import {
+  $primaryGatewayRoute,
+  isNonLocalConnectionId,
+  isSharedPrimaryDescriptor,
+  lookupGatewayDescriptor
+} from '@/store/gateway-primary-route'
 import { notifyError } from '@/store/notifications'
 import { notifyRemoteOverrideAuthFailure } from '@/store/profile-remote-override'
 import { dismissProfileSwitchFailure, invalidateProfileSwitch, trackProfileSwitch } from '@/store/profile-switch-state'
@@ -658,38 +663,28 @@ const DESCRIPTOR_LOOKUP_TIMEOUT_MS = 20_000
 // and its decline path turned routine registry churn into dead profile
 // clicks (#89622) — reverted in #89785. Do not reintroduce fail-closed
 // switching at this seam.
-async function resolveConnectionForProfile(profile: string): Promise<HermesConnection | null> {
-  const getConnection = window.hermesDesktop?.getConnection
+async function resolveConnectionDescriptor(
+  options: { connectionId?: null | string; profile: string },
+  label: string
+): Promise<HermesConnection | null> {
+  const desktop = window.hermesDesktop
+  const connectionId = options.connectionId?.trim() || null
 
-  if (!getConnection) {
+  if (!desktop || (connectionId ? !desktop.getConnectionFor : !desktop.getConnection)) {
     return null
   }
 
   try {
     return await withTimeout(
-      getConnection(profile),
+      lookupGatewayDescriptor(desktop, options),
       DESCRIPTOR_LOOKUP_TIMEOUT_MS,
-      `Timed out resolving the connection descriptor for profile "${profile}"`
+      `Timed out resolving the connection descriptor for ${label}`
     )
   } catch (err) {
-    console.warn(`[profile] descriptor lookup for "${profile}" failed; keeping the previous connection`, err)
+    console.warn(`[profile] descriptor lookup for ${label} failed; keeping the previous connection`, err)
 
     return null
   }
-}
-
-function isDescriptorSharedPrimary(descriptor: HermesConnection | null | undefined): boolean {
-  if (!descriptor) {
-    return false
-  }
-
-  if (descriptor.sharedPrimary === true) {
-    return true
-  }
-
-  const primaryConnId = $primaryGatewayRoute.get().connectionId
-
-  return Boolean(primaryConnId && descriptor.connectionId === primaryConnId && descriptor.sharedRemote === true)
 }
 
 function nonLocalActiveConnectionId(forceLegacyRoute: boolean): null | string {
@@ -700,7 +695,7 @@ function nonLocalActiveConnectionId(forceLegacyRoute: boolean): null | string {
   try {
     const id = activeGatewayConnectionId?.() ?? null
 
-    return id && id !== LOCAL_CONNECTION_ID ? id : null
+    return isNonLocalConnectionId(id) ? id : null
   } catch {
     return null
   }
@@ -710,10 +705,10 @@ function initialProfileDescriptorLookup(target: string, forceLegacyRoute: boolea
   const preConnId = nonLocalActiveConnectionId(forceLegacyRoute)
 
   if (preConnId && preConnId === $primaryGatewayRoute.get().connectionId && window.hermesDesktop?.getConnectionFor) {
-    return resolveConnectionForAgent(preConnId, target)
+    return resolveConnectionDescriptor({ connectionId: preConnId, profile: target }, `agent "${preConnId}:${target}"`)
   }
 
-  return resolveConnectionForProfile(target)
+  return resolveConnectionDescriptor({ profile: target }, `profile "${target}"`)
 }
 
 async function upgradeLandedProfileDescriptor(
@@ -724,7 +719,12 @@ async function upgradeLandedProfileDescriptor(
   const landedConnId = nonLocalActiveConnectionId(forceLegacyRoute)
 
   if (landedConnId && initialConnection?.connectionId !== landedConnId && window.hermesDesktop?.getConnectionFor) {
-    return (await resolveConnectionForAgent(landedConnId, target)) ?? initialConnection
+    return (
+      (await resolveConnectionDescriptor(
+        { connectionId: landedConnId, profile: target },
+        `agent "${landedConnId}:${target}"`
+      )) ?? initialConnection
+    )
   }
 
   return initialConnection
@@ -790,7 +790,7 @@ export async function ensureGatewayProfile(
       return true
     }
 
-    return Boolean(isDescriptorSharedPrimary(descriptor) && normalizeProfileKey(descriptor?.profile) === target)
+    return Boolean(isSharedPrimaryDescriptor(descriptor) && normalizeProfileKey(descriptor?.profile) === target)
   }
 
   if (!gatewaySwitch && routeAgrees()) {
@@ -849,7 +849,7 @@ export async function ensureGatewayProfile(
     // switching must never turn registry churn into dead profile clicks
     // (#89622).
     const routeKey = normalizeProfileKey(activeGatewayProfileKey())
-    const sharedPrimary = isDescriptorSharedPrimary(connection)
+    const sharedPrimary = isSharedPrimaryDescriptor(connection)
     const landed = sharedPrimary || routeKey === target
 
     if (!landed) {
@@ -877,34 +877,6 @@ export async function ensureGatewayProfile(
   } finally {
     gatewaySwitch = null
     $gatewaySwapTarget.set(null)
-  }
-}
-
-// Registry-aware sibling of syncConnectionToActiveProfile: a connection-scoped
-// agent's descriptor comes from getConnectionFor (its SOURCE connection), not
-// getConnection (the local pool). Same best-effort, fail-open contract as
-// resolveConnectionForProfile: a failed lookup resolves null and keeps the
-// previous descriptor.
-async function resolveConnectionForAgent(connectionId: string, profile: string): Promise<HermesConnection | null> {
-  const getConnectionFor = window.hermesDesktop?.getConnectionFor
-
-  if (!getConnectionFor) {
-    return null
-  }
-
-  try {
-    return await withTimeout(
-      getConnectionFor({ connectionId, profile }),
-      DESCRIPTOR_LOOKUP_TIMEOUT_MS,
-      `Timed out resolving the connection descriptor for agent "${connectionId}:${profile}"`
-    )
-  } catch (err) {
-    console.warn(
-      `[profile] descriptor lookup for agent "${connectionId}:${profile}" failed; keeping the previous connection`,
-      err
-    )
-
-    return null
   }
 }
 
@@ -1031,7 +1003,10 @@ export async function ensureGatewayAgent(
       ? ensureGatewayForAgent(connection, target, { signal })
       : ensureGatewayForAgent(connection, target)
 
-    const [descriptor, activated] = await Promise.all([resolveConnectionForAgent(connection, target), activation])
+    const [descriptor, activated] = await Promise.all([
+      resolveConnectionDescriptor({ connectionId: connection, profile: target }, `agent "${connection}:${target}"`),
+      activation
+    ])
 
     if (signal?.aborted) {
       return

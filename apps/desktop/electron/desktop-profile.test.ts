@@ -214,3 +214,41 @@ test.each([null, 'local'])(
     }
   }
 )
+
+test('one-way registry convergence clears dangling or mismatched defaultRoute while keeping active-profile.json independent', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-profile-reconcile-'))
+  const target = path.join(root, 'active-profile.json')
+  const notifications: unknown[] = []
+
+  const preferences = createDesktopProfilePreferences(target, {
+    onDefaultChanged: route => notifications.push(route)
+  })
+
+  try {
+    preferences.setDefault({ connectionId: 'hub', profile: 'research' })
+    assert.deepEqual(preferences.reconcileWithRegistry([{ id: 'local' }, { id: 'hub' }]), {
+      connectionId: 'hub',
+      profile: 'research'
+    })
+
+    // Switching primary to another gateway clears a conflicting registry defaultRoute.
+    preferences.reconcilePrimaryConnection('lab')
+    assert.equal(preferences.getDefault(), null)
+    assert.equal(notifications.at(-1), null)
+
+    // Matching primary leaves defaultRoute intact; a removed connection clears it on startup reconciliation.
+    preferences.setDefault({ connectionId: 'hub', profile: 'research' })
+    preferences.reconcilePrimaryConnection('hub')
+    assert.deepEqual(preferences.getDefault(), { connectionId: 'hub', profile: 'research' })
+
+    assert.equal(preferences.reconcileWithRegistry([{ id: 'local' }]), null)
+    assert.equal(preferences.getDefault(), null)
+
+    // Legacy null connectionId routes are preserved across primary changes.
+    preferences.setDefault({ connectionId: null, profile: 'work' })
+    preferences.reconcilePrimaryConnection('lab')
+    assert.deepEqual(preferences.getDefault(), { connectionId: null, profile: 'work' })
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

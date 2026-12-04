@@ -6,6 +6,7 @@ import {
   parseGatewayProjectId
 } from '@/app/chat/sidebar/projects/gateway-project-rows'
 import { overlayLiveLanes, type SidebarProjectTree } from '@/app/chat/sidebar/projects/workspace-groups'
+import type { DesktopConnectionsRegistry } from '@/global'
 import { hermesApi, type SessionInfo } from '@/hermes'
 import { isMissingRestEndpoint } from '@/lib/gateway-rpc'
 import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
@@ -134,8 +135,10 @@ function pruneHiddenOrRemovedConnections(registry: ReturnType<typeof $connection
 
 $connectionsRegistry.listen(pruneHiddenOrRemovedConnections)
 
-export function hasMultipleVisibleConnections(): boolean {
-  const connections = $connectionsRegistry.get()?.connections
+export function hasMultipleVisibleConnections(
+  registry: DesktopConnectionsRegistry | null = $connectionsRegistry.get()
+): boolean {
+  const connections = registry?.connections
 
   if (!connections || connections.length <= 1) {
     return false
@@ -414,4 +417,80 @@ export async function fetchForeignGatewayProjectSessions(
   } catch {
     return null
   }
+}
+
+const sessionOwnerIdentity = (session: SessionInfo, fallbackOwner: null | string = null): string =>
+  JSON.stringify([session.connection_id?.trim() || fallbackOwner || '', normalizeProfileKey(session.profile), session.id])
+
+/** Flatten unique SessionInfo rows hydrated inside `$foreignGatewayProjectTrees`
+ *  so sidebar pin resolution and client search still see excluded gateways. */
+export function flattenForeignGatewayProjectSessions(
+  foreignTrees: ReadonlyMap<string, SidebarProjectTree[]> = $foreignGatewayProjectTrees.get(),
+  excludeConnectionId?: null | string
+): SessionInfo[] {
+  if (!foreignTrees.size) {
+    return []
+  }
+
+  const out: SessionInfo[] = []
+  const seen = new Set<string>()
+  const skipId = excludeConnectionId?.trim() || null
+
+  for (const [connectionId, nodes] of foreignTrees) {
+    if (skipId && connectionId === skipId) {
+      continue
+    }
+
+    const collect = (raw: SessionInfo) => {
+      const session = raw.connection_id?.trim() ? raw : { ...raw, connection_id: connectionId }
+      const key = sessionOwnerIdentity(session)
+
+      if (!seen.has(key)) {
+        seen.add(key)
+        out.push(session)
+      }
+    }
+
+    for (const node of nodes) {
+      for (const session of node.previewSessions ?? []) {
+        collect(session)
+      }
+
+      for (const repo of node.repos) {
+        for (const group of repo.groups) {
+          for (const session of group.sessions) {
+            collect(session)
+          }
+        }
+      }
+    }
+  }
+
+  return out
+}
+
+/** Merge `secondary` sessions onto `primary` without duplicate `(owner, profile, id)`
+ *  entries; keeps `primary` by reference when nothing new is appended. */
+export function mergeUniqueOwnerSessions(
+  primary: readonly SessionInfo[],
+  secondary: readonly SessionInfo[],
+  fallbackPrimaryOwner: null | string = null
+): SessionInfo[] {
+  if (!secondary.length) {
+    return primary as SessionInfo[]
+  }
+
+  const seen = new Set(primary.map(session => sessionOwnerIdentity(session, fallbackPrimaryOwner)))
+  const extra: SessionInfo[] = []
+
+  for (const session of secondary) {
+    const key = sessionOwnerIdentity(session, fallbackPrimaryOwner)
+
+    if (!seen.has(key)) {
+      seen.add(key)
+      extra.push(session)
+    }
+  }
+
+  return extra.length ? [...primary, ...extra] : (primary as SessionInfo[])
 }
