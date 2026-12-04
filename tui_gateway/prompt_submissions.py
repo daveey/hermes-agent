@@ -190,8 +190,9 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
                 ledger[submission_id] = "admitted"
     if ledger.get(submission_id) == "forwarded":
         return _submission_owner_replay(rid, sid, session, submission_id, params or {})
-    return _ok(rid, {"status": _submission_status(session, submission_id), "submission_id": submission_id,
-                     "session_id": sid})
+    with session["history_lock"]:
+        status = _submission_status(session, submission_id)
+    return _ok(rid, {"status": status, "submission_id": submission_id, "session_id": sid})
 
 
 def _submission_release(session: dict, submission_id: str, *, refused_forward: bool = False,
