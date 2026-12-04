@@ -101,7 +101,11 @@ def build_run_exit_envelope(
     }
     clean_summary = _clean_str(summary)
     if clean_summary is not None:
-        envelope["summary"] = clean_summary[:1200]
+        envelope["summary"] = (
+            clean_summary[:400] + "\n... [truncated] ...\n" + clean_summary[-779:]
+            if kind not in SETTLEMENT_EXIT_KINDS and len(clean_summary) > 1200
+            else clean_summary[:1200]
+        )
     clean_provider = _clean_str(provider)
     if clean_provider is not None:
         envelope["provider"] = clean_provider

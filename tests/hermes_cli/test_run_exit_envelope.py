@@ -172,6 +172,18 @@ def test_classify_capability_denied_tcc_exception(tmp_path: Path) -> None:
     }
 
 
+def test_failure_summary_keeps_final_exception_line() -> None:
+    final = "persistence.core.errors.PermanentStoreError: remote_epoch_forbidden"
+    summary = "Gateway could not start:\n" + "  traceback frame\n" * 150 + final
+    envelope = build_run_exit_envelope("task_error", summary=summary)
+    assert len(envelope["summary"]) <= 1200
+    assert envelope["summary"].startswith("Gateway could not start:")
+    assert envelope["summary"].endswith(final)
+    assert build_run_exit_envelope("task_error", summary=final)["summary"] == final
+    # Success/settlement summaries keep their existing leading-summary semantics.
+    assert build_run_exit_envelope("completed", summary=summary)["summary"] == summary[:1200]
+
+
 def test_build_run_exit_envelope_rejects_unknown_kind() -> None:
     with pytest.raises(ValueError, match="Unsupported exit_kind"):
         build_run_exit_envelope("bogus_kind")
