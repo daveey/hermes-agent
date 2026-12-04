@@ -125,7 +125,7 @@ def _submission_transition(session: dict, submission_id: str, state: str,
         metadata["work"] = work
     # Replay and refusal compete for ONE successor of a handoff token. A stale read in
     # another process must not append a release after that token already granted a replay.
-    edge = "handoff" if state in {"forwarded", "refused"} else state
+    edge = "handoff" if state in {"forwarded", "refused", "consumed"} else state
     dedupe = submission_id if not predecessor else f"{submission_id}:{edge}:{predecessor}"
     try:
         if state == "reserved" and _ensure_session_db_row(session) is False:
@@ -156,6 +156,7 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
     """Fence a new admission durably BEFORE any transcript, queue or worker side effect."""
     ledger = _submission_ledger(session)
     owner_replay = False
+    forward_token = None
     with _RESERVE_LOCK:
         state = ledger.get(submission_id)
         if state == "admitting":
@@ -164,6 +165,8 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
             record = _submission_record(session, submission_id)
             if record is None:
                 return _err(rid, 4009, "submission identity store unavailable; nothing dispatched")
+            if record.get("state") == "consumed":
+                return _ok(rid, dict(record["work"]))
             if record.get("state") == "reserved":
                 return _err(rid, 4009, "submission admission unresolved; refusing duplicate dispatch")
             if record.get("state") in {"forwarded", "owner_terminal"}:
@@ -174,6 +177,7 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
                     if replay is None:
                         return _err(rid, 4009, "submission owner replay fence unavailable; nothing forwarded")
                     session.setdefault("_submission_forward_tokens", {})[submission_id] = replay["nonce"]
+                    forward_token = replay["nonce"]
                 ledger[submission_id] = "forwarded"
                 owner_replay = True
             elif record.get("state") != "admitted":
@@ -191,7 +195,7 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
                     return _err(rid, 4009, "submission accepted by another context; completion unconfirmed")
                 ledger[submission_id] = "admitted"
     if owner_replay:
-        return _submission_owner_replay(rid, sid, session, submission_id, params or {})
+        return _submission_owner_replay(rid, sid, session, submission_id, params or {}, forward_token)
     with session["history_lock"]:
         status = _submission_status(session, submission_id)
     return _ok(rid, {"status": status, "submission_id": submission_id, "session_id": sid})
@@ -240,7 +244,8 @@ def _submission_forward(session: dict, submission_id: str | None) -> str | bool:
     return forwarded["nonce"]
 
 
-def _submission_owner_replay(rid, sid: str, session: dict, submission_id: str, params: dict) -> dict:
+def _submission_owner_replay(rid, sid: str, session: dict, submission_id: str, params: dict,
+                             token: str | None) -> dict:
     from tui_gateway import owner_forward
     try:
         receipt = owner_forward.forward_prompt(sid, session, params.get("text", ""), submission_id=submission_id)
@@ -248,7 +253,7 @@ def _submission_owner_replay(rid, sid: str, session: dict, submission_id: str, p
         logger.warning("owner submission replay unavailable for %s", submission_id, exc_info=True)
         return _err(rid, 4009, "owner admission unconfirmed; retry this same submission identity")
     response = _ok(rid, {**receipt, "forwarded": True})
-    return _submission_admitted(sid, session, submission_id, response)
+    return _submission_admitted(sid, session, submission_id, response, forward_token=token)
 
 
 def _submission_owner_pending(sid: str, session: dict, submission_id: str, admission_id: str, status: str) -> None:
@@ -273,14 +278,36 @@ def _submission_owner_pending(sid: str, session: dict, submission_id: str, admis
 
 
 def _submission_admitted(sid: str, session: dict, submission_id: str, response: dict, *,
-                         reservation_token: str | None = None) -> dict:
+                         reservation_token: str | None = None, forward_token: str | None = None) -> dict:
     """Settle an admission: journal it, stamp the canonical receipt, publish the pending list."""
     result = response.get("result") if isinstance(response, dict) else None
     if not isinstance(result, dict):
         _submission_release(session, submission_id, reservation_token=reservation_token)
         return response
     if result.get("voice_stopped") is True:
-        _submission_release(session, submission_id, reservation_token=reservation_token)  # nothing admitted: the stop phrase ended voice chat
+        # The initial owner handoff carries invocation-local custody in the internal
+        # response envelope; strip it before the RPC receipt can leave this wrapper.
+        forward_token = response.pop("_submission_forward_token", forward_token)
+        forwarded = result.get("forwarded") is True
+        token = forward_token if forwarded else reservation_token
+        with _RESERVE_LOCK:
+            record = _submission_record(session, submission_id)
+            tokens = session.get("_submission_forward_tokens" if forwarded else "_submission_reservations", {})
+            if (not token or tokens.get(submission_id) != token or record is None
+                    or record.get("nonce") != token
+                    or _submission_transition(session, submission_id, "consumed", token,
+                                              {"voice_stopped": True}) is None):
+                return _err(response.get("id"), 4009, "voice stop outcome unconfirmed; retry this same submission identity")
+            tokens.pop(submission_id, None)
+            _submission_ledger(session).pop(submission_id, None)
+            if forwarded:
+                with session["history_lock"]:
+                    session.get("_submission_owner_unresolved", set()).discard(submission_id)
+                    session.get("_submission_owner_pending", {}).pop(submission_id, None)
+                    session.get("_submission_owner_states", {}).pop(submission_id, None)
+                    session.get("_submission_owner_observed", set()).discard(submission_id)
+        result.pop("forwarded", None)
+        _submission_publish(sid, session)
         return response
     legacy = result.get("status")
     status = _ADMISSION_STATUS.get(legacy, "started") if isinstance(legacy, str) else "started"
