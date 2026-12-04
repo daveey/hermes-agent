@@ -226,6 +226,14 @@ class _BaseAuroraClient:
         token = self._auth_token()
         if token:
             req.add_header("Authorization", f"Bearer {token}")
+        if method_up in ("POST", "PATCH"):
+            from gateway.session_context import bound_session_env, get_session_env, session_context_engaged
+
+            actor_sid = (bound_session_env("HERMES_SESSION_ID") if session_context_engaged()
+                         else get_session_env("HERMES_SESSION_ID"))
+            if actor_sid:
+                # Advisory provenance for self-notice suppression, never authority.
+                req.add_header("X-Hermes-Session-ID", actor_sid)
         for name, value in (extra_headers or {}).items():
             req.add_header(name, value)
         try:

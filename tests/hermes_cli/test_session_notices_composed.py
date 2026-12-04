@@ -59,8 +59,9 @@ def complete(client, sid):
     return lease
 
 
+@pytest.mark.parametrize("mode", ["complete", "archive"])
 @pytest.mark.spawns_gateway_lookalike  # pnpm --filter hermes runs/reaps vitest, not a gateway daemon.
-def test_real_cp_to_authenticated_gateway_to_mounted_projection(tmp_path, monkeypatch):
+def test_real_cp_to_authenticated_gateway_to_mounted_projection(tmp_path, monkeypatch, mode):
     cp_root = os.environ.get('HERMES_NOTICE_CP_ROOT')
     dsn = os.environ.get('HERMES_NOTICE_TEST_DATABASE_URL')
     if not cp_root or not dsn:
@@ -93,11 +94,42 @@ def test_real_cp_to_authenticated_gateway_to_mounted_projection(tmp_path, monkey
             sid = 'notice-composed-' + uuid.uuid4().hex
             response = client.post('/v1/sessions', json={'id': sid, 'source': 'desktop', 'profile_name': 'default'})
             assert response.status_code == 201, response.text
-            lease = complete(client, sid)
-            assert lease['card']['worker_session_id'] != sid
+            if mode == "complete":
+                lease = complete(client, sid)
+                assert lease['card']['worker_session_id'] != sid
+            else:
+                created = client.post('/v1/cards', json={
+                    'title': 'Superseded slice', 'lane': 'default', 'owning_session_id': sid,
+                    'metadata': {'pr': 'https://github.com/example/replacement/pull/12'}})
+                assert created.status_code == 201, created.text
+                cid = created.json()['card']['id']
+                archived = client.post(f'/v1/cards/{cid}/archive', json={
+                    'actor': 'other-profile', 'note': 'Superseded by replacement'})
+                assert archived.status_code == 200, archived.text
+                # The exact backend row used by the sidebar derives an unread
+                # badge without a turn lease, messages or agent invocation.
+                from hermes_cli.aurora_sessions_rows import aurora_session_to_desktop_row
+                raw_session = client.get(f'/v1/sessions/{sid}').json()['session']
+                assert aurora_session_to_desktop_row(raw_session)['unread'] is True
+                assert raw_session['active_turn_state'] == 'idle'
+                from persistence.aurora._base import Context
+                from persistence.aurora._messages import AuroraMessages
+                from persistence.aurora._transport import AuroraTransport
+                from persistence.core.context import ProfileScope
+                from hermes_cli.control_plane import ControlPlaneClient
+                from agent.card_notices.context import owner_notice_context
+                from types import SimpleNamespace
+                adapter = AuroraMessages(Context(
+                    AuroraTransport(client=ControlPlaneClient()), ProfileScope(home, 'default'), False))
+                agent = SimpleNamespace(session_id=sid, _session_db=object(),
+                                        persistence=SimpleNamespace(read_only=False, messages=adapter))
+                context = owner_notice_context(agent)
+                assert 'card.archived' in context and 'other-profile' in context
+                assert 'Superseded by replacement' in context
+                assert 'https://github.com/example/replacement/pull/12' in context
             raw = client.get(f'/v1/sessions/{sid}/events', params={'profile_name': 'default'})
             assert raw.status_code == 200, raw.text
-            event_ids = [e['id'] for e in raw.json()['events'] if e['event_kind'] == 'card.completed']
+            event_ids = [e['id'] for e in raw.json()['events'] if e['event_kind'] == ('card.completed' if mode == 'complete' else 'card.archived')]
             assert len(event_ids) == 1
             before = client.get(f'/v1/sessions/{sid}/notices', params={'profile_name': 'default'})
             assert before.json()['notices'] == []  # unloaded; raw history did not consume

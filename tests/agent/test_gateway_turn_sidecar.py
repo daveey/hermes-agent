@@ -121,6 +121,75 @@ def _stub_runtime_main():
         yield
 
 
+@pytest.mark.parametrize("content", ["resume slice", [{"type": "text", "text": "resume slice"}]])
+def test_owned_card_notice_is_in_next_turn_not_system_or_prior_history(tmp_path, content):
+    from persistence.aurora._base import Context
+    from persistence.aurora._messages import AuroraMessages
+    from persistence.aurora._transport import AuroraTransport
+    from persistence.core.context import ProfileScope
+
+    calls = []
+
+    class NoticeWire:
+        def request(self, method, path, *, query, body):
+            calls.append((method, path, query, body))
+            return {"session_id": "sess-1", "profile_name": "default", "has_more": False,
+                    "notices": [{"event_id": 19, "event_kind": "card.archived", "card_id": "slice-3",
+                                 "created_at": "2026-12-04T00:30:00Z", "payload": {
+                                     "actor": "other-profile", "comment": "Superseded",
+                                     "linked_prs": ["example/plugin#12"]}}]}
+
+    messages = AuroraMessages(Context(AuroraTransport(client=NoticeWire()), ProfileScope(tmp_path, "default"), False))
+    store = types.SimpleNamespace(messages=messages)
+    history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "old answer"}]
+    original = [dict(row) for row in history]
+    with patch("agent.card_notices.context.agent_interface", return_value=store):
+        # Fresh agents recover the same source snapshot. No UI receive/read call
+        # or process-local cursor is needed for the next-turn warning.
+        for _ in range(2):
+            agent = _FakeAgent()
+            result = _build(agent, user_message=content, conversation_history=history)
+            assert result.active_system_prompt == "SYSTEM"
+            assert history == original
+            row = result.messages[result.current_turn_user_idx]
+            sent = row.get("api_content") or str(row["content"])
+            assert "card.archived" in sent
+            assert "other-profile" in sent and "Superseded" in sent and "example/plugin#12" in sent
+            if isinstance(content, str):
+                assert row["content"] == content  # notice is not a transcript message
+    assert len(calls) == 2
+    assert all(c[0] == "GET" and c[1] == "/v1/sessions/sess-1/notices/context" for c in calls)
+
+
+def test_owned_card_notice_reaches_app_server_input_without_changing_visible_ask():
+    agent = _FakeAgent()
+    agent.api_mode = "codex_app_server"
+    with patch("agent.card_notices.context.owner_notice_context", return_value="card.archived slice-3 by other-profile"):
+        result = _build(agent, user_message="resume slice")
+    assert "card.archived slice-3" in result.user_message
+    assert result.original_user_message == "resume slice"
+    assert result.messages[result.current_turn_user_idx]["content"] == "resume slice"
+    assert result.active_system_prompt == "SYSTEM"
+
+
+def test_owned_card_notice_scope_and_failure_are_explicit(tmp_path):
+    from agent.card_notices.context import owner_notice_context
+    from persistence.aurora._messages import AuroraMessages
+    from persistence.core.errors import StoreUnavailable
+
+    agent = _FakeAgent()
+    assert owner_notice_context(agent) == ""
+    with patch("agent.card_notices.context.agent_interface", return_value=types.SimpleNamespace(messages=object())):
+        assert owner_notice_context(agent) == ""
+    adapter = object.__new__(AuroraMessages)
+    with patch("agent.card_notices.context.agent_interface", return_value=types.SimpleNamespace(messages=adapter)):
+        with patch.object(adapter, "lifecycle_notice_context", side_effect=StoreUnavailable("offline")):
+            assert "unavailable" in owner_notice_context(agent)
+        agent._persist_disabled = True
+        with patch.object(adapter, "lifecycle_notice_context", side_effect=AssertionError("fork cannot read")):
+            assert owner_notice_context(agent) == ""
+
+
 RESET_NOTE = (
     "[System note: The user's previous session expired due to inactivity. "
     "This is a fresh conversation with no prior context.]"

@@ -189,3 +189,23 @@ def test_unenrolled_409_is_cached_on_receive_endpoint(gateway):
     assert r2.json()['detail']['code'] == 'notice_receiver_not_enrolled'
     assert len(wire.calls) == 1
 
+
+@pytest.mark.parametrize('kind', ['card.archived', 'card.superseded'])
+def test_external_lifecycle_rows_survive_the_production_adapter(tmp_path, kind):
+    wire = WireClient()
+    wire.reply = dict(session_id='owner', profile_name='default', notices=[{
+        'event_id': 17, 'delivery_id': 3, 'session_id': 'owner', 'event_kind': kind,
+        'payload': {'actor': 'other-profile', 'comment': 'Superseded', 'linked_prs': ['example/new#12']},
+    }], has_more=False, next_delivery_id=3)
+    assert messages(tmp_path, wire).session_notices(SessionId('owner')) == wire.reply
+
+
+@pytest.mark.parametrize('malformed', [
+    {'session_id': 'foreign'}, {'profile_name': 'foreign'}, {'has_more': 1},
+    {'notices': [{'event_id': 1, 'event_kind': 'other', 'payload': {}, 'created_at': 'now'}]},
+])
+def test_lifecycle_context_rejects_foreign_or_malformed_reply(tmp_path, malformed):
+    wire = WireClient()
+    wire.reply = dict(session_id='owner', profile_name='default', notices=[], has_more=False) | malformed
+    with pytest.raises(PermanentStoreError):
+        messages(tmp_path, wire).lifecycle_notice_context(SessionId('owner'))

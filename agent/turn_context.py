@@ -1393,6 +1393,17 @@ def build_turn_context(
         agent, messages, current_turn_user_idx, plugin_user_context
     )
 
+    if not plugin_block_message:
+        from agent.card_notices.context import owner_notice_context
+
+        owner_notices = owner_notice_context(agent)
+        if owner_notices:
+            plugin_user_context = "\n\n".join(filter(None, (plugin_user_context, owner_notices)))
+            # The opt-in app-server bypasses build_api_messages and accepts the
+            # current input separately. Keep the visible ask/history untouched.
+            if getattr(agent, "api_mode", None) == "codex_app_server":
+                user_message = compose_user_api_content(user_message, "", owner_notices) or user_message
+
     _bind_interrupt_scope(agent, ra)
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
     ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(

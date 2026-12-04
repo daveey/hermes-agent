@@ -325,6 +325,7 @@ def test_kanban_aurora_create_maps_owning_session_depends_on_lane_and_runtime(au
     assert "tenant" not in third
 
 
+
 def test_cli_complete_forwards_summary_note_and_metadata_with_aurora_enabled(aurora, monkeypatch, capsys):
     from types import SimpleNamespace
     from hermes_cli import kanban_db
@@ -410,3 +411,25 @@ def test_cli_single_query_goal_loop_routes_via_control_plane_in_aurora_mode(auro
 
     aurora.cards["t_goal"]["current_run_id"] = "run-other"
     assert call["task_status_fn"]() == "superseded"
+
+@pytest.mark.parametrize('bound', ['owner', 'other-session', ''])
+def test_mutation_transports_actual_session_separately_from_profile_actor(monkeypatch, bound):
+    import io
+
+    captured = []
+
+    def opened(req, **kwargs):
+        captured.append(req)
+        return io.BytesIO(b'{"ok": true}')
+
+    monkeypatch.setattr(control_plane.urllib.request, 'urlopen', opened)
+    monkeypatch.setattr(session_context, '_session_context_engaged', True)
+    monkeypatch.setenv('HERMES_SESSION_ID', 'foreign-ambient-session')
+    token = session_context._SESSION_ID.set(bound)
+    try:
+        client = ControlPlaneClient('http://127.0.0.1:1', token='fixture-token')
+        client.request('POST', '/v1/cards/card/archive', body={'actor': 'work-profile'})
+    finally:
+        session_context._SESSION_ID.reset(token)
+    assert captured[0].get_header('X-hermes-session-id') == (bound or None)
+    assert json.loads(captured[0].data)['actor'] == 'work-profile'

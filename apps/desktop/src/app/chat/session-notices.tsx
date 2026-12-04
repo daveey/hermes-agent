@@ -6,7 +6,7 @@ export interface SessionNotice {
   event_id: number
   delivery_id: number
   session_id: string
-  event_kind: 'card.completed' | 'card.review'
+  event_kind: 'card.completed' | 'card.review' | 'card.archived' | 'card.superseded'
   payload: Record<string, unknown>
 }
 

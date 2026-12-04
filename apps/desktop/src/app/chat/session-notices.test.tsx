@@ -1,11 +1,11 @@
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { receiveNoticeProjection, SessionNotices, SessionNoticeSurface } from './session-notices'
+import { receiveNoticeProjection, type SessionNotice, SessionNotices, SessionNoticeSurface } from './session-notices'
 
 const scope = { sessionId: 'owner', profile: 'default', connectionId: 'notice-fixture' }
 
-const notice = (event_id = 17, delivery_id = 3) => ({
+const notice = (event_id = 17, delivery_id = 3): SessionNotice => ({
   event_id,
   delivery_id,
   session_id: 'owner',
@@ -38,6 +38,22 @@ function wire() {
 }
 
 describe('production ChatView SessionNotices', () => {
+  it.each(['card.archived', 'card.superseded'] as const)('shows passive %s provenance without touching chat messages', async kind => {
+    vi.spyOn(window.hermesDesktop, 'api').mockImplementation(async request => request.method === 'POST'
+      ? received
+      : page([{ ...notice(), event_kind: kind, payload: {
+        title: 'Superseded slice', actor: 'other-profile', comment: 'Moved to replacement',
+        linked_prs: ['https://github.com/example/replacement/pull/12']
+      } }]))
+    const mounted = render(<SessionNotices {...scope} />)
+    await waitFor(() => expect(mounted.container.querySelectorAll('[data-event-id]')).toHaveLength(1))
+    expect(mounted.container.textContent).toContain(kind)
+    expect(mounted.container.textContent).toContain('other-profile')
+    expect(mounted.container.textContent).toContain('Moved to replacement')
+    expect(mounted.container.textContent).toContain('https://github.com/example/replacement/pull/12')
+    expect(mounted.container.querySelector('[role="alert"]')).toBeNull()
+  })
+
   it('gates the surface wrapper and forwards local and remote profile scope', async () => {
     const api = wire()
     const props = { gatewayOpen: true, selectedSessionId: 'owner', routeSessionMismatch: false, activeGatewayProfile: 'default' }

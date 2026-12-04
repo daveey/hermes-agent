@@ -50,6 +50,25 @@ class AuroraNotices:
             raise PermanentStoreError("Malformed Aurora notice receiving state")
         return out
 
+    def lifecycle_notice_context(self, session_id: SessionId) -> dict[str, Any]:
+        """Read recent source notices without acknowledging display or model consumption."""
+        out = self._ctx.transport.request(
+            "GET", f"/v1/sessions/{quote(session_id)}/notices/context",
+            query={"profile_name": self._ctx.profile, "limit": 50},
+            entity_id=str(session_id), missing=lambda: SessionRowMissing(session_id),
+        )
+        out = self._notice_reply(session_id, out)
+        rows = out.get("notices")
+        if not isinstance(rows, list) or len(rows) > 50 or type(out.get("has_more")) is not bool:
+            raise PermanentStoreError("Malformed Aurora lifecycle context")
+        for row in rows:
+            if (not isinstance(row, dict) or not _integer(row.get("event_id"), 1)
+                    or row.get("event_kind") not in ("card.completed", "card.archived", "card.superseded")
+                    or not isinstance(row.get("payload"), dict)
+                    or not isinstance(row.get("created_at"), str)):
+                raise PermanentStoreError("Malformed Aurora lifecycle context row")
+        return out
+
     def session_notices(
         self, session_id: SessionId, *, include_lineage: bool = True, limit: int = 200,
         after_delivery_id: int = 0,
@@ -71,7 +90,7 @@ class AuroraNotices:
             if (not isinstance(row, dict) or not _integer(row.get("event_id"), 1)
                     or not _integer(row.get("delivery_id"), cursor + 1)
                     or not isinstance(row.get("session_id"), str) or not row["session_id"]
-                    or row.get("event_kind") not in ("card.completed", "card.review")
+                    or row.get("event_kind") not in ("card.completed", "card.review", "card.archived", "card.superseded")
                     or not isinstance(row.get("payload"), dict)):
                 raise PermanentStoreError("Malformed Aurora notice row")
             cursor = row["delivery_id"]
