@@ -16,6 +16,9 @@ def connect_primary(path: Path, *, home: Path | None = None) -> Connection | Non
     )}:
         return None
     config = live_primary_config(home)
+    if config is None and (home / "cron-source-fenced.json").exists():
+        import sqlite3
+        raise sqlite3.OperationalError("cron source fenced; scoped Aurora activation required")
     return Connection(config) if config is not None else None
 
 

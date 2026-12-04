@@ -32,11 +32,18 @@ def primary_config(home: Path) -> PrimaryConfig | None:
 
     root = get_default_hermes_root().expanduser().resolve()
     # Only direct named profiles inherit CP credentials, never arbitrary descendant homes.
-    root_file = aurora_env.read_dotenv_file(root / "aurora-cp.env", allow_empty=True) if home.parent == root / "profiles" else {}
+    root_file = (aurora_env.read_dotenv_file(root / "aurora-cp.env", allow_empty=True)
+                 if home.is_dir() and home.parent == root / "profiles" else {})
     aurora_file = aurora_env.read_dotenv_file(home / "aurora-cp.env", allow_empty=True)
     home_file = aurora_env.read_dotenv_file(home / ".env", allow_empty=True)
     values = root_file | aurora_file | home_file | dict(os.environ)
-    if values.get("HERMES_AURORA_PRIMARY", "").strip().lower() not in aurora_env.TRUTHY:
+    selected = values.get("HERMES_AURORA_PRIMARY", "").strip().lower() in aurora_env.TRUTHY
+    if "HERMES_AURORA_CRON" in values:
+        declaration = values["HERMES_AURORA_CRON"].strip().lower()
+        if declaration not in aurora_env.TRUTHY | {"0", "false", "no", "off"}:
+            raise sqlite3.OperationalError("invalid HERMES_AURORA_CRON declaration")
+        selected = declaration in aurora_env.TRUTHY
+    if not selected:
         return None
     # Resolve aliases within each source before considering a lower-precedence source.
     sources = (os.environ, home_file, aurora_file, root_file)
@@ -47,7 +54,16 @@ def primary_config(home: Path) -> PrimaryConfig | None:
     return PrimaryConfig(url.rstrip("/"), token, scope)
 
 
-def live_primary_config(home: Path) -> PrimaryConfig | None:
+def _receipt_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("conflicting duplicate cron receipt key")
+        result[key] = value
+    return result
+
+
+def live_primary_config(home: Path, *, importing: bool = False) -> PrimaryConfig | None:
     """Gate live selection on this home's verified-import receipt, not inherited PRIMARY.
 
     primary_config remains available for the offline/quiesced importer before activation.
@@ -60,7 +76,8 @@ def live_primary_config(home: Path) -> PrimaryConfig | None:
     if config is None:
         return None
     try:
-        receipt = json.loads((home / "cron-aurora-primary.json").read_text(encoding="utf-8-sig"))
+        receipt = json.loads((home / "cron-aurora-primary.json").read_text(encoding="utf-8-sig"),
+                             object_pairs_hook=_receipt_object)
     except FileNotFoundError:
         raise sqlite3.OperationalError("missing cron activation receipt for configured primary") from None
     except (OSError, ValueError):
@@ -68,4 +85,7 @@ def live_primary_config(home: Path) -> PrimaryConfig | None:
     if (not isinstance(receipt, dict) or type(receipt.get("version")) is not int
             or receipt.get("version") != 1 or receipt.get("scope") != config.scope):
         raise sqlite3.OperationalError("invalid cron activation receipt for this home")
+    phase = receipt.get("phase", "ready")  # B1/B9 version-1 receipts remain valid.
+    if not isinstance(phase, str) or phase not in {"ready", "catching-up"} or (phase == "catching-up" and not importing):
+        raise sqlite3.OperationalError("cron activation requires mandatory catch-up completion")
     return config

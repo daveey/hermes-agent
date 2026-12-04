@@ -115,7 +115,7 @@ def migrate(home, *, apply=False, source_quiesced=False, catch_up=False, connect
     if apply and not source_quiesced:
         raise RuntimeError("apply requires verified source quiescence")
     home = Path(home).resolve()
-    config = live_primary_config(home) if catch_up else primary_config(home)
+    config = live_primary_config(home, importing=True) if catch_up else primary_config(home)
     if config is None:
         raise RuntimeError("Aurora primary is not selected for the source home")
     before = stamps(home)
