@@ -491,3 +491,119 @@ def test_auxiliary_401_without_refresh_rotates_and_extracts_error_context(isolat
     assert wire_calls[-1][1]["authorization"] == f"Bearer {fresh_key}"
 
 
+def test_recover_class_pool_uses_bound_entry_id_and_error_surface_ignores_moved_cursor(monkeypatch):
+    """_recover_class_pool and error_surface.auth_kind must attribute against the bound pool entry
+    rather than whatever entry pool.current() currently points to."""
+    from unittest.mock import Mock
+    from agent import auxiliary_error_policy as aux_errors
+    from agent.class_routing.auxiliary import _recover_class_pool
+    from agent.credential_pool import CredentialPool, PooledCredential
+    from agent.error_classifier import FailoverReason
+    from agent.error_surface import auth_kind
+
+    e1 = PooledCredential(
+        id="codex-1", provider="openai-codex", auth_type="oauth",
+        access_token="tok-1", refresh_token="ref-1", source="manual", label="c1", priority=0,
+    )
+    e2 = PooledCredential(
+        id="codex-2", provider="openai-codex", auth_type="api_key",
+        access_token="sk-paid", source="manual", label="c2", priority=1,
+    )
+    pool = CredentialPool("openai-codex", [e1, e2])
+    pool._current_id = "codex-2"  # moved cursor points at a different entry
+
+    rotate_mock = Mock(return_value=e1)
+    monkeypatch.setattr(pool, "mark_exhausted_and_rotate", rotate_mock)
+    refresh_mock = Mock(return_value=None)
+    monkeypatch.setattr(pool, "try_refresh_matching", refresh_mock)
+
+    runtime = {
+        "provider": "openai-codex",
+        "model": "gpt-6-luna",
+        "api_key": "tok-1",
+        "credential_pool": pool,
+        "credential_pool_entry_id": "codex-1",
+    }
+    verdict_401 = SimpleNamespace(
+        status_code=401,
+        reason=FailoverReason.auth,
+        error_context={"message": "expired"},
+        billing_unverified=False,
+        should_rotate_credential=True,
+    )
+    monkeypatch.setattr(aux_errors, "auth_refresh", lambda _v: True)
+    failure = SimpleNamespace(verdict=verdict_401, error=RuntimeError("401 expired"))
+    attempted: set = set()
+
+    assert _recover_class_pool(runtime, failure, attempted) is True
+    refresh_mock.assert_called_once_with(api_key_hint="tok-1", credential_id="codex-1")
+    assert rotate_mock.call_args.kwargs["credential_id"] == "codex-1"
+
+    fake_agent = SimpleNamespace(
+        provider="openai",
+        _credential_pool=pool,
+        _credential_pool_entry_id="codex-1",
+    )
+    assert auth_kind("openai", fake_agent) == "oauth"
+
+
+def test_model_routing_config_keys_and_worktree_gitdir_home_guard(tmp_path):
+    """model_routing.* keys validate cleanly without difflib warnings, and home_io_guard allows
+    read-only probes inside <real_home>/hermes-agent/.git/worktrees/<slug> while blocking writes and state files."""
+    import os
+    import sqlite3
+    from hermes_cli.config import _validate_config_key
+    from tests.home_io_guard import HomeIOGuard
+
+    for key in (
+        "model_routing.enabled",
+        "model_routing.policy_version",
+        "model_routing.allow_metered",
+        "model_routing.enforce_subscription_only",
+        "model_routing.routes.fast",
+        "model_routing.routes.standard",
+        "model_routing.routes.deep",
+    ):
+        known, suggestion = _validate_config_key(key)
+        assert known is True and suggestion is None, f"{key} -> ({known}, {suggestion})"
+
+    fake_real_home = tmp_path / "real_hermes_home"
+    wt_dir = fake_real_home / "hermes-agent" / ".git" / "worktrees" / "wt-slug"
+    wt_marker = wt_dir / "hermes-update-pull"
+    wt_commondir = wt_dir / "commondir"
+    wt_dir.mkdir(parents=True)
+    wt_commondir.write_text("../..\n", encoding="utf-8")
+
+    mp = pytest.MonkeyPatch()
+    guard = HomeIOGuard(lambda: (fake_real_home,), lambda: ())
+    guard.install(mp)
+    try:
+        # Read-only probes and Path.resolve() inside .git/worktrees/<slug> are allowed:
+        assert wt_marker.resolve() == wt_marker
+        assert wt_marker.is_file() is False
+        assert wt_commondir.read_text(encoding="utf-8").strip() == "../.."
+
+        # All mutating operations inside .git/worktrees/<slug> are refused through the installed guard:
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            wt_marker.mkdir()
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            os.makedirs(wt_dir / "nested", exist_ok=True)
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            sqlite3.connect(wt_dir / "test.db")
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            wt_marker.write_text("bad", encoding="utf-8")
+
+        # Read-only probes on real state, main .git/HEAD, or working-tree root are still refused:
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            (fake_real_home / "auth.json").is_file()
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            (fake_real_home / "hermes-agent" / "hermes-update-pull").is_file()
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            (fake_real_home / "hermes-agent" / ".git" / "HEAD").is_file()
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            os.listdir(fake_real_home / "hermes-agent")
+    finally:
+        mp.undo()
+
+
+

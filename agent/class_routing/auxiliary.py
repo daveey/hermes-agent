@@ -336,9 +336,16 @@ def _recover_class_pool(runtime: dict, failure, attempted: set) -> bool:
 
     verdict, error = failure.verdict, failure.error
     pool = runtime.get("credential_pool")
-    entry = pool.current() if pool and hasattr(pool, "current") else None
-    entry_id = getattr(entry, "id", None)
-    if pool is None or not entry_id:
+    if pool is None:
+        return False
+    api_key = runtime.get("api_key")
+    entry_id = runtime.get("credential_pool_entry_id")
+    if not entry_id and api_key and callable(getattr(pool, "entry_id_for_api_key", None)):
+        entry_id = pool.entry_id_for_api_key(api_key)
+    if not entry_id and callable(getattr(pool, "current", None)):
+        entry = pool.current()
+        entry_id = getattr(entry, "id", None)
+    if not entry_id:
         return False
 
     def _rotate(default_status: int) -> bool:
@@ -370,10 +377,15 @@ def _recover_class_pool(runtime: dict, failure, attempted: set) -> bool:
 
     if aux_errors.auth_refresh(verdict):
         ref_key = (runtime["provider"], runtime["model"], entry_id, "refresh")
-        if ref_key not in attempted and hasattr(pool, "try_refresh_current"):
-            attempted.add(ref_key)
-            if pool.try_refresh_current() is not None:
-                return True
+        if ref_key not in attempted:
+            if callable(getattr(pool, "try_refresh_matching", None)):
+                attempted.add(ref_key)
+                if pool.try_refresh_matching(api_key_hint=api_key, credential_id=entry_id) is not None:
+                    return True
+            elif callable(getattr(pool, "try_refresh_current", None)):
+                attempted.add(ref_key)
+                if pool.try_refresh_current() is not None:
+                    return True
         return _rotate(401)
 
     if not verdict.should_rotate_credential:

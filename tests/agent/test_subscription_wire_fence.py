@@ -233,10 +233,13 @@ def test_shared_pool_subagent_lease_and_token_rotation_preserve_subscription_fen
     }
     bind_agent(agent, route)
 
-    # 1. Subagent leases on the shared pool -> pool._current_id moves to codex-2 (or clears on 429).
+    # 1. Subagent leases on the shared pool: acquire_lease no longer clobbers parent _current_id,
+    # and even if sibling select() moves _current_id to codex-2 (or 429 clears it), parent stays valid.
     pool.acquire_lease('codex-1')
     child_leased = pool.acquire_lease()
     assert child_leased == 'codex-2'
+    assert pool.current().id == 'codex-1'
+    pool._current_id = 'codex-2'
     assert pool.current().id == 'codex-2'
     verify_agent_request(agent, {'model': 'gpt-6.1-sol'})
     assert agent.api_key == 'oauth-tok-1'

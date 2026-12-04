@@ -947,7 +947,7 @@ _EXTRA_KNOWN_ROOT_KEYS = {
     "mcp_servers",       # MCP server definitions written by setup/tools flows
     "image_gen",         # agent/image_gen_registry.py
     "video_gen",         # agent/video_gen_registry.py
-    "plugins",           # plugin enable/disable lists (hermes_cli/plugins_cmd.py)
+    "plugins", "model_routing",  # plugin enable/disable lists + class-routing policy
     "smart_model_routing",   # written by the setup wizard
     "platform_toolsets",     # written by the setup wizard
     "known_plugin_toolsets", # hermes_cli/tools_config.py toolset-save flow
@@ -2789,8 +2789,8 @@ _SCHEMA_DEFINED_DICT_KEYS = frozenset({
     "email", "sms",
     # MCP server template / dynamic auth dicts
     "sessions", "checkpoints",
-    # Plugin enable/disable lists + per-plugin entries; absent from DEFAULT_CONFIG.
-    "plugins"})
+    # Plugin enable/disable lists + class-routing policy; absent from DEFAULT_CONFIG.
+    "plugins", "model_routing"})
 
 # Top-level keys that can be ANY user-supplied name.
 _DYNAMIC_TOP_LEVEL_KEYS = frozenset({

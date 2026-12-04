@@ -64,6 +64,26 @@ def _contains(path: str, prefix: str) -> bool:
     return prefix.startswith(path) if path == os.sep else prefix.startswith(path + os.sep)
 
 
+def _exempt_non_state_path(path, roots, *, metadata=False, write=False):
+    """Interpreter installations and read-only git worktree plumbing are not Hermes state."""
+    for prefix in _INTERPRETER_PREFIX_STRS:
+        if _within(path, prefix) or (metadata and _contains(path, prefix)):
+            return True
+    if not write:
+        for root in roots:
+            wt_root = os.path.join(root, "hermes-agent", ".git", "worktrees")
+            if _within(path, wt_root) or (metadata and _contains(path, wt_root)):
+                return True
+    return False
+
+
+def _sqlite_writes(args, kwargs):
+    if not kwargs.get("uri"):
+        return True
+    db = str(args[0] if args else kwargs.get("database", ""))
+    return "mode=ro" not in db
+
+
 class HomeIOGuard:
     def __init__(self, roots, installed_apps=lambda: ()):
         self.roots = roots
@@ -74,7 +94,8 @@ class HomeIOGuard:
         self.checking = threading.local()
         self.directories: dict[int, Path] = {}
 
-    def check(self, value, *, dir_fd=None, metadata=False, destructive=False):
+    def check(self, value, *, dir_fd=None, metadata=False, destructive=False, write=False):
+        mutating = any((destructive, write))
         if value is None or isinstance(value, int) or getattr(self.checking, "active", False):
             return
         self.checking.active = True
@@ -114,12 +135,9 @@ class HomeIOGuard:
                 entries = self._path_entries(path, cwd)
                 if os.path.dirname(absolute) in entries or any(_contains(absolute, entry) for entry in entries):
                     return
-            # The interpreter's own installation (a PM-managed python under ~/.hermes/tools):
-            # stdlib source reads (linecache, traceback) are not Hermes state either, nor is
-            # realpath() walking up through its ancestors.
-            for prefix in _INTERPRETER_PREFIX_STRS:
-                if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
-                    return
+            # The interpreter's own installation and read-only .git/worktrees plumbing are not Hermes state.
+            if _exempt_non_state_path(absolute, roots, metadata=metadata, write=mutating):
+                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:
@@ -129,10 +147,8 @@ class HomeIOGuard:
                 resolved = _normcase(os.path.realpath(absolute))
             if metadata and resolved in roots:
                 return
-            # A fixture symlink to the running interpreter resolves into its installation.
-            for prefix in _INTERPRETER_PREFIX_STRS:
-                if _within(resolved, prefix):
-                    return
+            if _exempt_non_state_path(resolved, roots, write=mutating):
+                return
             for root in roots:
                 if _within(resolved, root):
                     self.refuse(value)
@@ -177,15 +193,17 @@ class HomeIOGuard:
         )
 
     def install(self, monkeypatch):
-        def wrap(module, name, parameters, *, metadata=False, destructive=False):
+        def wrap(module, name, parameters, *, metadata=False, destructive=False, write=False):
             original = getattr(module, name)
 
             @wraps(original)
             def guarded(*args, **kwargs):
+                is_dest = destructive(args, kwargs) if callable(destructive) else destructive
+                is_write = write(args, kwargs) if callable(write) else write
                 for index, (parameter, descriptor) in enumerate(parameters):
                     value = args[index] if index < len(args) else kwargs.get(parameter)
                     self.check(value, dir_fd=kwargs.get(descriptor) if descriptor else None, metadata=metadata,
-                               destructive=destructive(args, kwargs) if callable(destructive) else destructive)
+                               destructive=is_dest, write=is_write)
                 return original(*args, **kwargs)
 
             monkeypatch.setattr(module, name, guarded)
@@ -197,15 +215,15 @@ class HomeIOGuard:
         for module in (builtins, io):
             wrap(module, "open", (("file", None),), destructive=open_writes)
         for name in ("mkdir", "unlink", "remove", "rmdir", "chmod", "utime"):
-            wrap(os, name, (("path", "dir_fd"),), destructive=name != "mkdir")
+            wrap(os, name, (("path", "dir_fd"),), destructive=name != "mkdir", write=True)
         for name in ("stat", "lstat", "readlink", "access"):
             wrap(os, name, (("path", "dir_fd"),), metadata=True)
         for name in ("makedirs", "listdir", "scandir"):
-            wrap(os, name, (("name" if name == "makedirs" else "path", None),))
+            wrap(os, name, (("name" if name == "makedirs" else "path", None),), write=name == "makedirs")
         for name in ("rename", "replace"):
-            wrap(os, name, (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive=True)
-        wrap(shutil, "rmtree", (("path", "dir_fd"),), destructive=True)
-        wrap(sqlite3, "connect", (("database", None),))
+            wrap(os, name, (("src", "src_dir_fd"), ("dst", "dst_dir_fd")), destructive=True, write=True)
+        wrap(shutil, "rmtree", (("path", "dir_fd"),), destructive=True, write=True)
+        wrap(sqlite3, "connect", (("database", None),), write=_sqlite_writes)
 
         original_open, original_close = os.open, os.close
 

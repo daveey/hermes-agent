@@ -137,7 +137,13 @@ def _agent_signed_in(agent: Any, slug: str) -> bool:
         return False
     if slug == "anthropic" and getattr(agent, "_is_anthropic_oauth", False) is True:
         return True
-    current = getattr(getattr(agent, "_credential_pool", None), "current", None)
+    pool = getattr(agent, "_credential_pool", None)
+    bound_id = getattr(agent, "_subscription_bound_entry_id", None) or getattr(agent, "_credential_pool_entry_id", None)
+    if pool is not None and isinstance(bound_id, str) and bound_id and callable(getattr(pool, "entries", None)):
+        bound = next((e for e in pool.entries() if getattr(e, "id", None) == bound_id), None)
+        if bound is not None:
+            return getattr(bound, "auth_type", "") == "oauth"
+    current = getattr(pool, "current", None)
     entry = current() if callable(current) else None
     return getattr(entry, "auth_type", "") == "oauth"
 
