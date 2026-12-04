@@ -10166,7 +10166,7 @@ async function ensureRegistryBackend(
         answers: remoteAnswerLedger,
         skipWindowMs: opts.forceProbe ? 0 : DISPATCH_PROBE_SKIP_WINDOW_MS,
         onProbe: (outcome, elapsedMs) => {
-          if (!opts.forceProbe) {
+          if (!opts.forceProbe && outcome !== 'skipped') {
             rememberLog(`[remote-timing] ${key} dispatch probe ${outcome} (${elapsedMs} ms)`)
           }
         },
