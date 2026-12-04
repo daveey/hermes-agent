@@ -291,12 +291,17 @@ def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
     threading.Thread(target=interrupt, daemon=True, name=f"busy-interrupt-{sid}").start()
 
 
-def _ac_try_correction(rid, session: dict, agent: Any, method: str, plain_text: str, status: str) -> dict | None:
+def _ac_try_correction(rid, session: dict, agent: Any, method: str, plain_text: str, status: str,
+                       submission_id: str | None = None) -> dict | None:
     """Apply ``agent.<method>(plain_text)`` (steer/redirect); on acceptance record the correction, scrub stale
     self-duplicates so the live turn's original text is not re-fired after settle, and return the ``status`` reply.
     None → caller falls through to the queue path."""
     try:
-        if not getattr(agent, method)(plain_text):
+        if submission_id and method == "steer":
+            accepted = _submission_try_steer(session, agent, plain_text, submission_id)
+        else:
+            accepted = getattr(agent, method)(plain_text)
+        if not accepted:
             return None
     except Exception:
         return None
@@ -475,12 +480,17 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
             "steer": hasattr(agent, "steer"),
             "interrupt": getattr(agent, "_supports_active_turn_redirect", False) is True and hasattr(agent, "redirect")}
         method, status = {"steer": ("steer", "steered"), "interrupt": ("redirect", "redirected")}.get(mode, (None, None))
-        if (method and supported[mode]
-                and (resp := _ac_try_correction(rid, session, agent, method, plain_text, status)) is not None):
-            with session["history_lock"]:
-                if submission_id and session.get("running") and session.get("_turn_submission_ids") is turn_submission_ids:
-                    turn_submission_ids.append(submission_id)
-            return resp
+        if method and supported[mode]:
+            with _submission_correction_lock(session):
+                with session["history_lock"]:
+                    still_running = session.get("running") and session.get("_turn_submission_ids") is turn_submission_ids
+                resp = (_ac_try_correction(rid, session, agent, method, plain_text, status, submission_id)
+                        if still_running else None)
+                if resp is not None:
+                    with session["history_lock"]:
+                        if submission_id:
+                            turn_submission_ids.append(submission_id)
+                    return resp
     # Queue before asking the live turn to stop. Never call a provider/compute-host method under history_lock: an
     # interrupt can wait behind the op it cancels.
     with session["history_lock"]:

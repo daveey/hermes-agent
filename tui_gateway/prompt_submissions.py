@@ -341,6 +341,32 @@ def _submission_snapshot(session: dict, *, locked: bool = False) -> dict:
     return {"pending_submissions": _submission_pending(session)}
 
 
+def _submission_correction_lock(session: dict):
+    """Serialize correction acceptance with turn settlement, never under history_lock."""
+    return session.setdefault("_submission_correction_lock", threading.RLock())
+
+
+def _submission_try_steer(session: dict, agent, text: str, identity: str) -> bool:
+    """Ticket canonical corrections; older agents without exact settlement queue instead."""
+    if not callable(getattr(agent, "withdraw_steer", None)):
+        return False
+    ticket = object()
+    if not agent.steer(text, ticket=ticket):
+        return False
+    session.setdefault("_submission_steers", []).append((agent, ticket, text, identity))
+    return True
+
+
+def _submission_requeue_steers(session: dict) -> None:
+    """Return only unread ticketed corrections to their own successor envelope."""
+    for agent, ticket, text, identity in session.pop("_submission_steers", []):
+        if agent.withdraw_steer(ticket):
+            with session["history_lock"]:
+                envelope = _enqueue_prompt(session, text, session.get("transport"), submission_id=identity)
+                if envelope is not None:
+                    _persist_queued_user_row(session, envelope, None)
+
+
 def _submission_publish(sid: str, session: dict) -> None:
     """Push changed snapshots; resume also reads them independently of this global push cache."""
     if "_submission_ledger" not in session:

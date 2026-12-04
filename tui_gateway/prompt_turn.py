@@ -446,7 +446,7 @@ def _run_post_turn_followups(
     prompt wins over every auto follow-up (drain it, skip the rest); a leftover /steer is
     requeued first so it isn't dropped; then goal continuation, then completion
     notifications.  Each nested submit re-checks ``running`` under the lock."""
-    # The finished turn's admissions settled: drop them from ``pending_submissions`` before the next one starts.
+    # Unread ticketed corrections were transferred before the turn released running.
     _submission_publish(sid, session)
     steer = result.get("pending_steer") if isinstance(result, dict) else None
     if isinstance(steer, str) and steer.strip():
@@ -1239,15 +1239,17 @@ def _run_prompt_submit(
                 reset_transport(transport_token)
                 # A stale interim closure must not fire during a later turn.
                 st.agent.interim_assistant_callback = None
-                with session["history_lock"]:
-                    session["running"] = False
-                    session["last_active"] = time.time()
-                    session.pop("_turn_user_input", None)  # per turn: never leaks into the next one
-                    if not st.error_retained:
-                        _clear_inflight_turn(session)
-                    _release_hosted_room_turn_slot(session)
-                    if session.get(SESSION_KEY) is segments:
-                        session.pop(SESSION_KEY)
+                with _submission_correction_lock(session):
+                    _submission_requeue_steers(session)
+                    with session["history_lock"]:
+                        session["running"] = False
+                        session["last_active"] = time.time()
+                        session.pop("_turn_user_input", None)  # per turn: never leaks into the next one
+                        if not st.error_retained:
+                            _clear_inflight_turn(session)
+                        _release_hosted_room_turn_slot(session)
+                        if session.get(SESSION_KEY) is segments:
+                            session.pop(SESSION_KEY)
                 # Closing bookend of "tui prompt accepted" — exactly one per accepted prompt.
                 # agent.session_id is re-read because compression may have rotated it (an
                 # accepted/finished pair whose id changed IS a rotation trace).
