@@ -1335,6 +1335,39 @@ Coverage window: desktop notifications ride the live event stream, so they fire 
 
 ## Gateway notifications
 
+### Aurora producer identity
+
+Under Aurora, `notify-subscribe` and `notify-unsubscribe` call the authenticated CP
+notification-binding producer, never the SQLite subscription store. The active
+profile needs the secret `HERMES_CP_NOTIFICATION_PRODUCER_KEY`, a JSON credential
+with `key_id`, `gateway`, `profile`, and a random `secret` of at least 32 characters.
+The CP administrator provisions the matching gateway/profile key in
+`HERMES_CP_NOTIFICATION_PRODUCER_KEYS`. A generic CP bearer is insufficient.
+The trusted gateway signs the exact SID/card/kind/binding/action; CP checks that
+signature, configured scope, exact session profile, card, and accepted SID owner.
+No session or card metadata supplies authentication or historical evidence.
+
+The CLI uses its current `HERMES_SESSION_ID`, or explicit `--session-id` outside a
+turn. Existing `--platform`, `--chat-id`, and `--thread-id` arguments cannot
+redirect a current chat to another destination. Those legacy address flags do
+not become Aurora identity evidence. `--notifier-profile` cannot override the
+active credential scope. Both commands accept `--json` for the persisted receipt.
+Use the same `--delivery-mode` on subscribe and release (default `notify`);
+gateway `/kanban create` auto-subscribes its exact live SID as `notify+wake` when
+`kanban.auto_subscribe_on_create` is enabled.
+
+Bindings have deterministic IDs per exact gateway/profile/SID/card/kind tuple.
+Release is terminal, including release arriving before subscribe; delayed retries
+never resurrect it. An intentional new generation requires a new `--binding-id`,
+which must also be supplied when releasing that generation. Evidence remains
+server-persisted after release. Missing credentials or CP failures fail closed,
+without SQLite fallback. This producer records notification intent; actual
+notification delivery and read-side projection are separate services, not proven
+by a successful subscribe receipt. `notify-list` is not yet an Aurora command.
+
+The remainder of this section describes the legacy SQLite notification delivery
+store and its address-based routing, not Aurora producer evidence.
+
 When you run `/kanban create …` from the gateway (Telegram, Discord, Slack, etc.), the originating chat is automatically subscribed to the new task. The gateway's background notifier polls `task_events` every few seconds and delivers one message per terminal event (`completed`, `blocked`, `gave_up`, `crashed`, `timed_out`) to that chat. Completed tasks also send the first line of the worker's `--result` so you see the outcome without having to `/kanban show`.
 
 You can manage subscriptions explicitly from the CLI — useful when a script / cron job wants to notify a chat it didn't originate from:

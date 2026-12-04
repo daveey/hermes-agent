@@ -111,6 +111,9 @@ _skill = _category("skill", password=True, advanced=True)
 _setting = _category("setting", password=False, advanced=False)
 
 CARD_PUBLICATION_CREDENTIALS = {
+    "HERMES_CP_NOTIFICATION_PRODUCER_KEY": _setting(
+        "Profile-scoped Aurora notification producer credential (JSON key id, scope and secret)",
+        "Notification producer key", password=True, advanced=True),
     "HERMES_CP_CARD_PUBLISHER_TOKEN": _setting(
         "Scoped control-plane card publication credential for trusted courier intake",
         "Card publisher token", password=True, advanced=True),

@@ -329,6 +329,7 @@ class AuroraKanbanClient(_BaseAuroraClient):
         query: Mapping[str, Any] | None = None,
         body: Mapping[str, Any] | None = None,
         publisher_token: str | None = None,
+        notification_credential: str | None = None,
     ) -> dict[str, Any]:
         import hashlib
 
@@ -336,6 +337,8 @@ class AuroraKanbanClient(_BaseAuroraClient):
         extra_headers: dict[str, str] = {}
         if publisher_token:
             extra_headers["X-Hermes-Publisher-Token"] = publisher_token
+        if notification_credential:
+            extra_headers["X-Hermes-Notification-Credential"] = notification_credential
         use_etag = method_up == "GET" and _is_etag_path(path)
         etag_key: tuple[str, str] | None = None
         cached_payload: dict[str, Any] | None = None

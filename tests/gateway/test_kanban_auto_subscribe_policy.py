@@ -170,7 +170,31 @@ async def test_slash_auto_subscribe_skips_sqlite_when_aurora_owns_kanban(tmp_pat
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("SQLite kanban_db opened under Aurora")),
     )
 
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from hermes_cli.aurora_notifications import client as producer
+    from hermes_cli import aurora_kanban
+
+    calls = []
+
+    def request(client, method, path, *, body, notification_credential):
+        calls.append((method, path, body, notification_credential))
+        return {"ok": True, "binding": {**body, "released": False,
+                                       "evidence_source": "authenticated_gateway_v1"}}
+
+    monkeypatch.setattr(aurora_kanban.AuroraKanbanClient, "_request", request)
+    monkeypatch.setattr(producer.ProducerKey, "load", classmethod(
+        lambda cls, profile: cls("key-a", "gateway-a", profile, "x" * 40)))
     runner = GatewayRunner.__new__(GatewayRunner)
+    store = SimpleNamespace(get_or_create_session=AsyncMock(
+        return_value=SimpleNamespace(session_id="exact-live-sid")))
+    monkeypatch.setattr(GatewayRunner, "async_session_store", property(lambda self: store))
+    monkeypatch.setattr(runner, "_active_profile_name", lambda: "default")
     event = MessageEvent(text='/kanban create "aurora" --assignee alice', source=_source())
     with _profile_runtime_scope(home):
-        assert await runner._kanban_auto_subscribe(event, "t_0123456789abcdef", None) is False
+        assert await runner._kanban_auto_subscribe(event, "t_0123456789abcdef", None) is True
+    assert len(calls) == 1
+    assert calls[0][1].endswith("/notification-bindings/subscribe")
+    assert calls[0][2]["session_id"] == "exact-live-sid"
+    assert calls[0][2]["kind"] == "notify+wake"
+    assert calls[0][2]["profile"] == "default"

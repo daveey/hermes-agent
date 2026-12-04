@@ -409,19 +409,29 @@ class GatewaySlashCommandsMixin(
         if not (platform_str and chat_id):
             return False
 
+        from hermes_cli import aurora_kanban, control_plane
+        from hermes_cli.config import load_config
+
+        cfg = await asyncio.to_thread(load_config)
+        if not cfg_get(cfg, "kanban", "auto_subscribe_on_create", default=True):
+            return False
+        if aurora_kanban.is_enabled() or control_plane.configured_url(cfg):
+            from hermes_cli.aurora_notifications.client import produce
+
+            entry = await self.async_session_store.get_or_create_session(source)
+            profile = _field("profile") or self._active_profile_name()
+            client = aurora_kanban.AuroraKanbanClient(
+                base_url=control_plane.configured_url(cfg),
+                api_token=control_plane.configured_token(cfg))
+            receipt = await asyncio.to_thread(
+                produce, client, action="subscribe", session_id=entry.session_id,
+                profile=profile, card_id=task_id, kind="notify+wake")
+            return receipt["binding"]["released"] is False
+
         def _sub():
-            from hermes_cli import aurora_kanban, control_plane
-            from hermes_cli.config import load_config
             from hermes_cli import kanban_db_connect as _kbc
             from hermes_cli import kanban_db_notify as _kbn
 
-            # Match kanban_create's opt-out. Read inside the worker so config
-            # I/O stays off-loop; asyncio.to_thread carries the profile scope.
-            cfg = load_config()
-            if aurora_kanban.is_enabled() or control_plane.configured_url(cfg):
-                return False
-            if not cfg_get(cfg, "kanban", "auto_subscribe_on_create", default=True):
-                return False
             conn = _kbc.connect(board=requested_board)
             try:
                 thread_id = _field("thread_id")
