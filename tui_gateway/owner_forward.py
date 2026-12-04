@@ -161,7 +161,8 @@ class _Relay:
             self.admitted.set_result(receipt)
             logger.info("forwarded Desktop prompt for %s to the owner FIFO: admission=%s",
                         self.key, admission_id)
-            await self._relay(client, admission_id)
+            if receipt["status"] != "terminal":
+                await self._relay(client, admission_id)
 
     async def _submit(self, client, target: str) -> dict:
         """``prompt.submit`` on the owner. Once the request is handed to the socket, only a received
