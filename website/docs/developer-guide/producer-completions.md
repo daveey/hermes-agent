@@ -113,6 +113,51 @@ The store identity belongs to the CP database, not the client's local path.
 Persist it with a job so changing the endpoint/profile cannot silently select a
 new authority. A source merge does not deploy the migration.
 
+## Durable structural ask requests
+
+`CompletionRepository` also exposes CP-only `create_structural_ask`,
+`structural_ask` and `compensate_structural_ask`. Their frozen result types are
+`StructuralAskWitness`, `StructuralAskRead`, and `StructuralAskCompensation`
+from `persistence.authority.completions`. `capabilities()` opts into
+`structural_ask_requests=true`; the new `structural_ask_requests_v1` flag defaults
+false on old servers without changing legacy exact-field response shapes.
+
+Freeze `request_key` and `payload_json` before creating. Call
+`create_structural_ask(store_id=..., session_id=..., card_id=..., job_id=...,
+request_key=..., payload_json=..., credential=CurrentRunCredential(...),
+expected_card_version=...)`. First creation validates the exact live origin lease
+under canonical locks and parks it through the existing hold operation. The JSON
+string contains `ask` (StructuredAskInput) and optional `subreason`; the hold is
+human_physical_step. Caller ask IDs, actor/authority overrides and credential
+payloads refuse. Existing auto-vetter policy is retained, not bypassed: a policy
+that cannot produce a human ask refuses the whole transaction with
+`structural_ask_requires_vetting` and no new hold or ended run.
+
+The key is scoped to persistent store UUID/profile; every immutable request field
+binds exact session/card/origin run/job. Equal keys require byte-identical payload
+strings (including whitespace/key order) and return the original pair witness.
+The original lease token is used for first admission only, excluded from retained
+request bytes, and not persisted by these APIs. Historical replay after expiry
+is witness recovery, not renewed execution permission.
+
+After a lost response or caller restart, use
+`structural_ask(store_id=..., session_id=..., card_id=..., run_id=..., job_id=...,
+request_key=...)`. It returns `StructuralAskRead(witness, compensated)`. Only an
+explicit null witness is scoped absence; unsupported/failed/malformed reads refuse.
+Never create another key because an old response is uncertain.
+
+On setup failure before terminal enrollment, call
+`compensate_structural_ask(witness=original_witness)`. CP checks exact immutable
+origin/payload/current-successor fences and returns a historical idempotent
+`StructuralAskCompensation(state="compensated", execution_authorized=False)`.
+It clears only the receipted hold, withdraws only its ask, removes its human
+projection and leaves the card nonrunnable, blocked for capability/setup recovery.
+It cannot clear a successor/replaced payload, enroll a job, release product work,
+produce a completion/execution receipt or authorize command execution. An enrolled
+job refuses compensation; existing unbound-final refusal is unchanged. SQLite and
+the reference backend refuse every new method explicitly. No automatic consumer,
+plugin deployment or native Mac product qualification is implied.
+
 ## Explicit inline runtime integration
 
 `hermes_cli.producer_completions.InlineCompletionConsumer` is the actual structured

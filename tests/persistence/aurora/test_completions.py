@@ -156,7 +156,9 @@ def test_capabilities_absence_and_malformed_response(completion_server):
     capabilities = cp.repo.capabilities()
     assert capabilities.runtime_consumer is False
     assert capabilities.current_run_transfer_v1 is False
-    assert cp.calls[-1][2] == {"card_authority": ["true"], "current_run_transfer": ["true"]}
+    assert capabilities.structural_ask_requests_v1 is False
+    assert cp.calls[-1][2] == {"card_authority": ["true"], "current_run_transfer": ["true"],
+                               "structural_ask_requests": ["true"]}
     cp.result = {**cp.result, "current_run_transfer_v1": True}
     assert cp.repo.capabilities().current_run_transfer_v1 is True
     cp.result = {**cp.result, "current_run_transfer_v1": "true"}

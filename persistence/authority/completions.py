@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 
-__all__ = ['CardSnapshot', 'ClaimedCompletion', 'CompletionCapabilities', 'CompletionReceipt', 'CompletionRepository', 'CompletionState', 'CompletionStatus', 'CurrentRunAttachment', 'CurrentRunCredential', 'CurrentRunLease', 'OwnerCredential', 'OwnerView', 'ReconciledTerminal', 'RegisteredOwner', 'TerminalBinding', 'TerminalEnrollment', 'TerminalOutcome', 'TerminalPayload']
+__all__ = ['CardSnapshot', 'ClaimedCompletion', 'CompletionCapabilities', 'CompletionReceipt', 'CompletionRepository', 'CompletionState', 'CompletionStatus', 'CurrentRunAttachment', 'CurrentRunCredential', 'CurrentRunLease', 'OwnerCredential', 'OwnerView', 'ReconciledTerminal', 'RegisteredOwner', 'StructuralAskCompensation', 'StructuralAskRead', 'StructuralAskWitness', 'TerminalBinding', 'TerminalEnrollment', 'TerminalOutcome', 'TerminalPayload']
 
 CompletionState = Literal["queued", "claimed", "acked"]
 TerminalOutcome = Literal["ran", "declined", "failed", "abandoned", "expired-closed"]
@@ -26,6 +26,7 @@ class CompletionCapabilities:
     current_run_attachment_v1: bool = False
     store_id: str | None = None
     current_run_transfer_v1: bool = False
+    structural_ask_requests_v1: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +163,38 @@ class CurrentRunLease:
     current: CurrentRunAttachment
 
 
+@dataclass(frozen=True, slots=True)
+class StructuralAskWitness:
+    """Historical immutable pair, not live clearance or execution authority."""
+
+    store_id: str
+    profile_name: str
+    session_id: str
+    card_id: str
+    run_id: str
+    job_id: str
+    request_key: str
+    payload_digest: str
+    hold_id: str
+    ask_id: str
+    card_version: int
+    hold_digest: str
+    ask_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class StructuralAskRead:
+    witness: StructuralAskWitness | None
+    compensated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class StructuralAskCompensation:
+    witness: StructuralAskWitness
+    state: Literal["compensated"]
+    execution_authorized: Literal[False]
+
+
 @runtime_checkable
 class CompletionRepository(Protocol):
     """The server is the sole authority. Reads return None only for absent readback.
@@ -183,6 +216,16 @@ class CompletionRepository(Protocol):
                              job_id: str, credential: CurrentRunCredential,
                              expected_card_version: int,
                              expected_attachment: CurrentRunLease) -> CurrentRunLease: ...
+
+    def create_structural_ask(self, *, store_id: str, session_id: str, card_id: str,
+                              job_id: str, request_key: str, payload_json: str,
+                              credential: CurrentRunCredential,
+                              expected_card_version: int) -> StructuralAskWitness: ...
+
+    def structural_ask(self, *, store_id: str, session_id: str, card_id: str,
+                       run_id: str, job_id: str, request_key: str) -> StructuralAskRead: ...
+
+    def compensate_structural_ask(self, *, witness: StructuralAskWitness) -> StructuralAskCompensation: ...
 
     def capabilities(self) -> CompletionCapabilities: ...
 

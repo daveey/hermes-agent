@@ -12,6 +12,7 @@ from ..authority.completions import (
     CardSnapshot, CurrentRunAttachment, CurrentRunCredential, CurrentRunLease,
     ClaimedCompletion, CompletionCapabilities, CompletionReceipt, CompletionRepository,
     CompletionStatus, OwnerCredential, OwnerView, ReconciledTerminal, RegisteredOwner,
+    StructuralAskWitness, StructuralAskRead, StructuralAskCompensation,
     TerminalBinding, TerminalEnrollment, TerminalPayload,
 )
 from ..core.errors import AuthorityRefusal, NotFound, PermanentStoreError
@@ -96,6 +97,31 @@ def _payload(payload: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
         raise AuthorityRefusal("invalid_payload") from exc
 
 
+def _payload_string(payload_json: str) -> tuple[str, str]:
+    # CP digests the JSON string itself, retaining every UTF-8 payload byte.
+    raw = json.dumps(payload_json, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return payload_json, hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _structural_witness(value: Any, *, scope: tuple[str, ...]) -> StructuralAskWitness:
+    result = _parse(StructuralAskWitness, value)
+    actual = (result.store_id, result.profile_name, result.session_id, result.card_id,
+              result.run_id, result.job_id, result.request_key)
+    if actual != scope or result.card_version < 0:
+        raise PermanentStoreError("aurora completions: foreign structural witness")
+    try:
+        for identity in (result.store_id, result.run_id, result.hold_id):
+            UUID(identity)
+        for digest in (result.payload_digest, result.hold_digest, result.ask_digest):
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise ValueError("invalid digest")
+        if not result.ask_id:
+            raise ValueError("missing ask")
+    except ValueError as exc:
+        raise PermanentStoreError("aurora completions: invalid structural witness") from exc
+    return result
+
+
 class AuroraCompletions(UnsupportedRepository):
     _name = "completions"
     _protocol = CompletionRepository
@@ -113,11 +139,11 @@ class AuroraCompletions(UnsupportedRepository):
 
     def capabilities(self) -> CompletionCapabilities:
         value = self._ctx.transport.request("GET", "/v1/completion-capabilities",
-                                            query={"card_authority": "true", "current_run_transfer": "true"})
+                                            query={"card_authority": "true", "current_run_transfer": "true", "structural_ask_requests": "true"})
         # Older CPs advertise neither feature; do not invent authority from a route 404.
         if isinstance(value, dict):
             value = {"coherent_card_snapshot_v1": False, "current_run_attachment_v1": False,
-                     "current_run_transfer_v1": False, "store_id": None, **value}
+                     "current_run_transfer_v1": False, "structural_ask_requests_v1": False, "store_id": None, **value}
         return _parse(CompletionCapabilities, value)
 
     def card_snapshot(self, *, store_id: str, session_id: str, card_id: str) -> CardSnapshot:
@@ -170,6 +196,51 @@ class AuroraCompletions(UnsupportedRepository):
                 or result.current.worker_id != credential.worker_id
                 or result.current.card_version > expected_card_version):
             raise PermanentStoreError("aurora completions: foreign current-run transfer")
+        return result
+
+    def create_structural_ask(self, *, store_id: str, session_id: str, card_id: str,
+                              job_id: str, request_key: str, payload_json: str,
+                              credential: CurrentRunCredential,
+                              expected_card_version: int) -> StructuralAskWitness:
+        out = self._write(f"/v1/cards/{quote(card_id)}/structural-ask-requests", {
+            "store_id": store_id, "session_id": session_id, "job_id": job_id,
+            "request_key": request_key, "payload_json": payload_json,
+            "expected_card_version": expected_card_version, **asdict(credential),
+        })
+        result = _structural_witness(out, scope=(store_id, self._ctx.profile, session_id,
+                                     card_id, credential.run_id, job_id, request_key))
+        _, expected_digest = _payload_string(payload_json)
+        if result.payload_digest != expected_digest:
+            raise PermanentStoreError("aurora completions: foreign structural payload")
+        return result
+
+    def structural_ask(self, *, store_id: str, session_id: str, card_id: str,
+                       run_id: str, job_id: str, request_key: str) -> StructuralAskRead:
+        out = self._ctx.transport.request("GET",
+            f"/v1/cards/{quote(card_id)}/structural-ask-requests/{quote(request_key)}",
+            query={"profile_name": self._ctx.profile, "store_id": store_id,
+                   "session_id": session_id, "run_id": run_id, "job_id": job_id},
+            missing=lambda: AuthorityRefusal("structural_ask_requests_unavailable"))
+        if not isinstance(out, dict) or set(out) != {"witness", "compensated"}:
+            raise PermanentStoreError("aurora completions: invalid structural readback")
+        witness = None if out["witness"] is None else _structural_witness(out["witness"],
+            scope=(store_id, self._ctx.profile, session_id, card_id, run_id, job_id, request_key))
+        result = _parse(StructuralAskRead, {**out, "witness": witness})
+        if result.compensated and result.witness is None:
+            raise PermanentStoreError("aurora completions: compensation without witness")
+        return result
+
+    def compensate_structural_ask(self, *, witness: StructuralAskWitness) -> StructuralAskCompensation:
+        if witness.profile_name != self._ctx.profile:
+            raise AuthorityRefusal("structural_scope_mismatch")
+        out = self._write(f"/v1/cards/{quote(witness.card_id)}/structural-ask-requests/compensate",
+                          {"witness": asdict(witness)})
+        if not isinstance(out, dict):
+            raise PermanentStoreError("aurora completions: invalid compensation")
+        result = _parse(StructuralAskCompensation, {**out,
+            "witness": _parse(StructuralAskWitness, out.get("witness"))})
+        if result.witness != witness or result.execution_authorized is not False:
+            raise PermanentStoreError("aurora completions: foreign compensation")
         return result
 
     def get_owner(self, *, session_id: str) -> OwnerView | None:

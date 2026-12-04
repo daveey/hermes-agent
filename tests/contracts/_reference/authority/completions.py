@@ -5,6 +5,7 @@ from persistence.authority.completions import (
     CardSnapshot, CurrentRunAttachment, CurrentRunCredential, CurrentRunLease,
     CompletionCapabilities, CompletionReceipt, CompletionStatus, OwnerCredential, OwnerView,
     ReconciledTerminal, RegisteredOwner, TerminalBinding, TerminalEnrollment, TerminalPayload,
+    StructuralAskWitness, StructuralAskRead, StructuralAskCompensation,
 )
 from persistence.core.errors import CapabilityUnsupported
 from ..backend import register_repository
@@ -35,6 +36,19 @@ class UnsupportedCompletions:
                              expected_card_version: int,
                              expected_attachment: CurrentRunLease) -> CurrentRunLease:
         _unsupported("transfer_current_run")
+
+    def create_structural_ask(self, *, store_id: str, session_id: str, card_id: str,
+                              job_id: str, request_key: str, payload_json: str,
+                              credential: CurrentRunCredential,
+                              expected_card_version: int) -> StructuralAskWitness:
+        _unsupported("create_structural_ask")
+
+    def structural_ask(self, *, store_id: str, session_id: str, card_id: str,
+                       run_id: str, job_id: str, request_key: str) -> StructuralAskRead:
+        _unsupported("structural_ask")
+
+    def compensate_structural_ask(self, *, witness: StructuralAskWitness) -> StructuralAskCompensation:
+        _unsupported("compensate_structural_ask")
 
     def capabilities(self) -> CompletionCapabilities:
         _unsupported("capabilities")
