@@ -58,8 +58,9 @@ def test_systemd_context_alone_does_not_claim_gateway(monkeypatch, wrapped_servi
     assert wrapped_service == [("default", 4200)]
 
 
+@pytest.mark.parametrize("entry", ["manual", "phase"])
 @pytest.mark.parametrize("refreshed_scope", [None, "user", "system"])
-def test_manual_sweep_hands_wrapped_gateway_back_without_watcher(monkeypatch, wrapped_service, refreshed_scope):
+def test_manual_sweep_hands_wrapped_gateway_back_without_watcher(monkeypatch, wrapped_service, refreshed_scope, entry):
     """Compose the actual failing late sweep with its MainPID-only inventory."""
     already_refreshed = refreshed_scope == "user"
     monkeypatch.setattr(gateway, "_get_service_pids", lambda **kwargs: {4100})
@@ -81,7 +82,27 @@ def test_manual_sweep_hands_wrapped_gateway_back_without_watcher(monkeypatch, wr
         externally_supervised_profiles=[], killed_pids=set(),
         restarted_scoped_units={f"{refreshed_scope}/hermes-gateway.service"} if refreshed_scope else set(),
     )
-    fleet._restart_manual_gateways(out, 30)
+    if entry == "manual":
+        fleet._restart_manual_gateways(out, 30)
+    else:
+        from hermes_cli import update_host_obligation, update_stage
+
+        def restart_units(services, failures, scoped, *args):
+            if refreshed_scope:
+                services.append("hermes-gateway.service")
+                scoped.add(f"{refreshed_scope}/hermes-gateway.service")
+
+        monkeypatch.setattr(gateway, "is_macos", lambda: False)
+        monkeypatch.setattr(fleet, "_gateway_drain_budget", lambda: 30)
+        monkeypatch.setattr(fleet, "_restart_systemd_gateway_units", restart_units)
+        monkeypatch.setattr(fleet, "_force_kill_stuck_gateways", lambda pids: None)
+        monkeypatch.setattr(fleet, "_recover_after_restart_phase_abort", lambda *a, **kw: pytest.fail("phase aborted"))
+        monkeypatch.setattr(fleet._GatewayRestartOutcome, "record_receipt", lambda *a, **kw: None)
+        monkeypatch.setattr(update_stage, "publish_stage", lambda *a: None)
+        monkeypatch.setattr(update_host_obligation, "mark_host_restart_completed", lambda *a: None)
+        monkeypatch.setattr(fleet, "_restart_identity_sha", lambda: "test-sha")
+        out = fleet._restart_gateway_fleet_after_update(None, gateway_mode=False)
+        assert out.restarted_scoped_units == ({f"{refreshed_scope}/hermes-gateway.service"} if refreshed_scope else set())
     assert drained == ([] if already_refreshed else [4200])
     assert out.externally_supervised_profiles == ([] if already_refreshed else ["default"])
     assert out.relaunched_profiles == []

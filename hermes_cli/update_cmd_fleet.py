@@ -1803,7 +1803,7 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
     # Declared outside the restart try/except below (and never reset to None) so it's always safe to read
     # afterwards even if that block raises before reaching its own restart bookkeeping — needed to forward
     # already-restarted units to ``_refresh_dashboard_after_update`` (review on #83595).
-    restarted_scoped_units: set = set()
+    restarted_scoped_units = out.restarted_scoped_units
 
     try:
         # Every gateway helper the phase needs is imported up front so a broken gateway
