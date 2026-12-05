@@ -113,6 +113,10 @@ with a name allows that one name only.
 | `persistence.authority.completions` | whole module | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
 | `hermes_cli.producer_completions` | `InlineCompletionConsumer` | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
 | `hermes_cli.producer_completions` | `UncertainCompletion` | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
+| `hermes_cli.plugin_completions` | `RoutedCompletionReceipt` | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
+| `hermes_cli.plugin_completions` | `RoutedCompletionRefusal` | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
+| `hermes_cli.plugin_completions` | `admit_routed_completion` | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
+| `hermes_cli.plugin_completions` | `read_routed_completion` | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
 | `persistence.conversation.messages` | whole module | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
 | `persistence.conversation.search` | whole module | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
 | `persistence.conversation.sessions` | whole module | developer-guide/plugins/index.md § `hermes_state` deprecated: the storage interface replacements |
