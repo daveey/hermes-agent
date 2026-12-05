@@ -34,6 +34,7 @@ from hermes_cli.aurora_kanban_common import (
     stamp_link as _stamp_link,
 )
 from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError
+from hermes_cli.aurora_kanban_artifacts import preserve_artifacts
 from tools.kanban_tools_schemas import normalize_completion_outcome
 
 
@@ -324,6 +325,10 @@ def _tool_complete(
             if isinstance(metadata, dict) and isinstance(metadata.get("completion_outcome"), str)
             else None
         )
+    attachments = preserve_artifacts(
+        a.get("artifacts"), cli=cli, tid=tid, default_tid=default_tid, actor=actor, env=env,
+    )
+    artifact_fields = {"attachments": attachments} if attachments else {}
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     if run_id and lease_token:
         from hermes_cli.run_exit_envelope import build_run_exit_envelope, write_run_exit_envelope
@@ -351,7 +356,7 @@ def _tool_complete(
             completion_outcome=completion_outcome,
         )
         _ak().invalidate_kanban_cache(tid)
-        return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "run_id": run_id, **resp})
+        return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "run_id": run_id, **resp, **artifact_fields})
     patch_payload: dict[str, Any] = {"status": "done", "result": text}
     if completion_outcome is not None:
         patch_payload["metadata"] = {
@@ -367,6 +372,7 @@ def _tool_complete(
     )
     if extra_metadata:
         out["warning"] = "completion metadata not recorded: only the card's own leased run records it"
+    out.update(artifact_fields)
     return json.dumps(out)
 
 
@@ -521,13 +527,17 @@ def _tool_request_review(
     summary = _redact_opt(a.get("summary"))
     if not summary:
         return _err("summary is required")
+    attachments = preserve_artifacts(
+        a.get("artifacts"), cli=cli, tid=tid, default_tid=default_tid, actor=actor, env=env,
+    )
     cli.comment(tid, f"Review requested:\n\n{summary}", author=actor)
     run_id, lease_token = _lease_creds(tid, default_tid, env)
     fields: dict[str, Any] = {"status": "review", **_run_fence(run_id, lease_token)}
     if a.get("reviewer"):
         fields["assignee"] = str(a["reviewer"]).strip()
     res = cli.patch_card(tid, fields, actor=actor)
-    return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "status": "review", **res})
+    artifact_fields = {"attachments": attachments} if attachments else {}
+    return json.dumps({"ok": True, "source": "aurora", "task_id": tid, "status": "review", **res, **artifact_fields})
 
 
 def _tool_request_changes(
