@@ -177,6 +177,12 @@ def test_same_thread_async_tasks_refuse_without_consuming_each_others_signals():
                 # deadline thread, where asyncio.current_task() is None.
                 with pytest.raises(RuntimeError, match="bound synchronous"):
                     run_bounded_sync(poll_tool_control, 5)
+                # A directly copied task context on a pool thread is still
+                # task-originated, without the deadline scrub seam.
+                copied = contextvars.copy_context()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    with pytest.raises(RuntimeError, match="bound synchronous"):
+                        pool.submit(copied.run, poll_tool_control).result(timeout=10)
                 return json.dumps("refused")
             return json.loads(_registry(handle).dispatch("terminal", {}))
         one, two = asyncio.create_task(task()), asyncio.create_task(task())
@@ -227,6 +233,21 @@ def test_sync_invocation_cannot_be_borrowed_by_async_task():
         asyncio.run(borrowed())
         return json.dumps(poll_tool_control())
     assert json.loads(_registry(handle).dispatch("terminal", {})) == "yield"
+
+
+def test_absent_acting_alias_cannot_consume_malformed_foreign_signal():
+    # Corruption injection: public producers accept int targets, but an invalid
+    # unowned None bit must not become authority via an absent acting alias.
+    with context._lock:
+        context._yield_threads.add(None)
+    try:
+        reg = _registry(lambda args: json.dumps(poll_tool_control()))
+        assert json.loads(reg.dispatch("terminal", {})) == "continue"
+        with context._lock:
+            assert None in context._yield_threads
+    finally:
+        with context._lock:
+            context._yield_threads.discard(None)
 
 
 def test_copied_invocation_pollers_consume_one_atomic_coalesced_request():
