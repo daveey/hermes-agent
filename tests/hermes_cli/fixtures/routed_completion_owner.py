@@ -10,7 +10,7 @@ from gateway.run import GatewayRunner
 from gateway.session_authority import SessionAuthority, initialize_session_authority
 from gateway.session_contract import SessionActor
 from gateway.session_local import create_local_session
-from hermes_cli.plugin_completions import admit_routed_completion, read_routed_completion
+from hermes_cli.plugin_completions import RoutedCompletionRefusal, admit_routed_completion, read_routed_completion
 from persistence_assembly import close_stores_under
 
 
@@ -32,6 +32,23 @@ async def main(home, phase, sid):
             return
         cold = sid not in authority.sessions
         args = dict(home=home, session_id=sid, producer_id='terminal-process-final', text='process result')
+        if phase == 'outage':
+            from contextlib import asynccontextmanager
+            from gateway import session_authorities
+            from hermes_cli.config_backend import ConfigBackendUnavailable
+
+            @asynccontextmanager
+            async def unavailable(_authority):
+                raise ConfigBackendUnavailable('secret-sentinel')
+                yield
+
+            session_authorities.async_owner_scope = unavailable
+            try:
+                await asyncio.to_thread(admit_routed_completion, **dict(args, producer_id='outage-result'))
+            except RoutedCompletionRefusal as exc:
+                print(json.dumps({'reason': exc.reason, 'kind': exc.kind, 'loop_alive': True}))
+                return
+            raise AssertionError('configuration outage admitted input')
         operation = read_routed_completion if phase == 'read' else admit_routed_completion
         receipt = await asyncio.to_thread(operation, **args)
         assert receipt is not None

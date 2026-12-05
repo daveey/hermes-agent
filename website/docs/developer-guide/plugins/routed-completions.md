@@ -44,7 +44,9 @@ transport, capability and owner failures never become None or missing.
 
 `RoutedCompletionRefusal.reason` is a bounded code, with `kind` either `transient`
 (retry unchanged input) or `blocked` (route, authorization, capability or payload
-needs attention). Refusals never embed connector credentials or raw store errors.
+needs attention). `capability_unsupported` is blocked; store/configuration outages
+are transient. The owner-loop boundary contains typed configuration outages
+before their `SystemExit` can stop asyncio. Refusals never embed connector credentials or raw store errors.
 An `admission_timeout` or `admission_cancelled` is uncertain: admission might have
 committed. Read/retry only the same identity and payload. A timeout does not cancel
 the pending admission. Existing committed receipts can be read or replayed without

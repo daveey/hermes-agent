@@ -249,6 +249,30 @@ async def test_retained_authority_does_not_override_current_profile_policy(tmp_p
     runner.session_store.close_all_db_handles()
 
 
+@pytest.mark.parametrize('failure,reason,kind', [
+    ('transient', 'storage_unavailable', 'transient'), ('unavailable', 'storage_unavailable', 'transient'),
+    ('os', 'storage_unavailable', 'transient'), ('capability', 'capability_unsupported', 'blocked'),
+    ('configuration', 'configuration_unavailable', 'transient'),
+])
+def test_store_open_failure_classification_never_exposes_details(tmp_path, monkeypatch, failure, reason, kind):
+    from hermes_cli import plugin_completions
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from persistence import CapabilityUnsupported, StoreUnavailable, TransientStoreError
+    errors = {'transient': TransientStoreError('secret-sentinel'), 'unavailable': StoreUnavailable('secret-sentinel'),
+              'os': OSError('secret-sentinel'), 'capability': CapabilityUnsupported('secret-sentinel'),
+              'configuration': ConfigBackendUnavailable('secret-sentinel')}
+
+    def refuse(_home):
+        raise errors[failure]
+
+    monkeypatch.setattr(plugin_completions, 'open_persistence_reader', refuse)
+    for operation in (read_routed_completion, admit_routed_completion):
+        with pytest.raises(RoutedCompletionRefusal) as error:
+            operation(home=tmp_path, session_id='session', producer_id='producer', text='result')
+        assert error.value.reason == reason and error.value.kind == kind
+        assert 'sentinel' not in str(error.value)
+
+
 def _serve(runner, monkeypatch):
     from hermes_cli import plugins
     runner._running = True
@@ -306,6 +330,7 @@ def test_fresh_process_cold_owner_and_receipt_recovery(tmp_path):
         recovered = run(phase, sid)
         assert recovered['viewers'] == 0
         assert recovered['admissions'] == 1 and recovered['receipt'] == first['receipt']
+    assert run('outage', sid) == {'reason': 'configuration_unavailable', 'kind': 'transient', 'loop_alive': True}
 
 
 @pytest.mark.asyncio

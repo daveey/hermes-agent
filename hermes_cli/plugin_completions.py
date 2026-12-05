@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from persistence.core.errors import AuthorityRefusal, PersistenceError, TransientStoreError
+from hermes_cli.config_backend import ConfigBackendUnavailable
+from persistence.core.errors import AuthorityRefusal, CapabilityUnsupported, PersistenceError, StoreUnavailable, TransientStoreError
 from persistence_assembly import open_persistence_reader
 
 __all__ = ["RoutedCompletionReceipt", "RoutedCompletionRefusal",
@@ -57,8 +58,10 @@ def _refusal(exc: Exception) -> RoutedCompletionRefusal:
     if isinstance(exc, AuthorityRefusal):
         return RoutedCompletionRefusal('store_' + exc.reason if exc.reason in _STORE_CODES else 'store_refused',
             kind='transient' if exc.reason in _TRANSIENT else 'blocked')
+    if isinstance(exc, CapabilityUnsupported):
+        return RoutedCompletionRefusal('capability_unsupported')
     return RoutedCompletionRefusal('storage_unavailable',
-        kind='transient' if isinstance(exc, (TransientStoreError, OSError)) else 'blocked')
+        kind='transient' if isinstance(exc, (TransientStoreError, StoreUnavailable, OSError)) else 'blocked')
 
 
 def _validate(home, session_id, producer_id, text):
@@ -115,6 +118,8 @@ def read_routed_completion(*, home: Path, session_id: str, producer_id: str,
             return _read(store, session_id, producer_id, text)
     except RoutedCompletionRefusal:
         raise
+    except ConfigBackendUnavailable:
+        raise RoutedCompletionRefusal('configuration_unavailable', kind='transient') from None
     except (PersistenceError, OSError, ValueError, RuntimeError) as exc:
         raise _refusal(exc) from None
 
@@ -185,7 +190,7 @@ def _resolve(runner, authority, sid):
     return entry, source
 
 
-async def _admit(runner, authority, home, session_id, producer_id, text):
+async def _admit_in_owner_scope(runner, authority, home, session_id, producer_id, text):
     from gateway.config import Platform
     from gateway.platforms.event import MessageEvent, MessageType
     from gateway.session_authorities import async_owner_scope, require_serving
@@ -217,6 +222,15 @@ async def _admit(runner, authority, home, session_id, producer_id, text):
         if observed is None or observed.status != 'admitted':
             raise RoutedCompletionRefusal('admission_not_committed', kind='transient')
         return observed
+
+
+async def _admit(runner, authority, home, session_id, producer_id, text):
+    try:
+        return await _admit_in_owner_scope(runner, authority, home, session_id, producer_id, text)
+    except ConfigBackendUnavailable:
+        # SystemExit must be contained on the owner loop, not at Future.result:
+        # otherwise asyncio treats the configuration outage as process shutdown.
+        raise RoutedCompletionRefusal('configuration_unavailable', kind='transient') from None
 
 
 def admit_routed_completion(*, home: Path, session_id: str, producer_id: str, text: str,
