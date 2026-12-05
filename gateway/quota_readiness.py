@@ -1,0 +1,68 @@
+"""Optional physical-home quota retirement promise, enforced before gateway work.
+
+The operator arms the state helper's independent promise before legacy exit.
+This is not a backend selector or a quota enforcement-policy change. Raw Mac
+launch jobs, automatic respawns and quota-wrapped Linux children all converge
+on this gate. A loaded original gateway is intentionally unaffected.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+
+class QuotaReadinessRefusal(RuntimeError):
+    """An armed physical-home promise cannot currently prove CP-only readiness."""
+
+
+def enforce_quota_readiness() -> dict | None:
+    # Gateway HERMES_HOME may be .bb-hermes or a profile. Quota supervisors use
+    # the account's physical ~/.hermes ledger, not that runtime configuration.
+    root = (Path.home() / '.hermes').resolve()  # health: allow HX001 -- quota home is account-wide, not the gateway profile
+    source = root / 'logs/github-quota/audit.sqlite'
+    promise = root / 'github-quota-cp-required.json'
+    intent = Path(str(source) + '.exclusive-intent.json')
+    try:
+        # lstat preserves broken-symlink/unreadable refusal. An absent promise
+        # is the unchanged legacy launch behavior, not a readiness claim.
+        armed = False
+        for candidate in (promise, intent):
+            try:
+                candidate.lstat()
+            except FileNotFoundError:
+                continue
+            armed = True
+        if not armed:
+            return None
+        helper = root / 'bin/github_quota.py'
+        info = helper.lstat()
+        uid = getattr(os, 'getuid', None)
+        if uid is None:
+            raise QuotaReadinessRefusal('quota helper custody requires POSIX account identity')
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid()
+                or info.st_nlink != 1):
+            raise QuotaReadinessRefusal('quota readiness helper custody mismatch')
+        # Stdlib-only state helper: no runtime bootstrap/install, inherited site
+        # hooks, service controls, user/GitHub credential vend, or SQLite read.
+        result = subprocess.run(
+            [sys.executable, '-I', '-S', '-B', str(helper), '--gateway-readiness'],
+            capture_output=True, text=True, encoding='utf-8', timeout=20,
+            stdin=subprocess.DEVNULL, check=False,
+        )
+        if result.returncode != 0 or len(result.stdout) > 131072:
+            raise QuotaReadinessRefusal('quota CP-only readiness unavailable')
+        proof = json.loads(result.stdout)
+        if (not isinstance(proof, dict) or type(proof.get('version')) is not int
+                or proof['version'] != 1 or proof.get('backend') != 'aurora'
+                or proof.get('home') != str(root) or proof.get('path') != str(source)
+                or proof.get('cp_read_verified') is not True):
+            raise QuotaReadinessRefusal('quota readiness proof mismatch')
+        # The helper validates full v3 identity, immutable custody, readiness and
+        # the actual authority-bound CP read. Do not reinterpret audit_only.
+        return proof
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise QuotaReadinessRefusal('quota CP-only startup gate unavailable') from exc
