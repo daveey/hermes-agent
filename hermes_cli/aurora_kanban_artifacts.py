@@ -67,7 +67,8 @@ def preserve_artifacts(
     attachments = []
     for source, expected in sources.items():
         try:
-            with os.fdopen(_open_source(source), "rb") as stream:
+            descriptor = _open_source(source)
+            with os.fdopen(descriptor, "rb") as stream:
                 opened = os.fstat(stream.fileno())
                 if not stat.S_ISREG(opened.st_mode):
                     raise ValueError(f"declared artifact is not a regular file: {source}")
