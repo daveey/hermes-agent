@@ -283,7 +283,9 @@ def test_recorded_route_reads_real_tip_root_and_absent_rows(tmp_path):
         assert store.lineage.tip('root') == 'tip'
         assert _recorded_route(store, 'root') == 'tip-route'
         seed_session(store, 'fallback-root', 'discord', end_reason='compression', session_key='root-only')
-        seed_session(store, 'empty-tip', 'discord', parent_session_id='fallback-root')
+        # None inherits the parent's key; an explicit empty key exercises fallback.
+        seed_session(store, 'empty-tip', 'discord', parent_session_id='fallback-root', session_key='')
+        assert store.sessions.get('empty-tip').session_key == ''
         assert store.lineage.tip('fallback-root') == 'empty-tip'
         assert _recorded_route(store, 'fallback-root') == 'root-only'
         assert _recorded_route(store, 'unknown') is None
@@ -624,6 +626,14 @@ async def test_cold_local_restore_without_viewer(tmp_path, monkeypatch):
     from gateway.session_local_recovery import local_adapter
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
     _serve(runner, monkeypatch)
+    authorization_reads = []
+    original_authorize = runner._is_user_authorized_for_source
+
+    def observed_authorize(source, **kwargs):
+        authorization_reads.append(source)
+        return original_authorize(source, **kwargs)
+
+    monkeypatch.setattr(runner, '_is_user_authorized_for_source', observed_authorize)
     authority.sessions.clear()
     # Boot can leave closed local receipts out of both live maps. Restoration
     # must publish the route from its private binding, not trust a warm index.
@@ -631,7 +641,9 @@ async def test_cold_local_restore_without_viewer(tmp_path, monkeypatch):
     local_adapter(authority).sources.clear()
     args = dict(home=tmp_path, session_id=ref.session_id, producer_id='job-final', text='cold')
     result = await asyncio.to_thread(admit_routed_completion, **args)
-    assert result.status == 'admitted'
+    assert result is not None and result.status == 'admitted'
+    # Local receipt authority is not a messaging-policy acquisition.
+    assert authorization_reads == []
     assert not authority.sessions[ref.session_id].subscribers
     assert len(authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)) == 1
     runner.session_store.close_all_db_handles()
