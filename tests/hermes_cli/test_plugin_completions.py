@@ -219,6 +219,36 @@ async def test_compression_tip_and_root_read_the_same_receipt(tmp_path, monkeypa
     runner.session_store.close_all_db_handles()
 
 
+def test_real_foreign_reader_is_not_accepted_as_the_requested_profile(tmp_path, monkeypatch):
+    from hermes_cli import plugin_completions
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    other = tmp_path / 'other'
+    other.mkdir()
+    with open_persistence(profile_scope(home=other)) as store:
+        seed_session(store, 'foreign', 'cli')
+    original = plugin_completions.open_persistence_reader
+    monkeypatch.setattr(plugin_completions, 'open_persistence_reader', lambda home: original(other))
+    for operation in (read_routed_completion, admit_routed_completion):
+        with pytest.raises(RoutedCompletionRefusal, match='foreign_profile'):
+            operation(home=tmp_path, session_id='foreign', producer_id='producer', text='result')
+
+
+@pytest.mark.asyncio
+async def test_retained_authority_does_not_override_current_profile_policy(tmp_path, monkeypatch):
+    from tests.gateway.test_automation_notification_category import _native_owner
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
+    _serve(runner, monkeypatch)
+    # Discovery retired this home while its authority is still retained. Use the
+    # real plugin ownership policy; do not substitute an admission/authz answer.
+    monkeypatch.setattr(runner, '_served_profile_for_home', lambda home: None)
+    with pytest.raises(RoutedCompletionRefusal, match='foreign_profile'):
+        await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=metadata['gateway_session_id'],
+                                producer_id='producer', text='result')
+    assert len(authority.persistence.admissions.list(session_id=metadata['gateway_session_id'], pending_only=False)) == 1
+    runner.session_store.close_all_db_handles()
+
+
 def _serve(runner, monkeypatch):
     from hermes_cli import plugins
     runner._running = True
@@ -342,6 +372,9 @@ async def test_cold_local_restore_without_viewer(tmp_path, monkeypatch):
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
     _serve(runner, monkeypatch)
     authority.sessions.clear()
+    # Boot can leave closed local receipts out of both live maps. Restoration
+    # must publish the route from its private binding, not trust a warm index.
+    runner.session_store._entries.clear()
     local_adapter(authority).sources.clear()
     args = dict(home=tmp_path, session_id=ref.session_id, producer_id='job-final', text='cold')
     result = await asyncio.to_thread(admit_routed_completion, **args)
@@ -356,9 +389,11 @@ async def test_timeout_is_uncertain_then_replay_is_exactly_once(tmp_path, monkey
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
     _serve(runner, monkeypatch)
     entered, release = asyncio.Event(), asyncio.Event()
+    pending = []
     original = authority.admit_automation
 
     async def delayed(*args, **kwargs):
+        pending.append(asyncio.current_task())
         result = await original(*args, **kwargs)
         entered.set()
         await release.wait()
@@ -377,6 +412,7 @@ async def test_timeout_is_uncertain_then_replay_is_exactly_once(tmp_path, monkey
         assert len(authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)) == 1
     finally:
         release.set()
+        await asyncio.gather(*pending)
     runner.session_store.close_all_db_handles()
 
 
