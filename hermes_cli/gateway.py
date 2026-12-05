@@ -964,22 +964,13 @@ def _capture_gateway_argv(pid: int) -> list[str] | None:
 
 
 def _prepare_profile_gateway_update_restart(profile: str, pid: int) -> str | None:
-    """Choose who relaunches a profile gateway after ``hermes update``: ``--external-supervisor`` gateways
-    exit back to their manager (a detached watcher would race its replacement); otherwise arm the
-    profile-derived detached watcher, falling back to replaying the captured command line.
+    """Choose supervisor handback or a detached profile/argv relaunch for an update.
 
-    When the profile-derived relaunch cannot be armed -- typically because ``_gateway_run_args_for_profile``
-    cannot rebuild a run argv for this profile -- fall back to replaying the process's own captured command
-    line, which is what ``launch_detached_gateway_restart_by_cmdline`` exists for and what the Windows
-    post-update path already does for its unmapped gateways. Without this the caller has no way to relaunch
-    the process and (before #88654) silently left it running pre-update modules against post-update code on
-    disk. ``argv`` is already captured above, so the fallback costs nothing extra.
+    systemd's MainPID may wrap the gateway without an argv supervisor marker.
+    Use the pre-swap ownership proof, not inherited cgroup/environment alone.
+    A failed profile-derived relaunch falls back to the captured argv; otherwise
+    the caller stops the unrestartable gateway rather than leave stale modules.
     """
-    # systemd's MainPID may be a non-exec credential wrapper, not the gateway.
-    # The service-PID exclusion above the manual sweep then misses its child, and
-    # argv alone has no --external-supervisor flag. Reuse the pre-swap ownership
-    # proof: a respawning unit whose MainPID is this PID or its direct parent.
-    # A bare cgroup/INVOCATION_ID would also match unrelated updater/CI children.
     if is_linux():
         from hermes_cli.update_cmd_posix_pause import _respawning_service
         if _respawning_service(pid) is not None:

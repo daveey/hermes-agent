@@ -218,7 +218,7 @@ def _supervisor_markers(pid: int) -> str | None:
     return None
 
 
-def _respawning_service(pid: int) -> str | None:
+def _respawning_service(pid: int, *, refreshed_units: set[str] | None = None) -> str | None:
     """The systemd service that would respawn *pid* when it exits, or ``None``.
 
     systemd restarts a unit only when its main process exits, so the gateway must BE the
@@ -230,12 +230,16 @@ def _respawning_service(pid: int) -> str | None:
     leaf = cgroup.rsplit("/", 1)[-1]
     if not leaf.endswith(".service"):
         return None
-    scope_cmd = ["systemctl", "--user"] if "/user@" in cgroup else ["systemctl"]
+    scope = "user" if "/user@" in cgroup else "system"
+    # A same-named unit in the other manager is not evidence this child was refreshed.
+    if refreshed_units is not None and f"{scope}/{leaf}" not in refreshed_units:
+        return None
+    scope_cmd = ["systemctl", "--user"] if scope == "user" else ["systemctl"]
     with suppress(OSError, subprocess.SubprocessError):
         main = _unit_main_pid(scope_cmd, leaf)
         if main > 0 and main in (pid, _ppid(pid)):
             restart = _systemctl(scope_cmd + ["show", leaf, "--property=Restart", "--value"], timeout=10)
-            return leaf if (restart.stdout or "").strip() not in ("", "no") else None
+            return leaf if restart.returncode == 0 and (restart.stdout or "").strip() not in ("", "no") else None
     return None
 
 

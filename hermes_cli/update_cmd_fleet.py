@@ -1582,7 +1582,8 @@ def _restart_manual_gateways(out: _GatewayRestartOutcome, _drain_budget) -> None
         _wait_for_gateway_exit,
     )
     # Exclude just-restarted service PIDs so we don't kill what systemd/launchd spawned.
-    from hermes_cli.update_cmd_posix_pause import already_restarted
+    from hermes_cli.update_cmd_posix_pause import already_restarted, _respawning_service
+    from hermes_cli.gateway import is_linux
     # Plus the gateways this update paused and already restarted on the new code.
     service_pids = _get_service_pids(all_profiles=True) | already_restarted()["pids"]
     manual_pids = find_gateway_pids(exclude_pids=service_pids, all_profiles=True)
@@ -1604,6 +1605,11 @@ def _restart_manual_gateways(out: _GatewayRestartOutcome, _drain_budget) -> None
     # which is the contract already used for gateways with no profile mapping.
     unrestartable_pids = set()
     for pid, proc in profile_processes.items():
+        # MainPID-only inventory misses a credential wrapper's fresh child. The
+        # service phase already refreshed this unit; do not drain its child twice.
+        if out.restarted_scoped_units and is_linux() and _respawning_service(
+                pid, refreshed_units=out.restarted_scoped_units) is not None:
+            continue
         restart_mode = _prepare_profile_gateway_update_restart(proc.profile, pid)
         if restart_mode is None:
             # A bare ``continue`` here left it serving stale modules with no signal.

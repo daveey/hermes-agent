@@ -1,5 +1,8 @@
 """An updater must not steal a credential-wrapped systemd gateway's lock."""
 
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +49,7 @@ def test_systemd_context_alone_does_not_claim_gateway(monkeypatch, wrapped_servi
     if missing_proof == "foreign-main":
         monkeypatch.setattr(fleet, "_unit_main_pid", lambda cmd, unit: 4000)
     elif missing_proof == "no-restart":
-        monkeypatch.setattr(fleet, "_systemctl", lambda *args, **kwargs: SimpleNamespace(stdout="no\n"))
+        monkeypatch.setattr(fleet, "_systemctl", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="no\n"))
     elif missing_proof == "unknown-cgroup":
         monkeypatch.setattr(pause, "_pid_cgroup", lambda pid: None)
     else:
@@ -55,8 +58,10 @@ def test_systemd_context_alone_does_not_claim_gateway(monkeypatch, wrapped_servi
     assert wrapped_service == [("default", 4200)]
 
 
-def test_manual_sweep_hands_wrapped_gateway_back_without_watcher(monkeypatch, wrapped_service):
+@pytest.mark.parametrize("refreshed_scope", [None, "user", "system"])
+def test_manual_sweep_hands_wrapped_gateway_back_without_watcher(monkeypatch, wrapped_service, refreshed_scope):
     """Compose the actual failing late sweep with its MainPID-only inventory."""
+    already_refreshed = refreshed_scope == "user"
     monkeypatch.setattr(gateway, "_get_service_pids", lambda **kwargs: {4100})
     monkeypatch.setattr(pause, "already_restarted", lambda: {"pids": set()})
     monkeypatch.setattr(gateway, "find_gateway_pids", lambda **kwargs: [4200])
@@ -72,11 +77,66 @@ def test_manual_sweep_hands_wrapped_gateway_back_without_watcher(monkeypatch, wr
     monkeypatch.setattr(gateway, "_wait_for_gateway_exit", lambda **kwargs: True)
     out = fleet._GatewayRestartOutcome(
         incomplete=False, phase_errors=[], pre_restart_gateway_pids=[4200],
-        restarted_services=[], failed_or_stale_units=[], relaunched_profiles=[],
+        restarted_services=["hermes-gateway.service"] if already_refreshed else [], failed_or_stale_units=[], relaunched_profiles=[],
         externally_supervised_profiles=[], killed_pids=set(),
+        restarted_scoped_units={f"{refreshed_scope}/hermes-gateway.service"} if refreshed_scope else set(),
     )
     fleet._restart_manual_gateways(out, 30)
-    assert drained == [4200]
-    assert out.externally_supervised_profiles == ["default"]
+    assert drained == ([] if already_refreshed else [4200])
+    assert out.externally_supervised_profiles == ([] if already_refreshed else ["default"])
     assert out.relaunched_profiles == []
     assert wrapped_service == []
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("scope", ["user", "system"])
+def test_real_child_parent_and_executable_property_queries(monkeypatch, tmp_path, scope):
+    """Real /proc parent identity and exec, without touching a host service.
+
+    The cgroup membership and manager are controlled; this is not a real systemd
+    restart-policy integration test. The child lifetime/parent are kernel facts.
+    """
+    manager = tmp_path / "systemctl"
+    calls = tmp_path / "calls"
+    manager.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> '{calls}'\n"
+        "case \"$*\" in\n"
+        f"  *--property=MainPID*) printf '%s\\n' '{os.getpid()}' ;;\n"
+        "  *--property=Restart*) printf 'always\\n' ;;\n"
+        "  *) exit 9 ;;\n"
+        "esac\n"
+    )
+    manager.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    cgroup = "/user.slice/user@1000.service/hermes-gateway.service" if scope == "user" else "/system.slice/hermes-gateway.service"
+    monkeypatch.setattr(pause, "_pid_cgroup", lambda pid: cgroup)
+    monkeypatch.setattr(gateway, "_capture_gateway_argv", lambda pid: [])
+    monkeypatch.setattr(gateway, "launch_detached_profile_gateway_restart", lambda *args: pytest.fail("watcher"))
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as child:
+        try:
+            assert pause._ppid(child.pid) == os.getpid()
+            assert gateway._prepare_profile_gateway_update_restart("default", child.pid) == "external-supervisor"
+            argv = calls.read_text().splitlines()
+            assert len(argv) == 2
+            assert all(("--user" in cmd) == (scope == "user") for cmd in argv)
+        finally:
+            child.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("failure", ["error-status", "os-error", "timeout"])
+def test_restart_query_failure_is_not_supervisor_proof(monkeypatch, wrapped_service, failure):
+    def query(*args, **kwargs):
+        if failure == "os-error":
+            raise OSError("manager unavailable")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("systemctl", 10)
+        return SimpleNamespace(returncode=1, stdout="always\n")
+    monkeypatch.setattr(fleet, "_systemctl", query)
+    assert gateway._prepare_profile_gateway_update_restart("default", 4200) == "detached"
+    assert wrapped_service == [("default", 4200)]
+
+def test_non_linux_keeps_existing_restart_selection(monkeypatch, wrapped_service):
+    monkeypatch.setattr(gateway, "is_linux", lambda: False)
+    monkeypatch.setattr(pause, "_respawning_service", lambda *a, **kw: pytest.fail("Linux-only query"))
+    assert gateway._prepare_profile_gateway_update_restart("default", 4200) == "detached"
+    assert wrapped_service == [("default", 4200)]
