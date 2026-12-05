@@ -12,7 +12,7 @@ import threading
 
 import pytest
 
-from agent.deadline import run_bounded_sync
+from agent.deadline import _copy_context_for_sync_work, run_bounded_sync
 from agent.runtime_scope import bind_state
 from gateway.session_context import scoped_current_session_id
 from hermes_cli.plugin_runtime import interactive_launch_argv, interactive_launch_env, poll_tool_control
@@ -20,7 +20,6 @@ from hermes_cli.plugin_validate_private_imports import is_public_import, private
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from hermes_scope import Principal, Scope
 from tools import context
-from tools.control import copy_context_for_sync_work
 from tools.registry import ToolRegistry
 
 
@@ -301,7 +300,7 @@ def test_copied_invocation_pollers_consume_one_atomic_coalesced_request():
             def run(index=len(threads)):
                 threads[index][1].run(poll)
             worker = threading.Thread(target=run)
-            copied = copy_context_for_sync_work(worker)
+            copied = _copy_context_for_sync_work(worker)
             threads.append((worker, copied))
         for worker, _ in threads:
             worker.start()

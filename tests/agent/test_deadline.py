@@ -34,6 +34,31 @@ from agent.deadline import (
 )
 
 
+def test_bounded_sync_preserves_context_in_stdlib_only_installer_tail():
+    # Execute the actual module outside the repository import path, as the lean
+    # installer/update tail does. No source copying or expanded runtime fixture.
+    probe = """
+import contextvars, importlib.util, sys
+spec = importlib.util.spec_from_file_location('lean_deadline', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+value = contextvars.ContextVar('installer_context')
+value.set('retained')
+assert module.run_bounded_sync(value.get, 5).value == 'retained'
+assert not any(name.split('.')[0] in {'tools', 'gateway'} for name in sys.modules)
+print('lean deadline: retained context, no runtime imports')
+"""
+    module_path = sys.modules[run_bounded_sync.__module__].__file__
+    assert module_path is not None
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", probe, module_path],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "lean deadline: retained context, no runtime imports"
+
+
 # ---------------------------------------------------------------------------
 # clamp_timeout
 # ---------------------------------------------------------------------------

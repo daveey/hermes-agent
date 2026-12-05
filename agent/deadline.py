@@ -17,6 +17,7 @@ as :class:`BoundedResult`); a timeout here is OUR deadline, not the provider's (
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from contextlib import contextmanager
 import faulthandler
 import logging
@@ -27,8 +28,6 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Protocol, TypeVar
-
-from tools.control import copy_context_for_sync_work
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +44,29 @@ __all__ = [
 ]
 
 _T = TypeVar("_T")
+
+# A dependency-light carrier: tool dispatch owns installation and signal checks.
+# Deadline must remain importable by the stdlib-only installer/update tail.
+_tool_control_thread: contextvars.ContextVar[threading.Thread | None] = contextvars.ContextVar(
+    "hermes_tool_control_execution_thread", default=None,
+)
+
+
+def _copy_context_for_sync_work(target: threading.Thread) -> contextvars.Context:
+    """Transfer an existing synchronous control binding to this exact worker.
+
+    Ordinary context copying is not execution authority. In particular asyncio
+    tasks and copied executor contexts cannot launder a borrowed binding through
+    a deadline. This carrier knows neither tool signals nor invocation identity.
+    """
+    copied = contextvars.copy_context()
+    try:
+        in_task = asyncio.current_task() is not None
+    except RuntimeError:  # no running loop on a synchronous worker
+        in_task = False
+    authorized = not in_task and _tool_control_thread.get() is threading.current_thread()
+    copied.run(_tool_control_thread.set, target if authorized else None)
+    return copied
 
 # Upper bound for any timeout handed to platform wait primitives.
 #
@@ -358,7 +380,7 @@ def run_bounded_sync(
             done.set()
 
     worker = threading.Thread(target=_worker, name=f"deadline-{label}", daemon=True)
-    ctx = copy_context_for_sync_work(worker)
+    ctx = _copy_context_for_sync_work(worker)
     worker.start()
     deadline = start + timeout_s
     while not done.is_set():
