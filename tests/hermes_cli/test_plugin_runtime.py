@@ -85,6 +85,11 @@ def test_argv_scrubs_preexisting_destination_environment_without_sender_keys():
     env, actual_args = json.loads(result.stdout)
     assert env == KEEP
     assert actual_args == args[4:]
+    ordinary = KEEP | {"HERMES_SESSION_SOURCE": "cli", "HERMES_SESSION_SOURCE_EXPLICIT": "1"}
+    result = subprocess.run(wrapped, env=ordinary, capture_output=True, text=True, timeout=15, check=True)
+    env, actual_args = json.loads(result.stdout)
+    assert env == ordinary
+    assert actual_args == args[4:]
 
 
 @pytest.mark.parametrize("args", [[], "echo", b"echo", [""], ["echo", "a\0b"], [1]])
