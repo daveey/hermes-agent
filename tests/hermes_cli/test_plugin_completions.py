@@ -106,6 +106,119 @@ async def test_owner_refusal_is_bounded_and_classified(tmp_path, monkeypatch, re
     runner.session_store.close_all_db_handles()
 
 
+@pytest.mark.parametrize('field,value', [
+    ('session_id', ''), ('session_id', ' '), ('session_id', 3), ('session_id', 'a\x00b'),
+    ('producer_id', ''), ('producer_id', ' '), ('producer_id', None), ('producer_id', 'a\x00b'),
+    ('text', ''), ('text', ' '), ('text', None), ('text', 'a\x00b'), ('home', '/not/a/Path'),
+])
+def test_invalid_payload_is_refused_before_any_store_read(tmp_path, field, value):
+    args = dict(home=tmp_path, session_id='session', producer_id='producer', text='result')
+    args[field] = value
+    for operation in (read_routed_completion, admit_routed_completion):
+        with pytest.raises(RoutedCompletionRefusal, match='invalid_payload'):
+            operation(**args)
+
+
+@pytest.mark.parametrize('timeout', [True, '1', None, 0, -1, float('nan'), float('inf')])
+def test_invalid_timeout_is_refused_before_lookup(tmp_path, timeout):
+    with pytest.raises(RoutedCompletionRefusal, match='invalid_timeout'):
+        admit_routed_completion(home=tmp_path, session_id='session', producer_id='producer', text='result',
+                                timeout=timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['unpublished', 'closed', 'stopped', 'not_running', 'no_loop'])
+async def test_unavailable_owner_is_not_missing(tmp_path, monkeypatch, state):
+    from hermes_cli import plugins
+    runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    _serve(runner, monkeypatch)
+    separate = None
+    if state == 'unpublished':
+        monkeypatch.setattr(plugins, '_published_gateway_message_injector', None)
+    elif state in ('closed', 'stopped'):
+        separate = asyncio.new_event_loop()
+        if state == 'closed':
+            separate.close()
+        runner._gateway_loop = separate
+    elif state == 'not_running':
+        runner._running = False
+    else:
+        runner._gateway_loop = None
+    try:
+        with pytest.raises(RoutedCompletionRefusal) as error:
+            await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=ref.session_id,
+                                    producer_id='producer', text='result', timeout=0.05)
+        assert error.value.reason == 'gateway_unavailable' and error.value.kind == 'transient'
+        assert not authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+    finally:
+        if separate is not None and not separate.is_closed():
+            separate.close()
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_inline_history_is_not_adopted_or_sent_to_inline_queue(tmp_path, monkeypatch):
+    from tests.fixtures.storage_seed import seed_session
+    runner, authority, _ref, _actor = await _local(tmp_path, monkeypatch)
+    _serve(runner, monkeypatch)
+    seed_session(authority.persistence, 'inline', 'cli')
+    with pytest.raises(RoutedCompletionRefusal, match='unsupported_surface'):
+        await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id='inline',
+                                producer_id='producer', text='result')
+    assert not authority.persistence.bindings.binding_marks('inline').policy
+    assert 'inline' not in authority.sessions
+    assert not authority.persistence.admissions.list(session_id='inline', pending_only=False)
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_draining_owner_preserves_admission_guards(tmp_path, monkeypatch):
+    runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    _serve(runner, monkeypatch)
+    runner._draining = True
+    with pytest.raises(RoutedCompletionRefusal) as error:
+        await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=ref.session_id,
+                                producer_id='producer', text='result')
+    assert error.value.reason == 'store_runtime_draining' and error.value.kind == 'transient'
+    assert not authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_matching_native_human_identity_is_not_a_producer_receipt(tmp_path, monkeypatch):
+    from tests.gateway.test_automation_notification_category import _native_owner
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
+    _serve(runner, monkeypatch)
+    args = dict(home=tmp_path, session_id=metadata['gateway_session_id'], producer_id='human', text='human')
+    assert await asyncio.to_thread(read_routed_completion, **args) is None
+    receipt = await asyncio.to_thread(admit_routed_completion, **args)
+    assert receipt.status == 'admitted'
+    assert len(authority.persistence.admissions.list(session_id=metadata['gateway_session_id'], pending_only=False)) == 2
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_compression_tip_and_root_read_the_same_receipt(tmp_path, monkeypatch):
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from tests.fixtures.storage_seed import seed_messages
+    from tests.gateway.test_automation_notification_category import _native_owner
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
+    _serve(runner, monkeypatch)
+    root = metadata['gateway_session_id']
+    tip = root + '-tip'
+    seed_messages(authority.persistence, root, {'role': 'user', 'content': 'human'})
+    authority.persistence.lineage.publish_compression_child(root, CompressionChild(session_id=tip, source='discord'),
+        [NewMessage.from_live({'role': 'user', 'content': 'summary'})], require_compression_lease=False)
+    assert runner.session_store.advance_compression_session(metadata['gateway_session_key'], root, tip) is not None
+    args = dict(home=tmp_path, session_id=tip, producer_id='producer', text='result')
+    receipt = await asyncio.to_thread(admit_routed_completion, **args)
+    assert receipt.session_id == root
+    assert await asyncio.to_thread(read_routed_completion, **dict(args, session_id=root)) == receipt
+    assert await asyncio.to_thread(read_routed_completion, **args) == receipt
+    runner.session_store.close_all_db_handles()
+
+
 def _serve(runner, monkeypatch):
     from hermes_cli import plugins
     runner._running = True
