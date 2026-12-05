@@ -1,0 +1,199 @@
+{
+  "version": 1,
+  "configured_source": {
+    "gateway": "fixture-bb",
+    "profile": "default"
+  },
+  "binding_request": {
+    "id": "hr-fixture-binding",
+    "from": "gw:fixture-bb",
+    "to_gw": "fixture-owner",
+    "coll": "tasks",
+    "key": "default/default/t_synthetic",
+    "action": "bb-owner-binding",
+    "args": {},
+    "base_version": null,
+    "state": "done",
+    "result": {
+      "version": 1,
+      "owner_gateway": "fixture-owner",
+      "owner_profile": "default",
+      "board": "default",
+      "task": "t_synthetic",
+      "tenant": "babybear",
+      "generation": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "choices": [
+        {
+          "label": "Use synthetic option A",
+          "value": "option-a"
+        }
+      ]
+    }
+  },
+  "choice_request": {
+    "id": "hr-fixture-choice",
+    "from": "gw:fixture-bb",
+    "to_gw": "fixture-owner",
+    "coll": "tasks",
+    "key": "default/default/t_synthetic",
+    "action": "bb-owner-choice",
+    "args": {
+      "version": 1,
+      "operation_id": "147dfb9b-518d-4a2e-aaf1-b574ec6334b5",
+      "response_ref": "d58164c9-a342-40b5-8797-45b50864506b",
+      "binding_request_id": "hr-fixture-binding",
+      "binding": {
+        "version": 1,
+        "owner_gateway": "fixture-owner",
+        "owner_profile": "default",
+        "board": "default",
+        "task": "t_synthetic",
+        "tenant": "babybear",
+        "generation": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "choices": [
+          {
+            "label": "Use synthetic option A",
+            "value": "option-a"
+          }
+        ]
+      },
+      "choice": {
+        "label": "Use synthetic option A",
+        "value": "option-a"
+      }
+    },
+    "base_version": null,
+    "state": "waiting",
+    "result": null
+  },
+  "proof_request": {
+    "id": "hr-fixture-proof",
+    "from": "gw:fixture-owner",
+    "to_gw": "fixture-bb",
+    "coll": "tasks",
+    "key": "default/147dfb9b-518d-4a2e-aaf1-b574ec6334b5",
+    "action": "bb-owner-choice-proof",
+    "args": {
+      "version": 1,
+      "choice_request_id": "hr-fixture-choice"
+    },
+    "base_version": null,
+    "state": "done",
+    "result": {
+      "version": 1,
+      "provenance": "recorded_bb_owner_choice",
+      "choice_request_id": "hr-fixture-choice",
+      "operation_id": "147dfb9b-518d-4a2e-aaf1-b574ec6334b5",
+      "response_ref": "d58164c9-a342-40b5-8797-45b50864506b",
+      "binding_request_id": "hr-fixture-binding",
+      "binding": {
+        "version": 1,
+        "owner_gateway": "fixture-owner",
+        "owner_profile": "default",
+        "board": "default",
+        "task": "t_synthetic",
+        "tenant": "babybear",
+        "generation": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "choices": [
+          {
+            "label": "Use synthetic option A",
+            "value": "option-a"
+          }
+        ]
+      },
+      "choice": {
+        "label": "Use synthetic option A",
+        "value": "option-a"
+      },
+      "actor": {
+        "node": "77777777-7777-4777-8777-777777777777",
+        "person": "fixture-owner-person"
+      },
+      "recorded": true
+    }
+  },
+  "canonical_receipt": {
+    "version": 1,
+    "provenance": "recorded_bb_owner_choice",
+    "operation_id": "147dfb9b-518d-4a2e-aaf1-b574ec6334b5",
+    "owner_gateway": "fixture-owner",
+    "owner_profile": "default",
+    "board": "default",
+    "task": "t_synthetic",
+    "tenant": "babybear",
+    "generation": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "choice": {
+      "label": "Use synthetic option A",
+      "value": "option-a"
+    },
+    "execution_started": false
+  },
+  "application": {
+    "event": "bb_owner_choice_recorded",
+    "task_status_before": "blocked",
+    "task_status_after": "blocked",
+    "execution_started": false
+  },
+  "recovery": {
+    "operation_id": "147dfb9b-518d-4a2e-aaf1-b574ec6334b5",
+    "choice_request_id": "hr-fixture-choice",
+    "proof_request_id": "hr-fixture-proof",
+    "effect_count": 1
+  },
+  "receipt_query": {
+    "id": "bb-owner-receipt-147dfb9b-518d-4a2e-aaf1-b574ec6334b5",
+    "from": "gw:fixture-bb",
+    "to_gw": "fixture-owner",
+    "coll": "tasks",
+    "key": "default/default/t_synthetic",
+    "action": "bb-owner-choice-receipt",
+    "args": {
+      "version": 1,
+      "operation_id": "147dfb9b-518d-4a2e-aaf1-b574ec6334b5",
+      "response_ref": "d58164c9-a342-40b5-8797-45b50864506b",
+      "binding_request_id": "hr-fixture-binding",
+      "binding": {
+        "version": 1,
+        "owner_gateway": "fixture-owner",
+        "owner_profile": "default",
+        "board": "default",
+        "task": "t_synthetic",
+        "tenant": "babybear",
+        "generation": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "choices": [
+          {
+            "label": "Use synthetic option A",
+            "value": "option-a"
+          }
+        ]
+      },
+      "choice": {
+        "label": "Use synthetic option A",
+        "value": "option-a"
+      }
+    },
+    "base_version": null,
+    "state": "done",
+    "result": {
+      "version": 1,
+      "provenance": "recorded_bb_owner_choice",
+      "operation_id": "147dfb9b-518d-4a2e-aaf1-b574ec6334b5",
+      "owner_gateway": "fixture-owner",
+      "owner_profile": "default",
+      "board": "default",
+      "task": "t_synthetic",
+      "tenant": "babybear",
+      "generation": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "choice": {
+        "label": "Use synthetic option A",
+        "value": "option-a"
+      },
+      "execution_started": false
+    }
+  },
+  "local_proof_request": {
+    "version": 1,
+    "choice_request_id": "hr-fixture-choice",
+    "proof_request_id": "hr-fixture-proof"
+  }
+}
