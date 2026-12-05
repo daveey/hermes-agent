@@ -46,10 +46,10 @@ KEEP = {
 }
 
 
-def _registry(handler, name="terminal"):
+def _registry(handler, name="terminal", *, is_async=False):
     reg = ToolRegistry()
     reg.register(name=name, toolset="test", schema={"name": name, "description": "test",
-                 "parameters": {"type": "object", "properties": {}}}, handler=handler)
+                 "parameters": {"type": "object", "properties": {}}}, handler=handler, is_async=is_async)
     return reg
 
 
@@ -163,6 +163,17 @@ def test_parallel_threads_do_not_consume_foreign_stop_or_yield():
         yielding = pool.submit(worker, "yield")
         assert stop.result(timeout=15) == ["stop", "stop"]
         assert yielding.result(timeout=15) == ["yield", "continue"]
+
+
+def test_async_registry_handler_refuses_without_consuming_thread_signal():
+    async def handle(args):
+        with pytest.raises(RuntimeError, match="bound synchronous"):
+            poll_tool_control()
+        return json.dumps("refused")
+    tid = threading.get_ident()
+    context.request_yield(tid)
+    assert json.loads(_registry(handle, is_async=True).dispatch("terminal", {})) == "refused"
+    assert context.consume_yield(tid)
 
 
 def test_same_thread_async_tasks_refuse_without_consuming_each_others_signals():
