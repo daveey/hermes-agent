@@ -11,6 +11,12 @@ import gateway.run as gateway_run
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 
 
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # Keep the real quota startup gate enabled, against an owned physical HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+
+
 @pytest.mark.asyncio
 async def test_a_platform_installed_by_this_start_is_in_the_runners_config(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

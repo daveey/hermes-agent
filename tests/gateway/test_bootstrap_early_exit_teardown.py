@@ -5,6 +5,12 @@ import threading
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # Startup now checks the account quota root, independently of HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+
+
 @pytest.mark.asyncio
 async def test_refused_startup_keeps_startup_failed_and_crash_recovery(monkeypatch):
     from gateway import run as gateway_run

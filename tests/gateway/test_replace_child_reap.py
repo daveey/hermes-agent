@@ -22,6 +22,12 @@ from gateway import status
 from gateway.config import GatewayConfig
 
 
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # HERMES_HOME alone does not isolate the account-wide quota startup gate.
+    monkeypatch.setenv('HOME', str(tmp_path))
+
+
 class _FakeChild:
     """Minimal psutil.Process stand-in for reap tests."""
 
