@@ -57,6 +57,7 @@ from agent.tool_dispatch_helpers import (
 from session_rules.turns import _is_multimodal_tool_result, _multimodal_text_summary
 from terminal_backends.lifecycle import get_active_env
 from tools.context import propagate_context_to_thread
+from tools.control import bound_tool_control
 from tools.results import (
     maybe_persist_tool_result,
     enforce_turn_budget,
@@ -711,7 +712,7 @@ def _dispatch_authorized_once(
     from tools.connectors.data_use import collect_data_use
     from tools.mcp.elicitation_form import bound_form_asker  # MCP elicitation asks on this turn's clarify surface
     with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_data_use() as data_use, \
-            bound_form_asker(getattr(agent, "clarify_callback", None)):
+            bound_form_asker(getattr(agent, "clarify_callback", None)), bound_tool_control():
         try:
             return run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
         finally:
