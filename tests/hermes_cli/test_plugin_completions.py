@@ -273,6 +273,170 @@ def test_store_open_failure_classification_never_exposes_details(tmp_path, monke
         assert 'sentinel' not in str(error.value)
 
 
+def test_recorded_route_reads_real_tip_root_and_absent_rows(tmp_path):
+    from hermes_cli.plugin_completions import _recorded_route
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, 'root', 'discord', end_reason='compression', session_key='root-route')
+        seed_session(store, 'tip', 'discord', parent_session_id='root', session_key='tip-route')
+        assert store.lineage.tip('root') == 'tip'
+        assert _recorded_route(store, 'root') == 'tip-route'
+        seed_session(store, 'fallback-root', 'discord', end_reason='compression', session_key='root-only')
+        seed_session(store, 'empty-tip', 'discord', parent_session_id='fallback-root')
+        assert store.lineage.tip('fallback-root') == 'empty-tip'
+        assert _recorded_route(store, 'fallback-root') == 'root-only'
+        assert _recorded_route(store, 'unknown') is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['api_server', 'no_committed_turn', 'local_adapter_gone', 'local_route_changed'])
+async def test_resolver_refusals_use_actual_route_and_adapter_state(tmp_path, monkeypatch, failure):
+    from hermes_cli import plugin_completions
+    from gateway.config import Platform
+    from tests.gateway.test_automation_notification_category import _native_owner
+    if failure.startswith('local_'):
+        runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+        sid = ref.session_id
+        original = plugin_completions._resolve
+
+        def interrupted_resolve(*args):
+            resolved = original(*args)
+            if failure == 'local_adapter_gone':
+                from gateway.session_local_recovery import local_adapter_map
+                local_adapter_map(authority).pop(Platform.LOCAL)
+            return resolved
+
+        monkeypatch.setattr(plugin_completions, '_resolve', interrupted_resolve)
+        if failure == 'local_route_changed':
+            from gateway import session_local_recovery
+            restore = session_local_recovery.restore_local_session
+
+            def changed_after_restore(*args):
+                result = restore(*args)
+                authority.sessions[sid].route = 'another-local-route'
+                return result
+
+            monkeypatch.setattr(session_local_recovery, 'restore_local_session', changed_after_restore)
+    else:
+        runner, authority, adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
+        sid = metadata['gateway_session_id']
+        if failure == 'api_server':
+            runner.session_store.lookup_by_session_key(metadata['gateway_session_key']).origin.platform = Platform.API_SERVER
+        else:
+            from tests.fixtures.storage_seed import seed_session
+            source = adapter.build_source(chat_id='99', chat_type='dm', user_id='42')
+            entry = runner.session_store.get_or_create_session(source)
+            sid = entry.session_id
+            if authority.persistence.sessions.get(sid) is None:
+                seed_session(authority.persistence, sid, 'discord', session_key=entry.session_key)
+    _serve(runner, monkeypatch)
+    expected = {'api_server': 'unsupported_surface', 'no_committed_turn': 'no_committed_turn',
+                'local_adapter_gone': 'adapter_unavailable', 'local_route_changed': 'route_moved'}[failure]
+    before = authority.persistence.admissions.list(session_id=sid, pending_only=False)
+    with pytest.raises(RoutedCompletionRefusal) as error:
+        await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=sid,
+                                producer_id='producer', text='result')
+    assert error.value.reason == expected and error.value.kind == 'blocked'
+    assert authority.persistence.admissions.list(session_id=sid, pending_only=False) == before
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_warm_local_restore_is_not_duplicated(tmp_path, monkeypatch):
+    from gateway import session_local_recovery
+    runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    _serve(runner, monkeypatch)
+    session_local_recovery.restore_local_session(authority, ref.session_id)
+    original, calls = session_local_recovery.restore_local_session, []
+
+    def counted_restore(*args):
+        calls.append(args[1])
+        return original(*args)
+
+    monkeypatch.setattr(session_local_recovery, 'restore_local_session', counted_restore)
+    receipt = await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=ref.session_id,
+                                     producer_id='producer', text='result')
+    # One route preparation plus the authority's own automation validation.
+    assert receipt.status == 'admitted' and calls == [ref.session_id, ref.session_id]
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_native_source_comes_from_commit_not_stale_live_cache(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from tests.gateway.test_automation_notification_category import _native_owner
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
+    _serve(runner, monkeypatch)
+    sid = metadata['gateway_session_id']
+    live = authority.sessions[sid]
+    live.source = replace(live.source, user_id='obsolete-sender')
+    receipt = await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=sid,
+                                     producer_id='producer', text='result')
+    assert receipt.status == 'admitted'
+    row = authority.persistence.admissions.get(admission_id=receipt.admission_id)
+    assert row.payload['native_text_v1']['source']['user_id'] == '42'
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['cold', 'empty_live_route'])
+async def test_native_recorded_route_restores_without_a_live_source(tmp_path, monkeypatch, state):
+    from tests.gateway.test_automation_notification_category import _native_owner
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
+    _serve(runner, monkeypatch)
+    sid = metadata['gateway_session_id']
+    if state == 'cold':
+        authority.sessions.clear()
+    else:
+        authority.sessions[sid].route = ''
+    receipt = await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=sid,
+                                     producer_id='cold-native', text='result')
+    assert receipt.status == 'admitted'
+    assert len(authority.persistence.admissions.list(session_id=sid, pending_only=False)) == 2
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cut', ['before_read', 'during_read'])
+async def test_post_commit_deletion_is_uncertain_not_a_successful_absence(tmp_path, monkeypatch, cut):
+    runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    _serve(runner, monkeypatch)
+    original_admit = authority.admit_automation
+    lineage_type = type(authority.persistence.lineage)
+    original_lineage, committed = lineage_type.lineage, []
+
+    def delete():
+        assert ref.session_id in authority.persistence.sessions.delete(ref.session_id, media_root=str(tmp_path / 'media'))
+
+    async def commit_then_delete(*args, **kwargs):
+        result = await original_admit(*args, **kwargs)
+        # Ordinary deletion refuses a queued admission. Settle it through the
+        # real repository first, then exercise deletion of its retained receipt.
+        store = authority.persistence
+        claimed = await asyncio.to_thread(store.admissions.claim, epoch=authority.epoch, session_id=ref.session_id)
+        await asyncio.to_thread(store.admissions.settle, epoch=authority.epoch, admission_id=claimed.admission_id,
+                                generation=claimed.generation, outcome='completed', result=None)
+        committed.append(True)
+        if cut == 'before_read':
+            await asyncio.to_thread(delete)
+        return result
+
+    def delete_during_read(repository, sid):
+        if committed and cut == 'during_read':
+            committed.clear()
+            delete()
+        return original_lineage(repository, sid)
+
+    monkeypatch.setattr(authority, 'admit_automation', commit_then_delete)
+    monkeypatch.setattr(lineage_type, 'lineage', delete_during_read)
+    with pytest.raises(RoutedCompletionRefusal) as error:
+        await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=ref.session_id,
+                                producer_id='producer', text='result')
+    assert error.value.reason == 'admission_not_committed' and error.value.kind == 'transient'
+    runner.session_store.close_all_db_handles()
+
+
 def _serve(runner, monkeypatch):
     from hermes_cli import plugins
     runner._running = True
@@ -343,6 +507,11 @@ async def test_native_and_detached_keep_provenance_and_exact_receipt(tmp_path, m
     sid = metadata['gateway_session_id']
     if detached:
         detach(authority, authority.sessions[sid], sid)
+        # The already-detached owner delivers locally, even after its original
+        # messaging connector disconnects or revokes the old native sender.
+        from gateway.config import Platform
+        runner.adapters.pop(Platform.DISCORD)
+        monkeypatch.setenv('DISCORD_ALLOWED_USERS', 'another-user')
     args = dict(home=tmp_path, session_id=sid, producer_id='job-final', text='done')
     first, second = await asyncio.gather(*(asyncio.to_thread(admit_routed_completion, **args) for _ in range(2)))
     assert first == second and first.status == 'admitted'
@@ -512,6 +681,85 @@ async def test_offline_receipt_survives_route_move_and_no_gateway(tmp_path, monk
     monkeypatch.setattr(plugins, '_published_gateway_message_injector', None)
     assert await asyncio.to_thread(read_routed_completion, **args) == first
     assert await asyncio.to_thread(admit_routed_completion, **args) == first
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_retry_across_detach_keeps_one_durable_producer_admission(tmp_path, monkeypatch, cancelled):
+    import threading
+    from hermes_cli import plugin_cards, plugin_completions
+    from gateway.session_detached import detach
+    from tests.gateway.test_automation_notification_category import _native_owner
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
+    _serve(runner, monkeypatch)
+    sid = metadata['gateway_session_id']
+    writing, release, second_positioned = threading.Event(), threading.Event(), asyncio.Event()
+    repository_type = type(authority.persistence.admissions)
+    original_admit = repository_type.admit
+    writes = []
+
+    def delayed_write(repository, **kwargs):
+        if kwargs.get('request_id') == 'race':
+            writes.append(kwargs['principal_id'])
+            if len(writes) == 1:
+                writing.set()
+                assert release.wait(20), 'test did not release its owned writer'
+        return original_admit(repository, **kwargs)
+
+    class ObservedTurns(dict):
+        def setdefault(self, key, default=None):
+            entry = super().setdefault(key, default)
+            if entry[1]:
+                second_positioned.set()
+            return entry
+
+    original_resolve = plugin_completions._resolve
+
+    def observed_resolve(*args):
+        result = original_resolve(*args)
+        if writes:
+            second_positioned.set()
+        return result
+
+    original_schedule, futures = plugin_cards._schedule, []
+
+    def observed_schedule(*args):
+        future = original_schedule(*args)
+        futures.append(future)
+        return future
+
+    monkeypatch.setattr(repository_type, 'admit', delayed_write)
+    monkeypatch.setattr(plugin_completions, '_resolve', observed_resolve)
+    monkeypatch.setattr(plugin_cards, '_schedule', observed_schedule)
+    monkeypatch.setattr(authority, '_route_turns', ObservedTurns())
+    args = dict(home=tmp_path, session_id=sid, producer_id='race', text='result')
+    first = asyncio.create_task(asyncio.to_thread(admit_routed_completion, **args))
+    second = None
+    try:
+        assert await asyncio.to_thread(writing.wait, 20)
+        if cancelled:
+            assert futures[0].cancel()
+        detach(authority, authority.sessions[sid], sid)
+        second = asyncio.create_task(asyncio.to_thread(admit_routed_completion, **args))
+        # The retry either took its canonical lock place or (on the broken code)
+        # resolved a new route before the first route's actual write committed.
+        await asyncio.wait_for(second_positioned.wait(), 20)
+    finally:
+        release.set()
+        results = await asyncio.gather(first, *([second] if second is not None else []), return_exceptions=True)
+    assert len(results) == 2
+    if cancelled:
+        assert isinstance(results[0], RoutedCompletionRefusal)
+        assert results[0].reason == 'admission_cancelled'
+        assert results[1].status == 'admitted'
+    else:
+        assert results[0] == results[1]
+    rows = [row for row in authority.persistence.admissions.list(session_id=sid, pending_only=False)
+            if row.request_id == 'race']
+    assert len(rows) == 1, [(row.admission_id, row.principal_id) for row in rows]
+    assert len(writes) == 1
+    assert not authority._route_turns
     runner.session_store.close_all_db_handles()
 
 

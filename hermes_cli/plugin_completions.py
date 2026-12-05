@@ -132,7 +132,7 @@ def _runtime(home):
         raise RoutedCompletionRefusal('gateway_unavailable', kind='transient')
     runner: Any = published[0]
     loop = getattr(runner, '_gateway_loop', None)
-    if loop is None or loop.is_closed() or not loop.is_running() or not runner._running:
+    if loop is None or not loop.is_running() or not runner._running:
         raise RoutedCompletionRefusal('gateway_unavailable', kind='transient')
     authority = authority_for_home(runner, home)
     if authority is None:
@@ -142,7 +142,7 @@ def _runtime(home):
 
 
 def _recorded_route(store, sid):
-    for candidate in dict.fromkeys((store.lineage.tip(sid) or sid, sid)):
+    for candidate in dict.fromkeys((store.lineage.tip(sid), sid)):
         row = store.sessions.get(candidate)
         if row is not None and row.session_key:
             return row.session_key
@@ -181,50 +181,73 @@ def _resolve(runner, authority, sid):
     if entry.origin.platform == Platform.API_SERVER:
         raise RoutedCompletionRefusal('unsupported_surface')
     from gateway.session_automation import committed_route_envelope
-    from gateway.session_envelope import restore_native
+    from gateway.session_envelope import restore_native_source
     envelope = committed_route_envelope(authority, entry)
     if envelope is None:
         raise RoutedCompletionRefusal('no_committed_turn')
-    source = restore_native({'text': '', 'native_text_v1': {
-        key: value for key, value in envelope.items() if key != 'media'}}, runner).source
+    # Borrow only the canonical source/provenance, never old attachments or
+    # event context. The source-only codec deliberately performs no media I/O.
+    source = restore_native_source({'native_text_v1': envelope}, runner)
     return entry, source
 
 
 async def _admit_in_owner_scope(runner, authority, home, session_id, producer_id, text):
-    from gateway.config import Platform
-    from gateway.platforms.event import MessageEvent, MessageType
     from gateway.session_authorities import async_owner_scope, require_serving
-    from gateway.session_detached import detached_route_of
+    from gateway.session_authority import keyed_turn
     async with async_owner_scope(authority):
         require_serving(authority)
         _check_home(authority.persistence, home)
-        existing = await asyncio.to_thread(_read, authority.persistence, session_id, producer_id, text)
-        if existing is not None:
-            return existing
-        sid = await asyncio.to_thread(authority.logical_owner, session_id)
-        entry, source = _resolve(runner, authority, sid)
-        # No source/profile inference at the plugin boundary: current core routing
-        # policy decides the route's profile exactly as for other plugin ingress.
-        if not runner._plugin_messaging_session_owned(entry.session_key, plugin_home=home,
-                                                     plugin_id='routed-completion'):
-            raise RoutedCompletionRefusal('foreign_profile')
-        adapter = runner._adapter_for_source(source)
-        if adapter is None:
-            raise RoutedCompletionRefusal('adapter_unavailable')
-        if source.platform != Platform.LOCAL and not detached_route_of(source):
-            if not runner._is_user_authorized_for_source(source, allow_adapter_delegation=False):
-                raise RoutedCompletionRefusal('unauthorized')
-        event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
-            allow_gateway_control=False, message_id=producer_id,
-            metadata={'gateway_session_key': entry.session_key, 'gateway_session_id': entry.session_id})
-        await authority.admit_automation(adapter, event, producer_id)
-        observed = await asyncio.to_thread(_read, authority.persistence, session_id, producer_id, text)
-        if observed is None or observed.status != 'admitted':
-            raise RoutedCompletionRefusal('admission_not_committed', kind='transient')
-        return observed
+        root = await asyncio.to_thread(authority.logical_owner, session_id)
+        owner = await asyncio.to_thread(authority.persistence.bindings.lineage_owner, root)
+        # Store replay keys include the route principal. A native -> detached
+        # move can change it while a write is awaiting its worker. Serialize the
+        # read/admit/read cut by stable creation owner, not by mutable route or
+        # physical compression tip. Reuse the owner's bounded FIFO lock table;
+        # it removes entries after the last waiter and is not another ledger.
+        async with keyed_turn(authority._route_turns, ('routed-completion', owner)):
+            return await _admit_on_route(runner, authority, home, session_id, producer_id, text)
+
+
+async def _admit_on_route(runner, authority, home, session_id, producer_id, text):
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.session_detached import detached_route_of
+    existing = await asyncio.to_thread(_read, authority.persistence, session_id, producer_id, text)
+    if existing is not None:
+        return existing
+    sid = await asyncio.to_thread(authority.logical_owner, session_id)
+    entry, source = _resolve(runner, authority, sid)
+    # No source/profile inference at the plugin boundary: current core routing
+    # policy decides the route's profile exactly as for other plugin ingress.
+    if not runner._plugin_messaging_session_owned(entry.session_key, plugin_home=home,
+                                                 plugin_id='routed-completion'):
+        raise RoutedCompletionRefusal('foreign_profile')
+    adapter = runner._adapter_for_source(source)
+    if adapter is None:
+        raise RoutedCompletionRefusal('adapter_unavailable')
+    if source.platform != Platform.LOCAL and not detached_route_of(source):
+        if not runner._is_user_authorized_for_source(source, allow_adapter_delegation=False):
+            raise RoutedCompletionRefusal('unauthorized')
+    event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
+        allow_gateway_control=False, message_id=producer_id,
+        metadata={'gateway_session_key': entry.session_key, 'gateway_session_id': entry.session_id})
+    await authority.admit_automation(adapter, event, producer_id)
+    observed = await asyncio.to_thread(_read, authority.persistence, session_id, producer_id, text)
+    if observed is None or observed.status != 'admitted':
+        raise RoutedCompletionRefusal('admission_not_committed', kind='transient')
+    return observed
 
 
 async def _admit(runner, authority, home, session_id, producer_id, text):
+    from gateway.session_runtime_workers import track_mutation
+    # Cancellation of the observing Future must not release the cross-route
+    # replay lock while its shielded physical admission can still commit.
+    operation = track_mutation(authority,
+        _admit_contained(runner, authority, home, session_id, producer_id, text))
+    return await asyncio.shield(operation)
+
+
+async def _admit_contained(runner, authority, home, session_id, producer_id, text):
     try:
         return await _admit_in_owner_scope(runner, authority, home, session_id, producer_id, text)
     except ConfigBackendUnavailable:

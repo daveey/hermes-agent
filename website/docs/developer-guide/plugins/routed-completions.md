@@ -49,7 +49,11 @@ are transient. The owner-loop boundary contains typed configuration outages
 before their `SystemExit` can stop asyncio. Refusals never embed connector credentials or raw store errors.
 An `admission_timeout` or `admission_cancelled` is uncertain: admission might have
 committed. Read/retry only the same identity and payload. A timeout does not cancel
-the pending admission. Existing committed receipts can be read or replayed without
+the pending admission. Cancellation of an observer likewise does not release
+replay serialization before the underlying write settles. The owner serializes
+read/admit/read by the stable creation owner, not the mutable route principal,
+so a concurrent native-to-detached retry still creates only one admission.
+Existing committed receipts can be read or replayed without
 a live gateway, even after the original route moved or disconnected.
 
 For fresh admission the current process must have the live owning gateway. There
