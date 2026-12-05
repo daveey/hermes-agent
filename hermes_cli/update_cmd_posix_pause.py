@@ -218,13 +218,16 @@ def _supervisor_markers(pid: int) -> str | None:
     return None
 
 
-def _respawning_service(pid: int, *, refreshed_units: set[str] | None = None) -> str | None:
+def _respawning_service(pid: int, *, refreshed_units: set[str] | None = None,
+                        update_exit: bool = False, ownership_only: bool = False) -> str | None:
     """The systemd service that would respawn *pid* when it exits, or ``None``.
 
     systemd restarts a unit only when its main process exits, so the gateway must BE the
     MainPID or its direct child (a non-exec wrapper that exits with it). The inherited
     INVOCATION_ID is no evidence: a terminal tab's shell carries one (its .scope is never
-    respawned), and so does anything deep under a CI runner's service."""
+    respawned), and so does anything deep under a CI runner's service. ``ownership_only``
+    proves just that relationship; ``update_exit`` also requires automatic respawn
+    after a normal exit(75), failing closed on unknown policy/exit-status overrides."""
     from hermes_cli.update_cmd_fleet import _systemctl, _unit_main_pid
     cgroup = _pid_cgroup(pid) or ""
     leaf = cgroup.rsplit("/", 1)[-1]
@@ -238,8 +241,25 @@ def _respawning_service(pid: int, *, refreshed_units: set[str] | None = None) ->
     with suppress(OSError, subprocess.SubprocessError):
         main = _unit_main_pid(scope_cmd, leaf)
         if main > 0 and main in (pid, _ppid(pid)):
+            if ownership_only:
+                return leaf
             restart = _systemctl(scope_cmd + ["show", leaf, "--property=Restart", "--value"], timeout=10)
-            return leaf if restart.returncode == 0 and (restart.stdout or "").strip() not in ("", "no") else None
+            policy = (restart.stdout or "").strip()
+            if restart.returncode != 0:
+                return None
+            if not update_exit:
+                return leaf if policy not in ("", "no") else None
+            # Drain exits 75 normally. Unknown policy/overrides cannot promise respawn.
+            if policy not in {"always", "on-failure"}:
+                return None
+            for prop in ("RestartPreventExitStatus", "SuccessExitStatus"):
+                result = _systemctl(scope_cmd + ["show", leaf, f"--property={prop}", "--value"], timeout=10)
+                statuses = (result.stdout or "").split()
+                if result.returncode != 0 or any(not value.isdecimal() for value in statuses):
+                    return None
+                if "75" in statuses and (prop == "RestartPreventExitStatus" or policy == "on-failure"):
+                    return None
+            return leaf
     return None
 
 

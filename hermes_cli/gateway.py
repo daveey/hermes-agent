@@ -967,14 +967,14 @@ def _prepare_profile_gateway_update_restart(profile: str, pid: int) -> str | Non
     """Choose supervisor handback or a detached profile/argv relaunch for an update.
 
     systemd's MainPID may wrap the gateway without an argv supervisor marker.
-    Use the pre-swap ownership proof, not inherited cgroup/environment alone.
+    Use the pre-swap ownership proof; unproven respawn leaves the update incomplete.
     A failed profile-derived relaunch falls back to the captured argv; otherwise
     the caller stops the unrestartable gateway rather than leave stale modules.
     """
     if is_linux():
         from hermes_cli.update_cmd_posix_pause import _respawning_service
-        if _respawning_service(pid) is not None:
-            return "external-supervisor"
+        if _respawning_service(pid, ownership_only=True) is not None:
+            return "external-supervisor" if _respawning_service(pid, update_exit=True) is not None else "supervisor-unproven"
     argv = _capture_gateway_argv(pid)
     if argv and "--external-supervisor" in argv:
         return "external-supervisor"

@@ -1608,9 +1608,14 @@ def _restart_manual_gateways(out: _GatewayRestartOutcome, _drain_budget) -> None
         # MainPID-only inventory misses a credential wrapper's fresh child. The
         # service phase already refreshed this unit; do not drain its child twice.
         if out.restarted_scoped_units and is_linux() and _respawning_service(
-                pid, refreshed_units=out.restarted_scoped_units) is not None:
+                pid, refreshed_units=out.restarted_scoped_units, ownership_only=True) is not None:
             continue
         restart_mode = _prepare_profile_gateway_update_restart(proc.profile, pid)
+        if restart_mode == "supervisor-unproven":
+            out.incomplete = True
+            out.phase_errors.append(f"{proc.profile}: systemd ownership proven but update-exit respawn unproven; PID {pid} left running")
+            print(f"  ⚠ {out.phase_errors[-1]}")
+            continue
         if restart_mode is None:
             # A bare ``continue`` here left it serving stale modules with no signal.
             print(

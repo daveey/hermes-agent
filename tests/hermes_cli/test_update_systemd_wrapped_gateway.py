@@ -21,8 +21,8 @@ def wrapped_service(monkeypatch):
     ))
     monkeypatch.setattr(pause, "_ppid", lambda pid: 4100)
     monkeypatch.setattr(fleet, "_unit_main_pid", lambda cmd, unit: 4100)
-    monkeypatch.setattr(fleet, "_systemctl", lambda *args, **kwargs: SimpleNamespace(
-        returncode=0, stdout="always\n"
+    monkeypatch.setattr(fleet, "_systemctl", lambda cmd, **kwargs: SimpleNamespace(
+        returncode=0, stdout="always\n" if "--property=Restart" in cmd else ""
     ))
     monkeypatch.setattr(gateway, "_capture_gateway_argv", lambda pid: [
         "python", "-m", "hermes_cli.main", "gateway", "run"
@@ -44,6 +44,40 @@ def test_update_returns_wrapped_or_direct_gateway_to_systemd(monkeypatch, wrappe
     assert wrapped_service == []
 
 
+@pytest.mark.parametrize("policy", ["always", "on-failure", "on-abnormal", "on-abort", "on-watchdog", "on-success", "no", "unknown", ""])
+def test_handback_requires_restart_after_update_exit(monkeypatch, wrapped_service, policy):
+    monkeypatch.setattr(fleet, "_systemctl", lambda cmd, **kw: SimpleNamespace(
+        returncode=0, stdout=policy if "--property=Restart" in cmd else ""))
+    expected = "external-supervisor" if policy in {"always", "on-failure"} else "supervisor-unproven"
+    assert gateway._prepare_profile_gateway_update_restart("default", 4200) == expected
+    assert wrapped_service == []
+    # Pre-swap kill protection is distinct: abnormal-exit policies still respawn
+    # on the forced termination used there, so retain that existing classification.
+    assert pause._respawning_service(4200) == ("hermes-gateway.service" if policy not in {"", "no"} else None)
+
+
+@pytest.mark.parametrize("policy,prop,status,rc,proven", [
+    ("always", "RestartPreventExitStatus", "75", 0, False),
+    ("always", "RestartPreventExitStatus", "78", 0, True),
+    ("always", "SuccessExitStatus", "75", 0, True),
+    ("on-failure", "SuccessExitStatus", "75", 0, False),
+    ("on-failure", "SuccessExitStatus", "0", 0, True),
+    ("always", "RestartPreventExitStatus", "", 1, False),
+    ("always", "SuccessExitStatus", "", 1, False),
+    ("always", "RestartPreventExitStatus", "TEMPFAIL", 0, False),
+    ("always", "SuccessExitStatus", "TEMPFAIL", 0, False),
+])
+def test_update_exit_status_overrides(monkeypatch, wrapped_service, policy, prop, status, rc, proven):
+    def query(cmd, **kwargs):
+        if f"--property={prop}" in cmd:
+            return SimpleNamespace(returncode=rc, stdout=status)
+        return SimpleNamespace(returncode=0, stdout=policy if "--property=Restart" in cmd else "")
+    monkeypatch.setattr(fleet, "_systemctl", query)
+    assert gateway._prepare_profile_gateway_update_restart("default", 4200) == (
+        "external-supervisor" if proven else "supervisor-unproven")
+    assert wrapped_service == []
+
+
 @pytest.mark.parametrize("missing_proof", ["foreign-main", "no-restart", "unknown-cgroup", "scope"])
 def test_systemd_context_alone_does_not_claim_gateway(monkeypatch, wrapped_service, missing_proof):
     if missing_proof == "foreign-main":
@@ -54,15 +88,20 @@ def test_systemd_context_alone_does_not_claim_gateway(monkeypatch, wrapped_servi
         monkeypatch.setattr(pause, "_pid_cgroup", lambda pid: None)
     else:
         monkeypatch.setattr(pause, "_pid_cgroup", lambda pid: "/user.slice/session-1.scope")
-    assert gateway._prepare_profile_gateway_update_restart("default", 4200) == "detached"
-    assert wrapped_service == [("default", 4200)]
+    expected = "supervisor-unproven" if missing_proof == "no-restart" else "detached"
+    assert gateway._prepare_profile_gateway_update_restart("default", 4200) == expected
+    assert wrapped_service == ([] if missing_proof == "no-restart" else [("default", 4200)])
 
 
+@pytest.mark.parametrize("policy", ["always", "on-failure", "on-abnormal", "on-abort", "on-watchdog", "no"])
 @pytest.mark.parametrize("entry", ["manual", "phase"])
 @pytest.mark.parametrize("refreshed_scope", [None, "user", "system"])
-def test_manual_sweep_hands_wrapped_gateway_back_without_watcher(monkeypatch, wrapped_service, refreshed_scope, entry):
+def test_manual_sweep_hands_wrapped_gateway_back_without_watcher(monkeypatch, wrapped_service, refreshed_scope, entry, policy):
     """Compose the actual failing late sweep with its MainPID-only inventory."""
     already_refreshed = refreshed_scope == "user"
+    proven = policy in {"always", "on-failure"}
+    monkeypatch.setattr(fleet, "_systemctl", lambda cmd, **kw: SimpleNamespace(
+        returncode=0, stdout=policy if "--property=Restart" in cmd else ""))
     monkeypatch.setattr(gateway, "_get_service_pids", lambda **kwargs: {4100})
     monkeypatch.setattr(pause, "already_restarted", lambda: {"pids": set()})
     monkeypatch.setattr(gateway, "find_gateway_pids", lambda **kwargs: [4200])
@@ -103,8 +142,10 @@ def test_manual_sweep_hands_wrapped_gateway_back_without_watcher(monkeypatch, wr
         monkeypatch.setattr(fleet, "_restart_identity_sha", lambda: "test-sha")
         out = fleet._restart_gateway_fleet_after_update(None, gateway_mode=False)
         assert out.restarted_scoped_units == ({f"{refreshed_scope}/hermes-gateway.service"} if refreshed_scope else set())
-    assert drained == ([] if already_refreshed else [4200])
-    assert out.externally_supervised_profiles == ([] if already_refreshed else ["default"])
+    assert drained == ([4200] if proven and not already_refreshed else [])
+    assert out.externally_supervised_profiles == (["default"] if proven and not already_refreshed else [])
+    assert out.incomplete == (not proven and not already_refreshed)
+    assert bool(out.phase_errors) == out.incomplete
     assert out.relaunched_profiles == []
     assert wrapped_service == []
 
@@ -123,6 +164,7 @@ def test_real_child_parent_and_executable_property_queries(monkeypatch, tmp_path
         f"printf '%s\\n' \"$*\" >> '{calls}'\n"
         "case \"$*\" in\n"
         f"  *--property=MainPID*) printf '%s\\n' '{os.getpid()}' ;;\n"
+        "  *--property=RestartPreventExitStatus*|*--property=SuccessExitStatus*) : ;;\n"
         "  *--property=Restart*) printf 'always\\n' ;;\n"
         "  *) exit 9 ;;\n"
         "esac\n"
@@ -138,7 +180,7 @@ def test_real_child_parent_and_executable_property_queries(monkeypatch, tmp_path
             assert pause._ppid(child.pid) == os.getpid()
             assert gateway._prepare_profile_gateway_update_restart("default", child.pid) == "external-supervisor"
             argv = calls.read_text().splitlines()
-            assert len(argv) == 2
+            assert len(argv) == 5
             assert all(("--user" in cmd) == (scope == "user") for cmd in argv)
         finally:
             child.communicate(timeout=10)
@@ -153,8 +195,8 @@ def test_restart_query_failure_is_not_supervisor_proof(monkeypatch, wrapped_serv
             raise subprocess.TimeoutExpired("systemctl", 10)
         return SimpleNamespace(returncode=1, stdout="always\n")
     monkeypatch.setattr(fleet, "_systemctl", query)
-    assert gateway._prepare_profile_gateway_update_restart("default", 4200) == "detached"
-    assert wrapped_service == [("default", 4200)]
+    assert gateway._prepare_profile_gateway_update_restart("default", 4200) == "supervisor-unproven"
+    assert wrapped_service == []
 
 def test_non_linux_keeps_existing_restart_selection(monkeypatch, wrapped_service):
     monkeypatch.setattr(gateway, "is_linux", lambda: False)
