@@ -103,3 +103,10 @@ async def test_listener_failure_stops_bootstrap_background_threads(monkeypatch):
         stopped.set()
         for thread in threads:
             thread.join(timeout=2)
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # The quota startup gate uses the physical account HOME, not HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+

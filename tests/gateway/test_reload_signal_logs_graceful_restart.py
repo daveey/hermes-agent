@@ -82,3 +82,10 @@ async def test_sigusr1_handler_installed_by_start_gateway_logs_graceful_restart(
         handler(*args)
 
     assert runners[0].restart_calls == [{"detached": False, "via_service": True}]
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # The quota startup gate uses the physical account HOME, not HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+

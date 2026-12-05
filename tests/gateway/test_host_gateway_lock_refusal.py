@@ -241,3 +241,10 @@ async def test_a_replace_unit_that_replaced_nothing_is_still_refused_when_it_los
         status.remove_pid_file()
         status.release_gateway_runtime_lock()
     assert exc.value.code == GATEWAY_SERVICE_RESTART_EXIT_CODE
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # The quota startup gate uses the physical account HOME, not HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+

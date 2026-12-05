@@ -150,3 +150,10 @@ def test_a_stop_imports_no_repo_module_boot_did_not_load(tmp_path, stop):
     assert result["verdict"] is True, f"the stop did not complete cleanly: {result['verdict']}\n" + proc.stderr[-3000:]
     assert not result["late"], "imported for the first time during the stop (add them to STOP_PATH_MODULES):\n  " + \
         "\n  ".join(result["late"])
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # The quota startup gate uses the physical account HOME, not HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+

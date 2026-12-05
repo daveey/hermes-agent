@@ -203,8 +203,26 @@ async def test_gateway_startup_applies_limit_before_gateway_initialization(monke
     assert calls == ["limit", "gateway-init"]
 
 
-def test_serve_startup_applies_limit_before_web_server(monkeypatch):
-    from hermes_cli import main as cli_main
+@pytest.fixture
+def isolated_cli_main(monkeypatch):
+    # CLI import deduplicates sys.path with realpath, probing the parents of
+    # inherited test-environment paths inside the live installation. Isolate
+    # that import from the installation; restore dependency paths immediately
+    # afterwards so the command tests still use the real web-server modules.
+    # Compare lexically: resolving the paths would itself trip home_io_guard.
+    with monkeypatch.context() as import_patch:
+        import_patch.setattr(sys, "path", [
+            entry for entry in sys.path
+            if (".hermes", "installs") not in tuple(zip(
+                Path(entry).parts, Path(entry).parts[1:]
+            ))
+        ])
+        from hermes_cli import main
+    return main
+
+
+def test_serve_startup_applies_limit_before_web_server(monkeypatch, isolated_cli_main):
+    cli_main = isolated_cli_main
     from hermes_cli import main_web_build
     import hermes_cli.plugins
     import hermes_cli.web_server
@@ -259,9 +277,9 @@ def test_serve_startup_applies_limit_before_web_server(monkeypatch):
 
 
 @pytest.mark.platforms("linux")
-def test_named_profile_reroute_defers_limit_to_final_process(monkeypatch, tmp_path):
+def test_named_profile_reroute_defers_limit_to_final_process(monkeypatch, tmp_path, isolated_cli_main):
     """The launcher profile must not leak its limit across machine re-exec."""
-    from hermes_cli import main as cli_main
+    cli_main = isolated_cli_main
     import hermes_cli.profiles
     import hermes_constants
     from terminal_backends import local as local_environment
@@ -325,9 +343,9 @@ def test_named_profile_reroute_defers_limit_to_final_process(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("lifecycle_flag", ["status", "stop"])
-def test_dashboard_lifecycle_flags_skip_limit_adjustment(monkeypatch, lifecycle_flag):
+def test_dashboard_lifecycle_flags_skip_limit_adjustment(monkeypatch, lifecycle_flag, isolated_cli_main):
     """Informational/stop-only commands must not mutate process limits."""
-    from hermes_cli import main as cli_main
+    cli_main = isolated_cli_main
     import hermes_cli.main_dashboard as hermes_cli_main_dashboard
 
     calls: list[str] = []
@@ -359,3 +377,11 @@ def test_dashboard_lifecycle_flags_skip_limit_adjustment(monkeypatch, lifecycle_
         cli_main.cmd_dashboard(args)
 
     assert calls == []
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch, request):
+    # Only gateway boot touches this physical root; unrelated launchers retain
+    # their own installed-runtime fixture environment.
+    if request.node.originalname == "test_gateway_startup_applies_limit_before_gateway_initialization":
+        monkeypatch.setenv("HOME", str(tmp_path))

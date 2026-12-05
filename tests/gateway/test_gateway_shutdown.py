@@ -574,3 +574,10 @@ async def test_start_gateway_turns_a_failed_stop_into_an_exit_verdict(monkeypatc
         assert stopped.is_set() and all(not thread.is_alive() for thread in threads)  # the tail ran
     finally:
         stopped.set()
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # The quota startup gate uses the physical account HOME, not HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+

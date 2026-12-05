@@ -387,3 +387,10 @@ async def test_failure_exit_still_stops_cron_housekeeping_and_mcp(monkeypatch):
     for thread in threads + [watcher]:
         thread.join(timeout=2)
         assert not thread.is_alive()
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # The quota startup gate uses the physical account HOME, not HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+

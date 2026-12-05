@@ -206,3 +206,10 @@ async def test_api_bind_failure_unwinds_control_db_and_reservation(tmp_path, mon
         assert not (home / 'gateway.pid').exists()
         assert not (home / 'gateway.sock').exists()
         assert not process_ownership.owns(home)
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # The quota startup gate uses the physical account HOME, not HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+

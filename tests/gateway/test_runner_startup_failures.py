@@ -675,3 +675,10 @@ async def test_own_predecessor_token_lock_at_startup_stays_retryable(monkeypatch
         assert "gateway stop" not in state["platforms"]["telegram"]["error_message"]
     finally:
         await runner.stop()
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # The quota startup gate uses the physical account HOME, not HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+

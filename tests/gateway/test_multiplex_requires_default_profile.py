@@ -84,3 +84,10 @@ def test_cloned_profile_does_not_inherit_the_multiplex_flag(tmp_path, monkeypatc
     untouched.write_text('# keep my comment\nmodel: {default: m}\n')
     _strip_multiplex_flag(untouched)
     assert untouched.read_text() == '# keep my comment\nmodel: {default: m}\n'
+
+
+@pytest.fixture(autouse=True)
+def physical_quota_home(tmp_path, monkeypatch):
+    # The quota startup gate uses the physical account HOME, not HERMES_HOME.
+    monkeypatch.setenv('HOME', str(tmp_path))
+
