@@ -17,7 +17,6 @@ as :class:`BoundedResult`); a timeout here is OUR deadline, not the provider's (
 from __future__ import annotations
 
 import asyncio
-import contextvars
 from contextlib import contextmanager
 import faulthandler
 import logging
@@ -28,6 +27,8 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Protocol, TypeVar
+
+from tools.control import copy_context_for_sync_work
 
 logger = logging.getLogger(__name__)
 
@@ -335,7 +336,8 @@ def run_bounded_sync(
     """Run ``fn`` in a daemon worker thread under a wall-clock deadline; exceptions re-raise in
     the caller. On expiry the worker is **abandoned** (every timeout leaks one daemon thread, so
     do NOT use per-item in hot loops) and ``on_timeout`` runs best-effort in the caller's thread.
-    The worker runs under ``contextvars.copy_context()`` so secret scope / session id survive.
+    The worker copies context so secret scope / session id survive, but a task's
+    borrowed synchronous control binding cannot be laundered into thread authority.
 
     See #94285.
     """
@@ -346,7 +348,7 @@ def run_bounded_sync(
 
     box: dict[str, Any] = {}
     done = threading.Event()
-    ctx = contextvars.copy_context()
+    ctx = copy_context_for_sync_work()
 
     def _worker() -> None:
         try:

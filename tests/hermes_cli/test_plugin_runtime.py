@@ -221,6 +221,8 @@ def test_sync_invocation_cannot_be_borrowed_by_async_task():
         async def borrowed():
             with pytest.raises(RuntimeError, match="bound synchronous"):
                 poll_tool_control()
+            with pytest.raises(RuntimeError, match="bound synchronous"):
+                run_bounded_sync(poll_tool_control, 5)
         context.request_yield(tid)
         asyncio.run(borrowed())
         return json.dumps(poll_tool_control())

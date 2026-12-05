@@ -42,6 +42,18 @@ def _owner() -> tuple:
     return hermes_home_key(), current_scope(), get_session_env("HERMES_SESSION_ID", "")
 
 
+def copy_context_for_sync_work() -> contextvars.Context:
+    """Copy runtime context without laundering a task's borrowed thread control.
+
+    A task can inherit a synchronous dispatch context via asyncio.run/create_task.
+    Moving its poll onto a deadline thread must not turn it into the owner.
+    """
+    copied = contextvars.copy_context()
+    if _in_async_task():
+        copied.run(_invocation.set, None)
+    return copied
+
+
 @contextmanager
 def bound_tool_control() -> Iterator[None]:
     """Bind only at real synchronous dispatch; copied deadline contexts borrow its lifetime."""
