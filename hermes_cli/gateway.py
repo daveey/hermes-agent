@@ -975,6 +975,15 @@ def _prepare_profile_gateway_update_restart(profile: str, pid: int) -> str | Non
     the process and (before #88654) silently left it running pre-update modules against post-update code on
     disk. ``argv`` is already captured above, so the fallback costs nothing extra.
     """
+    # systemd's MainPID may be a non-exec credential wrapper, not the gateway.
+    # The service-PID exclusion above the manual sweep then misses its child, and
+    # argv alone has no --external-supervisor flag. Reuse the pre-swap ownership
+    # proof: a respawning unit whose MainPID is this PID or its direct parent.
+    # A bare cgroup/INVOCATION_ID would also match unrelated updater/CI children.
+    if is_linux():
+        from hermes_cli.update_cmd_posix_pause import _respawning_service
+        if _respawning_service(pid) is not None:
+            return "external-supervisor"
     argv = _capture_gateway_argv(pid)
     if argv and "--external-supervisor" in argv:
         return "external-supervisor"
