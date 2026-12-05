@@ -66,12 +66,20 @@ The real registry dispatch and authorized agent executor bind the invocation.
 
 The existing producers address synchronous tool-worker thread IDs. They cannot
 identify which of two concurrent tasks on one event-loop thread owns a bit.
-Therefore this API supports synchronous handlers, including context-copied
-synchronous deadline work, but not asynchronous handlers or synchronous dispatch
+Therefore this API supports synchronous handlers, including the runtime's explicit
+synchronous deadline handoff, but not asynchronous handlers or synchronous dispatch
 called directly from an asyncio task. Offload the entire synchronous dispatch
 through the runtime's context propagation boundary; do not offload only the poll.
 A dispatch created on an asyncio task remains refused in a copied deadline thread.
 There is no second task-local signal authority.
+
+Generic `copy_context().run`, `asyncio.to_thread` and executor copies do not grant
+control on a new thread, even when they copied a synchronous dispatch. Only the
+runtime deadline boundary can transfer an existing synchronous execution binding
+to its exact destination Thread object. Offloading a borrowed poll, including
+offloading it and then starting a deadline, raises `RuntimeError` without consuming
+the owner's signals. This restriction does not prevent normal profile/session
+context propagation or a fresh synchronous dispatch with no inherited invocation.
 
 Deadline work borrows a revocable invocation lifetime. A copied context stops
 working after the owning dispatch exits, even on a reused pool thread. Physical

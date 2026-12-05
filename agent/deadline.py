@@ -348,7 +348,6 @@ def run_bounded_sync(
 
     box: dict[str, Any] = {}
     done = threading.Event()
-    ctx = copy_context_for_sync_work()
 
     def _worker() -> None:
         try:
@@ -358,7 +357,9 @@ def run_bounded_sync(
         finally:
             done.set()
 
-    threading.Thread(target=_worker, name=f"deadline-{label}", daemon=True).start()
+    worker = threading.Thread(target=_worker, name=f"deadline-{label}", daemon=True)
+    ctx = copy_context_for_sync_work(worker)
+    worker.start()
     deadline = start + timeout_s
     while not done.is_set():
         remaining = deadline - time.monotonic()

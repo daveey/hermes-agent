@@ -20,6 +20,7 @@ from hermes_cli.plugin_validate_private_imports import is_public_import, private
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from hermes_scope import Principal, Scope
 from tools import context
+from tools.control import copy_context_for_sync_work
 from tools.registry import ToolRegistry
 
 
@@ -230,15 +231,17 @@ def test_deadline_context_lifetime_and_recycled_physical_thread():
             # alias of this invocation and must not be consumed.
             context.request_yield(physical_tid)
             copied = contextvars.copy_context()
-            assert pool.submit(copied.run, poll_tool_control).result(timeout=10) == "continue"
+            with pytest.raises(RuntimeError, match="bound synchronous"):
+                pool.submit(copied.run, poll_tool_control).result(timeout=10)
             nested = _registry(lambda args: json.dumps(poll_tool_control()))
             copied = contextvars.copy_context()
-            assert json.loads(pool.submit(copied.run, nested.dispatch, "terminal", {}).result(timeout=10)) == "continue"
+            refused = json.loads(pool.submit(copied.run, nested.dispatch, "terminal", {}).result(timeout=10))
+            assert "bound synchronous" in refused["error"]
             assert context.consume_yield(physical_tid)
             return json.dumps("ok")
         assert json.loads(_registry(handle).dispatch("terminal", {})) == "ok"
         with pytest.raises(RuntimeError, match="has ended"):
-            pool.submit(saved[0].run, poll_tool_control).result(timeout=10)
+            saved[0].run(poll_tool_control)
         fresh = _registry(lambda args: json.dumps(poll_tool_control()))
         assert json.loads(pool.submit(saved[0].run, fresh.dispatch, "terminal", {}).result(timeout=10)) == "continue"
         # A later dispatch on the same pool thread starts a fresh lifetime.
@@ -254,6 +257,14 @@ def test_sync_invocation_cannot_be_borrowed_by_async_task():
                 poll_tool_control()
             with pytest.raises(RuntimeError, match="bound synchronous"):
                 run_bounded_sync(poll_tool_control, 5)
+            with pytest.raises(RuntimeError, match="bound synchronous"):
+                await asyncio.to_thread(poll_tool_control)
+            copied = contextvars.copy_context()
+            loop = asyncio.get_running_loop()
+            with pytest.raises(RuntimeError, match="bound synchronous"):
+                await loop.run_in_executor(None, copied.run, poll_tool_control)
+            with pytest.raises(RuntimeError, match="bound synchronous"):
+                await asyncio.to_thread(run_bounded_sync, poll_tool_control, 5)
         context.request_yield(tid)
         asyncio.run(borrowed())
         return json.dumps(poll_tool_control())
@@ -279,13 +290,24 @@ def test_copied_invocation_pollers_consume_one_atomic_coalesced_request():
     def handle(args):
         context.request_yield(threading.get_ident())
         barrier = threading.Barrier(2)
+        results = []
         def poll():
             barrier.wait(timeout=10)
-            return poll_tool_control()
-        copies = [contextvars.copy_context(), contextvars.copy_context()]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(copy.run, poll) for copy in copies]
-            results = [future.result(timeout=15) for future in futures]
+            results.append(poll_tool_control())
+        # Exercise the runtime's explicit destination-thread handoff, not an
+        # arbitrary Context copy. Real deadline execution is covered above.
+        threads = []
+        for _ in range(2):
+            def run(index=len(threads)):
+                threads[index][1].run(poll)
+            worker = threading.Thread(target=run)
+            copied = copy_context_for_sync_work(worker)
+            threads.append((worker, copied))
+        for worker, _ in threads:
+            worker.start()
+        for worker, _ in threads:
+            worker.join(timeout=15)
+            assert not worker.is_alive()
         assert sorted(results) == ["continue", "yield"]
         return json.dumps(poll_tool_control())
     assert json.loads(_registry(handle).dispatch("terminal", {})) == "continue"
