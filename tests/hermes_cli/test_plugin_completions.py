@@ -392,6 +392,65 @@ async def test_native_current_policy_and_route_refusals(tmp_path, monkeypatch, f
 
 
 @pytest.mark.asyncio
+async def test_read_during_real_session_deletion_has_qualified_empty_result(tmp_path, monkeypatch):
+    runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    lineage_type = type(authority.persistence.lineage)
+    original = lineage_type.lineage
+    deleted = []
+
+    def delete_before_lineage(repository, sid):
+        # The public reader has observed the session. A real independent writer
+        # deletes it before the next domain read; no fabricated lineage response.
+        deleted.extend(authority.persistence.sessions.delete(sid, media_root=str(tmp_path / 'media')))
+        return original(repository, sid)
+
+    monkeypatch.setattr(lineage_type, 'lineage', delete_before_lineage)
+    assert await asyncio.to_thread(read_routed_completion, home=tmp_path, session_id=ref.session_id,
+                                   producer_id='producer', text='result') is None
+    assert ref.session_id in deleted
+    assert authority.persistence.sessions.get(ref.session_id) is None
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_distinct_producers_with_identical_text_do_not_alias(tmp_path, monkeypatch):
+    runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    _serve(runner, monkeypatch)
+    args = dict(home=tmp_path, session_id=ref.session_id, producer_id='first', text='same text')
+    first = await asyncio.to_thread(admit_routed_completion, **args)
+    second_args = dict(args, producer_id='second')
+    assert await asyncio.to_thread(read_routed_completion, **second_args) is None
+    second = await asyncio.to_thread(admit_routed_completion, **second_args)
+    assert second.admission_id != first.admission_id
+    assert await asyncio.to_thread(read_routed_completion, **args) == first
+    assert await asyncio.to_thread(read_routed_completion, **second_args) == second
+    assert len(authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)) == 2
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['entry_missing', 'origin_missing', 'suspended'])
+async def test_native_route_unavailable_is_explicit_and_nonexecuting(tmp_path, monkeypatch, failure):
+    from tests.gateway.test_automation_notification_category import _native_owner
+    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'human')
+    _serve(runner, monkeypatch)
+    entry = runner.session_store.lookup_by_session_key(metadata['gateway_session_key'])
+    if failure == 'entry_missing':
+        runner.session_store._entries.pop(metadata['gateway_session_key'])
+    elif failure == 'origin_missing':
+        entry.origin = None
+    else:
+        entry.suspended = True
+    with pytest.raises(RoutedCompletionRefusal) as error:
+        await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=metadata['gateway_session_id'],
+                                producer_id='job-final', text='must not enter')
+    assert error.value.reason == ('route_suspended' if failure == 'suspended' else 'route_not_found')
+    assert error.value.kind == 'blocked'
+    assert len(authority.persistence.admissions.list(session_id=metadata['gateway_session_id'], pending_only=False)) == 1
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_cold_local_restore_without_viewer(tmp_path, monkeypatch):
     from gateway.session_local_recovery import local_adapter
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
@@ -453,6 +512,48 @@ async def test_offline_receipt_survives_route_move_and_no_gateway(tmp_path, monk
     monkeypatch.setattr(plugins, '_published_gateway_message_injector', None)
     assert await asyncio.to_thread(read_routed_completion, **args) == first
     assert await asyncio.to_thread(admit_routed_completion, **args) == first
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_owner_admission_is_uncertain_not_missing(tmp_path, monkeypatch):
+    runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    _serve(runner, monkeypatch)
+    original = authority.admit_automation
+
+    async def committed_then_cancelled(*args, **kwargs):
+        await original(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(authority, 'admit_automation', committed_then_cancelled)
+    args = dict(home=tmp_path, session_id=ref.session_id, producer_id='cancelled', text='result')
+    with pytest.raises(RoutedCompletionRefusal) as error:
+        await asyncio.to_thread(admit_routed_completion, **args)
+    assert error.value.reason == 'admission_cancelled' and error.value.kind == 'transient'
+    receipt = await asyncio.to_thread(read_routed_completion, **args)
+    assert receipt.status == 'admitted'
+    assert await asyncio.to_thread(admit_routed_completion, **args) == receipt
+    runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_schedule_loop_close_race_is_typed_and_closes_coroutine(tmp_path, monkeypatch):
+    from hermes_cli import plugin_cards
+    runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    _serve(runner, monkeypatch)
+    original = plugin_cards._schedule
+    loop = asyncio.new_event_loop()
+    loop.close()
+
+    def closed_after_lookup(runner, _loop, coro):
+        return original(runner, loop, coro)
+
+    monkeypatch.setattr(plugin_cards, '_schedule', closed_after_lookup)
+    with pytest.raises(RoutedCompletionRefusal) as error:
+        await asyncio.to_thread(admit_routed_completion, home=tmp_path, session_id=ref.session_id,
+                                producer_id='producer', text='result')
+    assert error.value.reason == 'gateway_unavailable' and error.value.kind == 'transient'
+    assert not authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
     runner.session_store.close_all_db_handles()
 
 

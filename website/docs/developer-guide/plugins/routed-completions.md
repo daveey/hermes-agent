@@ -52,8 +52,15 @@ committed. Read/retry only the same identity and payload. A timeout does not can
 the pending admission. Existing committed receipts can be read or replayed without
 a live gateway, even after the original route moved or disconnected.
 
-For fresh admission the current process must have the live owning gateway. The
-core selects its exact profile authority, restores a cold local creation receipt,
+For fresh admission the current process must have the live owning gateway. There
+is no separate readiness boolean: a reconciler may start unconditionally, read its
+outbox through `read_routed_completion`, and attempt admission for pending rows.
+Retain unchanged pending rows on transient `gateway_unavailable` or
+`profile_owner_unavailable`; do not inspect private published gateway/TUI state.
+A successful readiness observation would race admission anyway. No public call
+starts a gateway or adopts a session to make it ready.
+
+The core selects its exact profile authority, restores a cold local creation receipt,
 and resolves local, native or already-detached conversations. Native admission
 borrows the committed connector provenance and rechecks current connector,
 profile routing and sender authorization (never adapter-delegated grants). A
