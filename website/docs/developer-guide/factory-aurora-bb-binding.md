@@ -1,4 +1,6 @@
-# Inert Aurora BB binding runtime
+---
+title: Inert Aurora BB binding runtime
+---
 
 The frozen `hermes --run-module hermes_cli.kanban_bb_binding_runtime REQUEST_ID`
 independently reads the credentialed Board record. The existing profile-local
