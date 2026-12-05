@@ -5,6 +5,40 @@ from urllib.parse import urlsplit
 from agent.class_routing.policy import ModelRoutingError
 
 
+VETTER_CHANNEL_ORIGIN = 'pool-llm+fd://native-vetter/v1/responses'
+
+
+def verify_vetter_channel_request(value, *, invocation_id, model, sequence):
+    """Separate capability-only route; never relax ordinary OAuth/HTTPS fences.
+
+    The trusted owner supplies the binding. Payload labels cannot authorize an
+    origin, model, billing group or invocation different from that binding.
+    """
+    fields = {'version', 'invocation_class', 'invocation_id', 'origin',
+              'provider', 'billing', 'sequence', 'body'}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise ModelRoutingError('Invalid native vetter envelope')
+    expected = (1, 'native-vetter', invocation_id, VETTER_CHANNEL_ORIGIN,
+                'openai-codex', 'subscription', sequence)
+    actual = tuple(value[k] for k in ('version', 'invocation_class', 'invocation_id',
+                                      'origin', 'provider', 'billing', 'sequence'))
+    if (actual != expected or type(value['version']) is not int
+            or type(value['sequence']) is not int):
+        raise ModelRoutingError('Native vetter channel route mismatch')
+    body = value['body']
+    allowed = {'model', 'input', 'instructions', 'tools', 'tool_choice',
+               'reasoning', 'parallel_tool_calls'}
+    if (not isinstance(body, dict) or set(body) - allowed or body.get('model') != model
+            or not isinstance(body.get('input'), (str, list))):
+        raise ModelRoutingError('Invalid native vetter inference body')
+    tools = body.get('tools', [])
+    if not isinstance(tools, list) or any(
+            not isinstance(tool, dict) or tool.get('type') != 'function'
+            or set(tool) - {'type', 'name', 'description', 'parameters', 'strict'}
+            for tool in tools):
+        raise ModelRoutingError('Only local function declarations are permitted')
+
+
 def native_endpoint(provider):
     from hermes_cli.auth import DEFAULT_CODEX_BASE_URL
     from hermes_cli.auth_xai import DEFAULT_XAI_OAUTH_BASE_URL
