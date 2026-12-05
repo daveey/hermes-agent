@@ -83,12 +83,21 @@ def test_argv_scrubs_preexisting_destination_environment_without_sender_keys():
     assert args[0] == sys.executable
     result = subprocess.run(wrapped, env=PRIVATE | KEEP, capture_output=True, text=True, timeout=15, check=True)
     env, actual_args = json.loads(result.stdout)
-    assert env == KEEP
+    # Native process startup can add platform metadata (CoreFoundation adds
+    # __CF_USER_TEXT_ENCODING on macOS). Compare the same clean destination
+    # exec, not a Python mapping that predates native process initialization.
+    baseline = subprocess.run(args, env=KEEP, capture_output=True, text=True, timeout=15, check=True)
+    expected_env, _ = json.loads(baseline.stdout)
+    assert {key: expected_env[key] for key in KEEP} == KEEP
+    assert env == expected_env
     assert actual_args == args[4:]
     ordinary = KEEP | {"HERMES_SESSION_SOURCE": "cli", "HERMES_SESSION_SOURCE_EXPLICIT": "1"}
     result = subprocess.run(wrapped, env=ordinary, capture_output=True, text=True, timeout=15, check=True)
     env, actual_args = json.loads(result.stdout)
-    assert env == ordinary
+    baseline = subprocess.run(args, env=ordinary, capture_output=True, text=True, timeout=15, check=True)
+    expected_env, _ = json.loads(baseline.stdout)
+    assert {key: expected_env[key] for key in ordinary} == ordinary
+    assert env == expected_env
     assert actual_args == args[4:]
 
 
