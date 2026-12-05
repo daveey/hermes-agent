@@ -11,6 +11,48 @@ import pytest
 from gateway import quota_readiness as gate
 
 
+@pytest.mark.platforms('linux')
+def test_normal_linux_bundle_publication_runs_actual_helper(quota_home):
+    source = helper(quota_home)
+    bundle = quota_home.parent / '.local/lib/hermes-github-quota' / ('a' * 64)
+    bundle.mkdir(parents=True)
+    bundle.chmod(0o755)
+    target = bundle / 'github_quota.py'
+    target.write_bytes(source.read_bytes())
+    target.chmod(0o644)
+    sibling = bundle / 'quota_retirement.py'
+    sibling.write_text('# owned fixture sibling\n')
+    sibling.chmod(0o644)
+    source.unlink()
+    source.symlink_to(target)
+    assert gate.installed_readiness_helper(quota_home) == target
+    assert gate.enforce_quota_readiness()['cp_read_verified'] is True
+    sibling.unlink()
+    with pytest.raises(gate.QuotaReadinessRefusal):
+        gate.enforce_quota_readiness()
+    sibling.symlink_to(target)
+    with pytest.raises(gate.QuotaReadinessRefusal):
+        gate.enforce_quota_readiness()
+    sibling.unlink()
+    sibling.write_text('# owned fixture sibling\n')
+    sibling.chmod(0o666)
+    with pytest.raises(gate.QuotaReadinessRefusal):
+        gate.enforce_quota_readiness()
+
+
+@pytest.mark.platforms('linux')
+@pytest.mark.parametrize('digest', ['foreign', 'A' * 64, '0' * 63])
+def test_noncanonical_bundle_link_refuses(quota_home, digest):
+    bundle = quota_home.parent / '.local/lib/hermes-github-quota' / digest
+    bundle.mkdir(parents=True)
+    target = bundle / 'github_quota.py'
+    target.write_text('raise AssertionError("must not execute")\n')
+    (quota_home / 'bin/github_quota.py').symlink_to(target)
+    with pytest.raises(gate.QuotaReadinessRefusal):
+        gate.enforce_quota_readiness()
+
+
+
 @pytest.fixture
 def quota_home(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))

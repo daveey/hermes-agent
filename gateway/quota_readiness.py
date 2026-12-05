@@ -19,6 +19,40 @@ class QuotaReadinessRefusal(RuntimeError):
     """An armed physical-home promise cannot currently prove CP-only readiness."""
 
 
+def installed_readiness_helper(root: Path) -> Path:
+    """Regular home helper or the normal Linux content-addressed publication."""
+    helper = root / 'bin/github_quota.py'
+    info = helper.lstat()
+    uid = getattr(os, 'getuid', None)
+    if uid is None or info.st_uid != uid():
+        raise QuotaReadinessRefusal('quota helper custody requires owning POSIX identity')
+    if stat.S_ISLNK(info.st_mode):
+        base = Path.home() / '.local/lib/hermes-github-quota'
+        target = helper.resolve(strict=True)
+        digest = target.parent.name
+        if (sys.platform != 'linux' or target.name != 'github_quota.py'
+                or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest)
+                or base.is_symlink() or target.parent.parent != base
+                or base.stat().st_uid != uid()):
+            raise QuotaReadinessRefusal('quota helper is not the installed Linux bundle')
+        directory = target.parent.lstat()
+        if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != uid()
+                or directory.st_mode & 0o022):
+            raise QuotaReadinessRefusal('quota bundle directory custody mismatch')
+        # A bundle main lazily imports this sibling; attest both physical files
+        # before execution, not the symlink spelling or basename alone.
+        for name in ('github_quota.py', 'quota_retirement.py'):
+            member = target.parent / name
+            item = member.lstat()
+            if (not stat.S_ISREG(item.st_mode) or item.st_uid != uid()
+                    or item.st_nlink != 1 or item.st_mode & 0o022):
+                raise QuotaReadinessRefusal('quota bundle member custody mismatch')
+        helper, info = target, target.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise QuotaReadinessRefusal('quota readiness helper custody mismatch')
+    return helper
+
+
 def enforce_quota_readiness() -> dict | None:
     # Gateway HERMES_HOME may be .bb-hermes or a profile. Quota supervisors use
     # the account's physical ~/.hermes ledger, not that runtime configuration.
@@ -38,14 +72,7 @@ def enforce_quota_readiness() -> dict | None:
             armed = True
         if not armed:
             return None
-        helper = root / 'bin/github_quota.py'
-        info = helper.lstat()
-        uid = getattr(os, 'getuid', None)
-        if uid is None:
-            raise QuotaReadinessRefusal('quota helper custody requires POSIX account identity')
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid()
-                or info.st_nlink != 1):
-            raise QuotaReadinessRefusal('quota readiness helper custody mismatch')
+        helper = installed_readiness_helper(root)
         # Stdlib-only state helper: no runtime bootstrap/install, inherited site
         # hooks, service controls, user/GitHub credential vend, or SQLite read.
         result = subprocess.run(
