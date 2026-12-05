@@ -65,6 +65,60 @@ def test_policy_resolution_defers_literal_class_before_auto_paid_resolver(tmp_pa
     assert model == 'class:deep' and runtime['provider'] == 'auto'
 
 
+@pytest.mark.parametrize('form', ['chat', 'z'])
+@pytest.mark.parametrize('provider', [None, 'auto'])
+@pytest.mark.parametrize('held', ['anthropic', 'openrouter', 'custom'])
+def test_class_launch_does_not_inherit_concrete_provider(tmp_path, monkeypatch, native_pools, form, provider, held):
+    from hermes_cli._parser import build_top_level_parser
+    from hermes_cli.gateway_chat import _requested_policy
+    from gateway.session_policy import build_policy
+    from gateway.session_worker_construct import route_runtime
+    from agent.class_routing.gateway import resolve_gateway_route
+    import agent.class_routing.runtime as class_runtime
+
+    argv = (['chat', '-Q', '--oneshot', '-q', 'probe'] if form == 'chat' else ['-z', 'probe'])
+    argv += ['-m', 'class:deep'] + (['--provider', provider] if provider else [])
+    parser, _, _ = build_top_level_parser()
+    params = dict(_requested_policy(parser.parse_args(argv)), cwd=str(tmp_path))
+    cfg = config()
+    cfg['model'] = {'default': 'old-model', 'provider': held, 'base_url': 'https://old.invalid/v1',
+                    'api_mode': 'chat_completions', 'key_env': 'OLD_KEY', 'context_length': 999999}
+    before = deepcopy(cfg)
+    policy = build_policy(params, cfg, profile_terminal=False)
+    frozen = policy.config()
+    assert frozen['model']['provider'] == 'auto'
+    assert not {'base_url', 'api_mode', 'key_env', 'context_length'} & frozen['model'].keys()
+    runtime, fallback = route_runtime(policy, frozen, policy.model, None)
+    assert runtime == {'provider': 'auto', 'requested_provider': 'auto'} and fallback is None
+    seen = []
+    original = class_runtime.resolve_model_route
+    def record(model, provider, **kwargs):
+        seen.append((model, provider))
+        return original(model, provider, **kwargs)
+    monkeypatch.setattr(class_runtime, 'resolve_model_route', record)
+    model, resolved = resolve_gateway_route(policy.model, runtime, frozen, f'launch-{form}-{provider}-{held}')
+    assert seen == [('class:deep', 'auto')]
+    assert resolved['_class_route']['metadata']['billing_group'] == 'subscription'
+    assert model in {'claude-test', 'gpt-test'}
+    assert cfg == before
+    assert json.loads(policy.request_json).get('provider') == provider
+
+
+@pytest.mark.parametrize('provider', ['anthropic', 'openrouter', 'class:deep/provider:auto'])
+def test_class_launch_explicit_concrete_provider_still_refused(tmp_path, native_pools, provider):
+    from gateway.session_policy import build_policy
+    from gateway.session_worker_construct import route_runtime
+    from agent.class_routing.gateway import resolve_gateway_route
+    from agent.class_routing.policy import ModelRoutingError
+    policy = build_policy(dict(cwd=str(tmp_path), model='class:deep', provider=provider),
+                          config(), profile_terminal=False)
+    runtime, _ = route_runtime(policy, policy.config(), policy.model, None)
+    assert runtime['requested_provider'] == provider
+    with pytest.raises(ModelRoutingError, match='Unknown class or non-auto class provider'):
+        resolve_gateway_route(policy.model, runtime, policy.config(), 'explicit-refused')
+    assert all(not pool.select.called for pool in native_pools.values())
+
+
 def test_fresh_sessions_balance_native_subscription_before_send(tmp_path, monkeypatch, native_pools):
     from agent.class_routing.gateway import resolve_gateway_route, bind_agent, verify_agent_request
     cfg = config()
