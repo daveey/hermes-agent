@@ -66,7 +66,20 @@ def write(ctx, session_id, body):
         raise AuthorityRefusal('stale_epoch')
     cut = UsageCut(ctx)
     if session_id not in cut.versions:
-        raise AuthorityRefusal('not_found')
+        if body.get('auxiliary'):
+            # The dedicated auxiliary writer never creates a session.
+            return
+        from ...conversation.sessions import NewSession
+        from ...core.identity import SessionId
+        from .materialization import create
+        # Match the original accounting row-existence guard using the ordinary
+        # CREATE/KEEP contract. A deletion after our subsequent cut still fails
+        # CAS; a refused or uncertain PUT/usage is never replayed or resurrected.
+        create(ctx, NewSession(session_id=SessionId(session_id), source=body.get('source') or 'unknown',
+                               model=body.get('model')))
+        cut = UsageCut(ctx)
+        if session_id not in cut.versions:
+            raise AuthorityRefusal('not_found')
     out = ctx.transport.request('POST', f'/v1/sessions/{quote(session_id)}/usage', body={
         **body, 'physical_owner': {**ctx.coordination_owner.wire(), 'epoch': epoch},
         'expected_state_version': cut.versions[session_id],
@@ -78,6 +91,11 @@ def write(ctx, session_id, body):
 
 
 class PhysicalUsage(AuroraUsage):
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        from .usage_order import UsageOrder
+        self._order = UsageOrder()
+
     def original_model_usage(self):
         return tuple(row for _, row in UsageCut(self._ctx).ledger)
 
@@ -96,6 +114,8 @@ class PhysicalUsage(AuroraUsage):
         body = {key: getattr(delta.tokens, key) for key in COUNTERS[:-1]}
         body['api_call_count'] = delta.api_call_count
         body['task'] = delta.task or ''
+        if delta.source:
+            body['source'] = delta.source
         for key in ('estimated_cost_usd', 'actual_cost_usd', 'cost_status', 'cost_source', 'pricing_version', 'prompt_cache_clock'):
             value = getattr(delta, key)
             if value is not None:
@@ -110,16 +130,16 @@ class PhysicalUsage(AuroraUsage):
     def queue_usage(self, session_id, delta):
         self._ctx.require_writable()
         try:
-            self._apply_delta(session_id, delta)
+            with self._order.submission():
+                self._apply_delta(session_id, delta)
         except PersistenceError:
             # Preserve the backend-neutral best-effort turn boundary, but never
             # claim a clean drain after losing or refusing an accounting delta.
             # A new CAS is not permission to replay this uncertain delta.
-            self._usage_failed = True
             logging.getLogger(__name__).warning('Physical usage delta not acknowledged for %s', session_id, exc_info=True)
 
     def flush_usage(self, timeout=5.0):
-        return not getattr(self, '_usage_failed', False)
+        return self._order.flush(timeout)
 
     def record_auxiliary_usage(self, session_id, task, *, model=None, billing_provider=None,
                                billing_base_url=None, tokens=TokenCounts(), estimated_cost_usd=None, api_call_count=1):
@@ -132,7 +152,8 @@ class PhysicalUsage(AuroraUsage):
                            ('billing_base_url', billing_base_url), ('estimated_cost_usd', estimated_cost_usd)):
             if value is not None:
                 body[key] = value
-        write(self._ctx, session_id, body)
+        with self._order.submission():
+            write(self._ctx, session_id, body)
 
     def usage_totals(self, query=UsageTotalsQuery()):
         out = self._ctx.transport.request('GET', '/v1/usage/totals', query={

@@ -160,11 +160,14 @@ def test_public_owned_reader_observes_but_never_allocates(install):
         backend.close()
 
 
-def test_disposable_home_retains_legacy_explicit_backend(tmp_path):
+def test_disposable_home_requires_explicit_existing_physical_identity(tmp_path):
     wire = Wire([])
     backend = AuroraBackend(transport=AuroraTransport(wire))
     try:
-        store = backend.open(ProfileScope(tmp_path, 'default'))
-        assert store.runtime._ctx.coordination_owner is None
+        with pytest.raises(StoreUnavailable):
+            backend.open(ProfileScope(tmp_path, 'default'))
+        assert wire.calls == []
+        assert not (tmp_path / 'install_id').exists()
+        assert not list(tmp_path.rglob('*.db'))
     finally:
         backend.close()

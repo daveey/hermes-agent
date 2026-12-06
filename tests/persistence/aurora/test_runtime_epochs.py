@@ -8,6 +8,7 @@ import pytest
 from persistence import AuthorityRefusal, PermanentStoreError, ProfileScope
 from persistence.aurora import AuroraBackend
 from persistence.aurora._transport import AuroraTransport
+from tests.persistence.aurora.legacy_wire import label_store
 
 
 @pytest.fixture
@@ -63,8 +64,8 @@ def test_epoch_profile_binding_and_readback(epoch_plane, tmp_path, monkeypatch):
 
     monkeypatch.setattr(runtime_ownership, "held_by_this_process", lambda home: False)
     monkeypatch.setattr(runtime_ownership, "runtime_lock_held_elsewhere", lambda home: True)
-    runtime = backend.open(ProfileScope(profile_dir=tmp_path / "first", name="first")).runtime
-    other = backend.open(ProfileScope(profile_dir=tmp_path / "second", name="second")).runtime
+    runtime = label_store(backend, ProfileScope(profile_dir=tmp_path / "first", name="first")).runtime
+    other = label_store(backend, ProfileScope(profile_dir=tmp_path / "second", name="second")).runtime
     assert runtime.current_epoch() is None
     assert runtime.begin_epoch(instance_id="owner-a") == 1
     assert runtime.current_epoch() == 1
@@ -82,7 +83,7 @@ def test_foreign_gateway_refuses_epoch_without_http(epoch_plane, tmp_path, monke
     (tmp_path / "gateway.lock").touch()
     monkeypatch.setattr(runtime_ownership, "held_by_this_process", lambda home: False)
     monkeypatch.setattr(runtime_ownership, "runtime_lock_held_elsewhere", lambda home: True)
-    runtime = backend.open(ProfileScope(profile_dir=tmp_path, name="default")).runtime
+    runtime = label_store(backend, ProfileScope(profile_dir=tmp_path, name="default"), read_only=backend._read_only).runtime
     with pytest.raises(AuthorityRefusal) as caught:
         runtime.begin_epoch(instance_id="would-steal")
     assert caught.value.reason == "ownership_conflict"
@@ -95,12 +96,12 @@ def test_read_only_and_invalid_epoch_allocate_nothing(epoch_plane, tmp_path):
     _, calls = epoch_plane
     backend = AuroraBackend(read_only=True)
     try:
-        runtime = backend.open(ProfileScope(profile_dir=tmp_path, name="default")).runtime
+        runtime = label_store(backend, ProfileScope(profile_dir=tmp_path, name="default"), read_only=backend._read_only).runtime
         with pytest.raises(PermanentStoreError):
             runtime.begin_epoch(instance_id="owner")
     finally:
         backend.close()
-    runtime = epoch_plane[0].open(ProfileScope(profile_dir=tmp_path, name="default")).runtime
+    runtime = label_store(epoch_plane[0], ProfileScope(profile_dir=tmp_path, name="default")).runtime
     for invalid in ["", "x" * 1025, None]:
         with pytest.raises(AuthorityRefusal):
             runtime.begin_epoch(instance_id=invalid)

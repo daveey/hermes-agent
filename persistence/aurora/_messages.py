@@ -107,16 +107,12 @@ class AuroraMessages(AuroraAddressedMessages, AuroraSubmissionEvents, AuroraNoti
     def original_messages(self):
         if self._ctx.coordination_owner is None:
             raise CapabilityUnsupported("aurora:original-messages")
-        from .coordination_cp.session_hydration import HydratedSessionRecords
         from .coordination_cp.transcript_reads import TranscriptCut
 
-        sessions = HydratedSessionRecords(self._ctx).rows
-        if not sessions:
-            return ()
-        # The target is a real canonical ID, never a synthetic scope surrogate.
-        # TranscriptCut returns the complete owner cut and only observes the
-        # existing epoch. A stale/absent epoch refuses without allocation.
-        return tuple(TranscriptCut(self._ctx, next(iter(sessions))).rows)
+        # Owner-wide cut verifies message readiness and retained sequence even
+        # when no sessions remain. Never infer completeness from an empty
+        # hydrated catalogue or invent a canonical session ID to select it.
+        return tuple(TranscriptCut(self._ctx, None).rows)
 
     # ── internal helpers ──
 

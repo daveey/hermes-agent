@@ -43,8 +43,12 @@ class TranscriptCut:
         epoch = observation(ctx)['epoch']
         if epoch is None:
             raise AuthorityRefusal('stale_epoch')
-        value = CoordinationClient(ctx.transport, ctx.coordination_owner).call(
-            PATH+'read', session_id=session_id, epoch=epoch)
+        fields = {'epoch': epoch}
+        path = PATH + 'catalog/read'
+        if session_id is not None:
+            fields['session_id'] = session_id
+            path = PATH + 'read'
+        value = CoordinationClient(ctx.transport, ctx.coordination_owner).call(path, **fields)
         _, self.sessions = prepare(value)
         self.rows = [{key: scalar(cell) for key, cell in row.items()}
                      for row in value['source']['messages']]

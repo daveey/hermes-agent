@@ -59,7 +59,9 @@ def completion_server(tmp_path):
     client = ControlPlaneClient(f"http://127.0.0.1:{server.server_port}", token="cp-token")
     backend = AuroraBackend(transport=AuroraTransport(client))
     scope = ProfileScope(tmp_path, "work")
-    store = backend.open(scope)
+    # These are label-route protocol fixtures, not operational constructors.
+    from tests.persistence.aurora.legacy_wire import label_store
+    store = label_store(backend, scope)
     state.repo = store.completions
     state.backend, state.scope = backend, scope
     try:

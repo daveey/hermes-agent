@@ -17,7 +17,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pytest
 
 from persistence import ProfileScope
-import persistence_assembly as assembly
 
 
 STAMP = "2026-12-01T00:00:00+00:00"
@@ -200,8 +199,13 @@ def control_plane(monkeypatch, tmp_path):
 
 @pytest.fixture
 def store(control_plane):
-    with assembly.open_persistence(control_plane.scope, eager=True) as handle:
-        yield handle
+    from persistence.aurora import AuroraBackend
+    from tests.persistence.aurora.legacy_wire import label_store
+    backend = AuroraBackend()
+    try:
+        yield label_store(backend, control_plane.scope)
+    finally:
+        backend.close()
 
 
 @pytest.fixture
