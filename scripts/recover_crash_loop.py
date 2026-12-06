@@ -8,7 +8,7 @@ proves that no gateway runtime is serving work. See docs/crash-loop-recovery.md.
 from __future__ import annotations
 
 import argparse
-import fcntl
+
 import importlib.machinery
 import importlib.util
 import json
@@ -54,7 +54,7 @@ def settled(props):
     path = Path("/sys/fs/cgroup") / group.lstrip("/")
     try:
         files = [path / "cgroup.procs", *path.glob("**/cgroup.procs")]
-        return all(not file.read_text().strip() for file in files)
+        return all(not file.read_text(encoding="utf-8-sig").strip() for file in files)
     except OSError:
         return False
 
@@ -66,6 +66,8 @@ def runtime_locks(homes):
     Do not rewrite publications or lock records. Acquiring one while a runtime
     owns it fails, even if the publication says zero, is dead, or is malformed.
     """
+    import fcntl
+
     with ExitStack() as stack:
         identities = []
         for home in sorted(set(homes)):
@@ -109,7 +111,7 @@ def supervisor_fence(root, timeout, restoration):
     rather than silently stealing it. The operator can restore exact owned bytes
     after establishing the prior apply is settled (documented recovery).
     """
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))  # windows-footgun: ok -- Linux-only recovery
     dropin = runtime / "systemd/user" / f"{UNIT}.d" / DROPIN_NAME
     receipt = root / "cache/core-update/crash-recovery.json"
     before = properties()
