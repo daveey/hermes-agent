@@ -1,0 +1,177 @@
+"""Public creation/accounting use the landed physical wire, never label APIs."""
+from __future__ import annotations
+
+import copy
+import sqlite3
+
+import pytest
+
+from persistence import ProfileScope
+from persistence.aurora import AuroraBackend
+from persistence.aurora.coordination_cp.session_records import _KEYS
+from persistence.aurora.coordination_cp.usage import COLUMNS, UsageCut
+from persistence.conversation.sessions import NewSession
+from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
+from persistence.core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable
+from persistence.core.identity import SessionId
+
+
+def cell(value):
+    if value is None:
+        return ['null', None]
+    if type(value) is int:
+        return ['integer', str(value)]
+    if type(value) is float:
+        return ['real', value.hex()]
+    return ['text', value]
+
+
+def source(sid='canonical-session'):
+    row = dict.fromkeys(_KEYS)
+    row.update(id=sid, source_row_order=1, source='cli', profile_name='default')
+    return {'record': {key: cell(value) for key, value in row.items()}, 'state_version': 7}
+
+
+class Wire:
+    base_url = 'http://127.0.0.1:4'
+
+    def __init__(self):
+        self.calls = []
+        self.value = {'sessions': [source()], 'session_model_usage': []}
+        self.epoch = 3
+        self.error = None
+        self.reply = None
+
+    def request(self, method, path, *, body=None, query=None, **kwargs):
+        self.calls.append((method, path, copy.deepcopy(body), copy.deepcopy(query)))
+        if path.endswith('/latest'):
+            return {'epoch': self.epoch, 'revision': 9, 'instance_id': 'fixture'}
+        if path.endswith('/usage/read'):
+            return copy.deepcopy(self.value)
+        if self.error:
+            raise self.error
+        if self.reply is not None:
+            return self.reply
+        if method == 'PUT':
+            return {'session': {'id': 'canonical-session', 'state_version': 1}}
+        if path.endswith('/usage'):
+            return {'session_id': 'canonical-session', 'state_version': 8}
+        if path == '/v1/usage/totals':
+            return {'tokens': 123, 'cost_usd': 0.0}
+        pytest.fail('Unexpected path '+path)
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def opened(tmp_path, monkeypatch):
+    (tmp_path/'install_id').write_text('a'*32+'\n')
+    def veto(*args, **kwargs):
+        pytest.fail('Runtime SQLite '+str(args))
+    monkeypatch.setattr(sqlite3, 'connect', veto)
+    monkeypatch.setattr(sqlite3.dbapi2, 'connect', veto)
+    wire = Wire()
+    backend = AuroraBackend(transport=wire)
+    store = backend.open(ProfileScope(tmp_path, 'default'))
+    try:
+        yield store, wire
+    finally:
+        backend.close()
+
+
+def test_public_create_uses_owned_put_without_unowned_get(opened):
+    store, wire = opened
+    sid = SessionId('canonical-session')
+    assert store.sessions.create(NewSession(session_id=sid, source='cli', system_prompt='inline')) == sid
+    assert [method for method, _, _, _ in wire.calls] == ['POST', 'PUT']
+    body = wire.calls[-1][2]
+    assert body['physical_owner'] == {'install_id': 'a'*32, 'profile_home': str(store.scope.profile_dir), 'epoch': 3}
+    assert body['metadata']['system_prompt'] == 'inline'
+    assert body['profile_name'] == 'default'
+
+
+@pytest.mark.parametrize('operation', ['create', 'usage'])
+def test_absent_epoch_never_allocates(opened, operation):
+    store, wire = opened
+    wire.epoch = None
+    if operation == 'create':
+        with pytest.raises(AuthorityRefusal, match='stale_epoch'):
+            store.sessions.create(NewSession(session_id=SessionId('canonical-session'), source='cli'))
+    else:
+        store.usage.queue_usage(SessionId('canonical-session'), UsageDelta(tokens=TokenCounts(input_tokens=3)))
+        assert not store.usage.flush_usage()
+    assert len(wire.calls) == 1
+    assert wire.calls[0][1].endswith('/latest')
+
+
+def test_public_usage_single_cas_carries_real_task_route_and_provenance(opened):
+    store, wire = opened
+    store.usage.queue_usage(SessionId('canonical-session'), UsageDelta(tokens=TokenCounts(input_tokens=3),
+        route=BillingRoute(model='actual-model', billing_provider='p', billing_base_url='u', billing_mode='subscription'),
+        task='voice', api_call_count=2, cost_status='known', cost_source='provider', pricing_version='v1', prompt_cache_clock='clock'))
+    assert len(wire.calls) == 3
+    body = wire.calls[-1][2]
+    assert body['expected_state_version'] == 7 and body['physical_owner']['epoch'] == 3
+    assert body['task'] == 'voice' and body['model'] == 'actual-model'
+    assert body['cost_status'] == 'known' and body['prompt_cache_clock'] == 'clock'
+    assert body['billing_mode'] == 'subscription' and body['api_call_count'] == 2
+    assert not any(method == 'PATCH' for method, _, _, _ in wire.calls)
+
+
+@pytest.mark.parametrize('error', [StoreUnavailable('unknown'), AuthorityRefusal('revision_conflict')])
+def test_usage_refusal_or_unknown_never_replays_or_claims_flush(opened, error):
+    store, wire = opened
+    wire.error = error
+    store.usage.queue_usage(SessionId('canonical-session'), UsageDelta(tokens=TokenCounts(input_tokens=3)))
+    assert not store.usage.flush_usage()
+    assert not store.usage.flush_usage()
+    assert len(wire.calls) == 3  # one source cut, one epoch observation, one POST
+    assert sum(path.endswith('/usage') for _, path, _, _ in wire.calls) == 1
+
+
+@pytest.mark.parametrize('reply', [{}, {'session_id':'other', 'state_version':8}, {'session_id':'canonical-session','state_version':9}])
+def test_bad_usage_ack_is_unknown_not_replayed(opened, reply):
+    store, wire = opened
+    wire.reply = reply
+    store.usage.queue_usage(SessionId('canonical-session'), UsageDelta(tokens=TokenCounts(input_tokens=3)))
+    assert not store.usage.flush_usage()
+    assert len(wire.calls) == 3
+
+
+def test_auxiliary_is_one_attribution_only_write(opened):
+    store, wire = opened
+    store.usage.record_auxiliary_usage(SessionId('canonical-session'), 'speech', model='aux', tokens=TokenCounts(output_tokens=4))
+    body = wire.calls[-1][2]
+    assert body['auxiliary'] is True and body['task'] == 'speech'
+    assert body['model'] == 'aux' and body['output_tokens'] == 4 and body['api_call_count'] == 1
+    assert 'actual_cost_usd' not in body
+
+
+def test_totals_qualified_both_dimensions_and_known_zero(opened):
+    store, wire = opened
+    totals = store.usage.usage_totals()
+    assert totals.tokens == 123 and totals.cost_usd == 0.0
+    assert wire.calls[0][3]['install_id'] == 'a'*32
+    assert wire.calls[0][3]['profile_home'] == str(store.scope.profile_dir)
+    assert len(wire.calls) == 1  # no epoch allocation or observation
+
+
+@pytest.mark.parametrize('damage', ['duplicate_session', 'duplicate_order', 'missing_record', 'foreign_ledger', 'duplicate_ledger'])
+def test_invalid_cut_refuses_instead_of_partial_or_projection(opened, damage):
+    store, wire = opened
+    if damage == 'duplicate_session':
+        wire.value['sessions'].append(source())
+    elif damage == 'duplicate_order':
+        wire.value['sessions'].append(source('other'))
+    elif damage == 'missing_record':
+        del wire.value['sessions'][0]['record']['title']
+    else:
+        row = dict.fromkeys(COLUMNS, 0)
+        row.update(session_id='foreign' if damage == 'foreign_ledger' else 'canonical-session',
+            model='m', billing_provider='p', billing_base_url='u', billing_mode='', task='')
+        entry = {'source_row_order':1, 'record':{k:cell(v) for k,v in row.items()}}
+        wire.value['session_model_usage'] = [entry] * (2 if damage == 'duplicate_ledger' else 1)
+    with pytest.raises(PermanentStoreError):
+        UsageCut(store.usage._ctx)
+    assert len(wire.calls) == 1

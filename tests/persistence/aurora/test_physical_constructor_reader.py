@@ -4,7 +4,6 @@ import pytest
 from persistence.aurora import AuroraBackend
 from persistence.aurora import _backend
 from persistence.core.errors import CapabilityUnsupported
-from persistence.conversation.usage import UsageDelta
 from persistence_assembly import open_persistence_reader
 from tests.persistence.aurora import test_session_records_physical as records
 
@@ -36,19 +35,19 @@ def test_selected_home_reader_retains_canonical_id_and_never_allocates_epoch(cp,
     assert not (home / 'aurora-coordination.db').exists()
 
 
-@pytest.mark.parametrize('operation', ['usage', 'queue', 'auxiliary'])
-def test_unported_label_usage_refuses_before_transport_not_cross_home_totals(cp, operation):
+@pytest.mark.parametrize('operation', ['counters', 'billing', 'analytics'])
+def test_unported_label_routes_refuse_before_transport_not_cross_home_data(cp, operation):
     selected_home(cp)
     backend = AuroraBackend(transport=cp.ctx.transport)
     try:
         store = backend.open(cp.ctx.scope)
         with pytest.raises(CapabilityUnsupported):
-            if operation == 'usage':
-                store.usage.usage_totals()
-            elif operation == 'queue':
-                store.usage.queue_usage('canonical-session-id', UsageDelta())
+            if operation == 'counters':
+                store.usage.usage_counters()
+            elif operation == 'billing':
+                store.usage.set_billing_route('canonical-session-id', provider='p', base_url='u')
             else:
-                store.usage.auxiliary_usage_by_task('canonical-session-id')
+                store.usage_analytics.daily_usage(started_after=0)
         assert cp.requests == []
     finally:
         backend.close()

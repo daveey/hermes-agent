@@ -47,7 +47,7 @@ from ..conversation.messages import (
     Watermark,
 )
 from ..core.conventions import RowVisibility
-from ..core.errors import AuthorityRefusal, Conflict, PermanentStoreError, PersistenceError, SessionRowMissing, TurnLeaseLost
+from ..core.errors import AuthorityRefusal, CapabilityUnsupported, Conflict, PermanentStoreError, PersistenceError, SessionRowMissing, TurnLeaseLost
 from ..core.identity import JsonValue, MessageId, SessionId
 from ._base import Context, UnsupportedRepository
 from ._codec import (
@@ -103,6 +103,20 @@ def _to_message_record(row: TranscriptRow) -> MessageRecord:
 class AuroraMessages(AuroraAddressedMessages, AuroraSubmissionEvents, AuroraNotices, UnsupportedRepository):
     _name = "messages"
     _protocol = MessageRepository
+
+    def original_messages(self):
+        if self._ctx.coordination_owner is None:
+            raise CapabilityUnsupported("aurora:original-messages")
+        from .coordination_cp.session_hydration import HydratedSessionRecords
+        from .coordination_cp.transcript_reads import TranscriptCut
+
+        sessions = HydratedSessionRecords(self._ctx).rows
+        if not sessions:
+            return ()
+        # The target is a real canonical ID, never a synthetic scope surrogate.
+        # TranscriptCut returns the complete owner cut and only observes the
+        # existing epoch. A stale/absent epoch refuses without allocation.
+        return tuple(TranscriptCut(self._ctx, next(iter(sessions))).rows)
 
     # ── internal helpers ──
 

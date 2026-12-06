@@ -17,7 +17,7 @@ Applying one delta:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Mapping, Optional, Protocol, runtime_checkable
+from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
 from ..core.identity import JsonValue, SessionId
 
@@ -134,6 +134,14 @@ class PromptCacheClockRecord:
 @runtime_checkable
 class UsageRepository(Protocol):
     """Token and cost accounting of one profile's store; the runtime check is an assembly diagnostic only."""
+
+    def original_model_usage(self) -> tuple[Mapping[str, Any], ...]:
+        """Detached original six-key ledger rows in physical source order; no inference from session totals.
+
+        This observation allocates no epoch, grants no readiness and never drains the usage queue.
+        Missing/unready source raises rather than returning partial or projected accounting.
+        """
+        ...
 
     # ── writes ────────────────────────────────────────────────────────────────
 

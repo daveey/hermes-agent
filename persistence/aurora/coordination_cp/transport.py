@@ -29,6 +29,9 @@ class PhysicalTransport:
         if path.startswith('/v1/coordination/'):
             if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, body=body, query=query, **kwargs)
+        elif path == '/v1/usage/totals' and method == 'GET' and isinstance(query, dict):
+            if all(query.get(k) == v for k, v in self.owner.wire().items()):
+                return self._transport.request(method, path, query=query, **kwargs)
         elif path.startswith('/v1/sessions/') and isinstance(body, dict):
             owner = body.get('physical_owner')
             epoch = owner.get('epoch', body.get('epoch')) if isinstance(owner, dict) else None

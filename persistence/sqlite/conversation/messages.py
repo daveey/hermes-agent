@@ -276,6 +276,15 @@ def _row_outcomes(rows: Sequence[Mapping[str, Any]], count: int) -> tuple[RowOut
 class SQLiteMessageRepository:
     """See the ``persistence.conversation.messages`` protocol for the contract each method implements."""
 
+    def original_messages(self):
+        holder = self._store.holder()
+        with refusals(holder), holder._read_ctx() as conn:
+            rows = tuple(dict(row) for row in conn.execute('SELECT * FROM messages ORDER BY id LIMIT 100001'))
+        if len(rows) > 100000:
+            from ...core.errors import StoreUnavailable
+            raise StoreUnavailable('Original source observation exceeds row budget')
+        return rows
+
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
 

@@ -1149,7 +1149,7 @@ class AuroraWorkerExecutions(UnsupportedRepository):
 def _bind_unsupported_worker_verbs() -> None:
     """Attach explicit refusing methods for remote-only protocol verbs so ``isinstance(..., WorkerExecutionRepository)``
     succeeds under Python 3.12+ ``getattr_static`` protocol checks."""
-    import typing
+    from typing_extensions import get_protocol_members
 
     def _make_refusal(verb: str) -> Callable[..., Any]:
         def _unsupported(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1159,7 +1159,7 @@ def _bind_unsupported_worker_verbs() -> None:
         _unsupported.__name__ = verb
         return _unsupported
 
-    for member in typing.get_protocol_members(WorkerExecutionRepository):
+    for member in get_protocol_members(WorkerExecutionRepository):
         if not hasattr(AuroraWorkerExecutions, member):
             setattr(AuroraWorkerExecutions, member, _make_refusal(member))
 

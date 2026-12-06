@@ -1167,6 +1167,10 @@ class AuroraSessions(UnsupportedRepository):
         ctx.require_writable()
         if spec.profile_name is not None and spec.profile_name != ctx.profile:
             raise AuthorityRefusal("permission_denied", detail="session profile differs from handle scope")
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.materialization import create
+
+            return create(ctx, spec)
         existing = ctx.transport.request("GET", f"/v1/sessions/{quote(spec.session_id)}")
         row = (existing or {}).get("session")
         if isinstance(row, dict) and str(row.get("id")) == str(spec.session_id):

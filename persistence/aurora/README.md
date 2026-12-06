@@ -1,62 +1,47 @@
 # Aurora physical-owner assembly (qualification in progress)
 
-`persistence_assembly` selects this backend for a home whose own persisted
-`config.yaml` sets `persistence.provider: aurora`. Existing legacy cutover flags
-retain their selector behavior. This source change does not change any home's
-configuration, activate a runtime, provision CP domains or migrate source data.
+The public AuroraBackend binds repositories to the requested canonical home and
+its existing root install_id. It never creates identity, local coordination or
+state SQLite, including memory, and never falls back after CP refusal or unknown
+outcomes. Same-name profiles in distinct physical homes remain distinct owners;
+canonical session IDs and existing gateway epoch allocation are unchanged.
+No constructor or reader provisions readiness or allocates a gateway epoch.
 
-Required invariant: distinct physical homes with the same logical profile must
-not share authority, metadata or terminal accounting. Canonical session IDs and
-logical profile metadata must remain unchanged. No runtime repository may open
-SQLite, including memory, or fall back after a CP refusal or unknown outcome.
-Terminal readers must not allocate a gateway epoch.
+Existing CP repository reducers are assembled by coordination_cp/assembly.py.
+Graph writes preserve the allocated epoch instead of promoting authority from
+caller arguments. Metadata, coordination, routing, bindings, workers and hosted
+repositories share the bound owner. PhysicalTransport rejects unqualified label
+routes before HTTP. The landed coordination_owner helper is retained.
 
-Suggested mechanism: `coordination_cp.assembly.PhysicalRepositories` binds the
-requested canonical ProfileScope to the existing root `install_id` plus its exact
-`profile_home`. It reads identity without creating, repairing or cloning it;
-missing or malformed ownership refuses. The requested home's root is resolved
-explicitly, not from the process launch profile. Both writable and read-only
-public constructors use the SQL-free CP coordination, metadata, routing, binding,
-worker, profile-identity and hosted repository classes. Backend closure closes
-all owned transaction handles and the transport. It never creates a local
-`state.db` or `aurora-coordination.db`.
+Current session creation uses the physical CREATE/KEEP PUT contract from CP330
+(ff71a26c1edbacbccae1d794e1c62d98ccfccfe4). Source and projection materialize in
+one server transaction, while graph reserve followed by ensure remains TWO
+transactions, not atomic graph+session publication. Existing source rows remain
+unchanged. Rich session reads retain original prompt joins and canonical IDs.
 
-The existing `open_persistence_reader(Path(home))` directory door is the public
-observation-only accessor; an explicit database-file target still intentionally
-names SQLite. Physical session row reads preserve their canonical IDs through
-the original-record route without allocating an epoch. Health/ready observations
-use the physical latest-epoch read, not profile-label listings. The same physical
-home's gateway lock still guards actual epoch allocation. Public graph reducers
-may not manufacture/promote authority epochs; only the physical runtime allocator
-may do that. Explicit compatibility reducer injection retains its old behavior.
+Usage deltas and dedicated auxiliary reports use the current physical epoch,
+original six-key ledger and session state-version CAS. A refused/unknown delta is
+never retried using a refreshed version. queue_usage retains the best-effort turn
+boundary but flush_usage stays false after any unacknowledged delta. Totals use
+both owner dimensions. recent_route and auxiliary reads use real ledger rows,
+not inferred session attribution. Global counters, set_billing_route, analytics
+and other unported label routes explicitly refuse; these are remaining runtime
+surface gates, not successful parity claims.
 
-## Deliberately unfinished activation gates
+Public original_model_usage and original_messages expose detached bounded source
+observations for daemon consumers. Model usage uses CP330's owner-only source
+cut with no epoch field. Whole-home messages first discover real canonical IDs
+through the original hydrated catalogue, then consume the existing full physical
+transcript cut. This observes/fences the current epoch but never allocates one;
+absent/stale authority refuses. The target is never a fabricated session ID.
 
-This constructor must not be deployed as a complete operational-home cutover.
-Existing adapters still contain unported label-only operations. In particular,
-usage totals/analytics and generic session creation do not yet implement the
-same physical original-source contract as session reads. `PhysicalTransport`
-rejects those requests before HTTP rather than return another same-profile
-home's totals or update an unowned projected row. This explicit refusal is a
-safety boundary, NOT a successful implementation of terminal usage/transcript
-consumer parity. Unsupported operations must be ported and qualified before
-activation; do not replace refusals with empty results, compatibility fallback,
-profile renaming or epoch allocation by a reader.
+Qualification includes public SQLite vetoes, exact-home identity and epoch tests,
+actual core create/get/append/usage plus CPBindings reserve/get and populated
+boot reads over authenticated TCP CP330/disposable PostgreSQL, and daemon usage,
+transcript and settlement readers. SQLite is used only by isolated test oracles.
 
-The daemon's selected-CP usage, transcript and settlement consumers remain a
-separate required part of this card's qualification. They must consume real
-physical-owner data and retain source-cleanup controls, not merely bypass a
-SQLite tripwire. Historical soak waivers do not waive CI, review, identity,
-source custody or correct terminal accounting.
-
-Qualification files:
-
-    bash scripts/run_tests.sh tests/persistence/aurora/test_physical_constructor.py \
-        tests/persistence/aurora/test_physical_constructor_reader.py
-
-These cover public SQLite vetoes, same-profile/distinct-home controlled epochs,
-missing/malformed identity refusal, explicit-root ownership, read-only/closed
-handles, no epoch promotion by worker registration, unavailable CP and the real
-TCP original-record reader. Controlled wire tests are not real CP/PostgreSQL or
-live-runtime acceptance. The existing broader adapter suite still needs migration
-to the physical public contract; do not treat the focused green subset as CI.
+NOT activation-ready: full regressions, numeric/source parity boundaries,
+mutation coverage, exact-head required CI, separate-execution review and guarded
+landing remain mandatory. This change does not edit persistence_assembly.py,
+change any configuration/PRIMARY, deploy, import historical source, stop services
+or delete retained evidence. Source cleanup retention remains a required gate.

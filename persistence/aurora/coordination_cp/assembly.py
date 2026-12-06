@@ -25,6 +25,7 @@ from .routing import CPRouting
 from .transaction import CoordinationClient, GraphTransaction, Owner
 from .transport import PhysicalTransport
 from .workers import CPWorkerExecutions
+from .usage import PhysicalUsage
 
 
 class PhysicalRepositories:
@@ -49,6 +50,7 @@ class PhysicalRepositories:
         self._handles = (graph, profile, hosted, placement, shared, transfer,
                          attachments, shared_attachments, metadata, transport)
         self.repositories = {
+            'usage': PhysicalUsage(self.context),
             'state_meta': metadata,
             'coordination': CPCoordination(profile, self.context),
             'bindings': CPBindings(graph, self.context),
