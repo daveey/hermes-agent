@@ -38,6 +38,9 @@ def test_original_source_is_explicit_not_a_synthesized_reference_cut(backend, ba
         with pytest.raises(CapabilityUnsupported, match='in_memory:original-'):
             read()
     else:
+        # Provision a ready source explicitly. Observation must not initialize
+        # a lazy writable backend's absent evidence as a side effect.
+        store.ready()
         assert read() == ()
 
 
