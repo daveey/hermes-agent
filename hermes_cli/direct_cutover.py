@@ -16,7 +16,7 @@ import sys
 import uuid
 
 from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError, configured_url, configured_token
-from hermes_cli.aurora_env import load_profile_aurora_env
+from hermes_cli.aurora_env import load_profile_aurora_env, first_nonempty, URL_ENV_KEYS, TOKEN_ENV_KEYS
 from hermes_cli.install_identity import _install_id_file_lock
 from persistence import ProfileScope
 from persistence.aurora.coordination_cp.transaction import Owner
@@ -212,7 +212,11 @@ def initialize(client, *, home: str, root_home: str, evidence: str, allocate_epo
 
 
 def configured_client(home: Path, root: Path):
-    env = {**load_profile_aurora_env(root), **load_profile_aurora_env(home), **os.environ}
+    # Resolve aliases within each source before falling back to the next one.
+    # Flattening maps first can pair an override token with a root destination.
+    sources = (os.environ, load_profile_aurora_env(home), load_profile_aurora_env(root))
+    env = {'HERMES_CONTROL_PLANE_URL': first_nonempty(URL_ENV_KEYS, *sources),
+           'HERMES_CONTROL_PLANE_TOKEN': first_nonempty(TOKEN_ENV_KEYS, *sources)}
     url = configured_url(env=env, read_file=True)
     token = configured_token(env=env, read_file=True)
     if not url or not token:
