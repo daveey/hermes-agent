@@ -277,9 +277,10 @@ class SQLiteMessageRepository:
     """See the ``persistence.conversation.messages`` protocol for the contract each method implements."""
 
     def original_messages(self):
-        holder = self._store.holder()
-        with refusals(holder), holder._read_ctx() as conn:
-            rows = tuple(dict(row) for row in conn.execute('SELECT * FROM messages ORDER BY id LIMIT 100001'))
+        from ._original_source import original_source
+        with original_source(self._store) as holder:
+            with refusals(holder), holder._read_ctx() as conn:
+                rows = tuple(dict(row) for row in conn.execute('SELECT * FROM messages ORDER BY id LIMIT 100001'))
         if len(rows) > 100000:
             from ...core.errors import StoreUnavailable
             raise StoreUnavailable('Original source observation exceeds row budget')

@@ -96,10 +96,46 @@ class PhysicalUsage(AuroraUsage):
         from .usage_order import UsageOrder
         self._order = UsageOrder()
 
+    def _flush_for_read(self):
+        import asyncio
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return self.flush_usage()
+        return self.flush_usage(0.)
+
+    @staticmethod
+    def _generation(rows, session_id):
+        return sum(1 for row in rows if row['session_id'] == session_id
+                   and row['active'] == 0 and row['compacted'] == 1)
+
+    def prompt_cache_generation(self, session_id):
+        from .transcript_reads import TranscriptCut
+        cut = TranscriptCut(self._ctx, session_id)
+        return self._generation(cut.rows, session_id)
+
+    def prompt_cache_clock(self, session_id):
+        from ...conversation.usage import PromptCacheClockRecord
+        from .transcript_reads import TranscriptCut
+        self._flush_for_read()
+        cut = TranscriptCut(self._ctx, session_id)
+        row = cut.sessions.get(session_id)
+        if row is None:
+            return None
+        last = None
+        if (row['cache_read_tokens'] or 0) + (row['cache_write_tokens'] or 0) > 0:
+            timestamps = [r['timestamp'] for r in cut.rows if r['session_id'] == session_id
+                          and r['role'] == 'assistant' and r['active'] == 1 and r['timestamp'] is not None]
+            from .original_compression import _order
+            last = max(timestamps, key=_order, default=None)
+        return PromptCacheClockRecord(clock=row['prompt_cache_clock'], last_assistant_at=last,
+                                      generation=self._generation(cut.rows, session_id))
+
     def original_model_usage(self):
         return tuple(row for _, row in UsageCut(self._ctx).ledger)
 
     def recent_route(self, session_id):
+        self._flush_for_read()
         from .original_compression import _order
         rows = [(order, row) for order, row in UsageCut(self._ctx).ledger
                 if row['session_id'] == session_id and row['task'] == ''
@@ -180,8 +216,8 @@ class PhysicalUsage(AuroraUsage):
             if row is None or current in ids:
                 break
             ids.add(current)
-            from ...sqlite.conversation._store.messages import _is_explicit_fork_child_row
-            if _is_explicit_fork_child_row(None, row):
+            from ...sqlite.conversation._store.sessions import _parse_model_config
+            if _parse_model_config(row['model_config']).get('_branched_from'):
                 break
             current = row['parent_session_id']
         buckets = {}

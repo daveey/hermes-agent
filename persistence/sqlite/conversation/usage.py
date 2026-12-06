@@ -57,9 +57,10 @@ class SQLiteUsageRepository:
     """Token and cost accounting of the bound profile's ``state.db``."""
 
     def original_model_usage(self):
-        holder = self._store.holder()
-        with refusals(holder), holder._read_ctx() as conn:
-            rows = tuple(dict(row) for row in conn.execute('SELECT * FROM session_model_usage ORDER BY rowid LIMIT 10001'))
+        from ._original_source import original_source
+        with original_source(self._store) as holder:
+            with refusals(holder), holder._read_ctx() as conn:
+                rows = tuple(dict(row) for row in conn.execute('SELECT * FROM session_model_usage ORDER BY rowid LIMIT 10001'))
         if len(rows) > 10000:
             from ...core.errors import StoreUnavailable
             raise StoreUnavailable('Original source observation exceeds row budget')
