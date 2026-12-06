@@ -183,6 +183,11 @@ def initialize(client, *, home: str, root_home: str, evidence: str, allocate_epo
             receipt = dict(install_id=identity, profile_home=str(target), root_home=str(root),
                            evidence=str(custody), backup_sha256=backup_sha, instance_id='direct-cutover:'+uuid.uuid4().hex)
             atomic_write_text(receipt_path, json.dumps(receipt, sort_keys=True)+'\n', fsync_dir=True, mode=0o600)
+        # A failed mint fsync can leave valid bytes without a receipt. Existing
+        # identity and receipt replay must cross the same strict inode fence;
+        # directory durability alone never confirms the retained file contents.
+        with (root / 'install_id').open('rb') as stream:
+            os.fsync(stream.fileno())
         sync_custody_path(target)
         owner = Owner.existing(root, ProfileScope(profile_dir=target, name='default'))
         body = {**owner.wire(), 'mode': MODE}
