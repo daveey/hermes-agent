@@ -74,6 +74,21 @@ def stamp(path: Path) -> tuple[int, int, int, int]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def sync_custody_path(directory: Path) -> None:
+    """Strictly publish every directory edge, including newly created ancestors.
+
+    The general atomic-write helper intentionally treats directory fsync as
+    best-effort. Sole-copy custody cannot: errors here must abort publication.
+    Repeat on explicit retry so an interrupted attempt cannot bypass this fence.
+    """
+    for path in (directory, *directory.parents):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def retain_backup(home: Path, root: Path, evidence: Path) -> tuple[str, Path]:
     """Two stable byte reads and durable copied bytes, never SQLite recovery/import.
 
@@ -103,6 +118,7 @@ def retain_backup(home: Path, root: Path, evidence: Path) -> tuple[str, Path]:
                 'files': {name: {'sha256': value[1], 'size': value[0][2]} for name, value in before.items()}}
     manifest_path = evidence / 'manifest.json'
     atomic_write_text(manifest_path, json.dumps(manifest, sort_keys=True)+'\n', fsync_dir=True, mode=0o600)
+    sync_custody_path(evidence)
     return digest(manifest_path), manifest_path
 
 
@@ -151,6 +167,7 @@ def initialize(client, *, home: str, root_home: str, evidence: str, allocate_epo
                     or receipt['evidence'] != str(custody) or receipt['root_home'] != str(root)):
                 raise ValueError('Already initialized with different identity or evidence')
             verify_backup(receipt, target, root, custody)
+            sync_custody_path(custody)
         else:
             if identity is None and target != root:
                 raise ValueError('Initialize the explicitly named root home before its profiles')
@@ -166,6 +183,7 @@ def initialize(client, *, home: str, root_home: str, evidence: str, allocate_epo
             receipt = dict(install_id=identity, profile_home=str(target), root_home=str(root),
                            evidence=str(custody), backup_sha256=backup_sha, instance_id='direct-cutover:'+uuid.uuid4().hex)
             atomic_write_text(receipt_path, json.dumps(receipt, sort_keys=True)+'\n', fsync_dir=True, mode=0o600)
+        sync_custody_path(target)
         owner = Owner.existing(root, ProfileScope(profile_dir=target, name='default'))
         body = {**owner.wire(), 'mode': MODE}
         result = client.request('POST', ENSURE, body=body)
@@ -203,7 +221,7 @@ def configured_client(home: Path, root: Path):
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('action', choices=('initialize', 'probe'))
     parser.add_argument('--home', required=True)
     parser.add_argument('--root-home', required=True)
