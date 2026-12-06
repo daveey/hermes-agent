@@ -1,7 +1,9 @@
-"""Public dispatch must retain CP session APIs until physical assembly is selected.
+"""Legacy label adapters retain their explicit protocol contract.
 
-An absent session is an injected external adapter response, never live CP data.
-Every test vetoes SQLite, including in-memory connections.
+Production public construction is always physical; that path is covered by
+physical_constructor and public_runtime_owner. Only these direct legacy fixtures
+use label-only replies. Owned dispatch below still uses the public constructor
+and vetoes both SQLite entrypoints.
 """
 import sqlite3
 

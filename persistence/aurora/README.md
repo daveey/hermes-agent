@@ -22,7 +22,12 @@ unchanged. Rich session reads retain original prompt joins and canonical IDs.
 Usage deltas and dedicated auxiliary reports use the current physical epoch,
 original six-key ledger and session state-version CAS. A refused/unknown delta is
 never retried using a refreshed version. queue_usage retains the best-effort turn
-boundary but flush_usage stays false after any unacknowledged delta. Totals use
+boundary. Submissions from every handle of one backend/home share ticket order,
+including dedicated auxiliary reports; flush_usage has a bounded barrier for all
+previously accepted work and stays false after any unacknowledged write. Missing
+ordinary rows use one owned CREATE/KEEP followed by a fresh source cut and CAS;
+auxiliary observations never create rows. Deletion/CAS failure or uncertain PUT
+never authorizes resurrection or delta replay. Totals use
 both owner dimensions. recent_route and auxiliary reads use real ledger rows,
 not inferred session attribution. Global counters, set_billing_route, analytics
 and other unported label routes explicitly refuse; these are remaining runtime
@@ -30,10 +35,16 @@ surface gates, not successful parity claims.
 
 Public original_model_usage and original_messages expose detached bounded source
 observations for daemon consumers. Model usage uses CP330's owner-only source
-cut with no epoch field. Whole-home messages first discover real canonical IDs
-through the original hydrated catalogue, then consume the existing full physical
-transcript cut. This observes/fences the current epoch but never allocates one;
-absent/stale authority refuses. The target is never a fabricated session ID.
+cut with no epoch field. Whole-home messages require the bounded owner-wide
+`runtime/transcript/catalog/read` cut with the existing owner plus current epoch,
+never a synthetic session ID or an empty hydrated-catalogue shortcut. Message
+readiness and original sequence must be proven even for an empty home.
+
+The transcript catalog route and usage source-placeholder promotion are currently
+blocked on server prerequisite t_e3b259b6f3ed4082. This draft client must not be
+activated against CP330 alone. The new request shape is specified on that card;
+its implementation, review and landing are not implied by client fake-wire tests.
+Observers never allocate epochs, adopt source or create readiness.
 
 Qualification includes public SQLite vetoes, exact-home identity and epoch tests,
 actual core create/get/append/usage plus CPBindings reserve/get and populated

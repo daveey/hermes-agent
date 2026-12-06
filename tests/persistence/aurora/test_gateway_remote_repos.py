@@ -1257,6 +1257,12 @@ def test_remote_registry_exports_all_protocols(remote_plane, no_sqlite):
             assert callable(getattr(repo, attr)), f"{name}.{attr} is not callable"
         if name in full_protocols:
             assert isinstance(repo, proto), f"{name} does not satisfy {proto.__name__}"
+    # Label projections cannot impersonate an original physical source ledger.
+    from persistence.core.errors import CapabilityUnsupported
+    before = len(_state.calls)
+    with pytest.raises(CapabilityUnsupported, match='label-original-model-usage'):
+        repos.usage.original_model_usage()
+    assert len(_state.calls) == before
 
 
 def test_admissions_lifecycle_cursor_pagination_and_claim_witness(remote_plane, no_sqlite):

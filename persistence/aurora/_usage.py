@@ -43,6 +43,10 @@ class AuroraUsage(UnsupportedRepository):
     _name = "usage"
     _protocol = UsageRepository
 
+    def original_model_usage(self):
+        from ..core.errors import CapabilityUnsupported
+        raise CapabilityUnsupported('aurora:label-original-model-usage')
+
     # ── writes ──
 
     def _apply_delta(self, session_id: SessionId, delta: UsageDelta) -> None:
