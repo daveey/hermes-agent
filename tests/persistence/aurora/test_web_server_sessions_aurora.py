@@ -13,8 +13,8 @@ from persistence.core.identity import SessionId
 from persistence.sqlite.conversation._store.local import POLICY_PREFIX
 
 
-def test_open_session_db_at_path_uses_aurora_without_local_state_db(control_plane, monkeypatch):
-    cp = control_plane
+def test_open_session_db_at_path_uses_aurora_without_local_state_db(physical_control_plane, monkeypatch):
+    cp = physical_control_plane
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     scope = assembly.profile_scope(home=cp.home)
     with assembly.open_persistence(scope, eager=True) as writer:
@@ -31,8 +31,8 @@ def test_open_session_db_at_path_uses_aurora_without_local_state_db(control_plan
     assert [row["id"] for row in rows] == ["aurora-web-1"]
 
 
-def test_open_session_db_at_path_ignores_stale_state_db_under_aurora(control_plane, monkeypatch):
-    cp = control_plane
+def test_open_session_db_at_path_ignores_stale_state_db_under_aurora(physical_control_plane, monkeypatch):
+    cp = physical_control_plane
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     scope = assembly.profile_scope(home=cp.home)
     with assembly.open_persistence(scope, eager=True) as writer:
@@ -53,8 +53,8 @@ def test_open_session_db_at_path_ignores_stale_state_db_under_aurora(control_pla
     assert [row["id"] for row in rows] == ["aurora-web-2"]
 
 
-def test_profiles_router_reads_aurora_store_without_local_file(control_plane, monkeypatch):
-    cp = control_plane
+def test_profiles_router_reads_aurora_store_without_local_file(physical_control_plane, monkeypatch):
+    cp = physical_control_plane
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     scope = assembly.profile_scope(home=cp.home)
     with assembly.open_persistence(scope, eager=True) as writer:
@@ -71,7 +71,8 @@ def test_profiles_router_reads_aurora_store_without_local_file(control_plane, mo
     assert [row["id"] for row in rows] == ["aurora-profile-1"]
 
 
-def test_bindings_fallback_reads_legacy_coordination_state_meta(store, control_plane):
+def test_bindings_fallback_reads_legacy_coordination_state_meta(legacy_local_store, control_plane):
+    store = legacy_local_store
     cp = control_plane
     legacy_payload = json.dumps({
         "session_id": "legacy-sess-1",

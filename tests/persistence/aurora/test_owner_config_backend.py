@@ -33,11 +33,11 @@ def test_selected_backend_ownership_beats_local_file(owner_home, monkeypatch):
     assert not (owner_home / "state.db").exists()
 
 
-def test_backend_selects_aurora_for_exact_target_not_local_yaml(control_plane, monkeypatch, no_sqlite):
-    cp = control_plane
+def test_backend_selects_aurora_for_exact_target_not_local_yaml(physical_control_plane, monkeypatch, no_sqlite):
+    cp = physical_control_plane
     for key in ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"):
         monkeypatch.delenv(key, raising=False)
-    cp.home.mkdir(parents=True)
+    cp.home.mkdir(parents=True, exist_ok=True)
     (cp.home / "config.yaml").write_text("persistence:\n  provider: sqlite\n", encoding="utf-8")
     calls = []
 

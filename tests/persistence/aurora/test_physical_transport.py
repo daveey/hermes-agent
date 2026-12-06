@@ -18,6 +18,8 @@ class Wire:
 
 
 @pytest.mark.parametrize('path,body', [
+    ('/v1/runtime/recover', {'epoch': 7,
+        'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
     ('/v1/coordination/runtime/latest', {'install_id': 'a'*32, 'profile_home': '/fixture'}),
     ('/v1/sessions/canonical/admissions', {'epoch': 7,
         'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
@@ -37,6 +39,11 @@ def test_existing_physical_envelopes_forward_unchanged(path, body):
 
 @pytest.mark.parametrize('path,body', [
     ('/v1/runtime/epochs', {'profile_name': 'default'}),
+    ('/v1/runtime/recover', {'epoch': True,
+        'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
+    ('/v1/runtime/recover', {'epoch': 1,
+        'physical_owner': {'install_id': 'a'*32, 'profile_home': '/other'}}),
+    ('/v1/runtime/recover', {'epoch': 1, 'profile_name': 'default'}),
     ('/v1/usage/totals', None),
     ('/v1/coordination/runtime/latest', {'install_id': 'b'*32, 'profile_home': '/fixture'}),
     ('/v1/coordination/runtime/latest', {'install_id': 'a'*32, 'profile_home': '/other'}),

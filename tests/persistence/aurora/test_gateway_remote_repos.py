@@ -1665,10 +1665,8 @@ def test_extended_sessions_and_messages_verbs(remote_plane, no_sqlite):
 def test_turn_lease_cp_sync_pre_creation_and_turn_lease_lost(remote_plane):
     state, _repos, _ro = remote_plane
     state.enforce_turn_lease_strict = True
-    backend = AuroraBackend(transport=state.transport)
-    try:
-        store = backend.open(state.scope)
-
+    from tests.persistence.aurora.legacy_wire import local_label_store
+    with local_label_store(state.transport, state.scope) as store:
         # 1. Pre-creation acquire gets 404 from CP -> held locally & marked pending CP sync.
         assert store.coordination.try_acquire_turn_lease(session_id=SessionId("new-s"), holder="h1", ttl_seconds=60.0) is True
         assert store.coordination.try_acquire_turn_lease(session_id=SessionId("new-s"), holder="h2", ttl_seconds=60.0) is False
@@ -1708,8 +1706,6 @@ def test_turn_lease_cp_sync_pre_creation_and_turn_lease_lost(remote_plane):
         assert mid_ext == MessageId(2)
         assert state.turn_leases["ext-s"]["holder"] == "h-ext"
         store.coordination.release_turn_lease(session_id=SessionId("ext-s"), holder="h-ext")
-    finally:
-        backend.close()
 
 
 def test_atomic_compact_and_transcript_view_query_params(remote_plane, no_sqlite):

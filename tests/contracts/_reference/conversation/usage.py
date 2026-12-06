@@ -121,6 +121,13 @@ def _route_key(task: Optional[str], route: BillingRoute) -> _RouteKey:
 class InMemoryUsageRepository:
     """Reference implementation of the ``UsageRepository`` protocol plus the fixture seeding seam."""
 
+    def original_model_usage(self):
+        # The reference retains normalized attribution, not original ledger
+        # storage classes/order/timestamps; do not manufacture source evidence.
+        from persistence.core.errors import CapabilityUnsupported
+
+        raise CapabilityUnsupported("in_memory:original-model-usage")
+
     def __init__(self, backend: InMemoryBackend) -> None:
         self._backend = backend
 

@@ -20,5 +20,12 @@ class InMemoryMessageRepository(MessageWritesMixin, MessageCompactMixin, Message
                              SessionEventsMixin):
     """See the ``persistence.conversation.messages`` protocol for the contract each method implements."""
 
+    def original_messages(self):
+        # This semantic reference has no original SQL storage cells. Returning
+        # reconstructed NewMessage values would falsely attest raw-source parity.
+        from persistence.core.errors import CapabilityUnsupported
+
+        raise CapabilityUnsupported("in_memory:original-messages")
+
 
 register_repository("messages", InMemoryMessageRepository)

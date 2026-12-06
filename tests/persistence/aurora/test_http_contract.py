@@ -18,21 +18,21 @@ from persistence.core.admin import AdminUnsupported
 
 
 @pytest.mark.parametrize("flag", ["HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"])
-def test_either_flag_selects_remote_without_local_state(control_plane, monkeypatch, no_sqlite, flag):
-    cp = control_plane
+def test_either_flag_selects_remote_without_local_state(physical_control_plane, monkeypatch, no_sqlite, flag):
+    cp = physical_control_plane
     monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
     monkeypatch.delenv("HERMES_AURORA_SESSIONS", raising=False)
     monkeypatch.setenv(flag, "1")
-    assert not cp.home.exists()
+    assert not list(cp.home.glob('*.db'))
     assert assembly.store_location(cp.scope) is None
     with assembly.open_persistence(cp.scope, eager=True) as store:
         store.sessions.create(NewSession(session_id="flag-session", source="cli"))
         assert store.sessions.get("flag-session").session_id == "flag-session"
         assert store.messages.append("flag-session", NewMessage(role="user", content="hello")) == 1
         assert store.messages.read_transcript("flag-session")[0].content == "hello"
-    assert not cp.home.exists()
+    assert not list(cp.home.glob('*.db'))
     assert isinstance(assembly.open_store_admin(cp.scope), AdminUnsupported)
-    assert not cp.home.exists()
+    assert not list(cp.home.glob('*.db'))
 
 
 def test_create_get_and_async_decode_actual_envelopes(store, control_plane):
@@ -183,8 +183,8 @@ def test_foreign_session_writes_refuse_without_mutation(store, control_plane):
 
 
 @pytest.mark.parametrize("operation", ["create", "append", "title", "model", "archive", "pin", "hide", "read"])
-def test_reader_refuses_writes_without_http(control_plane, operation, no_sqlite):
-    cp = control_plane
+def test_reader_refuses_writes_without_http(physical_control_plane, operation, no_sqlite):
+    cp = physical_control_plane
     with assembly.open_persistence_reader(cp.home) as reader:
         operations = {
             "create": lambda: reader.sessions.create(NewSession(session_id="new", source="cli")),
@@ -200,12 +200,14 @@ def test_reader_refuses_writes_without_http(control_plane, operation, no_sqlite)
         with pytest.raises(PermanentStoreError, match="read-only"):
             operations[operation]()
         assert len(cp.calls) == before
-    assert not cp.home.exists()
+    assert not list(cp.home.glob('*.db'))
 
 
-def test_reader_reads_and_unsupported_capabilities_never_fall_back(control_plane, no_sqlite):
-    cp = control_plane
-    cp.sessions["s"] = cp.session_wire("s", "default")
+def test_reader_reads_and_unsupported_capabilities_never_fall_back(physical_control_plane, no_sqlite):
+    cp = physical_control_plane
+    from tests.persistence.aurora.test_session_records_physical import row
+    owner = ('a' * 32, str(cp.home))
+    cp.physical.rows[(owner, 's')] = row('s', profile_name='default')
     with assembly.open_persistence_reader(cp.home) as reader:
         assert reader.sessions.get("s").session_id == "s"
         before = len(cp.calls)
@@ -222,7 +224,7 @@ def test_reader_reads_and_unsupported_capabilities_never_fall_back(control_plane
         assert len(cp.calls) == before
         # DISPLAY view is now implemented and reads cleanly over HTTP without SQLite.
         assert reader.messages.read_transcript("s", TranscriptRead(view=TranscriptView.DISPLAY)) == ()
-    assert not cp.home.exists()
+    assert not list(cp.home.glob('*.db'))
 
 
 @pytest.mark.parametrize("status,error", [(400, AuthorityRefusal), (401, AuthorityRefusal),
@@ -284,8 +286,8 @@ def test_message_reactions_wire_contract(store, control_plane):
     assert (unseen[0].row_id, unseen[0].role, unseen[0].emoji, unseen[0].text) == (42, "assistant", "👍", "hello")
 
 
-def test_message_reactions_refuse_on_read_only_handle(control_plane, no_sqlite):
-    cp = control_plane
+def test_message_reactions_refuse_on_read_only_handle(physical_control_plane, no_sqlite):
+    cp = physical_control_plane
     with assembly.open_persistence_reader(cp.home) as reader:
         before = len(cp.calls)
         with pytest.raises(PermanentStoreError, match="read-only"):

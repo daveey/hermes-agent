@@ -26,6 +26,21 @@ def test_a_store_handle_carries_every_declared_repository(backend, scope_a):
     assert [name for name, protocol in repositories.items() if not isinstance(getattr(store, name, None), protocol)] == []
 
 
+@pytest.mark.parametrize('repository,verb', [
+    ('messages', 'original_messages'), ('usage', 'original_model_usage'),
+])
+def test_original_source_is_explicit_not_a_synthesized_reference_cut(backend, backend_name, scope_a, repository, verb):
+    store = backend.open(scope_a)
+    read = getattr(getattr(store, repository), verb)
+    if backend_name == 'in_memory':
+        # The semantic reference cannot attest SQL storage cells/order. Its
+        # explicit capability refusal is different from a complete empty cut.
+        with pytest.raises(CapabilityUnsupported, match='in_memory:original-'):
+            read()
+    else:
+        assert read() == ()
+
+
 def test_open_binds_a_store_handle_to_one_profile(backend, scope_a, scope_b):
     store_a = backend.open(scope_a)
     store_b = backend.open(scope_b)

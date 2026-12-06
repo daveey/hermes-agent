@@ -85,6 +85,10 @@ def control_plane(monkeypatch, tmp_path):
                 return self.send_json(*state.errors[key])
             if key in state.response_overrides:
                 return self.send_json(200, state.response_overrides[key])
+            if hasattr(state, 'physical'):
+                result = state.physical.dispatch(method, url.path, body or {})
+                if result is not None:
+                    return self.send_json(*result)
             parts = [unquote(p) for p in url.path.strip("/").split("/")]
             if parts == ["v1", "sessions"] and method == "GET":
                 return self.list_sessions(query)
@@ -214,3 +218,26 @@ def no_sqlite(monkeypatch):
         pytest.fail("Aurora must not open a SQLite connection")
     monkeypatch.setattr(sqlite3, "connect", forbidden)
     monkeypatch.setattr(sqlite3.dbapi2, "connect", forbidden)
+
+@pytest.fixture
+def physical_control_plane(control_plane):
+    from tests.persistence.aurora.physical_wire import prepare_home
+
+    prepare_home(control_plane)
+    return control_plane
+
+
+@pytest.fixture
+def legacy_local_store(control_plane):
+    """Explicit retained compatibility adapter, never public backend fallback."""
+    from persistence.aurora import AuroraBackend
+    from persistence.aurora._local import LocalCoordination
+    from tests.persistence.aurora.legacy_wire import label_store
+
+    backend = AuroraBackend()
+    local = LocalCoordination(control_plane.home, read_only=False)
+    try:
+        yield label_store(backend, control_plane.scope, local=local)
+    finally:
+        local.close()
+        backend.close()

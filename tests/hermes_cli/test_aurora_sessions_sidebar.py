@@ -22,6 +22,21 @@ def fake_cp(monkeypatch):
     client = httpx.Client(base_url="http://127.0.0.1:8780", transport=httpx.MockTransport(cp.handler))
     aurora_sessions.set_http_client_for_tests(client)
     monkeypatch.setenv("HERMES_AURORA_SESSIONS", "1")
+    # Presentation tests retain the profile-label HTTP fixture explicitly. The
+    # public physical reader/selector has its own loopback contract tests; this
+    # fake has no original-cell or physical readiness implementation.
+    def label_reader(path, *, read_only):
+        from pathlib import Path
+        from persistence.aurora import AuroraBackend
+        from persistence_assembly import profile_scope
+        from tests.persistence.aurora.legacy_wire import label_store
+
+        backend = AuroraBackend(read_only=read_only)
+        reader = label_store(backend, profile_scope(home=Path(path).parent), read_only=read_only)
+        reader.close = backend.close
+        return reader
+
+    monkeypatch.setattr(profiles_router, "_open_session_db_at_path", label_reader)
     yield cp
     aurora_sessions.set_http_client_for_tests(None)
     client.close()

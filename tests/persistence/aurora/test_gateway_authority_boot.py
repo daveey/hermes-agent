@@ -1,4 +1,8 @@
-"""End-to-end boot test: real initialize_session_authority against assembled AuroraStore."""
+"""Retained legacy-label boot protocol; physical public boot is qualified separately.
+
+The loopback fake deliberately implements the historical label-only server. It
+is not an oracle for physical-owner readiness or the public backend selector.
+"""
 
 from __future__ import annotations
 
@@ -142,7 +146,7 @@ class _FullGatewayCP:
 
 
 @pytest.mark.asyncio
-async def test_initialize_session_authority_boots_cleanly_on_aurora(tmp_path, monkeypatch):
+async def test_initialize_session_authority_legacy_label_protocol(tmp_path, monkeypatch):
     """Real initialize_session_authority + dashboard reads succeed on HERMES_AURORA_PRIMARY=1 with 0 state.db."""
     cp = _FullGatewayCP()
     server = ThreadingHTTPServer(("127.0.0.1", 0), cp.handler_cls())
@@ -160,7 +164,13 @@ async def test_initialize_session_authority_boots_cleanly_on_aurora(tmp_path, mo
         monkeypatch.setenv("HERMES_CP_API_TOKEN", "test-token")
 
         scope = assembly.profile_scope(home=home)
-        store = assembly.open_persistence(scope, eager=True)
+        from persistence.aurora import AuroraBackend
+        from persistence.aurora._local import LocalCoordination
+        from tests.persistence.aurora.legacy_wire import label_store
+
+        backend = AuroraBackend()
+        local = LocalCoordination(home, read_only=False)
+        store = label_store(backend, scope, local=local)
         try:
             # Minimal runner + session_store stubs matching gateway startup contract.
             session_store = SimpleNamespace(
@@ -200,6 +210,7 @@ async def test_initialize_session_authority_boots_cleanly_on_aurora(tmp_path, mo
             assert not (home / "state.db").exists()
         finally:
             store.close()
+            backend.close()
             assembly.close_all_stores()
     finally:
         server.shutdown()
@@ -208,7 +219,7 @@ async def test_initialize_session_authority_boots_cleanly_on_aurora(tmp_path, mo
 
 
 
-def test_aurora_bindings_reserve_creates_matching_session_row(tmp_path, monkeypatch):
+def test_legacy_bindings_reserve_creates_matching_projection(tmp_path, monkeypatch):
     """AuroraBindings.reserve persists the session row in Aurora and enforces profile isolation."""
     from persistence.authority.bindings import NewSessionBinding, local_session_id
     from persistence.core.errors import AuthorityRefusal
@@ -229,7 +240,13 @@ def test_aurora_bindings_reserve_creates_matching_session_row(tmp_path, monkeypa
         monkeypatch.setenv("HERMES_CP_API_TOKEN", "test-token")
 
         scope = assembly.profile_scope(home=home)
-        store = assembly.open_persistence(scope, eager=True)
+        from persistence.aurora import AuroraBackend
+        from persistence.aurora._local import LocalCoordination
+        from tests.persistence.aurora.legacy_wire import label_store
+
+        backend = AuroraBackend()
+        local = LocalCoordination(home, read_only=False)
+        store = label_store(backend, scope, local=local)
         try:
             sid = local_session_id("default", "uid:1000", "req-aurora-reserve-1")
             route = f"agent:main:local:dm:{sid}"
@@ -299,6 +316,7 @@ def test_aurora_bindings_reserve_creates_matching_session_row(tmp_path, monkeypa
             assert cp.sessions[foreign_sid]["profile_name"] == "other-profile"
         finally:
             store.close()
+            backend.close()
             assembly.close_all_stores()
         assert scope.hermes_home_key not in assembly._shared
     finally:
