@@ -175,3 +175,50 @@ def test_invalid_cut_refuses_instead_of_partial_or_projection(opened, damage):
     with pytest.raises(PermanentStoreError):
         UsageCut(store.usage._ctx)
     assert len(wire.calls) == 1
+
+def ledger_entry(order, *, model='m', task='', url='url', calls=1, last=10.):
+    row = dict.fromkeys(COLUMNS, 0)
+    row.update(session_id='canonical-session', model=model, billing_provider='p', billing_base_url=url,
+        billing_mode='subscription', task=task, api_call_count=calls, first_seen=1., last_seen=last,
+        estimated_cost_usd=.5, actual_cost_usd=0., cost_status=None, cost_source=None)
+    return dict(source_row_order=order, record={key:cell(value) for key,value in row.items()})
+
+
+def test_recent_route_uses_true_ledger_and_source_order_not_session_totals(opened):
+    store, wire = opened
+    wire.value['session_model_usage'] = [ledger_entry(1,model='retired',calls=1000),
+        ledger_entry(2,model='current',calls=1),ledger_entry(3,model='aux',task='speech',last=99.)]
+    route = store.usage.recent_route(SessionId('canonical-session'))
+    assert route.route.model == 'current' and route.api_call_count == 1
+    assert len(wire.calls)==1 and wire.calls[0][2].keys()=={'install_id','profile_home'}
+    rows=store.usage.original_model_usage()
+    assert [row['model'] for row in rows]==['retired','current','aux']
+    rows[0]['model']='mutated'
+    assert store.usage.original_model_usage()[0]['model']=='retired'
+
+
+def test_task_and_route_dimensions_are_not_deduped(opened):
+    store, wire = opened
+    wire.value['session_model_usage']=[ledger_entry(1,task='speech',url='u1'),ledger_entry(2,task='speech',url='u2')]
+    for entry in wire.value['session_model_usage']:
+        entry['record']['input_tokens']=cell(7)
+    assert len(store.usage.original_model_usage())==2
+    usage=store.usage.auxiliary_usage_by_task(SessionId('canonical-session'))
+    assert usage['speech'].tokens.input_tokens==14 and usage['speech'].api_call_count==2
+    assert usage['speech'].estimated_cost_usd==1.
+
+
+def test_readonly_usage_refuses_before_any_http(tmp_path):
+    (tmp_path/'install_id').write_text('a'*32+'\n')
+    wire=Wire()
+    backend=AuroraBackend(transport=wire,read_only=True)
+    try:
+        store=backend.open(ProfileScope(tmp_path,'default'))
+        with pytest.raises(PermanentStoreError):
+            store.usage.queue_usage(SessionId('canonical-session'),UsageDelta())
+        with pytest.raises(PermanentStoreError):
+            store.usage.record_auxiliary_usage(SessionId('canonical-session'),'speech')
+        assert wire.calls==[]
+    finally:
+        backend.close()
+
