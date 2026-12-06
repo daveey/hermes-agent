@@ -23,13 +23,19 @@ def _checked(path: Path) -> os.stat_result:
 
 def _inventory(home: Path, root: Path) -> dict[str, Path]:
     files: dict[str, Path] = {}
-    for label, directory, patterns in (
-        ('target', home, ('aurora-coordination.db*',)),
-        ('root', root, ('shared-state.db*', 'async-delegations.db*')),
+    for label, directory, prefixes in (
+        ('target', home, ('aurora-coordination.db',)),
+        ('root', root, ('shared-state.db', 'async-delegations.db')),
     ):
         _checked(directory)
-        for pattern in patterns:
-            for path in sorted(directory.glob(pattern)):
+        # glob suppresses scan errors: unavailable inventory is not empty state.
+        # Materialize under scandir's context so opening AND iteration errors
+        # propagate, and close the handle even after a partial enumeration.
+        with os.scandir(directory) as entries:
+            names = sorted(entry.name for entry in entries)
+        for name in names:
+            if name.startswith(prefixes):
+                path = directory / name
                 if not stat.S_ISREG(_checked(path).st_mode):
                     raise ValueError('Hosted database backups require regular files')
                 files[f'{label}/{path.name}'] = path

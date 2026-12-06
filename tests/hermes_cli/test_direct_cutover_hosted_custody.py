@@ -296,6 +296,41 @@ def test_unknown_ack_explicit_retry_unchanged_custody(layout, monkeypatch):
     assert len(client.calls) == 2
 
 
+@pytest.mark.parametrize('location', ['target', 'root'])
+@pytest.mark.parametrize('failed_pass', [1, 2, 'persistent'])
+def test_inventory_scan_error_refuses_before_network(layout, monkeypatch, location, failed_pass):
+    home, root, evidence, client, originals = layout
+    directory = home if location == 'target' else root
+    original = os.scandir
+    scans = 0
+
+    def scandir(path):
+        nonlocal scans
+        if os.fspath(path) == str(directory):
+            scans += 1
+            if failed_pass == 'persistent' or scans == failed_pass:
+                raise OSError('custody inventory scan failed')
+        return original(path)
+
+    # Inject at the actual filesystem enumeration boundary: glob used to swallow
+    # these errors and could mistake both unavailable inventories for empty ones.
+    monkeypatch.setattr(os, 'scandir', scandir)
+    with pytest.raises(OSError, match='inventory scan failed'):
+        initialize(layout)
+    assert client.calls == []
+    assert (evidence / hosted.SUBDIRECTORY).is_dir()
+    assert not (home / hosted.RECEIPT).exists()
+    assert all(path.read_bytes() == raw for path, raw in originals.items())
+    old_receipt = (home / '.direct-cutover.json').read_bytes()
+    old_manifest = (evidence / 'manifest.json').read_bytes()
+    monkeypatch.undo()
+    with pytest.raises(FileExistsError):
+        initialize(layout)
+    assert client.calls == []
+    assert (home / '.direct-cutover.json').read_bytes() == old_receipt
+    assert (evidence / 'manifest.json').read_bytes() == old_manifest
+
+
 def test_evidence_inside_attachments_refused(layout):
     home, root, _, client, originals = layout
     evidence = home / 'hosted-room-attachments/evidence'
