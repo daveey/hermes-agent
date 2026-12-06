@@ -258,6 +258,7 @@ class AuroraSessions(UnsupportedRepository):
 
     def get(self, session_id: SessionId) -> Optional[SessionRecord]:
         if self._ctx.coordination_owner is not None:
+            self._ctx.flush_usage_for_read(skip_running_loop=True)
             return HydratedSessionRecords(self._ctx, session_id).get(session_id)
         found = self._fetch(session_id)
         return session_record(found[0]) if found else None
@@ -401,6 +402,7 @@ class AuroraSessions(UnsupportedRepository):
 
     def get_model_config_value(self, session_id: SessionId, key: str, default: JsonValue = None) -> JsonValue:
         if self._ctx.coordination_owner is not None:
+            self._ctx.flush_usage_for_read()
             return config_value(self._ctx, session_id, key, default)
         rec = self.get(session_id)
         if rec is None:
@@ -1377,6 +1379,7 @@ class AuroraSessions(UnsupportedRepository):
     def replace_session_config(self, session_id: SessionId, command: ReplaceSessionConfig) -> None:
         self._ctx.require_writable()
         if self._ctx.coordination_owner is not None:
+            self._ctx.flush_usage_for_read()
             config_state(self._ctx, session_id, {'operation':'replace',
                 'config_json':json.dumps(dict(command.model_config)), 'model':command.model})
             return
@@ -1429,6 +1432,7 @@ class AuroraSessions(UnsupportedRepository):
     ) -> None:
         self._ctx.require_writable()
         if self._ctx.coordination_owner is not None:
+            self._ctx.flush_usage_for_read()
             config_state(self._ctx, session_id, {'operation':'model','model':model,
                 'provider':provider,'base_url':base_url,'api_mode':api_mode})
             return

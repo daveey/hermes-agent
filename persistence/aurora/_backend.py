@@ -145,7 +145,7 @@ class AuroraStore:
         self.read_only = read_only
         physical = backend.physical(scope)
         self._owner = physical.owner
-        ctx = physical.context
+        ctx, repositories = physical.bind(scope)
         self.executor = backend.executor
         self.health = AuroraStorageHealth(scope, backend.transport, context=ctx)
         self.aio = AwaitableStore(self)
@@ -153,8 +153,8 @@ class AuroraStore:
         for name, protocol in typing.get_type_hints(PersistenceStore).items():
             if name in _FACTS:
                 continue
-            if name in physical.repositories:
-                repository = physical.repositories[name]
+            if name in repositories:
+                repository = repositories[name]
             elif name in _SERVED and name not in {"usage", "usage_analytics", "search"}:
                 repository = _SERVED[name](ctx)
             else:

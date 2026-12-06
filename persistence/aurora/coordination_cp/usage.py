@@ -94,7 +94,7 @@ class PhysicalUsage(AuroraUsage):
     def __init__(self, ctx):
         super().__init__(ctx)
         from .usage_order import UsageOrder
-        self._order = UsageOrder()
+        self._order = ctx.usage_order if ctx.usage_order is not None else UsageOrder()
 
     def _flush_for_read(self):
         import asyncio

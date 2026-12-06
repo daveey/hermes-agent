@@ -5,6 +5,8 @@ Readers construct the same repositories without allocating a runtime epoch.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 from hermes_constants import get_default_hermes_root
 
 from .._base import Context
@@ -26,6 +28,7 @@ from .transaction import CoordinationClient, GraphTransaction, Owner
 from .transport import PhysicalTransport
 from .workers import CPWorkerExecutions
 from .usage import PhysicalUsage
+from .usage_order import UsageOrder
 
 
 class PhysicalRepositories:
@@ -36,10 +39,11 @@ class PhysicalRepositories:
         self.owner = Owner.existing(root, scope)
         transport = PhysicalTransport(transport, self.owner)
         self.context = Context(transport, scope, read_only, turn_leases=turn_leases,
-                               coordination_owner=self.owner)
+                               coordination_owner=self.owner, usage_order=UsageOrder())
         client = CoordinationClient(transport, self.owner)
         graph = GraphTransaction(client, read_only=read_only, preserve_epoch=True)
         profile = ProfileTransaction(client, read_only=read_only, preserve_epoch=True)
+        self._graph, self._profile = graph, profile
         hosted = HostedGraphTransaction(client, read_only=read_only, preserve_epoch=True)
         placement = HostedPlacementTransaction(client, placement='profile', read_only=read_only)
         shared = HostedPlacementTransaction(client, placement='shared', read_only=read_only)
@@ -64,6 +68,18 @@ class PhysicalRepositories:
             'hosted_room_policy': CPHostedRoomPolicy(placement, shared),
             'hosted_room_attachments': CPHostedRoomAttachments(attachments, shared_attachments),
         }
+
+    def bind(self, scope):
+        """Keep handle labels local while sharing owner, transactions and queue."""
+        if scope == self.context.scope and scope.name == self.context.scope.name:
+            return self.context, self.repositories
+        ctx = replace(self.context, scope=scope)
+        repositories = {**self.repositories,
+            'usage': PhysicalUsage(ctx),
+            'coordination': CPCoordination(self._profile, ctx),
+            'bindings': CPBindings(self._graph, ctx),
+        }
+        return ctx, repositories
 
     def close(self) -> None:
         for handle in self._handles:

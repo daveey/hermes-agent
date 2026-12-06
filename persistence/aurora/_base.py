@@ -10,6 +10,7 @@ from ..core.context import ProfileScope
 from ..core.errors import CapabilityUnsupported, PermanentStoreError
 from ._transport import AuroraTransport, quote
 from .coordination_cp.transaction import Owner
+from .coordination_cp.usage_order import UsageOrder
 
 __all__ = ["Context", "PendingTurnLeases", "UnsupportedRepository", "refuse"]
 
@@ -55,6 +56,22 @@ class Context:
     read_only: bool
     turn_leases: PendingTurnLeases = field(default_factory=PendingTurnLeases, compare=False, repr=False)
     coordination_owner: Owner | None = None
+    usage_order: UsageOrder | None = field(default=None, compare=False, repr=False)
+
+    def flush_usage_for_read(self, *, skip_running_loop: bool = False) -> bool:
+        """Finite exact-reader barrier on this physical holder, never a replay."""
+        if self.usage_order is None:
+            return True
+        if skip_running_loop:
+            import asyncio
+
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                return self.usage_order.flush(0.)
+        return self.usage_order.flush(5.)
 
     def __post_init__(self) -> None:
         if self.coordination_owner is not None and self.coordination_owner.profile_home != str(self.scope.profile_dir):
