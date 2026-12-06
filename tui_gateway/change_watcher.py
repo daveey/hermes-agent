@@ -285,6 +285,11 @@ def _watched_homes() -> tuple[Path, ...]:
     return (_watcher_home(), *_served_profile_homes)
 
 
+_session_home_signals: dict[str, tuple[object, int]] = {}
+_aurora_cursor_cache: dict[tuple[str, str], tuple[float, object]] = {}
+_AURORA_SESSIONS_POLL_S = 2.0
+
+
 def _sessions_sig():
     """Session-table content across the active and served profile stores.
 
@@ -292,10 +297,52 @@ def _sessions_sig():
     never touch this gateway's transports, so their session rows are the shared
     change signal. Hashing only those rows avoids false Desktop refreshes from
     unrelated state.db writes such as gateway heartbeats.
+
+    Aurora-primary homes have no local SQLite file (``store_location`` is None);
+    for those, poll Aurora CP's O(1) ``/v1/state/cursor`` (deduplicated per
+    ``(url, token)`` and throttled to ``_AURORA_SESSIONS_POLL_S``) with the same
+    baseline-preserving failure isolation as ``_projects_sig``.
     """
     from persistence_assembly import profile_scope, store_location
-    locations = (store_location(profile_scope(home=root)) for root in _watched_homes())
-    return tuple(None if location is None else _session_db_content_sig(location) for location in locations)
+    from .session_changes import aurora_cp_target, aurora_state_cursor
+
+    roots = _watched_homes()
+    active = {str(root) for root in roots}
+    for stale in _session_home_signals.keys() - active:
+        del _session_home_signals[stale]
+
+    now = time.monotonic()
+    pass_cursors: dict[tuple[str, str], object] = {}
+    signatures = []
+    for root in roots:
+        location = store_location(profile_scope(home=root))
+        if location is not None:
+            signatures.append(_session_db_content_sig(location))
+            continue
+        key = str(root)
+        previous, generation = _session_home_signals.get(key, (None, 0))
+        try:
+            target = _under_home(key, lambda: aurora_cp_target(root))
+            if target in pass_cursors:
+                revision = pass_cursors[target]
+            else:
+                cached = _aurora_cursor_cache.get(target)
+                if cached is not None and _AURORA_SESSIONS_POLL_S > 0 and now - cached[0] < _AURORA_SESSIONS_POLL_S:
+                    revision = cached[1]
+                else:
+                    revision = aurora_state_cursor(*target)
+                    if len(_aurora_cursor_cache) >= 64:
+                        _aurora_cursor_cache.clear()
+                    _aurora_cursor_cache[target] = (now, revision)
+                pass_cursors[target] = revision
+        except Exception:  # health: allow BLE001 -- isolate unavailable Aurora CP; never invent a change on failure
+            signatures.append((key, generation))
+            continue
+        if previous is not None and revision != previous:
+            generation += 1
+        _session_home_signals[key] = (revision, generation)
+        signatures.append((key, generation))
+    return tuple(signatures)
 
 
 _project_home_signals: dict[str, tuple[object, int]] = {}
