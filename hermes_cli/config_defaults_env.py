@@ -111,6 +111,9 @@ _skill = _category("skill", password=True, advanced=True)
 _setting = _category("setting", password=False, advanced=False)
 
 CARD_PUBLICATION_CREDENTIALS = {
+    "HERMES_CP_BB_OWNER_CHOICE_TOKEN": _setting(
+        "Distinct profile-scoped BB owner input credential; private record/receipt only",
+        "BB owner input token", password=True, advanced=True),
     "HERMES_CP_NOTIFICATION_PRODUCER_KEY": _setting(
         "Profile-scoped Aurora notification producer credential (JSON key id, scope and secret)",
         "Notification producer key", password=True, advanced=True),

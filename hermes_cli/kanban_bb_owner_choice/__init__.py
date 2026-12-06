@@ -1,8 +1,9 @@
 """BB-specific private verifier; not Desktop evidence or execution authority.
 
-Only verify is implemented in this inert prefix. Application and receipt recovery
-must use the canonical Aurora transaction, never a local SQLite substitute.
+Application uses the private canonical Aurora transaction after independent proof
+reads. Receipt recovery is separate; no local SQLite substitute is permitted.
 """
+from .apply import apply
 from .verify import Verified, verify
 
-__all__ = ['Verified', 'verify']
+__all__ = ['Verified', 'apply', 'verify']
