@@ -36,3 +36,40 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) 
         except Exception as exc:
             logger.debug("Restart-loop guard check skipped: %s", exc, exc_info=True)
     return candidates
+
+
+def resume_admission_held(runner: Any, entry: Any, source: Any) -> bool:
+    """Only the routed runtime home may inspect a restored candidate's admission.
+
+    The routing index can outlive its original session (including a history-waived
+    cutover). It is not physical ownership evidence. Check membership before
+    lineage/FIFO reads; never search other homes for an owner or adopt the row.
+    """
+    from gateway.profile_routing import ProfileRouteRejected
+    from gateway.session_authorities import authority_for_home, holds_admission
+    from gateway.session_persistence import authority_persistence
+    from persistence.core.errors import AuthorityRefusal
+
+    # Legacy bare runners have no canonical admission service.
+    if (getattr(runner, 'session_authorities', None) is None
+            and getattr(runner, 'session_authority', None) is None):
+        return False
+    try:
+        home = runner._resolve_profile_home_for_source(source)
+    except ProfileRouteRejected:
+        return True
+    authority = authority_for_home(runner, home)
+    if authority is None or getattr(authority, 'retiring', False):
+        return True
+    try:
+        owned = authority_persistence(authority).sessions.owns_session(entry.session_id)
+    except AuthorityRefusal as exc:
+        if exc.reason != 'owner_mismatch':
+            raise
+        # Only this membership refusal is expected for an old routing hint.
+        # Refusals from the subsequent admission/lineage reads still propagate.
+        logger.warning("Skipping auto-resume of %s: routed store does not own the session", entry.session_id)
+        return True
+    if not owned:
+        return True
+    return holds_admission(authority, entry.session_id)

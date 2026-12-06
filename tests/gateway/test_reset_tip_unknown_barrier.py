@@ -54,11 +54,14 @@ def test_crash_marker_on_a_reset_tip_is_released_for_its_unknown_admission(tmp_p
 
 @pytest.mark.asyncio
 async def test_legacy_resume_skips_a_reset_tip_whose_admission_is_unknown(tmp_path):
+    from gateway.session_authorities import SessionAuthorities
     runner, adapter = make_restart_runner()
     db, authority = _unknown_after_reset(tmp_path, runner)
     with closing(db), closing(authority.persistence):
-        runner.session_authorities = [authority]
         entry = _entry(resume_pending=True, resume_reason='restart_interrupted', last_resume_marked_at=datetime.now())
+        runner.session_authorities = SessionAuthorities(tmp_path)
+        runner.session_authorities.add(tmp_path, authority)
+        runner._resolve_profile_home_for_source = lambda source: tmp_path
         runner.session_store._entries = {entry.session_key: entry}
         adapter.handle_message = AsyncMock()
         assert runner._schedule_resume_pending_sessions() == 0

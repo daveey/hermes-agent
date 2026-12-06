@@ -637,11 +637,6 @@ class GatewayStartupMixin:
             return 0
         scheduled = 0
         for entry in candidates:
-            # Canonical admissions own restart decisions, including unknown pauses.
-            # Legacy synthetic resume must not race their restored FIFO.
-            from gateway.session_authorities import all_authorities, holds_admission
-            if any(holds_admission(authority, entry.session_id) for authority in all_authorities(self)):
-                continue
             # Epoch math: the marker was stamped naive-local by the previous process, possibly
             # on the other side of a DST change; wall-clock subtraction is off by the shift.
             marker = entry.last_resume_marked_at or entry.updated_at
@@ -651,6 +646,11 @@ class GatewayStartupMixin:
             if self._is_session_running(entry.session_key):
                 continue
             source = self._restored_source(entry)
+            # Canonical admissions own restart decisions, including unknown pauses.
+            # The index is a routing hint, not permission to read every home's lineage.
+            from gateway.run_restored_delivery import resume_admission_held
+            if resume_admission_held(self, entry, source):
+                continue
             adapter = self._delivery_adapter_for(source)
             if adapter is None:
                 logger.debug(

@@ -181,8 +181,12 @@ def test_a_secondary_whose_retirement_times_out_keeps_its_lock_but_is_never_star
         # Auto-resume fails closed on the retained store: the entry is held back, never resumed.
         fresh_checks = []
         monkeypatch.setattr("gateway.run._is_fresh_gateway_interruption",
-                            lambda *a, **k: fresh_checks.append(a) or False)
+                            lambda *a, **k: fresh_checks.append(a) or True)
         host.session_authorities = runner.session_authorities
+        host._restored_source = lambda entry: object()
+        host._resolve_profile_home_for_source = lambda source: homes["beta"]
+        host._is_session_running = lambda key: False
+        host._delivery_adapter_for = lambda source: pytest.fail("retiring profile reached delivery")
         for authority in all_authorities(runner):
             if authority is not beta:
                 authority.logical_owner = lambda sid: ""  # no lineage: the bare id is the owner
@@ -192,7 +196,7 @@ def test_a_secondary_whose_retirement_times_out_keeps_its_lock_but_is_never_star
             assert host._schedule_resume_pending_sessions() == 0
         except sqlite3.OperationalError as exc:
             pytest.fail(f"the retained store's read error stopped startup auto-resume: {exc}")
-        assert fresh_checks == [], "an entry the retained store may own went on toward resume"
+        assert fresh_checks == [(None,)]
     finally:
         process_ownership.release(homes["beta"])
 

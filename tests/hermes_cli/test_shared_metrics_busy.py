@@ -247,7 +247,6 @@ def test_an_auto_resumed_chat_counts_toward_its_owning_profiles_peak(tmp_path, m
     launch, beta = tmp_path / "launch", tmp_path / "beta"
     monkeypatch.setenv("HERMES_HOME", str(launch))
     runner, _adapter = make_restart_runner()
-    runner.session_authorities = []
     runner._resolve_profile_home_for_source = lambda source: beta
     entry = SessionEntry(session_key="agent:beta:telegram:dm:c", session_id="s-beta",
                          created_at=datetime.now(), updated_at=datetime.now(),
