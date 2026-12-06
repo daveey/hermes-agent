@@ -1,0 +1,38 @@
+"""Refuse unported label routes before a physical public store can use them.
+
+Owner-bound reducers coexist with legacy adapters during the port. Merely
+passing Context.coordination_owner cannot authorize an adapter which ignores it.
+"""
+from __future__ import annotations
+
+from ...core.errors import CapabilityUnsupported, StoreUnavailable
+from .transaction import Owner
+
+
+class PhysicalTransport:
+    def __init__(self, transport, owner: Owner) -> None:
+        self._transport = transport
+        self.owner = owner
+        self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+
+    @property
+    def base_url(self):
+        return self._transport.base_url
+
+    def request(self, method, path, *, body=None, query=None, **kwargs):
+        if self._closed or getattr(self._transport, '_closed', False):
+            raise StoreUnavailable('aurora backend is closed')
+        fields = body if body is not None else query
+        if path.startswith('/v1/coordination/'):
+            if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
+                return self._transport.request(method, path, body=body, query=query, **kwargs)
+        elif path.startswith('/v1/sessions/') and isinstance(body, dict):
+            owner = body.get('physical_owner')
+            epoch = owner.get('epoch', body.get('epoch')) if isinstance(owner, dict) else None
+            if (isinstance(owner, dict) and all(owner.get(k) == v for k, v in self.owner.wire().items())
+                    and type(epoch) is int and epoch > 0):
+                return self._transport.request(method, path, body=body, query=query, **kwargs)
+        raise CapabilityUnsupported('aurora:physical-owner-route:'+method+' '+path)

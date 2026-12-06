@@ -1,7 +1,7 @@
 """The Aurora backend: one assembled backend over the control plane, one store handle per profile.
 
-Remote verbs are typed control-plane calls; only host-local state_meta uses the explicit auxiliary coordination
-file. There is no local conversation cache or generic query surface. Repositories the control plane cannot serve are present
+Remote verbs are typed, physical-owner control-plane calls. There is no local
+coordination file, conversation cache or generic query surface. Repositories the control plane cannot serve are present
 as attributes whose every verb raises ``CapabilityUnsupported`` naming it, so a caller that reaches one fails loudly
 instead of reading an empty answer or touching SQLite.
 """
@@ -23,8 +23,7 @@ from ..core.context import ProfileScope
 from ..core.errors import CapabilityUnsupported, StoreUnavailable
 from ..core.health import StorageProbe, StorageState
 from ._base import Context, PendingTurnLeases, UnsupportedRepository
-from ._local import LocalCoordination
-from ._local_registry import LOCAL_SERVED
+from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
 from ._transport import AuroraTransport
 from .coordination_cp.transaction import Owner
@@ -99,11 +98,13 @@ def _probe_invalidate(key: Optional[tuple[str, str]]) -> None:
 
 
 class AuroraStorageHealth:
-    """Readiness of the control plane for one profile: one ``limit=0`` listing, no row read, nothing written."""
+    """Read-only CP readiness; assembled stores observe their exact physical owner."""
 
-    def __init__(self, scope: ProfileScope, transport: Optional[AuroraTransport] = None) -> None:
+    def __init__(self, scope: ProfileScope, transport: Optional[AuroraTransport] = None,
+                 *, context: Context | None = None) -> None:
         self._scope = scope
         self._transport = transport or AuroraTransport()
+        self._context = context
 
     def storage_state(self) -> StorageState:
         return StorageState.OK
@@ -111,20 +112,30 @@ class AuroraStorageHealth:
     def probe(self, *, fresh: bool = False) -> StorageProbe:
         if getattr(self._transport, "_closed", False):
             return StorageProbe("degraded", "StoreUnavailable")
-        key = _probe_cache_key(self._transport, self._scope.name)
+        owner = self._context.coordination_owner if self._context else None
+        identity = owner.install_id + ':' + self._scope.hermes_home_key if owner else self._scope.name
+        key = _probe_cache_key(self._transport, identity)
         if not fresh and _probe_cached_ok(key):
             return StorageProbe("ok", None)
         try:
-            self._transport.request("GET", "/v1/sessions", query={"profile_name": self._scope.name, "limit": 0})
+            self.ready_observation()
         except Exception as exc:  # health: allow BLE001 -- a probe reports any failure by class name, never raises
-            _probe_invalidate(_probe_cache_key(self._transport, self._scope.name) or key)
+            _probe_invalidate(key)
             return StorageProbe("degraded", type(exc).__name__)
-        _probe_record_ok(_probe_cache_key(self._transport, self._scope.name) or key)
+        _probe_record_ok(key)
         return StorageProbe("ok", None)
+
+    def ready_observation(self) -> None:
+        if self._context is not None:
+            from ._runtime_physical import observation
+
+            observation(self._context)
+        else:
+            self._transport.request("GET", "/v1/sessions", query={"profile_name": self._scope.name, "limit": 0})
 
 
 class AuroraStore:
-    """One profile's remote conversations/epochs and auxiliary metadata; unported verbs refuse."""
+    """One physical home's CP repositories; unported label routes refuse."""
 
     capabilities = CAPABILITIES
 
@@ -132,51 +143,52 @@ class AuroraStore:
         self._backend = backend
         self.scope = scope
         self.read_only = read_only
+        physical = backend.physical(scope)
+        self._owner = physical.owner
+        ctx = physical.context
         self.executor = backend.executor
-        self.health = AuroraStorageHealth(scope, backend.transport)
+        self.health = AuroraStorageHealth(scope, backend.transport, context=ctx)
         self.aio = AwaitableStore(self)
-        ctx = Context(backend.transport, scope, read_only, turn_leases=backend.turn_leases(scope),
-                      coordination_owner=backend.coordination_owner(scope))
+
         for name, protocol in typing.get_type_hints(PersistenceStore).items():
             if name in _FACTS:
                 continue
-            if name in ("coordination", "bindings"):
-                repository = LOCAL_SERVED[name](backend.local(scope), ctx)
-            elif name in LOCAL_SERVED:
-                repository = LOCAL_SERVED[name](backend.local(scope))
-            elif name in _SERVED:
+            if name in physical.repositories:
+                repository = physical.repositories[name]
+            elif name in _SERVED and name not in {"usage", "usage_analytics", "search"}:
                 repository = _SERVED[name](ctx)
             else:
                 repository = _unsupported(name, protocol, ctx)
             setattr(self, name, repository)
 
     def ready(self) -> None:
-        """Open eagerly: one cheap listing, raising the typed error of an unreachable or refusing control plane."""
+        """Observe the physical owner without provisioning or allocating an epoch."""
         transport = self._backend.transport
         if getattr(self._backend, "_closed", False) or getattr(transport, "_closed", False):
             raise StoreUnavailable("aurora backend is closed")
-        key = _probe_cache_key(transport, self.scope.name)
+        key = _probe_cache_key(transport, self._owner.install_id + ':' + self.scope.hermes_home_key)
         if _probe_cached_ok(key):
             return
         try:
-            transport.request("GET", "/v1/sessions", query={"profile_name": self.scope.name, "limit": 0})
+            self.health.ready_observation()
         except Exception:
-            _probe_invalidate(_probe_cache_key(transport, self.scope.name) or key)
+            _probe_invalidate(key)
             raise
-        _probe_record_ok(_probe_cache_key(transport, self.scope.name) or key)
+        _probe_record_ok(key)
 
     def serves_same_store(self, other: Any) -> bool:
         return (
             isinstance(other, AuroraStore)
             and other.scope == self.scope
+            and other._owner == self._owner
             and other._backend.transport.base_url == self._backend.transport.base_url
         )
 
 
 class AuroraBackend:
-    """Assembled over one control plane. ``stores`` is accepted for assembly symmetry, never read.
+    """One control plane with immutable physical-home ownership, never local SQLite.
 
-    Host-local metadata lives separately in each scope's aurora-coordination.db.
+    ``stores`` is accepted for assembly symmetry, never read.
     """
 
     capabilities = CAPABILITIES
@@ -187,7 +199,7 @@ class AuroraBackend:
         self._lock = threading.Lock()
         self._executor: Optional[ThreadPoolExecutor] = None
         self._closed = False
-        self._locals: dict[str, LocalCoordination] = {}
+        self._physical: dict[str, PhysicalRepositories] = {}
         self._turn_leases: dict[str, PendingTurnLeases] = {}
 
     def turn_leases(self, scope: ProfileScope) -> PendingTurnLeases:
@@ -200,15 +212,18 @@ class AuroraBackend:
                 self._turn_leases[key] = PendingTurnLeases()
             return self._turn_leases[key]
 
-    def local(self, scope: ProfileScope) -> LocalCoordination:
-        """Only host-local repositories use this auxiliary store; construction touches no file."""
+    def physical(self, scope: ProfileScope) -> PhysicalRepositories:
+        """Bind an existing physical owner without provisioning or allocating an epoch."""
+        leases = self.turn_leases(scope)
         with self._lock:
             if self._closed:
                 raise StoreUnavailable("aurora backend is closed")
             key = scope.hermes_home_key
-            if key not in self._locals:
-                self._locals[key] = LocalCoordination(scope.profile_dir, read_only=self._read_only)
-            return self._locals[key]
+            if key not in self._physical:
+                self._physical[key] = PhysicalRepositories(
+                    self.transport, scope, read_only=self._read_only, turn_leases=leases,
+                )
+            return self._physical[key]
 
     @property
     def executor(self) -> ThreadPoolExecutor:
@@ -256,9 +271,9 @@ class AuroraBackend:
         with self._lock:
             self._closed = True
             executor, self._executor = self._executor, None
-            locals_, self._locals = tuple(self._locals.values()), {}
-        for local in locals_:
-            local.close()
+            physical, self._physical = tuple(self._physical.values()), {}
+        for repositories in physical:
+            repositories.close()
         self.transport.close()
         if executor is not None:
             executor.shutdown(wait=False)

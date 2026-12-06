@@ -137,9 +137,10 @@ class GraphTransaction(Generic[S]):
     def _clocks(self, value: Any) -> dict[str, int]:
         return clocks(value)
 
-    def __init__(self, client: CoordinationClient, *, read_only: bool) -> None:
+    def __init__(self, client: CoordinationClient, *, read_only: bool, preserve_epoch: bool = False) -> None:
         self.client = client
         self.read_only = read_only
+        self.preserve_epoch = preserve_epoch
         self._closed = False
         self._lock = threading.RLock()
 
@@ -173,9 +174,12 @@ class GraphTransaction(Generic[S]):
                 current = cast(S, self.snapshot_type.decode({domain: response[domain] for domain in self.domains}))
                 if write and max(revisions.values()) == 2**63 - 1:
                     raise bad()
+                epochs = copy.deepcopy(current.authority['epochs'])
                 reducer = prepare(copy.deepcopy(current))
                 self.ensure_open(write=write)
                 result = reducer(current)
+                if self.preserve_epoch and current.authority['epochs'] != epochs:
+                    raise AuthorityRefusal('stale_epoch', field='runtime_epoch')
                 detached(result)
                 self.ensure_open(write=write)
                 if not write:

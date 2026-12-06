@@ -49,9 +49,9 @@ class HostedGraphTransaction(GraphTransaction[HostedSnapshot]):
     domains = HOSTED_DOMAINS
     snapshot_type = HostedSnapshot
 
-    def __init__(self, client: Any, *, read_only: bool) -> None:
+    def __init__(self, client: Any, *, read_only: bool, preserve_epoch: bool = False) -> None:
         canonical_home(client.owner.profile_home)
-        super().__init__(client, read_only=read_only)
+        super().__init__(client, read_only=read_only, preserve_epoch=preserve_epoch)
 
     def _clocks(self, value: Any) -> dict[str, int]:
         if not isinstance(value, dict) or value.keys() != set(HOSTED_DOMAINS):
@@ -130,9 +130,12 @@ class HostedTransferTransaction(HostedGraphTransaction):
                 current = TransferSnapshot(**vars(base), shared=copy.deepcopy(source))
                 if write and max(clocks.values()) == 2**63-1:
                     raise bad()
+                epochs = copy.deepcopy(current.authority['epochs'])
                 reducer = prepare(copy.deepcopy(current))
                 self.ensure_open(write=write)
                 result = reducer(current)
+                if self.preserve_epoch and current.authority['epochs'] != epochs:
+                    raise AuthorityRefusal('stale_epoch', field='runtime_epoch')
                 detached(result)
                 self.ensure_open(write=write)
                 if current.shared != source:
