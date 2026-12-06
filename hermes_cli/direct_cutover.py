@@ -191,6 +191,10 @@ def initialize(client, *, home: str, root_home: str, evidence: str, allocate_epo
         sync_custody_path(target)
         owner = Owner.existing(root, ProfileScope(profile_dir=target, name='default'))
         body = {**owner.wire(), 'mode': MODE}
+        # Hosted/profile and canonical root-shared domains share this ensure.
+        # Upgrade old receipts without rewriting their original custody bytes.
+        from hermes_cli.direct_cutover_hosted_custody import retain_or_verify
+        retain_or_verify(target, root, custody, owner.install_id)
         result = client.request('POST', ENSURE, body=body)
         if (not isinstance(result, dict) or result.get('ready') is not True
                 or result.keys() != {*body, 'ready'}
