@@ -30,15 +30,17 @@ An existing install_id is read literally and never regenerated or normalized.
 An absent ID is published exclusively only for the exact explicitly named root.
 The local .direct-cutover.json receipt binds the owner, evidence digest and stable
 initializer instance before the HTTP write. Rerun with the same arguments after
-an unknown network outcome; the server receipt permits an exact replay without
-advancing the physical epoch. Changed identity, evidence or backup bytes refuse.
+an unknown network outcome; the CP ensure verifies without resetting populated
+ready domains. Changed identity, evidence or backup bytes refuse.
 Never remove the receipt to evade a refusal. A failure after backup but before
 receipt publication retains the backup for operator inspection.
 
-The authenticated CP operation atomically certifies empty original, graph,
-transcript and usage scopes and uses the existing physical epoch allocator.
-It refuses nonempty scoped data without a matching initializer receipt and never
-rekeys another physical owner. Different installations may use the same absolute
+The authenticated CP ensure atomically certifies only missing EMPTY original,
+graph, transcript and usage domains. It preserves existing qualified rows,
+revisions, raw bytes, sequences and epochs, and refuses nonempty unqualified
+domains. Ensure allocates no runtime epoch. The explicit operator subsequently
+uses the ordinary physical runtime allocator only when no epoch exists, then
+probes readiness. It never rekeys another physical owner. Installations may share
 path spelling; their install IDs keep them independent.
 
 The installed canonical readiness probe performs no initialization or local writes:
@@ -54,3 +56,14 @@ restarts a gateway, imports history, or modifies worker update/census custody.
 Those activation steps remain with the operator/rollout owner. Keep evidence
 outside temporary workspaces: it is the retained historical sole copy after
 subsequent quarantine/removal of live SQLite files.
+
+Isolated launchers call the same implementation through
+`hermes_cli.aurora_bootstrap.ensure_home(home, initialize_identity=False)` after
+propagating their seed install_id. The helper accepts explicit root_home and
+evidence keywords. It uses the canonical root resolver and root/profile CP env
+files, requires explicit evidence for existing state.db*, and retains an empty
+manifest for virgin homes. Missing identity is refused unless explicitly
+authorized with initialize_identity=True. This launcher call performs ONLY the
+shared /v1/coordination/bootstrap/ensure operation, never epoch allocation; normal
+runtime boot allocates its own epoch afterward. The canonical shared wire fixture
+is reference/coordination-bootstrap-ensure-v1.json (also consumed by CP/daemon).

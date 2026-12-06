@@ -15,13 +15,17 @@ import shutil
 import sys
 import uuid
 
-from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError
+from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError, configured_url, configured_token
+from hermes_cli.aurora_env import load_profile_aurora_env
 from hermes_cli.install_identity import _install_id_file_lock
 from persistence import ProfileScope
 from persistence.aurora.coordination_cp.transaction import Owner
+from persistence.core.errors import PersistenceError
 from utils import atomic_write_text
 
 PREFIX = '/v1/coordination/direct-cutover/'
+ENSURE = '/v1/coordination/bootstrap/ensure'
+MODE = 'initialize_empty_missing_domains_v1'
 
 
 def canonical(value: str) -> Path:
@@ -127,7 +131,8 @@ def probe(client, owner: Owner) -> dict:
     return result
 
 
-def initialize(client, *, home: str, root_home: str, evidence: str) -> dict:
+def initialize(client, *, home: str, root_home: str, evidence: str, allocate_epoch: bool = True,
+               initialize_identity: bool = True) -> dict:
     target, root = validate_homes(home, root_home)
     custody = Path(evidence)
     receipt_path = target / '.direct-cutover.json'
@@ -135,6 +140,9 @@ def initialize(client, *, home: str, root_home: str, evidence: str) -> dict:
     # changes, implicit minting, remote epoch override or write replay is involved.
     with _install_id_file_lock(root):
         identity = existing_identity(root)
+        if identity is None and not initialize_identity:
+            raise ValueError('Existing install identity required; initialize_identity is not authorized')
+        replayed = receipt_path.exists()
         if receipt_path.is_symlink():
             raise ValueError('Symlinked initializer receipt')
         if receipt_path.exists():
@@ -159,16 +167,39 @@ def initialize(client, *, home: str, root_home: str, evidence: str) -> dict:
                            evidence=str(custody), backup_sha256=backup_sha, instance_id='direct-cutover:'+uuid.uuid4().hex)
             atomic_write_text(receipt_path, json.dumps(receipt, sort_keys=True)+'\n', fsync_dir=True, mode=0o600)
         owner = Owner.existing(root, ProfileScope(profile_dir=target, name='default'))
-        body = {key: receipt[key] for key in ('install_id', 'profile_home', 'instance_id', 'backup_sha256')}
-        result = client.request('POST', PREFIX+'initialize', body=body)
+        body = {**owner.wire(), 'mode': MODE}
+        result = client.request('POST', ENSURE, body=body)
         if (not isinstance(result, dict) or result.get('ready') is not True
-                or any(result.get(key) != value for key, value in body.items())
-                or type(result.get('epoch')) is not int or result['epoch'] < 1
-                or type(result.get('replayed')) is not bool):
+                or result.keys() != {*body, 'ready'}
+                or any(result.get(key) != value for key, value in body.items())):
             raise ValueError('Unknown initializer acknowledgement; retained receipt permits explicit retry')
+        if not allocate_epoch:
+            return result
+        latest = client.request('POST', '/v1/coordination/runtime/latest', body=owner.wire())
+        if (not isinstance(latest, dict) or type(latest.get('revision')) is not int
+                or latest['revision'] < 0 or 'epoch' not in latest):
+            raise ValueError('Invalid physical runtime observation')
+        if latest['epoch'] is None:
+            # Ordinary physical allocator, never a remote epoch override. No
+            # automatic resend: an unknown outcome is inspected on explicit retry.
+            allocated = client.request('POST', '/v1/coordination/runtime/epochs', body={
+                **owner.wire(), 'instance_id': receipt['instance_id'], 'expected_revision': latest['revision']})
+            if (not isinstance(allocated, dict) or allocated.get('instance_id') != receipt['instance_id']
+                    or type(allocated.get('epoch')) is not int or allocated['epoch'] != 1
+                    or allocated.get('revision') != latest['revision']+1):
+                raise ValueError('Unknown physical epoch allocation acknowledgement')
         readiness = probe(client, owner)
         return {**readiness, 'backup_sha256': receipt['backup_sha256'], 'evidence': str(custody),
-                'replayed': result['replayed']}
+                'replayed': replayed}
+
+
+def configured_client(home: Path, root: Path):
+    env = {**load_profile_aurora_env(root), **load_profile_aurora_env(home), **os.environ}
+    url = configured_url(env=env, read_file=True)
+    token = configured_token(env=env, read_file=True)
+    if not url or not token:
+        raise ValueError('Authenticated control plane is required')
+    return ControlPlaneClient(url, token=token)
 
 
 def main(argv=None) -> int:
@@ -186,16 +217,14 @@ def main(argv=None) -> int:
         parser.error('initialize requires --evidence (new durable directory)')
     try:
         target, root = validate_homes(args.home, args.root_home)
-        client = ControlPlaneClient()
-        if not client.token:
-            raise ValueError('Authenticated control plane is required')
+        client = configured_client(target, root)
         if args.action == 'initialize':
             result = initialize(client, home=str(target), root_home=str(root), evidence=args.evidence)
         else:
             result = probe(client, Owner.existing(root, ProfileScope(profile_dir=target, name='default')))
         print(json.dumps(result, sort_keys=True))
         return 0
-    except (ValueError, OSError, ControlPlaneError) as exc:
+    except (ValueError, OSError, ControlPlaneError, PersistenceError) as exc:
         print(json.dumps({'ready': False, 'error': str(exc)}, sort_keys=True))
         return 1
 

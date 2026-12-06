@@ -1,0 +1,15 @@
+{
+  "method": "POST",
+  "path": "/v1/coordination/bootstrap/ensure",
+  "request": {
+    "install_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "profile_home": "/home/ubuntu/.hermes",
+    "mode": "initialize_empty_missing_domains_v1"
+  },
+  "response": {
+    "install_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "profile_home": "/home/ubuntu/.hermes",
+    "ready": true,
+    "mode": "initialize_empty_missing_domains_v1"
+  }
+}

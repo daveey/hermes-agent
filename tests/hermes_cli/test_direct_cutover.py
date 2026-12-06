@@ -14,16 +14,23 @@ class Client:
         self.calls = []
         self.body = None
         self.failure = False
+        self.epoch = None
+        self.instance = 'runtime'
 
     def request(self, method, path, *, body):
         self.calls.append((method, path, dict(body)))
-        if path.endswith('/initialize'):
-            replayed = self.body is not None
+        if path == cutover.ENSURE:
             self.body = dict(body)
             if self.failure:
                 raise ControlPlaneError('unknown outcome')
-            return dict(ready=True, **body, epoch=1, replayed=replayed)
-        return dict(ready=True, **body, epoch=1, instance_id=self.body['instance_id'])
+            return dict(ready=True, **body)
+        if path.endswith('/latest'):
+            return dict(epoch=self.epoch, revision=0 if self.epoch is None else 1)
+        if path.endswith('/epochs'):
+            self.epoch = 1
+            self.instance = body['instance_id']
+            return dict(epoch=1, revision=1, instance_id=self.instance)
+        return dict(ready=True, **body, epoch=1, instance_id=self.instance)
 
 
 @pytest.fixture
@@ -60,7 +67,7 @@ def test_backup_before_identity_and_idempotent_exact_retry(setup, monkeypatch):
     assert sorted(manifest['files']) == ['state.db', 'state.db-wal']
     assert initialize(setup)['replayed'] is True
     assert (home / 'install_id').read_bytes() == identity
-    assert client.calls[0][2] == client.calls[2][2]
+    assert client.calls[0][2] == client.calls[4][2]
     assert not (home / 'aurora-coordination.db').exists()
 
 
@@ -122,7 +129,7 @@ def test_source_mutation_refuses_before_identity(setup, monkeypatch):
 
     def mutate(source, destination):
         original(source, destination)
-        (home / 'state.db-wal').write_bytes(b'concurrent write')
+        (home / 'state.db').write_bytes(b'concurrent write')
 
     monkeypatch.setattr(cutover.shutil, 'copyfileobj', mutate)
     with pytest.raises(ValueError):
@@ -174,3 +181,50 @@ def test_probe_is_read_only(setup):
     assert cutover.probe(client, owner)['ready'] is True
     assert not evidence.exists() and not (home / '.direct-cutover.json').exists()
     assert [call[1] for call in client.calls] == [cutover.PREFIX+'readiness']
+
+
+def test_shared_launcher_helper_never_allocates_epoch(tmp_path, monkeypatch):
+    from hermes_cli import aurora_bootstrap
+    home = tmp_path / 'isolated'
+    home.mkdir()
+    (home / 'install_id').write_text('a'*32+'\n')
+    client = Client()
+    monkeypatch.setattr(aurora_bootstrap, 'configured_client', lambda *_: client)
+    result = aurora_bootstrap.ensure_home(home)
+    assert result == dict(install_id='a'*32, profile_home=str(home), mode=cutover.MODE, ready=True)
+    assert [call[1] for call in client.calls] == [cutover.ENSURE]
+    assert client.epoch is None and not (home / 'state.db').exists()
+    assert aurora_bootstrap.ensure_home(home) == result
+    assert client.epoch is None
+
+
+def test_shared_helper_missing_identity_requires_explicit_authorization(tmp_path, monkeypatch):
+    from hermes_cli import aurora_bootstrap
+    home = tmp_path / 'isolated'
+    home.mkdir()
+    client = Client()
+    monkeypatch.setattr(aurora_bootstrap, 'configured_client', lambda *_: client)
+    with pytest.raises(ValueError, match='not authorized'):
+        aurora_bootstrap.ensure_home(home)
+    assert client.calls == [] and not (home / 'install_id').exists()
+    assert aurora_bootstrap.ensure_home(home, initialize_identity=True)['ready']
+    assert client.epoch is None
+
+
+def test_existing_epoch_is_not_reallocated(setup):
+    _home, _evidence, client = setup
+    client.epoch = 7
+    initialize(setup)
+    assert not any(call[1].endswith('/epochs') for call in client.calls)
+
+
+def test_named_home_client_resolves_root_env(tmp_path, monkeypatch):
+    root = tmp_path / 'root'
+    profile = root / 'profiles' / 'alpha'
+    profile.mkdir(parents=True)
+    (root / 'aurora-cp.env').write_text('HERMES_CONTROL_PLANE_URL=http://127.0.0.1:4\nHERMES_CONTROL_PLANE_TOKEN=fixture-token\n')
+    for name in ('HERMES_CONTROL_PLANE_URL', 'HERMES_AURORA_CP_URL', 'HERMES_CONTROL_PLANE_TOKEN',
+                 'HERMES_CP_API_TOKEN', 'HERMES_AURORA_CP_TOKEN'):
+        monkeypatch.delenv(name, raising=False)
+    client = cutover.configured_client(profile, root)
+    assert client.base_url == 'http://127.0.0.1:4' and client.token == 'fixture-token'
