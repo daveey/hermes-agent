@@ -2,18 +2,24 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 
 from hermes_cli.kanban_bb_owner_choice.apply import apply
+from hermes_cli.kanban_bb_owner_choice.receipt import receipt
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if len(argv) != 3 or argv[0] != 'owner':
+    commands = {'owner': (2, apply), 'receipt': (1, receipt)}
+    command = commands.get(argv[0]) if argv else None
+    if (command is None or len(argv) != command[0] + 1
+            or (argv[0] == 'receipt' and not re.fullmatch(
+                r'bb-owner-receipt-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', argv[1]))):
         print(json.dumps({'ok': False, 'error': 'usage'}))
         return 64
     try:
-        result = apply(argv[1], argv[2])
+        result = command[1](*argv[1:])
     except Exception:  # health: allow BLE001 -- every private failure is unknown; never leak credentials or proof
         print(json.dumps({'ok': False, 'retryable': True, 'error': 'unavailable'}))
         return 3

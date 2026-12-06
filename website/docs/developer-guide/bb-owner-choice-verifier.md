@@ -30,8 +30,23 @@ CHOICE_ID PROOF_ID` (one command line). It accepts IDs only. Usage exits 64;
 unavailable/invalid evidence or a lost reply exits 3 with unknown/retryable status,
 never a definitive owner refusal. It never retries transport internally. Repeated
 live IDs keep the same canonical immutable operation identity. Terminal originals
-never take this fresh-apply path. Read-only receipt recovery and Board workflow
-registration are separate prefixes, not yet provided by this command.
+never take this fresh-apply path.
+
+Read-only recovery: `hermes --run-module hermes_cli.kanban_bb_owner_choice_runtime
+receipt RECEIPT_QUERY_ID` invokes `kanban_bb_owner_choice.receipt(query_id)`.
+The sole input is the frozen `bb-owner-receipt-<operation_id>` courier ID. Core
+independently reads its authenticated record, validates the configured source
+gateway, local owner profile/route, exact binding and declared choice, and sends
+only task + frozen args to `/v1/private/bb-owner-choice/receipt` using the same
+distinct principal. The query must be leased/waiting for service; its progress
+result is not evidence. The source profile pin is not sender-profile evidence.
+CP matches the complete stored canonical request, including its original choice
+and proof IDs, in a read-only repeatable-read transaction. Core returns only the
+exact persisted public receipt. Missing receipt, mismatched evidence, terminal
+query or transport failure stays unknown (exit 3), never apply, automatic retry,
+terminal-courier reset or a replacement operation. Recovery can read a committed
+receipt even after the original choice or canonical task became terminal; it
+does not re-run the original effect. Board workflow registration remains separate.
 
 No source pin, enrollment, scoped token installation, producer or Desktop alias is
 activated here. D alone owns activation/full-chain installed acceptance.
