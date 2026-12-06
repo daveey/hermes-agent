@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from ..authority.admissions import (
@@ -101,6 +102,11 @@ class AuroraAdmissions(UnsupportedRepository):
 
     def _get_raw(self, admission_id: str) -> Optional[dict[str, Any]]:
         ctx: Context = self._ctx
+        if ctx.coordination_owner is not None:
+            from ._runtime_physical import admissions
+
+            rows = admissions(ctx, admission_id=admission_id)
+            return rows[0] if rows else None
         out = ctx.transport.request(
             "GET", f"/v1/admissions/{quote(admission_id)}",
             query={"profile_name": ctx.profile},
@@ -118,6 +124,10 @@ class AuroraAdmissions(UnsupportedRepository):
     def _list_runtime_raw(self, *, statuses: Optional[Iterable[str]] = None) -> list[dict[str, Any]]:
         """Page ``GET /v1/runtime/admissions`` using keyset ``after_seq`` / ``next_after_seq``."""
         ctx: Context = self._ctx
+        if ctx.coordination_owner is not None:
+            from ._runtime_physical import admissions
+
+            return admissions(ctx, statuses=statuses)
         status_csv = ",".join(sorted(set(statuses))) if statuses else None
         collected: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -149,6 +159,12 @@ class AuroraAdmissions(UnsupportedRepository):
         return collected
 
     def _check_epoch(self, epoch: int) -> None:
+        if self._ctx.coordination_owner is not None:
+            from ._runtime_physical import observation
+
+            if observation(self._ctx)["epoch"] != epoch:
+                raise AuthorityRefusal("stale_epoch", field="epoch")
+            return
         out = self._ctx.transport.request(
             "GET", "/v1/runtime/epochs/latest", query={"profile_name": self._ctx.profile}, entity="runtime_epoch",
         )
@@ -183,6 +199,16 @@ class AuroraAdmissions(UnsupportedRepository):
         if intent not in _VALID_INTENTS:
             raise AuthorityRefusal("invalid_params", field="intent")
         clean_payload = _encode_payload(payload)
+        if ctx.coordination_owner is not None:
+            from ._admission_physical import admit
+
+            out = admit(ctx, epoch=epoch, principal_id=principal_id, session_id=session_id, request_id=request_id,
+                        payload=clean_payload, intent=intent, gate=gate, replaces=replaces, supersedes=supersedes,
+                        hosted=hosted, fold=fold, api_target=api_target)
+            stored = (out or {}).get("admission")
+            if not isinstance(stored, dict):
+                raise PermanentStoreError(f"aurora admit on {session_id!r}: missing admission in response")
+            return admission_record(stored), not bool((out or {}).get("replayed"))
 
         # Exact replays bypass the gate; check existing row only when a gate or pre-insert replacement is present.
         if gate is not None or replaces is not None or supersedes is not None or fold is not None:
@@ -211,7 +237,7 @@ class AuroraAdmissions(UnsupportedRepository):
             f"/v1/sessions/{quote(session_id)}/admissions",
             body={
                 "epoch": epoch,
-                "profile_name": ctx.profile,
+                "profile_name": ctx.profile, **ctx.runtime_fields(),
                 "principal_id": principal_id,
                 "request_id": request_id,
                 "intent": intent,
@@ -237,9 +263,10 @@ class AuroraAdmissions(UnsupportedRepository):
         ctx: Context = self._ctx
         ctx.require_writable()
         _require_text(session_id, "session_id")
-        raise_gate(gate)
+        if ctx.coordination_owner is None:
+            raise_gate(gate)
 
-        if head is None:
+        if head is None and ctx.coordination_owner is None:
             # Explicit head=None asserts that nothing is queued.
             self._check_epoch(epoch)
             pending = self.list(session_id=session_id, pending_only=True)
@@ -251,8 +278,11 @@ class AuroraAdmissions(UnsupportedRepository):
                 return False
             return None
 
-        body: dict[str, Any] = {"epoch": epoch, "profile_name": ctx.profile}
-        if head is not ANY_HEAD:
+        body: dict[str, Any] = {"epoch": epoch, "profile_name": ctx.profile, **ctx.runtime_fields()}
+        if ctx.coordination_owner is not None:
+            decided = gate() if callable(gate) else gate
+            body.update(gate=asdict(decided) if decided is not None else None, expect_empty=head is None)
+        if head is not ANY_HEAD and head is not None:
             body["head_admission_id"] = str(head)
 
         out = ctx.transport.request(
@@ -288,7 +318,7 @@ class AuroraAdmissions(UnsupportedRepository):
         body: dict[str, Any] = {
             "epoch": epoch,
             "generation": generation,
-            "profile_name": ctx.profile,
+            "profile_name": ctx.profile, **ctx.runtime_fields(),
         }
         if queued_owner_epoch is not None:
             body["queued_owner_epoch"] = queued_owner_epoch
@@ -325,7 +355,7 @@ class AuroraAdmissions(UnsupportedRepository):
         body: dict[str, Any] = {
             "epoch": epoch,
             "expected_owner_epoch": epoch,
-            "profile_name": ctx.profile,
+            "profile_name": ctx.profile, **ctx.runtime_fields(),
             "status": "terminal",
             "outcome": outcome,
             "expected_status": "started",
@@ -393,7 +423,7 @@ class AuroraAdmissions(UnsupportedRepository):
             f"/v1/admissions/{quote(admission_id)}",
             body={
                 "epoch": epoch,
-                "profile_name": ctx.profile,
+                "profile_name": ctx.profile, **ctx.runtime_fields(),
                 "status": "terminal",
                 "outcome": "cancelled",
                 "expected_status": "queued",
@@ -416,7 +446,7 @@ class AuroraAdmissions(UnsupportedRepository):
             f"/v1/admissions/{quote(admission_id)}",
             body={
                 "epoch": epoch,
-                "profile_name": ctx.profile,
+                "profile_name": ctx.profile, **ctx.runtime_fields(),
                 "status": "terminal",
                 "outcome": STEERING,
                 "steer_generation": generation,
@@ -439,7 +469,7 @@ class AuroraAdmissions(UnsupportedRepository):
             f"/v1/admissions/{quote(admission_id)}",
             body={
                 "epoch": epoch,
-                "profile_name": ctx.profile,
+                "profile_name": ctx.profile, **ctx.runtime_fields(),
                 "revert_steer": True,
                 "expected_generation": generation,
             },
@@ -482,7 +512,7 @@ class AuroraAdmissions(UnsupportedRepository):
                         body={
                             "epoch": epoch,
                             "expected_owner_epoch": epoch,
-                            "profile_name": ctx.profile,
+                            "profile_name": ctx.profile, **ctx.runtime_fields(),
                             "status": "terminal",
                             "outcome": "interrupted",
                             "expected_status": "terminal",
@@ -524,7 +554,7 @@ class AuroraAdmissions(UnsupportedRepository):
         body: dict[str, Any] = {
             "epoch": epoch,
             "expected_owner_epoch": epoch,
-            "profile_name": ctx.profile,
+            "profile_name": ctx.profile, **ctx.runtime_fields(),
             "status": "unknown",
             "expected_status": "started",
             "expected_generation": generation,
@@ -610,7 +640,7 @@ class AuroraAdmissions(UnsupportedRepository):
                 f"/v1/admissions/{quote(row.admission_id)}",
                 body={
                     "epoch": epoch,
-                    "profile_name": ctx.profile,
+                    "profile_name": ctx.profile, **ctx.runtime_fields(),
                     "expected_status": "queued",
                     "payload": updated_payload,
                 },
@@ -626,7 +656,7 @@ class AuroraAdmissions(UnsupportedRepository):
         out = ctx.transport.request(
             "POST",
             "/v1/runtime/recover",
-            body={"epoch": epoch, "profile_name": ctx.profile},
+            body={"epoch": epoch, "profile_name": ctx.profile, **ctx.runtime_fields()},
             entity="runtime",
         )
         return int((out or {}).get("recovered") or 0)
@@ -658,7 +688,7 @@ class AuroraAdmissions(UnsupportedRepository):
         outcome = captured.outcome if use_captured and captured is not None else "interrupted"
         body: dict[str, Any] = {
             "epoch": epoch,
-            "profile_name": ctx.profile,
+            "profile_name": ctx.profile, **ctx.runtime_fields(),
             "status": "terminal",
             "outcome": outcome,
             "expected_status": "unknown",
@@ -743,6 +773,12 @@ class AuroraAdmissions(UnsupportedRepository):
 
     def list(self, *, session_id: str, pending_only: bool = True) -> list[AdmissionRecord]:
         ctx: Context = self._ctx
+        if ctx.coordination_owner is not None:
+            from ._runtime_physical import admissions
+
+            return [admission_record(row) for row in admissions(
+                ctx, session_id=session_id, statuses=_PENDING_STATUSES if pending_only else None,
+            )]
         rows: list[AdmissionRecord] = []
         seen: set[str] = set()
         after_seq: Optional[int] = None

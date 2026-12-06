@@ -351,18 +351,13 @@ def _own_profile_name(holder: StoreHolder) -> Optional[str]:
     """The profile owning THIS store, from ``db_path`` alone (``<root>/state.db`` → default,
     ``<root>/profiles/<name>/state.db`` → name): a gateway serving a NON-launch profile opens that
     profile's store. None outside the profile tree — NULL beats a fabricated owner."""
+    from ....core.profile_name import profile_name_at_home
+
     try:
-        from hermes_constants import PROFILE_ID_RE, get_default_hermes_root
-        root = get_default_hermes_root().resolve()
-        parent = Path(holder.db_path).resolve().parent
-        if parent == root:
-            return "default"
-        is_profile_dir = parent.parent == root / "profiles"
-        if is_profile_dir and PROFILE_ID_RE.fullmatch(parent.name):
-            return parent.name
+        return profile_name_at_home(Path(holder.db_path).resolve().parent)
     except Exception:  # health: allow BLE001 -- an underivable profile is None
         logger.debug("own-profile derivation failed", exc_info=True)
-    return None
+        return None
 
 
 def _inherit_parent_session_metadata(conn, session_id: str) -> None:

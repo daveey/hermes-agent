@@ -46,9 +46,8 @@ from ..sqlite.conversation._store.local import (
 )
 from ..sqlite.conversation._store.local_migration import LEGACY_PREFIX
 from ..sqlite.conversation._store.retirement import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
-from ..sqlite.authority._local import _row_cwd
 from ._base import Context
-from ._transport import quote
+from ._binding_sessions import BindingSessions
 from ._local import (
     LocalCoordination,
     ensure_routing_table,
@@ -169,72 +168,12 @@ def _lineage_owner_conn(conn: sqlite3.Connection, session_id: str) -> str:
     return session_id
 
 
-class AuroraBindings:
+class AuroraBindings(BindingSessions):
     """Host-local creation receipts, API bindings and lineage tracking on ``aurora-coordination.db``."""
 
     def __init__(self, local: LocalCoordination | WorkerGraphCoordination, ctx: Optional[Context] = None) -> None:
         self._local = local
         self._ctx = ctx
-
-    def _check_aurora_session_ownership(self, session_id: str) -> bool:
-        """Verify write permission and profile ownership before mutating local coordination state.
-
-        Returns True if the session row already exists in Aurora for this profile, False if absent.
-        """
-        if self._ctx is None:
-            return False
-        self._ctx.require_writable()
-        existing = self._ctx.transport.request("GET", f"/v1/sessions/{quote(session_id)}")
-        row = (existing or {}).get("session") if isinstance(existing, dict) else None
-        if isinstance(row, dict) and str(row.get("id")) == session_id:
-            if row.get("profile_name") != self._ctx.profile:
-                raise AuthorityRefusal("permission_denied", detail="session belongs to another profile")
-            return True
-        return False
-
-    def _ensure_aurora_session(
-        self,
-        *,
-        session_id: str,
-        receipt: Mapping[str, Any],
-        entry: Mapping[str, Any],
-        created_source: Optional[str] = None,
-    ) -> bool:
-        """Persist the reserved session row in Aurora if absent. Returns True when newly created."""
-        if self._ctx is None:
-            return False
-        if self._check_aurora_session_ownership(session_id):
-            return False
-        try:
-            started_at = datetime.fromisoformat(str(entry["created_at"])).timestamp()
-        except (KeyError, TypeError, ValueError) as exc:
-            raise AuthorityRefusal("storage_unavailable") from exc
-        policy = receipt.get("policy") or {}
-        origin = entry.get("origin") or {}
-        cwd = _row_cwd(policy) if "cwd" in policy else None
-        metadata: dict[str, Any] = {
-            "created_source": created_source or policy.get("source"),
-            "user_id": receipt.get("principal_id"),
-            "session_key": receipt.get("route"),
-            "chat_id": origin.get("chat_id"),
-            "chat_type": "dm",
-            "origin": dict(origin) if isinstance(origin, Mapping) else None,
-        }
-        body: dict[str, Any] = {
-            "source": policy.get("source"),
-            "profile_name": self._ctx.profile,
-            "model": policy.get("model"),
-            "cwd": cwd,
-            "started_at": started_at,
-            "metadata": {k: v for k, v in metadata.items() if v is not None},
-        }
-        self._ctx.transport.request(
-            "PUT",
-            f"/v1/sessions/{quote(session_id)}",
-            body={k: v for k, v in body.items() if v is not None},
-            entity_id=session_id,
-        )
-        return True
 
     # ── writes ──────────────────────────────────────────────────────────────
 

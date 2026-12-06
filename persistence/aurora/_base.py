@@ -9,6 +9,7 @@ from typing import Any, Callable, NoReturn, Optional
 from ..core.context import ProfileScope
 from ..core.errors import CapabilityUnsupported, PermanentStoreError
 from ._transport import AuroraTransport, quote
+from .coordination_cp.transaction import Owner
 
 __all__ = ["Context", "PendingTurnLeases", "UnsupportedRepository", "refuse"]
 
@@ -53,6 +54,14 @@ class Context:
     scope: ProfileScope
     read_only: bool
     turn_leases: PendingTurnLeases = field(default_factory=PendingTurnLeases, compare=False, repr=False)
+    coordination_owner: Owner | None = None
+
+    def __post_init__(self) -> None:
+        if self.coordination_owner is not None and self.coordination_owner.profile_home != str(self.scope.profile_dir):
+            raise PermanentStoreError('Physical runtime owner does not match the bound profile home')
+
+    def runtime_fields(self) -> dict[str, Any]:
+        return {} if self.coordination_owner is None else {'physical_owner': self.coordination_owner.wire()}
 
     @property
     def profile(self) -> str:

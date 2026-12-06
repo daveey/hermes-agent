@@ -43,6 +43,7 @@ _REFUSAL_REASONS = frozenset({
     "invalid_params", "session_idle", "session_busy", "admission_started", "unknown_execution",
     "ownership_conflict", "permission_denied", "runtime_coordination_required", "storage_unavailable",
     "turn_lease_lost", "session_deleted", "notice_receiver_not_enrolled",
+
     'foreign_or_missing_session',
     'completion_authority_unavailable', 'store_id_mismatch', 'card_not_found',
     'card_session_mismatch', 'snapshot_overflow', 'current_run_lease_expired',
@@ -82,6 +83,7 @@ _REFUSAL_REASONS = frozenset({
     'invalid_payload',
     'payload_digest_mismatch',
 
+    "owner_mismatch", "epoch_exhausted", "revision_exhausted", "runtime_draining",
 })
 _TRANSIENT_STATUSES = frozenset({408, 429, 502, 503, 504})
 _BUSY_STATUSES = frozenset({429, 503})
@@ -201,11 +203,15 @@ class AuroraTransport:
     @staticmethod
     def _translate(exc: Any, status: Optional[int], entity: str, entity_id: str) -> Exception:
         reason, text = _detail(exc)
+        envelope = getattr(exc, "detail", None)
+        details = envelope.get("detail") if isinstance(envelope, Mapping) else None
+        field = details.get("field") if isinstance(details, Mapping) else None
+        field = field if isinstance(field, str) else None
         message = f"aurora {status}: {text or exc}"
         if status is None:
             return StoreUnavailable(str(exc))
         if status in (400, 422):
-            return AuthorityRefusal(reason or "invalid_params", detail=text)
+            return AuthorityRefusal(reason or "invalid_params", field=field, detail=text)
         if status in (401, 403):
             return AuthorityRefusal("permission_denied", detail=text)
         if status == 404:
@@ -214,7 +220,7 @@ class AuroraTransport:
             if reason in {"lock_busy", "lineage_conflict"}:
                 return TransientStoreError(message, reason=reason)
             if reason in _REFUSAL_REASONS:
-                return AuthorityRefusal(str(reason), detail=text)
+                return AuthorityRefusal(str(reason), field=field, detail=text)
             return Conflict(entity, entity_id)
         if status in _TRANSIENT_STATUSES:
             return TransientStoreError(message, reason="busy" if status in _BUSY_STATUSES else None)

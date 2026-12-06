@@ -76,7 +76,7 @@ class Remote:
 @pytest.fixture
 def owned_graph(monkeypatch):
     for key in ('HERMES_CONTROL_PLANE_URL', 'HERMES_AURORA_CP_URL', 'AURORA_CP_URL', 'HERMES_CP_URL'):
-        monkeypatch.setenv(key, 'http://127.0.0.1:1')
+        monkeypatch.setenv(key, 'http://127.0.0.1:4')
     state = SimpleNamespace(snapshot=empty(), reads=0, replaces=0, lock=threading.RLock(),
                             before_replace=None, read_reply=None, replace_reply=None, requests=[])
 
@@ -89,21 +89,28 @@ def owned_graph(monkeypatch):
             assert body.pop('install_id') == 'a'*32 and body.pop('profile_home') == '/fixture'
             with state.lock:
                 state.requests.append((self.path, copy.deepcopy(body)))
+                if '/pick-observation/' in self.path:
+                    assert body.pop('session_id') == state.snapshot['observation']['session_id']
                 if self.path.endswith('/read'):
                     assert not body
                     state.reads += 1
                     response = (200, copy.deepcopy(state.snapshot)) if state.read_reply is None else state.read_reply
                 else:
-                    assert self.path.endswith('/replace')
+                    assert self.path.endswith(('/replace', '/commit'))
                     state.replaces += 1
                     if state.before_replace is not None:
                         state.before_replace(state, body)
-                    if body.pop('expected_revisions') != state.snapshot['revisions']:
+                    expected = body.pop('expected_revisions')
+                    changed_target = (self.path.endswith('/commit') and body['observation'] != state.snapshot['observation'])
+                    if expected != state.snapshot['revisions'] or changed_target:
                         response = (409, {'detail': {'reason': 'revision_conflict'}})
                     else:
                         revisions = {d: old+1 for d, old in state.snapshot['revisions'].items()}
                         state.snapshot = {'revisions': revisions, **copy.deepcopy(body)}
                         response = (200, {'revisions': revisions})
+                        if self.path.endswith('/commit'):
+                            state.snapshot['observation']['revision'] += 1
+                            response[1]['session_revision'] = state.snapshot['observation']['revision']
                     if state.replace_reply is not None:
                         response = state.replace_reply
             status, payload = response

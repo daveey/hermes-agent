@@ -39,7 +39,7 @@ def test_order_null_raw_bigint_and_composite_roundtrip(owned_graph):
             found = [{'key': 'z', 'value': '"one layer"'}, {'key': 'a', 'value': 'raw 🌊'}]
         else:
             row = {name: None if kind.endswith('?') else
-                   'raw 🌊 { not json' if kind == 's' else 0.25 if kind == 'f' else -(2**63)
+                   'raw 🌊 { not json' if kind in ('s', 'u') else 0.25 if kind == 'f' else -(2**63)
                    for name, kind in table.columns.items()}
             found = [row]
             if table.sql == 'runtime_epoch':

@@ -40,6 +40,9 @@ from ..core.errors import AuthorityRefusal, PermanentStoreError
 from ..core.identity import SessionId
 from ._base import Context, UnsupportedRepository
 from ._transport import quote
+from .coordination_cp.chat_picks import ChatPickCommit
+from .coordination_cp.deferred_acceptance import DeferredAcceptance
+from .coordination_cp.runtime_state import RuntimeState
 
 __all__ = ["AuroraRuntime"]
 
@@ -65,7 +68,7 @@ def _not_found(session_id: str) -> AuthorityRefusal:
     return AuthorityRefusal("not_found", field="session_id", detail=f"session {session_id} not found")
 
 
-class AuroraRuntime(UnsupportedRepository):
+class _SessionRuntime(UnsupportedRepository):
     """``SessionRuntimeRepository`` backed by the control plane's ``/v1/runtime`` and ``/v1/sessions/{id}/mutate`` routes."""
 
     _name = "runtime"
@@ -85,6 +88,10 @@ class AuroraRuntime(UnsupportedRepository):
         if (not held_by_this_process(home) and (home / "gateway.lock").exists()
                 and runtime_lock_held_elsewhere(home)):
             raise AuthorityRefusal("ownership_conflict", field="runtime_epoch")
+        if self._ctx.coordination_owner is not None:
+            from ._runtime_physical import allocate
+
+            return allocate(self._ctx, instance_id)
         out = self._ctx.transport.request("POST", "/v1/runtime/epochs", body={
             "profile_name": self._ctx.profile, "instance_id": instance_id,
         })
@@ -94,6 +101,10 @@ class AuroraRuntime(UnsupportedRepository):
         return value
 
     def current_epoch(self) -> int | None:
+        if self._ctx.coordination_owner is not None:
+            from ._runtime_physical import observation
+
+            return observation(self._ctx)["epoch"]
         out = self._ctx.transport.request("GET", "/v1/runtime/epochs/latest",
                                           query={"profile_name": self._ctx.profile})
         value = (out or {}).get("epoch")
@@ -212,7 +223,7 @@ class AuroraRuntime(UnsupportedRepository):
 
         body: dict[str, Any] = {
             "epoch": epoch,
-            "profile_name": ctx.profile,
+            "profile_name": ctx.profile, **ctx.runtime_fields(),
             "principal_id": principal_id,
             "request_id": request_id,
             "expected_revision": expected_revision,
@@ -379,7 +390,7 @@ class AuroraRuntime(UnsupportedRepository):
             f"/v1/sessions/{quote(session_id)}/mutate",
             body={
                 "epoch": epoch,
-                "profile_name": ctx.profile,
+                "profile_name": ctx.profile, **ctx.runtime_fields(),
                 "principal_id": key,
                 "request_id": params.request_id,
                 "expected_revision": params.expected_revision,
@@ -428,7 +439,7 @@ class AuroraRuntime(UnsupportedRepository):
                 f"/v1/sessions/{quote(session_id)}/mutate",
                 body={
                     "epoch": epoch,
-                    "profile_name": ctx.profile,
+                    "profile_name": ctx.profile, **ctx.runtime_fields(),
                     "principal_id": "aurora-policy-refresh",
                     "request_id": f"policy-refresh:{generation}:{uuid.uuid4().hex}",
                     "expected_revision": record.runtime_revision,
@@ -658,3 +669,7 @@ class AuroraRuntime(UnsupportedRepository):
                     seen_children.add(cid)
                     children.append(cid)
         return DeleteFootprint(targets=tuple(ordered_targets), children=tuple(children))
+
+
+class AuroraRuntime(ChatPickCommit, DeferredAcceptance, RuntimeState, _SessionRuntime):
+    """Public runtime: physical raw coordination state and typed remote session operations."""

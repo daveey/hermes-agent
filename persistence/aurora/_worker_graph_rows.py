@@ -24,7 +24,7 @@ class Table:
 
 TABLES = (
     Table('metadata', 'entries', 'coordination', {'key': 's', 'value': 's'}, ('key',)),
-    Table('authority', 'receipts', 'state_meta', {'key': 's', 'value': 's?'}, ('key',)),
+    Table('authority', 'receipts', 'state_meta', {'key': 'u', 'value': 'u?'}, ('key',)),
     Table('authority', 'targets', 'binding_targets', {
         'session_id': 's', 'owner_id': 's', 'source': 's', 'route': 's?', 'title': 's?',
         'parent_session_id': 's?', 'started_at': 'f', 'ended_at': 'f?', 'end_reason': 's?',
@@ -89,8 +89,10 @@ def revision(value: Any) -> int:
 def valid_value(value: Any, kind: str) -> bool:
     if value is None:
         return kind.endswith('?')
-    if kind[0] == 's':
-        if not isinstance(value, str) or '\x00' in value:
+    if kind[0] in ('s', 'u'):
+        # Only original raw state_meta cells use u: CP stores their strict UTF-8
+        # bytes in BYTEA (receipt-bytes schema). Other PG TEXT still rejects NUL.
+        if not isinstance(value, str) or (kind[0] == 's' and '\x00' in value):
             return False
         try:
             value.encode('utf-8')
@@ -107,8 +109,8 @@ def valid_value(value: Any, kind: str) -> bool:
         return False
 
 
-def rows(value: Any, table: Table) -> list[dict[str, Any]]:
-    if not isinstance(value, list) or len(value) > table.cap:
+def rows(value: Any, table: Table, *, bounded: bool = True) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or (bounded and len(value) > table.cap):
         raise bad()
     seen = set()
     for row in value:
@@ -125,7 +127,7 @@ def rows(value: Any, table: Table) -> list[dict[str, Any]]:
     return value
 
 
-def snapshots(value: Any) -> dict[str, Any]:
+def snapshots(value: Any, *, bounded: bool = True) -> dict[str, Any]:
     if not isinstance(value, dict) or value.keys() != set(DOMAINS):
         raise bad()
     for domain in DOMAINS:
@@ -133,7 +135,7 @@ def snapshots(value: Any) -> dict[str, Any]:
         if not isinstance(value[domain], dict) or value[domain].keys() != expected:
             raise bad()
     for table in TABLES:
-        rows(value[table.domain][table.label], table)
+        rows(value[table.domain][table.label], table, bounded=bounded)
     executions = {row['execution_id'] for row in value['workers']['executions']}
     if any(row['execution_id'] not in executions for row in value['workers']['receipts']):
         raise bad()

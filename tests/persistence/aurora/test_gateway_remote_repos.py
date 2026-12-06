@@ -1441,15 +1441,8 @@ def test_lineage_compression_child_and_counters(remote_plane, no_sqlite):
     child_rows = repos.messages.read_transcript(SessionId("child"))
     assert [r.content for r in child_rows] == ["summary", "after watermark"]
 
-    # Compression counters round-trip through /compression-state.
-    repos.lineage.set_compression_fallback_streak(SessionId("child"), 2)
-    repos.lineage.set_compression_ineffective_count(SessionId("child"), 3)
-    assert repos.lineage.increment_compression_overload_streak(SessionId("child")) == 1
-    repos.lineage.set_compression_recovery_deadline(SessionId("child"), 1800000000.0)
-    assert repos.lineage.compression_fallback_streak(SessionId("child")) == 2
-    assert repos.lineage.compression_ineffective_count(SessionId("child")) == 3
-    assert repos.lineage.compression_overload_streak(SessionId("child")) == 1
-    assert repos.lineage.compression_recovery_deadline(SessionId("child")) == 1800000000.0
+    # Counter round-trips require the original owner/source CAS, not this
+    # projection-only fixture: see test_compression_counters_physical.py.
     assert repos.lineage.stamp_legacy_compression_chains() == 0
 
     # Orphaned compression reopen works when no child exists.

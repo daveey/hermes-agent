@@ -15,6 +15,7 @@ from ..conversation.messages import (
     CompactionResult,
     CompressionCooldown,
     ConversationMessage,
+    ConversationPeer,
     ConversationRequest,
     ConversationRevision,
     CooldownSnapshot,
@@ -61,6 +62,7 @@ from ._codec import (
     transcript_row,
 )
 from ._sessions import AuroraSessions
+from ._message_addressed import AuroraAddressedMessages
 from ._notices import AuroraNotices
 from ._submission_events import AuroraSubmissionEvents
 from ._transport import quote
@@ -98,7 +100,7 @@ def _to_message_record(row: TranscriptRow) -> MessageRecord:
     )
 
 
-class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepository):
+class AuroraMessages(AuroraAddressedMessages, AuroraSubmissionEvents, AuroraNotices, UnsupportedRepository):
     _name = "messages"
     _protocol = MessageRepository
 
@@ -197,6 +199,10 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     ) -> MessageId:
         ctx: Context = self._ctx
         ctx.require_writable()
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_rows import append
+            return append(ctx, session_id, message, turn_lease_holder=turn_lease_holder,
+                          turn_lease_ttl_seconds=turn_lease_ttl_seconds)
         if not AuroraSessions(ctx).owns_session(session_id):
             raise SessionRowMissing(session_id)
         stored = self._post_message(
@@ -218,6 +224,10 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     ) -> BatchAppendResult:
         ctx: Context = self._ctx
         ctx.require_writable()
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_batch import append_batch
+            return append_batch(ctx, session_id, messages, turn_lease_holder=turn_lease_holder,
+                                chunk_rows=chunk_rows, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
         if not messages:
             return BatchAppendResult(outcomes=())
         if not AuroraSessions(ctx).owns_session(session_id):
@@ -282,6 +292,10 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     def append_delegation_delivery(self, session_id: SessionId, delivery: DelegationDelivery) -> MessageId:
         ctx: Context = self._ctx
         ctx.require_writable()
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_detached import append
+            kind = 'hidden' if delivery.metadata.get('presentation_suppressed') else 'async_delegation_complete'
+            return append(ctx,session_id,delivery.content,kind,delivery.metadata,delegation=True)
         if not AuroraSessions(ctx).owns_session(session_id):
             raise SessionRowMissing(session_id)
         existing = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ALL, include_lineage=True))
@@ -310,6 +324,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     ) -> MessageId:
         ctx: Context = self._ctx
         ctx.require_writable()
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_detached import append
+            return append(ctx,session_id,content,display_kind,{**metadata,'completion_admission':admission_id})
         if not AuroraSessions(ctx).owns_session(session_id):
             raise SessionRowMissing(session_id)
         existing = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ALL, include_lineage=True))
@@ -333,6 +350,10 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     ) -> ReplaceResult:
         ctx: Context = self._ctx
         ctx.require_writable()
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_rows import replace
+            return replace(ctx, session_id, messages, mode,
+                           reject_active_turn_lease=reject_active_turn_lease)
         if not AuroraSessions(ctx).owns_session(session_id):
             raise SessionRowMissing(session_id)
         existing = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ACTIVE))
@@ -356,6 +377,10 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     def clear_transcript(self, session_id: SessionId) -> None:
         ctx: Context = self._ctx
         ctx.require_writable()
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.transcript import clear
+            clear(ctx, session_id)
+            return
         if not AuroraSessions(ctx).owns_session(session_id):
             return
         if self.active_watermark(session_id).last_active is not None:
@@ -424,9 +449,15 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         coverage: Optional[HeldCoverage] = None,
         held_for_cas: Optional[Sequence[HeldMessage]] = None,
     ) -> CompactionResult:
-        del lock_holder, held_for_cas
         ctx: Context = self._ctx
         ctx.require_writable()
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_compact import compact
+            return compact(ctx, session_id, replacement, watermark=watermark,
+                           carried_tail_count=carried_tail_count, lock_holder=lock_holder,
+                           model_config_patch=model_config_patch, carried=carried,
+                           coverage=coverage, held_for_cas=held_for_cas)
+        del lock_holder, held_for_cas
         now = time.time()
         prepared = [self._stamp_message_for_write(msg, now) for msg in replacement]
         body: dict[str, Any] = {
@@ -482,15 +513,25 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     ) -> PruneRewriteResult:
         ctx: Context = self._ctx
         ctx.require_writable()
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_prune import rewrite
+            return rewrite(ctx,session_id,changes,model_config_patch=model_config_patch,
+                           turn_lease_holder=turn_lease_holder,turn_lease_ttl_seconds=turn_lease_ttl_seconds)
         if model_config_patch:
             AuroraSessions(ctx).patch_model_config(session_id, model_config_patch)
         # Control plane transcripts are append-only; leave stored rows intact and report 0 rewritten.
         return PruneRewriteResult(rewritten=0, snapshots=tuple(None for _ in changes))
 
     def rewritten_held_row_ids(self, session_id: SessionId, held: Sequence[HeldMessage]) -> tuple[MessageId, ...]:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_prune import rewritten
+            return rewritten(self._ctx,session_id,held)
         return ()
 
     def record_compression_cooldown(self, session_id: SessionId, until: float, error: Optional[str] = None) -> None:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.compression_cooldown import change
+            return change(self._ctx, session_id, 'record', until, error)
         try:
             self._ctx.require_writable()
             values: dict[str, Any] = {"compression_failure_cooldown_until": float(until)}
@@ -507,6 +548,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
             logger.warning("Failed to record compression cooldown for %s", session_id, exc_info=True)
 
     def clear_compression_cooldown(self, session_id: SessionId) -> None:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.compression_cooldown import change
+            return change(self._ctx, session_id, 'clear')
         try:
             self._ctx.require_writable()
             self._ctx.transport.request(
@@ -526,6 +570,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
             logger.warning("Failed to clear compression cooldown for %s", session_id, exc_info=True)
 
     def restore_compression_cooldown(self, session_id: SessionId, snapshot: CooldownSnapshot) -> None:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.compression_cooldown import restore
+            return restore(self._ctx, session_id, snapshot)
         self._ctx.require_writable()
         if not snapshot.present:
             return
@@ -552,6 +599,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         author: str,
     ) -> Optional[tuple[Reaction, ...]]:
         ctx: Context = self._ctx
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.reactions import set_reaction
+            return set_reaction(ctx,session_id,message_id,emoji,author)
         ctx.require_writable()
         if not session_id or message_id is None:
             return None
@@ -589,6 +639,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         author: str = "user",
     ) -> tuple[UnseenReaction, ...]:
         ctx: Context = self._ctx
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.reactions import take_unseen
+            return take_unseen(ctx,session_id,author)
         ctx.require_writable()
         if not session_id:
             return ()
@@ -716,6 +769,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     def read_transcript(
         self, session_id: SessionId, request: TranscriptRead = TranscriptRead()
     ) -> tuple[TranscriptRow, ...]:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_reads import TranscriptCut
+            return TranscriptCut(self._ctx, session_id).transcript(session_id, request)
         ancestors = "true" if request.include_lineage else "false"
         want, skip = request.limit, request.offset
         if want == 0:
@@ -740,6 +796,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     def read_conversation(
         self, session_id: SessionId, request: ConversationRequest = ConversationRequest()
     ) -> tuple[ConversationMessage, ...]:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_reads import TranscriptCut
+            return TranscriptCut(self._ctx, session_id).conversation(session_id, request)
         rows = self.read_transcript(
             session_id,
             TranscriptRead(view=request.view, include_lineage=request.include_lineage),
@@ -754,6 +813,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         )
 
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_reads import TranscriptCut
+            return TranscriptCut(self._ctx, session_id).resume(session_id)
         model = self.read_conversation(
             session_id,
             ConversationRequest(
@@ -775,10 +837,16 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         return ResumeConversations(model=model, display=display)
 
     def active_watermark(self, session_id: SessionId) -> Watermark:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_tail import select
+            return select(self._ctx, session_id, 'active_watermark')
         tail = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ACTIVE, latest=True, limit=1))
         return Watermark(last_active=tail[-1].id if tail else None)
 
     def active_message_ids(self, session_id: SessionId) -> tuple[MessageId, ...]:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_tail import select
+            return select(self._ctx, session_id, 'active_message_ids')
         rows = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ACTIVE))
         return tuple(r.id for r in rows)
 
@@ -825,6 +893,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         )
 
     def latest_conversation_role(self, session_id: SessionId) -> Optional[str]:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_tail import select
+            return select(self._ctx, session_id, 'latest_conversation_role')
         rows = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ACTIVE, latest=True, limit=50))
         for r in reversed(rows):
             if r.role not in ("session_meta", "system"):
@@ -832,6 +903,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         return None
 
     def latest_dialogue_message(self, session_id: SessionId) -> Optional[str]:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_tail import select
+            return select(self._ctx, session_id, 'latest_dialogue_message')
         rows = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ACTIVE, latest=True, limit=50))
         for r in reversed(rows):
             if r.role in ("user", "assistant") and isinstance(r.content, str) and r.content.strip():
@@ -841,6 +915,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     def latest_row_id(
         self, session_id: SessionId, *, role: str = "user", offset: int = 0, require_text: bool = True
     ) -> Optional[MessageId]:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_tail import select
+            return select(self._ctx, session_id, 'latest_row_id', role=role, offset=offset, require_text=require_text)
         if role not in ("user", "assistant") or offset < 0:
             return None
         rows = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ACTIVE))
@@ -856,6 +933,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         return None
 
     def message_role(self, session_id: SessionId, message_id: MessageId) -> Optional[str]:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_tail import select
+            return select(self._ctx, session_id, 'message_role', message_id=message_id)
         rows = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ACTIVE))
         for r in rows:
             if r.id == message_id:
@@ -866,6 +946,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         return len(self.read_transcript(session_id, TranscriptRead(view=TranscriptView.DISPLAY)))
 
     def count_all(self) -> int:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.catalog_metrics import CatalogMetrics
+            return CatalogMetrics(self._ctx).message_count()
         out = self._ctx.transport.request(
             "GET",
             "/v1/sessions/stats",
@@ -879,6 +962,10 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     def read_prompt_page(
         self, session_id: SessionId, row_id: MessageId, *, limit: int = 120
     ) -> Optional[PromptPage]:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_reads import TranscriptCut
+            from .coordination_cp.transcript_pages import prompt_page
+            return prompt_page(TranscriptCut(self._ctx, session_id), session_id, row_id, limit)
         out = self._ctx.transport.request(
             "GET",
             f"/v1/sessions/{quote(session_id)}/messages/around",
@@ -911,6 +998,10 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
     def read_session_timeline(
         self, session_id: SessionId, *, limit: int = 500, after_row_id: int = 0
     ) -> SessionTimeline:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_reads import TranscriptCut
+            from .coordination_cp.transcript_pages import timeline
+            return timeline(TranscriptCut(self._ctx, session_id), session_id, limit, after_row_id)
         out = self._ctx.transport.request(
             "GET",
             f"/v1/sessions/{quote(session_id)}/timeline",
@@ -992,6 +1083,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         return tuple(hits)
 
     def read_around(self, session_id: SessionId, anchor: MessageId, *, window: int = 5) -> AnchoredWindow:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_reads import TranscriptCut
+            return TranscriptCut(self._ctx, session_id).around(session_id, anchor, window)
         rows = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ALL))
         idx = next((i for i, r in enumerate(rows) if r.id == anchor), None)
         if idx is None:
@@ -1013,6 +1107,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         bookend: int = 3,
         keep_roles: Optional[tuple[str, ...]] = ("user", "assistant"),
     ) -> AnchoredView:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.transcript_reads import TranscriptCut
+            return TranscriptCut(self._ctx, session_id).around(session_id, anchor, window, bookend=bookend, keep_roles=keep_roles)
         rows = self.read_transcript(session_id, TranscriptRead(view=TranscriptView.ALL))
         idx = next((i for i, r in enumerate(rows) if r.id == anchor), None)
         if idx is None:
@@ -1034,6 +1131,11 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         return AnchoredView(window=win, before=lo, after=len(rows) - hi, bookend_start=start_bk, bookend_end=end_bk)
 
     def read_compression_cooldown(self, session_id: SessionId, at: float) -> Optional[CompressionCooldown]:
+        if self._ctx.coordination_owner is not None:
+            saved = self.read_compression_cooldown_snapshot(session_id)
+            if saved.until is None or float(saved.until) <= at:
+                return None
+            return CompressionCooldown(until=float(saved.until), error=saved.error)
         rec = AuroraSessions(self._ctx).get(session_id)
         if rec is None or rec.compression_failure_cooldown_until is None:
             return None
@@ -1042,6 +1144,9 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
         return CompressionCooldown(until=rec.compression_failure_cooldown_until, error=rec.compression_failure_error)
 
     def read_compression_cooldown_snapshot(self, session_id: SessionId) -> CooldownSnapshot:
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.compression_cooldown import snapshot
+            return snapshot(self._ctx, session_id)
         rec = AuroraSessions(self._ctx).get(session_id)
         if rec is None:
             return CooldownSnapshot(present=False)
@@ -1100,3 +1205,8 @@ class AuroraMessages(AuroraSubmissionEvents, AuroraNotices, UnsupportedRepositor
             yield ReadCheck(lambda: True, pinned=False)
 
         return _ctx_mgr()
+
+    def latest_conversation_boundary(self, peer: ConversationPeer) -> int | None:
+        from .coordination_cp.conversation_generations import latest
+
+        return latest(self._ctx, peer)
