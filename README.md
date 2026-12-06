@@ -3,6 +3,8 @@
 </p>
 
 # Hermes Agent ☤
+
+Fork maintenance: [non-signalling crash-loop update recovery](docs/crash-loop-recovery.md).
 <p align="center">
   <a href="https://hermes-agent.nousresearch.com/">Hermes Agent</a> | <a href="https://hermes-agent.nousresearch.com/">Hermes Desktop</a>
 </p>
