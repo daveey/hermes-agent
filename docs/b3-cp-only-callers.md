@@ -1,4 +1,4 @@
-# CP-only caller release preparation (not activated)
+# CP-only caller preparation and installed-home owner binding
 
 The complete final caller release remains gated on every public repository and
 physical cross-domain boundary. Aurora PRIMARY has NOT been switched by this
@@ -6,14 +6,23 @@ preparation series. Existing runtime SQL evaluation, including :memory:, is NOT
 the selected final implementation: production coordination must use pure typed
 row reducers and authenticated scoped CP cuts, with no local fallback.
 
-The existing public constructor still uses CP session APIs without a physical
-Context owner. Counter reads/writes, explicit-close recovery and queue retirement
-must retain that existing contract until complete physical assembly is qualified.
-Physical reducers are selected only by an explicitly owner-bound Context, as for
-the neighboring operations. This is selection before I/O, never fallback after a
-physical CP failure: owned refusals and unknown outcomes must propagate. Public
-constructor regression tests veto both SQLite connection entry points, but do not
-claim that the unchanged constructor's other repositories are SQLite-free.
+The public Aurora constructor now binds Context to the existing physical install
+identity and canonical target profile_home when that home's install root carries
+an install_id. Provider selection remains the exact-home selector from #5305;
+this does not switch PRIMARY or an unconfigured sibling. The root is resolved
+from the target scope, not the launch profile. Missing install identities retain
+the disposable/legacy constructor contract; existing malformed, dangling or
+unreadable identities refuse without minting or downgrading.
+
+Installed-home begin_epoch/current_epoch therefore use the typed physical runtime
+allocate/observation routes, not profile-only /v1/runtime/epochs. The CP's remote
+legacy-epoch refusal is unchanged. The owner also selects existing owner-aware
+repository branches; this narrow constructor fix does not qualify every public
+repository as SQL-free or reopen the B3 historical/soak work. This is selection
+before I/O, never fallback after physical CP failure: owned refusals and unknown
+outcomes propagate. Public and installed-style disposable-home runtime tests veto
+both SQLite connection entry points, including memory, and exercise real HTTP
+plus a dead-CP refusal without a local database.
 
 ## Physical lineage predicates
 

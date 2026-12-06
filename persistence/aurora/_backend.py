@@ -27,6 +27,7 @@ from ._local import LocalCoordination
 from ._local_registry import LOCAL_SERVED
 from ._remote_registry import REMOTE_SERVED
 from ._transport import AuroraTransport
+from .coordination_cp.transaction import Owner
 
 __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"]
 
@@ -134,7 +135,8 @@ class AuroraStore:
         self.executor = backend.executor
         self.health = AuroraStorageHealth(scope, backend.transport)
         self.aio = AwaitableStore(self)
-        ctx = Context(backend.transport, scope, read_only, turn_leases=backend.turn_leases(scope))
+        ctx = Context(backend.transport, scope, read_only, turn_leases=backend.turn_leases(scope),
+                      coordination_owner=backend.coordination_owner(scope))
         for name, protocol in typing.get_type_hints(PersistenceStore).items():
             if name in _FACTS:
                 continue
@@ -216,6 +218,25 @@ class AuroraBackend:
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="aurora-aio")
             return self._executor
+
+    def coordination_owner(self, scope: ProfileScope) -> Owner | None:
+        """Bind an explicitly selected Aurora store to its existing physical install.
+
+        The assembly selector has already chosen Aurora for this home. Derive the
+        root from the target scope, never the launching process's profile. Homes
+        without an install identity retain the legacy disposable-store contract;
+        an existing but invalid/unreadable identity must never downgrade or mint.
+        """
+        from hermes_constants import get_default_hermes_root
+
+        root = get_default_hermes_root(home=scope.profile_dir).resolve()
+        try:
+            (root / 'install_id').lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise StoreUnavailable('Aurora coordination install identity is unavailable') from exc
+        return Owner.existing(root, scope)
 
     def open(self, scope: ProfileScope) -> AuroraStore:
         if self._closed:

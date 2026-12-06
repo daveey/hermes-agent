@@ -42,6 +42,17 @@ GET/POST /v1/sessions/{id}/messages. Reads send the handle's profile_name;
 create rejects foreign-profile ids/specs, append checks ownership and disables
 auto_create_session, and update first resolves the scoped session.
 
+For a selected Aurora home belonging to an existing physical install (`install_id`
+at the scope-derived install root), the public constructor binds the existing ID
+and canonical profile home to Context. Runtime epoch allocate/read use
+`/v1/coordination/runtime/{epochs,latest}`, never the legacy profile-only epoch
+route. Named profiles share the install ID but retain distinct physical homes;
+the launch profile and profile label cannot select another owner. Invalid or
+unreadable existing identities refuse; no ID is minted. Disposable homes without
+an install ID retain the legacy adapter contract. Neither CP failure nor an
+unknown acknowledgement falls back to that contract or SQLite. This does not
+change per-home provider activation or switch PRIMARY globally.
+
 Epoch allocation refuses a foreign host-local gateway ownership lock before HTTP.
 All other runtime verbs still refuse; epoch support alone is not authority boot
 or recovery acceptance, and authority_fences/durable_admissions stay false.
