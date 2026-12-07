@@ -45,31 +45,46 @@ def resume_admission_held(runner: Any, entry: Any, source: Any) -> bool:
     cutover). It is not physical ownership evidence. Check membership before
     lineage/FIFO reads; never search other homes for an owner or adopt the row.
     """
-    from gateway.profile_routing import ProfileRouteRejected
-    from gateway.session_authorities import authority_for_home, holds_admission
-    from gateway.session_persistence import authority_persistence
-    from persistence.core.errors import AuthorityRefusal
+    from gateway.session_authorities import holds_admission
 
     # Legacy bare runners have no canonical admission service.
     if (getattr(runner, 'session_authorities', None) is None
             and getattr(runner, 'session_authority', None) is None):
         return False
+    authority = restored_session_authority(runner, entry, source)
+    return authority is None or holds_admission(authority, entry.session_id)
+
+
+def restored_session_authority(runner: Any, entry: Any, source: Any, *, expected=None):
+    """Resolve routed physical membership before any lineage or admission read.
+
+    ``expected`` limits per-profile recovery to its own routes without probing
+    another served home's store. Only a membership owner_mismatch is ineligible;
+    real storage failures and all subsequent custody refusals remain fail-closed.
+    """
+    from gateway.profile_routing import ProfileRouteRejected
+    from gateway.session_authorities import authority_for_home
+    from gateway.session_persistence import authority_persistence
+    from persistence.core.errors import AuthorityRefusal
+    from gateway.run import _profile_runtime_scope
+    from hermes_constants import get_process_hermes_home
+
     try:
-        home = runner._resolve_profile_home_for_source(source)
+        # A bare historical origin means the launch home, not the secondary
+        # whose pending scan happens to be running on this thread.
+        with _profile_runtime_scope(get_process_hermes_home(), hydrate_secrets=False):
+            home = runner._resolve_profile_home_for_source(source)
     except ProfileRouteRejected:
-        return True
+        return None
     authority = authority_for_home(runner, home)
-    if authority is None or getattr(authority, 'retiring', False):
-        return True
+    if (authority is None or getattr(authority, 'retiring', False)
+            or (expected is not None and authority is not expected)):
+        return None
     try:
         owned = authority_persistence(authority).sessions.owns_session(entry.session_id)
     except AuthorityRefusal as exc:
         if exc.reason != 'owner_mismatch':
             raise
-        # Only this membership refusal is expected for an old routing hint.
-        # Refusals from the subsequent admission/lineage reads still propagate.
-        logger.warning("Skipping auto-resume of %s: routed store does not own the session", entry.session_id)
-        return True
-    if not owned:
-        return True
-    return holds_admission(authority, entry.session_id)
+        logger.warning("Skipping restored route %s: routed store does not own the session", entry.session_id)
+        return None
+    return authority if owned else None

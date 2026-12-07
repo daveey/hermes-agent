@@ -37,20 +37,21 @@ def recovered_native_source(runner: Any, authority: Any, entry: Any, owner: str)
 
 def verified_restored_relay_source(runner: Any, entry: Any) -> Any:
     """Verify a settled Relay lane too, without trusting an old primary-bot guess."""
-    from gateway.session_authorities import serving_authorities
+    from gateway.run_restored_delivery import restored_session_authority
 
-    for authority in serving_authorities(runner):
-        payload = _latest_native(authority, authority.logical_owner(entry.session_id))
-        if payload is None:
-            continue
-        envelope = payload['native_text_v1']
-        if envelope.get('route') != entry.session_key or 'relay' not in envelope.get('provenance', {}):
-            continue
-        try:
-            return restore_native_source(payload, runner)
-        except AuthorityRefusal:
-            continue  # no current verified connector: keep the ordinary fail-closed selector
-    return None
+    authority = restored_session_authority(runner, entry, entry.origin)
+    if authority is None:
+        return None
+    payload = _latest_native(authority, authority.logical_owner(entry.session_id))
+    if payload is None:
+        return None
+    envelope = payload['native_text_v1']
+    if envelope.get('route') != entry.session_key or 'relay' not in envelope.get('provenance', {}):
+        return None
+    try:
+        return restore_native_source(payload, runner)
+    except AuthorityRefusal:
+        return None  # no current verified connector: keep the ordinary fail-closed selector
 
 
 async def recover_after_late_connection(runner: Any) -> None:

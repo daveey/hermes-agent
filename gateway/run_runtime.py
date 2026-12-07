@@ -656,23 +656,28 @@ async def recover_gateway_native_sessions(runner):
 def _native_recovery_bindings(runner, authority):
     """An authority's queued rows and the live routes that can carry them.
 
-    A store read per profile: the admission scan, the route list, one lineage walk per route
-    (``logical_owner``) and the newest native admission that names the route's verified receiving
-    bot (``recovered_native_source``). It runs in a worker thread -- a large or slow profile store
-    must not park the loop past the startup watchdog, whose exit 75 restarts into the same pass
+    A store read per profile: the admission scan, the route list, routed physical membership,
+    one lineage walk per owned route (``logical_owner``) and the newest native admission that names
+    the route's verified receiving bot (``recovered_native_source``). It runs in a worker thread --
+    a large or slow profile store must not park the loop past the startup watchdog, whose exit 75
+    restarts into the same pass
     (#148023). Only reads happen here; the sources it restores are fresh copies, and the adapter
     egress caches are primed on the loop (``_prime_recovered_egress``).
     """
     from gateway.session_authorities import owner_scope
     from gateway.session_native_recovery_routes import recovered_native_source
+    from gateway.run_restored_delivery import restored_session_authority
     from gateway.session_persistence import authority_persistence
     from persistence.core.errors import StoreUnavailable
     with owner_scope(authority):
         if (store := authority_persistence(authority)) is None:
             raise StoreUnavailable(f'no storage handle for {authority.profile_id}')
         pending = store.admissions.pending_targets(statuses=frozenset({'queued', 'unknown'}))
+        if not pending:
+            return pending, []
         bindings = [(owner, origin, runner._adapter_for_source(origin))
                     for entry in runner.session_store.list_sessions() if entry.origin is not None
+                    if restored_session_authority(runner, entry, entry.origin, expected=authority) is not None
                     for owner in [authority.logical_owner(entry.session_id)] if owner in pending
                     for origin in [recovered_native_source(runner, authority, entry, owner)]]
     return pending, bindings
