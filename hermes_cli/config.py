@@ -1907,11 +1907,11 @@ TERMINAL_CONFIG_ENV_MAP = {
             "docker_volumes", "docker_env", "docker_mount_cwd_to_workspace", "docker_network",
             "docker_extra_args", "docker_shm_size", "docker_run_as_host_user", "docker_snap_compat",
             "docker_persist_across_processes", "docker_shared_container_key",
-            "docker_orphan_reaper", "sandbox_dir", "persistent_shell", "home_mode")}}
+            "docker_orphan_reaper", "sandbox_dir", "persistent_shell", "home_mode", "shell_environment_policy")}}
 
 
 def _terminal_env_value(value: Any) -> str:
-    return json.dumps(value) if isinstance(value, (list, dict)) else str(value)
+    return json.dumps(value) if value is None or isinstance(value, (list, dict)) else str(value)
 
 
 def _terminal_config_value_is_bridgeable(key: str, value: Any) -> bool:

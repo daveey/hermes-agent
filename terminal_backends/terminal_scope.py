@@ -132,6 +132,9 @@ def _apply_terminal_mapping(scope: dict[str, str], mapping: dict[str, Any]) -> N
     from hermes_cli.config import TERMINAL_CONFIG_ENV_MAP, _terminal_env_value
 
     for cfg_key, value in mapping.items():
+        # Unlike an omitted policy, explicit null disables an inherited env policy.
+        if cfg_key == "shell_environment_policy" and value is None:
+            value = "null"
         # cwd placeholders are resolved per-surface later; not a policy value.
         if value is None or (cfg_key == "cwd" and str(value).strip() in {".", "auto", "cwd"}):
             continue

@@ -2032,6 +2032,43 @@ Use shell hooks when you want a drop-in, single-file script (Bash, Python, anyth
 
 Shell hooks are registered by calling `agent.shell_hooks.register_from_config(cfg)` at both CLI startup (`hermes_cli/main.py`) and gateway startup (`gateway/run.py`). They compose naturally with Python plugin hooks — both flow through the same dispatcher.
 
+### Hook I/O and shell environment hygiene
+
+Hooks receive stdin JSON and capture stdout/stderr through temporary files. Hermes
+waits for the hook process, not for EOF from its descendants: a hook that launches
+`sleep 30 &` and exits returns immediately. Helpers survive normal hook completion;
+a timeout or interruption still cleans up the hook's process tree. Capture is a
+snapshot at hook completion, not a stream of later background-helper output.
+
+`terminal.shell_environment_policy` optionally filters the environment of shell hooks
+and local terminal commands, after existing profile/credential scrubbing:
+
+```yaml
+terminal:
+  shell_environment_policy:
+    inherit: core
+    ignore_default_excludes: false
+    exclude: ["PRIVATE_*"]
+    include_only: []
+    set:
+      LANG: C.UTF-8
+```
+
+`inherit` is `all` (default), `core`, or `none`. Core keeps `HOME`, `LANG`,
+`LC_ALL`, `LC_CTYPE`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR`, `USER`, `TZ`,
+and `HERMES_*`. Case-insensitive shell globs in `exclude` remove names; unless
+`ignore_default_excludes: true`, `*KEY*`, `*SECRET*`, and `*TOKEN*` are also removed.
+A nonempty `include_only` retains only matching names. String-valued `set` overrides
+are applied last, even for excluded names or `inherit: none`.
+
+Omitting the policy (or setting it to `null`) preserves existing behavior, including
+token-broker workflows and explicitly supplied environment variables. An empty
+mapping `{}` opts into default exclusions. Other helper subprocesses, including
+credential helpers, are not filtered by this option. This is secret-leak hygiene,
+not a security sandbox: commands can still load secrets from files, shell startup
+scripts, or a token broker. Remote/container environments retain their existing
+backend-specific environment controls.
+
 ### Comparison at a glance
 
 | Dimension | Shell hooks | [Plugin hooks](#plugin-hooks) | [Gateway hooks](#gateway-event-hooks) |

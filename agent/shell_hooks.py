@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import ExitStack, contextmanager, suppress
@@ -30,6 +31,7 @@ except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
 from hermes_constants import get_hermes_home
+from agent.shell_env_policy import configured_env
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -508,36 +510,48 @@ def _spawn(spec: ShellHookSpec, stdin_json: str) -> dict[str, Any]:
     # script must not inherit; single-profile runs keep the process env byte-for-byte as before.
     from agent.secret_scope import is_multiplex_active
     from terminal_backends.local import build_subprocess_env
-    try:
-        if IS_WINDOWS:
-            argv = _windows_script_argv(argv)
-        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, encoding='utf-8', errors='replace', shell=False,
-                                env=build_subprocess_env(scrub_secrets=is_multiplex_active()), **popen_kwargs)
-    except Exception as exc:
-        for cls, msg in _POPEN_ERRORS:
-            if isinstance(exc, cls):
-                return failed(msg)
-        if getattr(exc, "winerror", None) == 193:
-            # Unmapped suffix (.zsh, .fish, .rb, …) — the raw WinError text is localized, so an
-            # operator on a non-English Windows could not act on it at all.
-            return failed(f"{argv[0]!r} {_NOT_DIRECTLY_EXECUTABLE}")
-        return failed(str(exc))
-    try:
-        stdout, stderr = proc.communicate(input=stdin_json, timeout=spec.timeout)
-    except BaseException as exc:
-        # BaseException: the hook leads its own process group, so Ctrl+C's SIGINT never reaches it — only we can.
-        kill_process_tree(proc)  # the whole tree — forked helpers holding the pipes would stall the drain
-        with suppress(Exception):
-            proc.communicate(timeout=1)
-        if not isinstance(exc, Exception):
-            raise
-        if not isinstance(exc, subprocess.TimeoutExpired):  # pragma: no cover — defensive
+    with ExitStack() as stack:
+        try:
+            if IS_WINDOWS:
+                argv = _windows_script_argv(argv)
+            stdin, stdout, stderr = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(3)]
+            stdin.write(stdin_json.encode("utf-8"))
+            stdin.seek(0)
+            env = configured_env(build_subprocess_env(scrub_secrets=is_multiplex_active()))
+            proc = subprocess.Popen(argv, stdin=stdin, stdout=stdout, stderr=stderr,
+                                    shell=False, env=env, **popen_kwargs)
+        except Exception as exc:
+            for cls, msg in _POPEN_ERRORS:
+                if isinstance(exc, cls):
+                    return failed(msg)
+            if getattr(exc, "winerror", None) == 193:
+                # Unmapped scripts need an actionable diagnostic, not localized WinError text.
+                return failed(f"{argv[0]!r} {_NOT_DIRECTLY_EXECUTABLE}")
             return failed(str(exc))
-        result.update(timed_out=True, elapsed_seconds=round(time.monotonic() - t0, 3))
-        return result
-    result.update(returncode=proc.returncode, stdout=stdout or "", stderr=stderr or "", elapsed_seconds=round(time.monotonic() - t0, 3))
+        try:
+            # Only the hook's lifetime matters: detached helpers may keep these files open.
+            proc.wait(timeout=spec.timeout)
+        except BaseException as exc:
+            # The hook owns its group, so Ctrl+C reaches us, not the hook.
+            kill_process_tree(proc)
+            with suppress(Exception):
+                proc.wait(timeout=1)
+            if not isinstance(exc, Exception):
+                raise
+            if not isinstance(exc, subprocess.TimeoutExpired):  # pragma: no cover — defensive
+                return failed(str(exc))
+            result.update(timed_out=True, elapsed_seconds=round(time.monotonic() - t0, 3))
+            return result
+        result.update(returncode=proc.returncode, stdout=_read_capture(stdout), stderr=_read_capture(stderr),
+                      elapsed_seconds=round(time.monotonic() - t0, 3))
     return result
+
+
+def _read_capture(stream: Any) -> str:
+    # Snapshot the length: a surviving writer must not extend our read indefinitely.
+    size = os.fstat(stream.fileno()).st_size
+    stream.seek(0)
+    return stream.read(size).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _make_callback(spec: ShellHookSpec) -> Callable[..., Optional[dict[str, Any]]]:
