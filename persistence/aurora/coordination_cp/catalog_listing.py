@@ -7,6 +7,7 @@ import re
 from types import SimpleNamespace
 
 from ...conversation.sessions import SessionCountQuery, SessionOrder
+from ...core.errors import PersistenceError
 from ...sqlite.conversation.sessions import _list_entry
 from ...sqlite._state.common import _shape_preview
 from .._worker_graph_rows import TABLES, bad, revision, rows as validate_rows
@@ -139,6 +140,9 @@ class CatalogListing:
     def __init__(self, ctx, *, runtime=False):
         try:
             self.cut = _cut(ctx, runtime=runtime)
+        except PersistenceError:
+            # AuthorityRefusal is also ValueError, but is not malformed source.
+            raise
         except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError) as exc:
             raise bad() from exc
         self.rows = self.cut.rows
