@@ -549,6 +549,8 @@ class SessionPersistenceMixin:
     def _flush_messages_to_session_db(self, messages: list[dict], conversation_history: Optional[list[dict]] = None):
         """Serialize direct and turn-boundary session flushes per agent."""
         with _persist_lock(self):
+            from agent.turn_meter_integration import attach_pending_turn_meter
+            attach_pending_turn_meter(self, messages)
             return self._flush_messages_to_session_db_unlocked(messages, conversation_history)
 
     def _flush_messages_to_session_db_unlocked(

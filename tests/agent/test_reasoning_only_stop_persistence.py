@@ -39,6 +39,7 @@ def loop_agent():
         agent._use_prompt_caching = False
         agent.compression_enabled = False
         agent.save_trajectories = False
+        agent._turn_meter_enabled = False  # isolate the original reasoning-only replay contract
         return agent
 
 
@@ -50,6 +51,27 @@ def _run(agent, responses, user_message="hello", conversation_history=None):
         patch.object(agent, "_cleanup_task_resources"),
     ):
         return agent.run_conversation(user_message, conversation_history=conversation_history)
+
+
+@pytest.mark.parametrize("continuation", [False, True])
+def test_resource_meter_preserves_promoted_reasoning_replay(loop_agent, continuation):
+    from tests.agent.test_run_agent import _mock_response
+
+    loop_agent._turn_meter_enabled = True
+    loop_agent.valid_tool_names = {"read_file"} if continuation else set()
+    responses = [_mock_response(content="", finish_reason="stop", reasoning_content=REASONING)]
+    if continuation:
+        responses.append(_mock_response(content="Here is the file.", finish_reason="stop"))
+    result = _run(loop_agent, responses)
+    row = next(m for m in result["messages"] if m.get("role") == "assistant")
+    assert not row.get("content")
+    assert row["reasoning"] == REASONING
+    assert row["api_content"].startswith(REASONING + "\n\n[meter] turn=1 ")
+    assert row["api_content"].count("[meter]") == 1
+    if continuation:
+        sent = loop_agent.client.chat.completions.create.call_args.kwargs["messages"]
+        wire = next(m for m in sent if m.get("role") == "assistant")
+        assert wire["content"] == row["api_content"]
 
 
 def test_promoted_reasoning_is_returned_but_persisted_row_keeps_content_empty(loop_agent):

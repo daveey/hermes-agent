@@ -55,6 +55,7 @@ from agent.turn_iteration_prep import (
     prepare_iteration,
 )
 from agent.turn_loop_errors import handle_outer_loop_error
+from agent.turn_meter_integration import attach_pending_turn_meter, begin_turn_meter, stage_turn_meter
 from agent.turn_preflight_gate import run_preflight_gate
 from agent.turn_proactive_prune import route_change_offload
 from agent.turn_request_assembly import assemble_api_request
@@ -1735,13 +1736,9 @@ def _run_conversation_turn(
     from agent.voice_turn_route import begin_voice_turn_route
     _ctx.active_system_prompt = begin_voice_turn_route(agent, _ctx.messages, _ctx.active_system_prompt)
 
-    # Per-turn agent state (the gateway caches agents across turns, so none of this may
-    # leak into the next message): interim-commentary dedup spans the whole turn but not
-    # the next; a SessionDB append failure (and its classified cause) halts only this turn;
-    # a failed compression-tip adoption is reported only against its own turn; the
-    # thinking-only-truncation one-shot must not survive an interrupted turn; credential-
-    # pool refresh tallies cap same-entry refreshes on a persistent 401 (#26080); usage
-    # for on_turn_complete() stays None on turns that never reach a response.
+    # Cached agents must not carry interim dedup, persistence/adoption failures,
+    # truncation recovery or auth-refresh tallies into the next user turn. Usage
+    # stays None when no response reached on_turn_complete().
     agent._delivered_interim_texts = set()
     agent._incremental_persistence_failed = False
     agent._last_persistence_error_cause = None
@@ -1749,6 +1746,7 @@ def _run_conversation_turn(
     agent._ephemeral_reasoning_off = False
     agent._auth_pool_refresh_counts = {}
     agent._last_turn_usage = None
+    begin_turn_meter(agent)
 
     s = _LoopState(
         system_message=system_message, moa_config=moa_config,
@@ -1798,9 +1796,11 @@ def _run_conversation_turn(
                 return _ri.result
             if _ri.action == "continue":
                 continue
+            stage_turn_meter(agent, s.messages, s.api_call_count, response=s.response, context_tokens=s.approx_tokens)
             _v = _run_phase(
                 run_tool_round if s.assistant_message.tool_calls else finish_text_response, agent, s
             )
+            attach_pending_turn_meter(agent, s.messages)
             if _v.action == "return":
                 return _v.result
             if _v.action == "break":

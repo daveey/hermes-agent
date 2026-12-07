@@ -1,10 +1,20 @@
 """Exact, model-visible resource-meter formatting contracts (slice 1)."""
 
+from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
+from tests.gateway.fixtures import storage_handles as storage_fixture_helpers
+
 from agent.turn_meter import TurnMeterSnapshot, format_turn_meter
+from agent.turn_meter_integration import attach_pending_turn_meter, stage_turn_meter, turn_meter_enabled
+from tests.agent.test_background_review_input_budget import _make_loop_agent, _tool_response, _final_response
+
+
+close_storage_handles = storage_fixture_helpers.close_storage_handles
 
 
 @pytest.fixture
@@ -99,3 +109,171 @@ def test_snapshot_immutable_and_formatting_repeatable(snapshot):
     assert "\n" not in first
     with pytest.raises(FrozenInstanceError):
         snapshot.turn = 99
+
+
+@pytest.mark.parametrize("configured,override,enabled", [
+    ({}, None, True), ({"turn_meter": False}, None, False),
+    ({"turn_meter": False}, "1", True), ({}, "0", False),
+    ({"turn_meter": False}, "invalid", False),
+])
+def test_config_and_environment_precedence(monkeypatch, configured, override, enabled):
+    monkeypatch.delenv("HERMES_TURN_METER", raising=False)
+    if override is not None:
+        monkeypatch.setenv("HERMES_TURN_METER", override)
+    assert turn_meter_enabled(configured) is enabled
+
+
+def _meter_agent():
+    return SimpleNamespace(
+        _turn_meter_enabled=True, _current_api_request_id="turn:api:1",
+        _turn_meter_started_at=10.0, max_iterations=50,
+        context_compressor=SimpleNamespace(context_length=200_000),
+        _last_turn_usage={"total_tokens": 64_200, "prompt_tokens": 60_000,
+                          "cache_read_tokens": 30_000},
+        session_cost_status="unknown", session_estimated_cost_usd=0.0,
+    )
+
+
+@pytest.mark.parametrize("content", ["tool result", [{"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}}]])
+def test_fresh_tail_only_and_idempotent_flush(content):
+    agent = _meter_agent()
+    messages = [{"role": "system", "content": "stable"}, {"role": "tool", "content": "old"}]
+    prefix = deepcopy(messages)
+    stage_turn_meter(agent, messages, 12)
+    attach_pending_turn_meter(agent, messages)
+    assert messages == prefix
+    messages.append({"role": "assistant", "tool_calls": [{"id": "x"}], "content": None})
+    attach_pending_turn_meter(agent, messages)
+    assert "api_content" not in messages[-1]
+    messages.append({"role": "tool", "content": content})
+    with patch("agent.turn_meter_integration.time.monotonic", return_value=155.0):
+        attach_pending_turn_meter(agent, messages)
+        after = deepcopy(messages)
+        stage_turn_meter(agent, messages, 12)  # replay of same completed request
+        attach_pending_turn_meter(agent, messages)
+    assert messages == after
+    assert messages[:2] == prefix
+    assert str(messages[-1]).count("[meter]") == 1
+    assert "cached=50%" in str(messages[-1])
+    assert "cost=" not in str(messages[-1])
+    assert "elapsed=145s iters_left=38" in str(messages[-1])
+
+
+@pytest.mark.parametrize("status,expected", [("actual", "cost=$0.42"), ("estimated", "cost=$0.42"), ("included", "cost=$0.00"), ("unknown", None)])
+def test_final_note_uses_existing_cost_status_and_replay_sidecar(status, expected):
+    agent = _meter_agent()
+    agent.session_cost_status = status
+    agent.session_estimated_cost_usd = 0.0 if status == "included" else 0.42
+    messages = []
+    stage_turn_meter(agent, messages, 1)
+    messages.append({"role": "assistant", "content": "visible answer", "api_content": "existing replay"})
+    attach_pending_turn_meter(agent, messages)
+    assert messages[-1]["content"] == "visible answer"
+    assert messages[-1]["api_content"].startswith("existing replay\n\n[meter]")
+    if expected:
+        assert expected in messages[-1]["api_content"]
+    else:
+        assert "cost=" not in messages[-1]["api_content"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_real_turn_loop_prefix_cache_and_retry_invariance(enabled):
+    import httpx
+    from openai import APIConnectionError
+
+    agent = _make_loop_agent()
+    agent._turn_meter_enabled = enabled
+    agent._session_db = None
+    requests = []
+    responses = iter([
+        _tool_response(10_000),
+        APIConnectionError(request=httpx.Request("POST", "https://example.invalid")),
+        _tool_response(11_000), _final_response(),
+    ])
+
+    def create(**kwargs):
+        requests.append(deepcopy(kwargs))
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    agent.client.chat.completions.create.side_effect = create
+    with (
+        patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+        patch("agent.turn_api_error.interruptible_backoff_sleep", return_value=None),
+    ):
+        result = agent.run_conversation("do some tool work")
+    assert result["final_response"] == "done"
+    assert len(requests) == 4
+    assert requests[1]["messages"] == requests[2]["messages"]
+    initial = requests[0]["messages"]
+    for request in requests[1:]:
+        assert request["messages"][:len(initial)] == initial
+    assert agent._cached_system_prompt == "You are helpful."
+    assert requests[3]["messages"][:len(requests[1]["messages"])] == requests[1]["messages"]
+    for index, expected in [(0, 0), (1, 1), (2, 1), (3, 2)]:
+        assert str(requests[index]["messages"]).count("[meter]") == (expected if enabled else 0)
+    assert str(result["messages"]).count("[meter]") == (3 if enabled else 0)
+    if enabled:
+        final = result["messages"][-1]
+        assert final["content"] == "done"
+        assert "[meter]" in final["api_content"]
+
+
+def test_usage_less_reply_does_not_reuse_cache_or_invent_cumulative_cost():
+    agent = _meter_agent()
+    agent.session_cost_status = "estimated"
+    agent.session_estimated_cost_usd = 0.42
+    messages = []
+    stage_turn_meter(agent, messages, 1, response=SimpleNamespace(usage=None), context_tokens=1234)
+    messages.append({"role": "assistant", "content": "done"})
+    attach_pending_turn_meter(agent, messages)
+    line = messages[-1]["api_content"]
+    assert "ctx=1.2k/200k" in line
+    assert "cached=" not in line
+    assert "cost=" not in line
+    agent._current_api_request_id = "turn:api:2"
+    stage_turn_meter(agent, messages, 2)
+    messages.append({"role": "tool", "content": "priced now"})
+    attach_pending_turn_meter(agent, messages)
+    assert "cost=" not in messages[-1]["content"]
+
+
+def test_continuation_note_precedes_fresh_user_nudge_and_never_edits_persisted_tail():
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+
+    agent = _meter_agent()
+    messages = []
+    stage_turn_meter(agent, messages, 1)
+    messages.extend([{"role": "assistant", "content": "interim"}, {"role": "user", "content": "continue"}])
+    attach_pending_turn_meter(agent, messages)
+    assert "[meter]" in messages[0]["api_content"]
+    assert messages[1] == {"role": "user", "content": "continue"}
+    agent._current_api_request_id = "turn:api:2"
+    stage_turn_meter(agent, messages, 2)
+    messages.append({"role": "tool", "content": "already stored", _DB_PERSISTED_MARKER: True})
+    before = deepcopy(messages)
+    attach_pending_turn_meter(agent, messages)
+    assert messages == before
+
+
+def test_meter_is_durable_before_flush_and_repeated_flush_does_not_duplicate(tmp_path):
+    from tests.agent.test_tool_call_incremental_persistence import _attach_real_session_db
+    from tests.fixtures.storage_read import conversation
+
+    agent = _make_loop_agent()
+    agent._turn_meter_enabled = True
+    agent._current_api_request_id = "durable:api:1"
+    agent._turn_meter_started_at = 0.0
+    db = _attach_real_session_db(agent, tmp_path / "state.db", "meter-durable")
+    messages = [{"role": "user", "content": "question"}]
+    stage_turn_meter(agent, messages, 1)
+    messages.append({"role": "assistant", "content": "answer"})
+    assert agent._flush_messages_to_session_db(messages) is True
+    stored = conversation(db, agent.session_id)
+    assert stored[-1]["content"] == "answer"
+    assert stored[-1]["api_content"].startswith("answer\n\n[meter] turn=1 ")
+    assert agent._flush_messages_to_session_db(messages) is True
+    assert conversation(db, agent.session_id) == stored
