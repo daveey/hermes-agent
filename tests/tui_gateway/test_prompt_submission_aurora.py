@@ -48,6 +48,9 @@ def journal(live, monkeypatch, tmp_path):
                     raise StoreUnavailable("committed, reply lost")
                 return {"session_id": key, "event": existing}
             assert method == "GET"
+            if db.sessions.get(key) is None:
+                # Real Aurora CP returns HTTP 404 until the session row exists, which transport maps to None.
+                return None
             return {"session_id": key, "events": [r for r in rows if r["id"] > query["after_id"]][:query["limit"]]}
 
     transport = Transport()
@@ -177,37 +180,26 @@ def test_aurora_identity_is_reserved_before_forwarding(live, journal, monkeypatc
     assert session["_submission_owner_pending"]["aurora-id"]["status"] == "queued"
 
 
-def test_brand_new_aurora_session_persists_row_before_journal_read(live, journal, monkeypatch):
+def test_brand_new_aurora_session_persists_row_before_journal_read(live, journal):
     sid, key, _session, db, _ = live
-    persisted = {"created": False}
-    orig_ensure = server._ensure_session_db_row
-    orig_request = journal.transport.request
-
-    def ensure_row(sess):
-        ok = orig_ensure(sess)
-        if ok is not False:
-            persisted["created"] = True
-        return ok
-
-    def request_requiring_row(method, *args, **kwargs):
-        if method == "GET" and not persisted["created"]:
-            # Aurora CP returns HTTP 404 for GET /v1/sessions/{id}/events until the row exists,
-            # which Aurora transport maps to None and _validate_submission_page rejects.
-            return None
-        return orig_request(method, *args, **kwargs)
-
-    monkeypatch.setattr(server, "_ensure_session_db_row", ensure_row)
-    monkeypatch.setattr(journal.transport, "request", request_requiring_row)
+    assert db.sessions.get(key) is None
     first = _submit(sid, "First prompt on new draft", "aurora-new-draft")
     assert first.get("result", {}).get("status") == "started", first
-    assert persisted["created"] is True
+    assert db.sessions.get(key) is not None
     assert journal.rows[0]["payload"]["state"] == "reserved"
     assert len(_user_rows(db, key, "First prompt on new draft")) == 1
 
 
-def test_aurora_submission_fails_closed_when_row_persist_fails(live, journal, monkeypatch):
+@pytest.mark.parametrize("failure", [False, OSError(28, "No space left on device")])
+def test_aurora_submission_fails_closed_when_row_persist_fails(live, journal, monkeypatch, failure):
     sid, key, session, db, _ = live
-    monkeypatch.setattr(server, "_ensure_session_db_row", lambda _sess: False)
+
+    def failing_ensure(_sess):
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(server, "_ensure_session_db_row", failing_ensure)
     res = _submit(sid, "Store down", "aurora-row-fail")
     assert res["error"]["code"] == 4009
     assert not journal.rows

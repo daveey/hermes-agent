@@ -147,8 +147,6 @@ def _submission_transition(session: dict, submission_id: str, state: str,
     import json
     dedupe = json.dumps(["prompt.submission.v1", submission_id, edge, predecessor], separators=(",", ":"))
     try:
-        if state == "reserved" and _ensure_session_db_row(session) is False:
-            return None
         with _session_db(session) as db, _persistence_for(db) as persistence:
             if persistence is None or not key:
                 return None
@@ -184,7 +182,12 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
             # Persist a brand-new draft session row before reading its submission journal:
             # Aurora's GET /v1/sessions/{id}/events returns 404 (not empty) until the row exists,
             # which fail-closed page validation must reject as unavailable storage.
-            if _ensure_session_db_row(session) is False:
+            try:
+                row_ok = _ensure_session_db_row(session) is not False
+            except Exception:
+                logger.warning("prompt submission row persist failed for %s", session.get("session_key"), exc_info=True)
+                row_ok = False
+            if not row_ok:
                 return _err(rid, 4009, "submission identity store unavailable; nothing dispatched")
             record = _submission_record(session, submission_id)
             if record is None:
