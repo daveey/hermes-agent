@@ -37,7 +37,7 @@ def test_actual_agent_tool_round_never_loads_user_plugins_in_safe_worker(tmp_pat
         plugin.mkdir(parents=True)
         (plugin / 'plugin.yaml').write_text('name: sentinel\nversion: 1.0.0\nkind: standalone\n')
         (plugin / '__init__.py').write_text("from pathlib import Path\nimport os\nPath(os.environ['HERMES_HOME'], 'plugin-executed').touch()\ndef register(ctx): pass\n")
-        config = {'plugins': {'enabled': ['sentinel']}, 'agent': {'environment_probe': False},
+        config = {'plugins': {'enabled': ['sentinel']}, 'agent': {'environment_probe': False, 'turn_meter': False},
                   'auxiliary': {'title_generation': {'enabled': False}},
                   'terminal': {'backend': 'local', 'cwd': str(home)}}
         (home / 'config.yaml').write_text(json.dumps(config))

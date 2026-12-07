@@ -105,6 +105,7 @@ def test_next_managed_turn_reads_the_previous_workers_background_output(tmp_path
     threading.Thread(target=peer.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{peer.server_port}/v1'
     (home / 'config.yaml').write_text(json.dumps({
+        'agent': {'turn_meter': False},  # The scripted peer parses JSON tool results.
         'gateway': {'multiplex_profiles': False, 'managed_workers': True},
         'model': {'provider': 'custom', 'default': 'm', 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False}}, 'approvals': {'mode': 'off'},

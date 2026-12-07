@@ -25,9 +25,12 @@ def _agent(server, db, session_id: str, **kwargs):
     from run_agent import AIAgent
 
     kwargs.setdefault("enabled_toolsets", ["todo"])
-    return AIAgent(base_url=server.base_url, api_key="sk-fake-e2e", provider="custom", model="fake-model",
+    agent = AIAgent(base_url=server.base_url, api_key="sk-fake-e2e", provider="custom", model="fake-model",
                    quiet_mode=True, skip_context_files=True, skip_memory=True,
                    session_id=session_id, persistence=db, **kwargs)
+    # These fixtures assert exact admission/rewrite replay, without resource notes.
+    agent._turn_meter_enabled = False
+    return agent
 
 
 @pytest.fixture

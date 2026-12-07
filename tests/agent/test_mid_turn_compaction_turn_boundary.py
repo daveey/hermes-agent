@@ -90,6 +90,7 @@ def test_pre_api_compression_mid_turn_keeps_this_turns_tool_pair_on_the_wire():
             api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", model="test/model",
             quiet_mode=True, skip_context_files=True, skip_memory=True, max_iterations=6,
         )
+    agent._turn_meter_enabled = False  # Assert the compaction payload independently of resource notes.
     agent.client = MagicMock()
     # No usage: the post-tool gate has no real count, so the pre-API gate owns the compaction.
     agent.client.chat.completions.create.side_effect = [_response(tool=True), _response(tool=False)]

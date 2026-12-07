@@ -107,6 +107,7 @@ def test_finite_chat_joins_parallel_children_before_final_response(tmp_path, mod
     url = f"http://127.0.0.1:{server.server_port}/v1"
     (home / "config.yaml").write_text(
         f"model:\n  provider: custom\n  base_url: {url}\n  api_mode: chat_completions\n"
+        "agent:\n  turn_meter: false\n"  # The local peer parses JSON tool results.
         "gateway:\n  multiplex_profiles: false\n"
         "auxiliary:\n  title_generation:\n    enabled: false\n"
         "memory:\n  memory_enabled: false\n  user_profile_enabled: false\n"

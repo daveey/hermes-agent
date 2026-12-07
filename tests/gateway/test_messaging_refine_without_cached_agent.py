@@ -72,7 +72,7 @@ def _gateway(root, url, **overrides):
                   'api_key': 'loopback-only', 'api_mode': 'chat_completions'},
         'provider_routing': {'only': ['probe-route'], 'data_collection': 'deny'},
         'prefill_messages_file': 'prefill.json',
-        'agent': {'api_max_retries': 0},
+        'agent': {'api_max_retries': 0, 'turn_meter': False},
         'auxiliary': {'title_generation': {'enabled': False}},
         'compression': {'enabled': False},
         'memory': {'memory_enabled': True, 'user_profile_enabled': False},

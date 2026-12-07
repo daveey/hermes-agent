@@ -49,6 +49,7 @@ def _agent():
     ):
         agent = AIAgent(api_key="test-key", base_url="https://openrouter.ai/api/v1", quiet_mode=True,
                         skip_context_files=True, skip_memory=True)
+    agent._turn_meter_enabled = False  # Isolate exact plugin-note delivery payloads.
     agent._cached_system_prompt = "You are helpful."
     agent._use_prompt_caching = False
     agent.compression_enabled = False

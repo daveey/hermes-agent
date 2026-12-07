@@ -98,6 +98,7 @@ def _make_parent(model="test/model", **kwargs) -> AIAgent:
         api_key="test-key", base_url="https://openrouter.ai/api/v1", model=model, quiet_mode=True,
         skip_context_files=True, skip_memory=True, **kwargs,
     )
+    agent._turn_meter_enabled = False  # Keep the exact parent replay fixture meter-free.
     agent._cached_system_prompt = "You are helpful."
     agent.compression_enabled = False
     agent.save_trajectories = False

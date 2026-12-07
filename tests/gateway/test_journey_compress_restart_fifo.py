@@ -83,6 +83,7 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
     thread.start()
     url = f'http://127.0.0.1:{peer.server_port}/v1'
     (home / 'config.yaml').write_text(json.dumps({
+        'agent': {'turn_meter': False},  # The scripted peer matches exact replay text.
         'gateway': {'multiplex_profiles': False},
         'model': {'provider': 'custom', 'default': 'original', 'base_url': url, 'context_length': 64000},
         'auxiliary': {'title_generation': {'enabled': False},

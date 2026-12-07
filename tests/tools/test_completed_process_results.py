@@ -85,6 +85,7 @@ def test_headless_terminal_result_survives_cli_exit(tmp_path, request):
     home = tmp_path / "profile"
     home.mkdir()
     (home / "config.yaml").write_text(
+        "agent:\n  turn_meter: false\n"  # The local peer parses JSON tool results.
         "model:\n  provider: custom\n  api_mode: chat_completions\n"
         "terminal:\n  env: local\n  oneshot_completion_wait_seconds: 10\n"
         "memory:\n  memory_enabled: false\n  user_profile_enabled: false\n",

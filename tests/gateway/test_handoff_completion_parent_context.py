@@ -174,7 +174,7 @@ def test_handed_off_completion_turn_runs_as_the_parent(tmp_path):
         assert not peer.handoff_error, ('the handoff was refused', peer.handoff_error)
         for content in _tool_results(secondary, out['sid']):
             with contextlib.suppress(ValueError, TypeError):
-                data = json.loads(content)
+                data = json.loads(content.split("\n\n[meter]", 1)[0])
                 if isinstance(data, dict) and data.get('session_id') and data['session_id'] != peer.first_proc:
                     return data
         return None

@@ -68,6 +68,7 @@ def _loop_agent(db):
           patch("agent.process_bootstrap.OpenAI")):
         agent = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", platform="desktop",
                         quiet_mode=True, skip_context_files=True, skip_memory=True)
+    agent._turn_meter_enabled = False  # The local peer parses the tool result as JSON.
     agent.client = MagicMock()
     agent._disable_streaming, agent._cached_system_prompt, agent._use_prompt_caching = True, "You are helpful.", False
     agent.tool_delay, agent.compression_enabled, agent.save_trajectories = 0, False, False

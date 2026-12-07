@@ -126,6 +126,7 @@ def test_ordinary_owner_launches_tool_worker_and_detach_does_not_cancel(tmp_path
         (home / 'peer.py').write_text(MCP_PEER)
         config['mcp_servers'] = {'owned': {'command': sys.executable, 'args': [str(home / 'peer.py')]}}
         config['platform_toolsets']['cli'] = ['terminal', 'owned']
+    config['agent'] = {'turn_meter': False}  # The scripted peer parses JSON tool results.
     (home / 'config.yaml').write_text(json.dumps(config))
     env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     audit = tmp_path / 'sqlite-opens.jsonl'
