@@ -8,6 +8,11 @@ them and silently route incoming messages into a closed session (#52804).
 """
 
 import json
+import logging
+
+import pytest
+
+from persistence.core.errors import AuthorityRefusal
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -97,6 +102,65 @@ class TestPruneStaleSessionsLocked:
         assert "key_a" not in store._entries
         assert "key_b" not in store._entries
         assert "key_c" in store._entries
+
+    def test_foreign_entries_do_not_abort_local_pruning(self, tmp_path, caplog):
+        db = _db_returning({
+            "sid_before": {"end_reason": "session_reset", "id": "sid_before"},
+            "sid_after": {"end_reason": "session_reset", "id": "sid_after"},
+            "sid_live": {"end_reason": None, "id": "sid_live"},
+        })
+        local_get = db.sessions.get.side_effect
+
+        def get(sid):
+            if sid == "sid_foreign":
+                raise AuthorityRefusal("owner_mismatch")
+            return local_get(sid)
+
+        db.sessions.get.side_effect = get
+        store = _make_store_with_db(tmp_path, db)
+        for key, sid in (
+            ("before", "sid_before"), ("foreign", "sid_foreign"),
+            ("foreign_alias", "sid_foreign"), ("after", "sid_after"),
+            ("live", "sid_live"), ("missing", "sid_missing"),
+        ):
+            store._entries[key] = _make_entry(key, sid)
+        kept = {key: store._entries[key] for key in ("foreign", "foreign_alias", "live", "missing")}
+
+        with caplog.at_level(logging.DEBUG, logger="gateway.session"), patch.object(store, "_save") as save:
+            store._prune_stale_sessions_locked()
+
+        assert store._entries == kept
+        assert all(store._entries[key] is entry for key, entry in kept.items())
+        assert [call.args[0] for call in db.sessions.get.call_args_list] == [
+            "sid_before", "sid_foreign", "sid_foreign", "sid_after", "sid_live", "sid_missing",
+        ]
+        save.assert_called_once_with()
+        diagnostics = [record for record in caplog.records if "sid_foreign" in record.getMessage()]
+        assert len(diagnostics) == 1
+        assert diagnostics[0].levelno == logging.DEBUG
+        assert "stale-entry pruning skipped due to DB error" not in caplog.text
+
+    @pytest.mark.parametrize("reason", ["storage_unavailable", "permission_denied"])
+    def test_other_authority_refusals_still_abort_pruning(self, tmp_path, reason):
+        db = _db_returning({"sid_stale": {"end_reason": "session_reset", "id": "sid_stale"}})
+        local_get = db.sessions.get.side_effect
+
+        def get(sid):
+            if sid == "sid_refused":
+                raise AuthorityRefusal(reason)
+            return local_get(sid)
+
+        db.sessions.get.side_effect = get
+        store = _make_store_with_db(tmp_path, db)
+        store._entries = {key: _make_entry(key, sid) for key, sid in (
+            ("before", "sid_stale"), ("refused", "sid_refused"), ("after", "sid_stale"),
+        )}
+        original = dict(store._entries)
+        with patch.object(store, "_save") as save:
+            store._prune_stale_sessions_locked()
+        assert store._entries == original
+        assert db.sessions.get.call_count == 2
+        save.assert_not_called()
 
     def test_keeps_stale_entry_when_recovery_lookup_raises(self, tmp_path):
         """Indeterminate recovery must not delete the only routing handle.

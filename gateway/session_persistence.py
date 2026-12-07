@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 from utils import atomic_json_write
+from persistence.core.errors import AuthorityRefusal
 
 if TYPE_CHECKING:
     from gateway.session import SessionEntry, SessionSource
@@ -614,11 +615,12 @@ class SessionPersistenceMixin:
     def _prune_stale_sessions_locked(self) -> None:
         """Remove routing entries whose session has ended in state.db (startup, lock held). Stale ==
         ``end_reason IS NOT NULL``; rows absent from the DB are kept; a ``None`` DB handle is a
-        no-op; DB errors are non-fatal."""
+        no-op; foreign-owned rows are kept without aborting the pass; other DB errors are non-fatal."""
         if not self._entries:
             return
         stale_keys: list = []
         recovered_keys = 0
+        foreign_sessions: set[str] = set()
         try:
             for key, entry in self._entries.items():
                 # Ask the store that owns the key, not the ambient handle, or a live
@@ -626,7 +628,18 @@ class SessionPersistenceMixin:
                 store = self._persistence_for_key(key)
                 if store is None:
                     continue
-                row = store.sessions.get(entry.session_id)
+                try:
+                    row = store.sessions.get(entry.session_id)
+                except AuthorityRefusal as exc:
+                    if exc.reason != "owner_mismatch":
+                        raise
+                    # A shared routing index can retain foreign-owned rows. An
+                    # ownership refusal says nothing about whether they ended.
+                    if entry.session_id not in foreign_sessions:
+                        foreign_sessions.add(entry.session_id)
+                        logger.debug("gateway.session: keeping foreign-owned session %s during stale-entry pruning",
+                                     entry.session_id)
+                    continue
                 if row is None or row.end_reason is None:
                     continue
                 verdict = self._stale_entry_verdict(key, entry, row)
