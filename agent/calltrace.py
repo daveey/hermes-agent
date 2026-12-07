@@ -125,16 +125,68 @@ class Trace:
             if sha256(canonical(record["v"])).hexdigest() != record["h"]:
                 raise ValueError("trace blob sha mismatch")
             self._blobs[record["h"]] = record["v"]
+        restore = {"request": self._restore_request, "response": self._restore_response,
+                   "edit": self._restore_edit}
         for record in _read_lines(self.directory / "requests.jsonl", repair=True):
-            if record["kind"] == "request":
-                self._restore_request(record)
+            kind = record.get("kind")
+            if not isinstance(kind, str) or kind not in restore:
+                raise ValueError("unknown trace record kind")
+            self._validate_time(record["ts"])
+            canonical(record)  # reject non-finite JSON anywhere in a committed record
+            restore[kind](record)
+
+    @staticmethod
+    def _validate_time(value: Any) -> None:
+        if type(value) not in (int, float) or not 0 <= value < float("inf"):
+            raise ValueError("invalid trace timestamp or latency")
+
+    def _validate_refs(self, refs: Any) -> None:
+        if not isinstance(refs, list):
+            raise ValueError("invalid trace blob reference list")
+        for ref in refs:
+            if not isinstance(ref, str):
+                raise ValueError("invalid trace blob reference")
+            if ref not in self._blobs:
+                raise KeyError(ref)
+
+    def _restore_response(self, record: dict) -> None:
+        if not {"n", "ok", "status", "latency_s", "output", "usage", "error"} <= record.keys():
+            raise ValueError("incomplete trace response")
+        n = record["n"]
+        if type(n) is not int or n not in self._requests:
+            raise ValueError("response has no matching trace request")
+        if type(record["ok"]) is not bool:
+            raise ValueError("invalid trace response outcome")
+        if record["status"] is not None and type(record["status"]) is not int:
+            raise ValueError("invalid trace response status")
+        if record["latency_s"] is not None:
+            self._validate_time(record["latency_s"])
+        self._validate_refs(record["output"])
+
+    def _restore_edit(self, record: dict) -> None:
+        if not {"when", "turn", "removed", "added", "after"} <= record.keys():
+            raise ValueError("incomplete trace edit")
+        if not isinstance(record["when"], str):
+            raise ValueError("invalid trace edit timing")
+        for field in ("removed", "added", "after"):
+            self._validate_refs(record[field])
+        if Counter(record["added"]) - Counter(record["after"]):
+            raise ValueError("trace edit additions absent from result")
 
     def _restore_request(self, record: dict) -> None:
+        if not {"n", "turn", "frame", "key", "keep", "add", "items", "cache_points",
+                "sha", "bytes"} <= record.keys():
+            raise ValueError("incomplete trace request")
         n, keep = record["n"], record["keep"]
-        if not isinstance(n, int) or n <= self._n:
+        if type(n) is not int or n != self._n + 1:
             raise ValueError("non-monotonic trace request number")
+        if record["key"] not in ("messages", "input"):
+            raise ValueError("invalid trace request key")
+        self._validate_refs(record["add"])
+        if type(record["items"]) is not int or type(record["bytes"]) is not int:
+            raise ValueError("invalid trace item or byte count")
         base = self._previous if record["key"] == self._key else []
-        if not isinstance(keep, int) or not 0 <= keep <= len(base):
+        if type(keep) is not int or not 0 <= keep <= len(base):
             raise ValueError("invalid trace prefix length")
         sequence = base[:keep] + record["add"]
         if len(sequence) != record["items"]:
@@ -213,12 +265,13 @@ class Trace:
                         usage: Any = None, error: Any = None) -> None:
         """Store JSON output items and outcome against the original attempt number."""
         with self._lock:
-            if n not in self._requests:
+            if type(n) is not int or n not in self._requests:
                 raise ValueError("response has no matching trace request")
             record = {"n": n, "kind": "response", "ts": time.time(), "ok": ok,
                       "status": status, "latency_s": latency_s,
                       "output": [self._blob(item) for item in (output or [])],
                       "usage": usage, "error": error}
+            self._restore_response(record)
             self._write("requests.jsonl", record)
 
     def record_edit(self, before: list, after: list, *, turn: Any = None,
@@ -230,8 +283,10 @@ class Trace:
             if old == new:
                 return False
             removed, added = Counter(old) - Counter(new), Counter(new) - Counter(old)
-            self._write("requests.jsonl", {
+            record = {
                 "kind": "edit", "ts": time.time(), "turn": turn, "when": when,
                 "removed": list(removed.elements()), "added": list(added.elements()), "after": new,
-            })
+            }
+            self._restore_edit(record)
+            self._write("requests.jsonl", record)
             return True

@@ -127,6 +127,54 @@ def test_corruption_is_rejected(tmp_path, target):
         Trace(tmp_path)
 
 
+@pytest.mark.parametrize("kind,field,value", [
+    ("request", "kind", "corrupt"),
+    ("response", "output", ["0" * 64]),
+    ("response", "output", "not a list"),
+    ("response", "n", 99),
+    ("response", "n", True),
+    ("response", "ok", "yes"),
+    ("response", "status", "200"),
+    ("response", "latency_s", -1),
+    ("response", "ts", None),
+    ("edit", "after", ["0" * 64]),
+    ("edit", "removed", ["0" * 64]),
+    ("edit", "added", ["0" * 64]),
+    ("edit", "after", "not a list"),
+    ("edit", "when", None),
+    ("edit", "ts", None),
+])
+def test_resume_refuses_complete_corrupt_outcomes_without_appending(tmp_path, kind, field, value):
+    trace = Trace(tmp_path)
+    n = trace.record_request({"messages": ["original"]})
+    trace.record_response(n, ok=True, output=[{"text": "answer"}])
+    trace.record_edit(["original"], ["replacement"])
+    path = tmp_path / "requests.jsonl"
+    records = rows(tmp_path, "requests.jsonl")
+    record = next(row for row in records if row["kind"] == kind)
+    record[field] = value
+    path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    before = path.read_bytes()
+    with pytest.raises((ValueError, KeyError)):
+        Trace(tmp_path)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind,field", [("response", "output"), ("response", "ok"),
+                                        ("edit", "removed"), ("edit", "after")])
+def test_resume_refuses_incomplete_committed_schema(tmp_path, kind, field):
+    trace = Trace(tmp_path)
+    n = trace.record_request({"messages": []})
+    trace.record_response(n, ok=False)
+    trace.record_edit([1], [])
+    path = tmp_path / "requests.jsonl"
+    records = rows(tmp_path, "requests.jsonl")
+    del next(row for row in records if row["kind"] == kind)[field]
+    path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    with pytest.raises((ValueError, KeyError)):
+        Trace(tmp_path)
+
+
 def test_resume_repairs_only_uncommitted_final_lines(tmp_path):
     trace = Trace(tmp_path)
     trace.record_request({"messages": ["one"]})
