@@ -151,12 +151,12 @@ DEFAULT_CONFIG = {
         # "auto" = gpt/codex models; true/false = force for all models; or a list of model-name
         # substrings (e.g. ["gpt", "codex", "gemini", "qwen"]).
         "tool_use_enforcement": "auto",
-        # Execution-discipline prompt block (tool persistence, tools for arithmetic/system facts,
-        # read-back after external writes, count reconciliation, literal identifiers,
-        # verification-gated completion). Chosen once per session by model name (byte-stable).
-        # "auto" = gpt/codex/grok/deepseek/kimi/qwen/glm/minimax/mimo/mistral; true/false = force;
-        # or a list of model-name substrings.
+        # Execution discipline (persistence, verification, external write readback).
+        # "auto" = gpt/codex/grok/deepseek/kimi/qwen/glm/minimax/mimo/mistral;
+        # true/false = force, or a list of model substrings. Frozen per session.
         "execution_guidance": "auto",
+        # Prompt-only profile; auto minimizes frontier coaching, not trusted context or permissions.
+        "harness_profile": "standard",  # standard | frontier_minimal | auto
         # When the model narrates an action ("I'll go check the logs...") but emits no tool call,
         # inject a "continue now, execute the tools" nudge and loop (max 2 nudges/turn). Corrective
         # sibling of tool_use_enforcement. "auto" = codex_responses api_mode only; true = all

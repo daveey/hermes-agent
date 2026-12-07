@@ -2294,6 +2294,32 @@ When enabled, two layers of guidance may be added to the system prompt:
 
 These are transparent to the user and only affect the system prompt. Models that already use tools reliably (like Claude) don't need this guidance, which is why `"auto"` excludes them.
 
+### Harness profiles
+
+`agent.harness_profile` selects the stock prompt's coaching style. Its default,
+`standard`, preserves the existing guidance. `frontier_minimal` replaces generic
+execution, tool-use and coding coaching with a descriptive base of at most 500
+words. `auto` selects that base for recognized full GPT-5/6+, Claude Opus/Sonnet
+4+, Claude Fable/Mythos, o3+ and Gemini Pro 2+ model families. Fast variants
+(mini, nano, flash, haiku, fast, lite, luna and spark) and unknown models retain
+`standard`. Provider-qualified IDs and dated model snapshots are supported.
+This is prompt selection only, not a change to model routing or service tiers.
+
+```yaml
+agent:
+  harness_profile: standard  # standard | frontier_minimal | auto
+```
+
+Selection is frozen for the conversation (including compression rebuilds);
+configuration changes apply to a new session. Invalid values fall back to
+`standard`. Minimal mode supersedes the generic `execution_guidance`,
+`tool_use_enforcement`, `task_completion_guidance` and
+`parallel_tool_call_guidance` prompt blocks. It does not disable runtime guards,
+approvals or permissions. SOUL.md, trusted AGENTS.md/project context, skills
+(including pinned skills), memory and task/surface protocols remain loaded
+through their existing gates. Their content is additional to the base word
+budget; a large project context is not truncated merely to meet that budget.
+
 ### When to turn it on
 
 If you're using a model not in the default auto list and notice it frequently describes what it *would* do instead of doing it, set `tool_use_enforcement: true` or add the model substring to the list:
