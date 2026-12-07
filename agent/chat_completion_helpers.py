@@ -732,29 +732,25 @@ def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=N
     client = _get_bedrock_runtime_client(region, api_kwargs.get("modelId"))  # the active model's timeout
     method = client.converse_stream if stream else client.converse
     finish = (lambda raw: raw.get("stream", [])) if stream else normalize_converse_response
+    from agent.calltrace_hooks.physical import send as trace_send
     try:
-        raw_response = method(**api_kwargs)
+        return trace_send(api_kwargs, lambda: finish(method(**api_kwargs)), streaming=stream)
     except Exception as exc:
         retry_kwargs = (recover_from_cache_point_rejection(exc, api_kwargs)
                         or recover_from_redacted_reasoning_rejection(exc, api_kwargs))
         if retry_kwargs is not None:
-            return finish(method(**retry_kwargs))
+            return trace_send(retry_kwargs, lambda: finish(method(**retry_kwargs)), streaming=stream)
         if on_stream_denied is not None and is_streaming_access_denied_error(exc):
             return on_stream_denied(client, api_kwargs, exc)
         if is_stale_connection_error(exc):
             invalidate_runtime_client(region)
         raise
-    return finish(raw_response)
 
 
 def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
-    """Run one non-streaming LLM request for the active api_mode and return it.
-
-    Shared by ``interruptible_api_call`` and ``direct_api_call``. ``make_client(reason,
-    kind=...)`` builds the per-request client (``"openai"`` / ``"anthropic_messages"``)
-    so callers can register it with their abort/close machinery; bedrock / MoA
-    manage their own clients. Interrupt/abort/close semantics stay in callers.
-    """
+    """Dispatch the active wire; ``make_client(reason, kind=...)`` registers abort ownership.
+    Shared by direct/interruptible calls; Bedrock and MoA own their clients."""
+    from agent.calltrace_hooks.physical import send as trace_send
     if agent.api_mode == "codex_responses":
         return agent._run_codex_stream(api_kwargs, client=make_client("codex_stream_request"),
             on_first_delta=getattr(agent, "_codex_on_first_delta", None))
@@ -774,13 +770,13 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         _completions = getattr(getattr(agent.client, "chat", None), "completions", None)
         if not callable(getattr(_completions, "prepare", None)):
             api_kwargs.pop("_moa_prepared_request", None)
-        return agent.client.chat.completions.create(**api_kwargs)
+        return trace_send(api_kwargs, lambda: agent.client.chat.completions.create(**api_kwargs))
     request_client = make_client("chat_completion_request")
     # #93650: keep the bulk wire-format payload out of the SDK's GIL-holding
     # request transform. No-op unless this really is the OpenAI SDK, so the
     # MoA facade above and the suite's stand-in clients are unaffected.
     api_kwargs = bypass_chat_sdk_request_transform(api_kwargs, request_client)
-    return _chat_completion_capturing_headers(agent, request_client, api_kwargs)
+    return trace_send(api_kwargs, lambda: _chat_completion_capturing_headers(agent, request_client, api_kwargs))
 
 
 
@@ -2499,7 +2495,8 @@ class _BedrockStream:
             "   Grant that action to restore streaming output.\n", diagnostic=True)
         logger.info("bedrock: converse_stream denied by IAM (%s) — "
             "using non-streaming converse() on this route.", type(exc).__name__)
-        return normalize_converse_response(client.converse(**final_kwargs))
+        from agent.calltrace_hooks.physical import send as trace_send
+        return trace_send(final_kwargs, lambda: normalize_converse_response(client.converse(**final_kwargs)))
 
     def _worker(self):
         agent = self.agent
@@ -2869,7 +2866,8 @@ class _StreamingCall(StreamingWaitMonitor):
         # #93650: as above — the streaming path carries the same bulk
         # messages/tools payload and pays the same client-side walk.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
-        return request_client.chat.completions.create(**stream_kwargs)
+        from agent.calltrace_hooks.physical import send as trace_send
+        return trace_send(stream_kwargs, lambda: request_client.chat.completions.create(**stream_kwargs), streaming=True)
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
         response = self._attempt_stream_response = getattr(raw_stream, "response", None)
@@ -3318,7 +3316,9 @@ class _StreamingCall(StreamingWaitMonitor):
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
             manager = request_client.messages.stream(**final_kwargs)
             _stream_context["manager"] = manager
-            return normalize_stream_usage(manager.__enter__())
+            from agent.calltrace_hooks.physical import send as trace_send
+            return trace_send({**final_kwargs, "stream": True},
+                              lambda: normalize_stream_usage(manager.__enter__()), streaming=True)
 
         def _anthropic_stream_created(raw_stream: Any) -> None:
             _stream_context["stream"] = raw_stream

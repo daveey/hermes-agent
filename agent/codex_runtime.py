@@ -1332,7 +1332,10 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             )
         stream_kwargs = _sanitize_consumer_codex_request(agent, next_api_kwargs)
         stream_kwargs["stream"] = True
-        return active_client.responses.create(**bypass_sdk_request_transform(stream_kwargs))
+        from agent.calltrace_hooks.physical import send as trace_send
+        return trace_send(stream_kwargs,
+                          lambda: active_client.responses.create(**bypass_sdk_request_transform(stream_kwargs)),
+                          streaming=True)
 
     def _log_failure(exc: BaseException) -> None:
         request_body_bytes, exception_chain = _codex_request_failure_details(exc)
@@ -1482,7 +1485,10 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
                 )
                 if not intercepted_events:  # zero-event attempt: never resend a pathological payload silently
+                    before_retry = api_kwargs
                     api_kwargs = _prune_zero_event_retry_payload(api_kwargs, attempt + 1, max_stream_retries + 1)
+                    from agent.calltrace_hooks.recorder import edit as trace_edit
+                    trace_edit(agent, before_retry.get("input", []), api_kwargs.get("input", []), when="codex_reconnect")
                 continue
             except RuntimeError:
                 # "No terminal response"; Relay may still hold a finalizer-assembled response.

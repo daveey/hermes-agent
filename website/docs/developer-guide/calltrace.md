@@ -2,8 +2,28 @@
 
 `agent.calltrace` is a pure-standard-library, local-only content-addressed store.
 It is not a model tool. Its files must never be included in prompts or tool descriptions.
-This module provides the storage layer; enabling it and observing the agent request,
-response and prune boundaries are separate integration work.
+Enable with `hermes config set agent.calltrace true` (default: false), then start a
+new agent. The AIAgent request phase binds an observer scope after request middleware
+and Codex preflight. Provider sends within that scope record each attempt, including
+429/5xx retries, stream reconnects and stream-to-nonstream fallbacks, and its success
+or failure. OpenAI/Anthropic/Bedrock SDK automatic retries are already disabled.
+Streaming outputs preserve raw JSON events (or the Responses terminal output), with
+usage as reported, without consuming additional events. A nonterminal stream close
+is a failed attempt, never a synthetic successful response. Committed proactive
+prunes record the before/after item hashes. Auxiliary calls outside the scope are not
+part of this main-agent trace. Provider-owned subprocess internals and HTTP encoding
+negotiation that resends a rejected body without inference are not model attempts.
+
+The owning profile home and working directory are bound at construction; files open
+lazily under the session turn lease at `<profile home>/trace/<session id>`, outside
+the project and session directories. Resumed agents append to the same store. A
+trace initialization, serialization or write failure logs only its exception class,
+disables tracing for that agent and never changes the model call's result or error.
+Trace payloads are complete, unlike capped/redacted plugin hook payloads; the only
+excluded request fields are local `timeout`, `http_client`, HTTP header/query options,
+private Bedrock routing fields and the MoA handshake. OpenAI `extra_body` is merged
+like the SDK's JSON body. Keep traces private, and disable with
+`hermes config set agent.calltrace false`.
 
 ## Internal core API
 

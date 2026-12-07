@@ -328,6 +328,8 @@ def publish_prune(agent: Any, messages: list, pruned: list, tool_results_pruned:
     session_id = getattr(agent, "session_id", None) or ""
     turn_session_id = _turn_session_id(agent)
     if _publishes_for(agent):
+        from agent.calltrace_hooks.recorder import edit as trace_edit
+        trace_edit(agent, messages, pruned, when="proactive_prune")
         _publish(lambda: prune_payload(
             session_id=session_id, tokens_before=estimate_messages_tokens_rough(messages),
             tokens_after=estimate_messages_tokens_rough(pruned), messages=len(pruned),

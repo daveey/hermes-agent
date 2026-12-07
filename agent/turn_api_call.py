@@ -100,6 +100,10 @@ def perform_api_call(
                 next_api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
+        from agent.calltrace_hooks.recorder import call as trace_call
+        return trace_call(agent, next_api_kwargs, _dispatch_api_call, turn=turn_id)
+
+    def _dispatch_api_call(next_api_kwargs):
         if _use_streaming:
             return agent._interruptible_streaming_api_call(
                 next_api_kwargs, on_first_delta=_stop_spinner

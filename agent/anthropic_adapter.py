@@ -940,10 +940,12 @@ def create_anthropic_message(
     ``x-nous-credits-*`` balance family)."""
     sanitize_anthropic_kwargs(api_kwargs, log_prefix=log_prefix)
     messages_api = getattr(client, "messages", None)
+    from agent.calltrace_hooks.physical import send as trace_send
     stream_fn = getattr(messages_api, "stream", None)
     if prefer_stream and callable(stream_fn):
         try:
-            return _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response)
+            return trace_send({**api_kwargs, "stream": True}, lambda: _stream_final_message(
+                stream_fn, api_kwargs, log_prefix, on_stream_event, on_response))
         except TimeoutError:
             raise
         except Exception as exc:
@@ -952,4 +954,5 @@ def create_anthropic_message(
             logger.debug(
                 "%sAnthropic Messages stream unavailable; falling back to messages.create(): %s", log_prefix, exc
             )
-    return messages_api.create(**{k: v for k, v in api_kwargs.items() if k != "stream"})
+    kwargs = {k: v for k, v in api_kwargs.items() if k != "stream"}
+    return trace_send(kwargs, lambda: messages_api.create(**kwargs))

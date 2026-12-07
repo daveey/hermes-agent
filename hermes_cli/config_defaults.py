@@ -116,9 +116,9 @@ DEFAULT_CONFIG = {
         # many slow/unreachable MCP servers.
         # See #63078.
         "build_wait_timeout": 600,
-        # Hermes-level retries for API errors (connection drops, timeouts, 5xx) around the whole call; the
-        # SDK also retries (max_retries=2). Set 1 for fast failover to fallbacks; raise for longer hiccups.
+        # Hermes-level API attempts; request-local SDK retries are disabled. 1 = fast failover.
         "api_max_retries": 3,
+        "calltrace": False,  # Raw local request/response/prune trace; never model-visible.
         "codex_request_compression": True,  # zstd to official Codex; a bare-400 frame resends as JSON
         # Once api_max_retries AND the fallback chain are spent on a transient outage (5xx,
         # overloaded/529, connect/read timeouts) with nothing delivered yet, wait and retry this many

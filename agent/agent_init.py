@@ -2141,13 +2141,11 @@ def init_agent(
         checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb,
         persistence=persistence)
 
-    # Load config once for memory, skills, and compression sections
     try:
         from hermes_cli.config import load_config_readonly as _load_agent_config
         _agent_cfg = _load_agent_config()
     except Exception as exc:  # health: allow BLE001 -- init must survive any config failure; the class is logged
-        # Config exceptions may contain secrets; omit their message and traceback
-        # even when a caller installs a non-redacting log handler.
+        # Exceptions may quote secrets: log only the class, even with non-redacting handlers.
         logger.warning(
             "Agent configuration could not be loaded (%s); using defaults for "
             "memory, skills, compression and related settings. Check the active "
@@ -2157,6 +2155,8 @@ def init_agent(
         )
         _agent_cfg = {}
 
+    from agent.calltrace_hooks.recorder import configure as configure_calltrace
+    configure_calltrace(agent, _agent_cfg)
     _apply_display_config(agent, _agent_cfg, platform)
     _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=memory_manager)
     _apply_agent_section(agent, _agent_cfg)
