@@ -2468,6 +2468,7 @@ def mark_job_run(
     execution_id: Optional[str] = None,
     model_unreachable: bool = False,
     storage_busy: bool = False,
+    gateway_lifecycle: bool = False,
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
@@ -2481,6 +2482,8 @@ def mark_job_run(
     explicit ``status`` (e.g. "blocked_config") overrides the derived value. False when the fence
     can't be taken, the job is missing, or ``expected_fire_owner`` no longer holds the fire claim.
 
+    ``gateway_lifecycle``: a scheduled canonical fire was refused before submit while
+    the gateway was draining/starting (no work admitted); uses the 2/4/5-minute ladder.
     ``model_unreachable`` / ``storage_busy``: this failed run is proven pre-tool (the model was
     never reached, or session storage stayed locked before any tool ran). Recurring jobs then
     get a bounded automatic re-run — ``next_run_at`` is pulled earlier per the cause's ladder in
@@ -2519,8 +2522,9 @@ def mark_job_run(
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
-        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
-            plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
+        if not success and (model_unreachable or storage_busy or gateway_lifecycle) and not is_terminal_job(job):
+            cause = "gateway_lifecycle" if gateway_lifecycle else "storage_busy" if storage_busy else "model_unreachable"
+            plan_retry(job, cause=cause)
         else:
             # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)

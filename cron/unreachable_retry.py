@@ -6,6 +6,7 @@ for example right after the computer wakes behind a VPN."
 
 The classes are deliberately narrow:
 
+* gateway-lifecycle: a typed draining/starting refusal before canonical submit;
 * model-unreachable: a transient network/DNS failure with zero completed API calls;
 * session-storage-busy: the turn failed closed on a locked session store before any
   tool call or tool result in the current turn (#138160).
@@ -38,6 +39,8 @@ RETRY_DELAYS_SECONDS: tuple[int, ...] = (300, 900, 1800)
 
 MODEL_UNREACHABLE_CAUSE = "model_unreachable"
 STORAGE_BUSY_CAUSE = "storage_busy"
+GATEWAY_LIFECYCLE_CAUSE = "gateway_lifecycle"
+GATEWAY_RETRY_DELAYS_SECONDS: tuple[int, ...] = (120, 240, 300)
 
 # A locked session store has already outwaited the store's own write patience by
 # the time the turn fails closed, so its ladder is shorter: two re-runs, then the
@@ -47,6 +50,7 @@ STORAGE_BUSY_RETRY_DELAYS_SECONDS: tuple[int, ...] = (60, 300)
 _RETRY_DELAYS_BY_CAUSE: dict[str, tuple[int, ...]] = {
     MODEL_UNREACHABLE_CAUSE: RETRY_DELAYS_SECONDS,
     STORAGE_BUSY_CAUSE: STORAGE_BUSY_RETRY_DELAYS_SECONDS,
+    GATEWAY_LIFECYCLE_CAUSE: GATEWAY_RETRY_DELAYS_SECONDS,
 }
 
 # Persisted on the job while a retry cycle is active: {"attempt": <1-based count of
@@ -124,11 +128,29 @@ def flag_transient_retry_failure(
     return None
 
 
+def flag_gateway_lifecycle_failure(job: dict[str, Any], exc: BaseException) -> bool:
+    """Only call BEFORE submit: a lifecycle refusal then proves no work was admitted.
+
+    Never classify diagnostic text or an uncertain post-submit disconnect as safe to
+    retry. Manual/one-fire overrides must not accidentally retry the base prompt.
+    """
+    from hermes_cli.gateway_client import GatewayUnavailableError
+
+    if (not isinstance(exc, GatewayUnavailableError) or exc.state not in {"draining", "starting"}
+            or not job.get("_scheduled_instant") or job.get("manual_run_prompt")
+            or extra_fire.is_extra(job)):
+        return False
+    job["_gateway_lifecycle"] = True
+    return True
+
+
 def _normalize_cause(cause: Any) -> str:
     return cause if cause in _RETRY_DELAYS_BY_CAUSE else MODEL_UNREACHABLE_CAUSE
 
 
 def _retry_cause(job: dict[str, Any]) -> str:
+    if job.get("_gateway_lifecycle"):
+        return GATEWAY_LIFECYCLE_CAUSE
     if job.get("_session_storage_busy"):
         return STORAGE_BUSY_CAUSE
     if job.get("_model_unreachable"):
@@ -229,7 +251,7 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
                 "Job '%s': %s after %d automatic re-runs — waiting for the "
                 "scheduled occurrence at %s",
                 job.get("name", job.get("id", "?")),
-                "session storage still busy" if cause == STORAGE_BUSY_CAUSE else "model unreachable",
+                cause.replace("_", " "),
                 attempt, job.get("next_run_at"))
         clear_state(job)
         return False
@@ -242,7 +264,11 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
     job["next_run_at"] = retry_at
     if job.get("state") != "paused":
         job["state"] = "scheduled"
-    if cause == STORAGE_BUSY_CAUSE:
+    if cause == GATEWAY_LIFECYCLE_CAUSE:
+        logger.info(
+            "Job '%s': gateway lifecycle refusal before submit — automatic re-run %d/%d in %ds (at %s)",
+            job.get("name", job.get("id", "?")), attempt + 1, len(delays), delay, retry_at)
+    elif cause == STORAGE_BUSY_CAUSE:
         logger.info(
             "Job '%s': session storage busy before any tool ran — automatic re-run %d/%d "
             "in %ds (at %s)",
