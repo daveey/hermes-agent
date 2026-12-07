@@ -5,11 +5,13 @@ It is not a model tool. Its files must never be included in prompts or tool desc
 This module provides the storage layer; enabling it and observing the agent request,
 response and prune boundaries are separate integration work.
 
-## API
+## Internal core API
+
+`Trace` and `trace_dir` below are the internal `agent.calltrace.Trace` and
+`agent.calltrace.trace_dir` names, bound by the core integration caller. This is
+not a published plugin API: plugins must not import this module.
 
 ```python
-from agent.calltrace import Trace, trace_dir
-
 # Bind the owning profile home at the call site, not from an ambient default profile.
 path = trace_dir(profile_home / "sessions" / session_id, home=profile_home,
                  working_dir=agent_working_directory)
@@ -54,8 +56,11 @@ cache-control types are ordinary content and are not stripped.
 
 `rebuild(n)` restores the exact JSON payload and verifies its canonical SHA-256 and
 UTF-8 byte count. It does not promise the SDK's HTTP whitespace or key ordering.
-Opening an existing store validates blob hashes and replays/verifies requests;
-missing blobs or complete corrupt records raise rather than silently restarting.
+Opening an existing store validates blob hashes and replays/verifies requests,
+responses and edits. It refuses unknown record kinds, malformed outcome/edit fields,
+responses without a preceding request, and missing blob references in every record
+kind before allowing resumed appends. Missing blobs or complete corrupt records
+raise rather than silently restarting.
 Only an unterminated last JSONL line is treated as an interrupted append and truncated.
 Blobs are flushed before the referring request is written. Unreferenced blobs left by
 an interrupted request are harmless and are reused on resume.
