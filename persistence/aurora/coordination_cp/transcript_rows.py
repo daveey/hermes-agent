@@ -44,6 +44,10 @@ def guards(state,sid,*,reject=False,holder=None,ttl=300.,reject_compression=True
     native=state.native_lease
     if native is not None:leases.append(native)
     if holder:
+        if (native is not None and native['holder']!=holder
+                and (native['expires_at']<=state.now or native['holder'] in state.dead)
+                and any(r['holder']==holder for r in leases if r is not native)):
+            state.native_lease=native=None
         # A native remote lease takes precedence; imported precreation leases
         # remain relevant only until the real remote session owns its lease.
         lease=native if native is not None else next(iter(leases),None)

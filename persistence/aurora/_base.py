@@ -96,6 +96,8 @@ class Context:
         ttl_seconds: Optional[float] = None,
     ) -> bool:
         """If ``session_id`` has a pre-creation turn lease awaiting CP sync, acquire it on CP now."""
+        if self.coordination_owner is not None:
+            return False
         sid = str(session_id)
         pending = self.turn_leases.get_pending(sid)
         if pending is None:

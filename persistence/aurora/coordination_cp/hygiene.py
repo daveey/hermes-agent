@@ -47,8 +47,32 @@ def _lease(state: ProfileSnapshot, table: str, key: str, value: str) -> dict[str
     return next((r for r in state.workers[table] if r[key] == value), None)
 
 
-def _settled(state: ProfileSnapshot, sid: str, now: float, dead: frozenset[str]) -> None:
-    candidates = sorted({sid, turn_key(state, sid)})
+def _physical_session_key(ctx: Context | None, sid: str) -> str | None:
+    if ctx is None:
+        return None
+    from ...sqlite.conversation._store.messages import _is_explicit_fork_child_row
+    from .session_records import SessionRecords
+
+    sessions = SessionRecords(ctx, str(sid)).rows
+    current = sessions.get(str(sid))
+    if current is None:
+        return None
+    seen = {str(sid)}
+    while current:
+        parent_id = current['parent_session_id']
+        if not parent_id or parent_id in seen or _is_explicit_fork_child_row(None, current, include_reset=True):
+            break
+        parent = sessions.get(parent_id)
+        if parent is None or parent['end_reason'] != 'compression':
+            break
+        seen.add(parent_id)
+        current = parent
+    return current['id']
+
+
+def _settled(state: ProfileSnapshot, sid: str, now: float, dead: frozenset[str],
+             extra_key: str | None = None) -> None:
+    candidates = sorted({sid, turn_key(state, sid), *(() if extra_key is None else (extra_key,))})
     for candidate in candidates:
         statuses = {r['status'] for r in state.workers['executions'] if r['session_id'] == candidate and r['status'] != 'terminal'}
         if 'unknown' in statuses:
@@ -69,6 +93,24 @@ class CPHygiene:
     def __init__(self, transaction: ProfileTransaction, ctx: Context | None = None) -> None:
         self._transaction, self._ctx = transaction, ctx
 
+    @property
+    def _remote_ctx(self) -> Context | None:
+        # Physical-owner stores wrap ctx.transport in PhysicalTransport, which
+        # rejects unowned /v1/sessions/*/turn-lease calls; keep turn leases on
+        # the owner-fenced ProfileTransaction (enforced by transcript_edit).
+        return None if self._ctx is None or self._ctx.coordination_owner is not None else self._ctx
+
+    def _resolved_turn_key(self, sid: str, *, write: bool) -> str | None:
+        ctx = self._ctx
+        if ctx is None or ctx.coordination_owner is None:
+            return None
+        if write:
+            self._transaction.ensure_open(write=True)
+            ctx.require_writable()
+        else:
+            self._transaction.ensure_open()
+        return _physical_session_key(ctx, str(sid))
+
     def _observed(self, build, *, write: bool):
         def prepare(state):
             holders = {r['holder'] for table in ('turn_leases', 'compression_locks') for r in state.workers[table]}
@@ -77,6 +119,7 @@ class CPHygiene:
         return self._transaction.run_prepared(prepare, write=write)
 
     def _acquire(self, sid: str, holder: str, ttl: float, *, compression: bool) -> bool:
+        resolved = None if compression else self._resolved_turn_key(sid, write=True)
         now = time.time()
         table, key = ('compression_locks', 'session_id') if compression else ('turn_leases', 'conversation_id')
         def build(dead):
@@ -84,7 +127,7 @@ class CPHygiene:
                 rows = state.workers[table]
                 if not compression:
                     rows[:] = [r for r in rows if r['expires_at'] >= now-TURN_LEASE_SWEEP_GRACE_SECONDS]
-                value = sid if compression else turn_key(state, sid)
+                value = sid if compression else (resolved or turn_key(state, sid))
                 old = _lease(state, table, key, value)
                 expired = old is not None and (old['expires_at'] < now if compression else old['expires_at'] <= now)
                 if old is not None and (expired or old['holder'] in dead):
@@ -104,10 +147,11 @@ class CPHygiene:
         return self._acquire(session_id, holder, ttl_seconds, compression=True)
 
     def _refresh(self, sid: str, holder: str, ttl: float, *, compression: bool) -> bool:
+        resolved = None if compression else self._resolved_turn_key(sid, write=True)
         expires = time.time()+ttl
         def reduce(state):
             table, key = ('compression_locks', 'session_id') if compression else ('turn_leases', 'conversation_id')
-            value = sid if compression else turn_key(state, sid)
+            value = sid if compression else (resolved or turn_key(state, sid))
             row = _lease(state, table, key, value)
             if row is None or row['holder'] != holder:
                 return False
@@ -121,9 +165,10 @@ class CPHygiene:
         return self._refresh(session_id, holder, ttl_seconds, compression=True)
 
     def _release(self, sid: str, holder: str, *, compression: bool) -> None:
+        resolved = None if compression else self._resolved_turn_key(sid, write=True)
         def reduce(state):
             table, key = ('compression_locks', 'session_id') if compression else ('turn_leases', 'conversation_id')
-            value = sid if compression else turn_key(state, sid)
+            value = sid if compression else (resolved or turn_key(state, sid))
             state.workers[table] = [r for r in state.workers[table] if (r[key], r['holder']) != (value, holder)]
         self._transaction.run(reduce, write=True)
 
@@ -141,7 +186,7 @@ class CPHygiene:
         return self._transaction.run(read, write=False)
 
     def _session_lease(self, method: str, sid: str, *, suffix: str = '', **kwargs):
-        ctx = self._ctx
+        ctx = self._remote_ctx
         if ctx is None:
             raise ValueError('session lease transport requires a context')
         if method != 'GET':
@@ -158,16 +203,17 @@ class CPHygiene:
         if not session_id or not holder:
             return False
         ttl = max(0.1, float(ttl_seconds))
-        if self._ctx is not None:
+        rctx = self._remote_ctx
+        if rctx is not None:
             out = self._session_lease('POST', session_id, body=dict(holder=holder, ttl_seconds=ttl))
             if out is not None:
                 acquired = bool(out.get('acquired'))
                 if acquired:
-                    self._ctx.turn_leases.clear_pending(str(session_id))
+                    rctx.turn_leases.clear_pending(str(session_id))
                 return acquired
         acquired = self._acquire(session_id, holder, ttl, compression=False)
-        if acquired and self._ctx is not None:
-            self._ctx.turn_leases.mark_pending(str(session_id), holder, ttl)
+        if acquired and rctx is not None:
+            rctx.turn_leases.mark_pending(str(session_id), holder, ttl)
         return acquired
 
     def refresh_turn_lease(self, *, session_id: SessionId, holder: str, ttl_seconds: float = 300.0,
@@ -176,30 +222,32 @@ class CPHygiene:
         if not session_id or not holder:
             return False
         ttl = max(0.1, float(ttl_seconds))
-        if self._ctx is None:
+        rctx = self._remote_ctx
+        if rctx is None:
             return self._refresh(session_id, holder, ttl, compression=False)
         out = self._session_lease('POST', session_id, suffix='/refresh', body=dict(holder=holder, ttl_seconds=ttl))
         if out is not None and out.get('refreshed'):
-            self._ctx.turn_leases.clear_pending(str(session_id), holder)
+            rctx.turn_leases.clear_pending(str(session_id), holder)
             return True
-        if not self._ctx.turn_leases.is_pending(str(session_id), holder):
+        if not rctx.turn_leases.is_pending(str(session_id), holder):
             return False
         acquired = self._session_lease('POST', session_id, body=dict(holder=holder, ttl_seconds=ttl))
         if acquired is not None:
-            self._ctx.turn_leases.clear_pending(str(session_id), holder)
+            rctx.turn_leases.clear_pending(str(session_id), holder)
             return bool(acquired.get('acquired'))
         refreshed = self._refresh(session_id, holder, ttl, compression=False)
         if refreshed:
-            self._ctx.turn_leases.mark_pending(str(session_id), holder, ttl)
+            rctx.turn_leases.mark_pending(str(session_id), holder, ttl)
         return refreshed
 
     def release_turn_lease(self, *, session_id: SessionId, holder: str) -> None:
         if not session_id or not holder:
             return
-        if self._ctx is not None:
+        rctx = self._remote_ctx
+        if rctx is not None:
             self._transaction.ensure_open(write=True)
-            self._ctx.require_writable()
-            self._ctx.turn_leases.clear_pending(str(session_id), holder)
+            rctx.require_writable()
+            rctx.turn_leases.clear_pending(str(session_id), holder)
             self._session_lease('DELETE', session_id, query={'holder': holder})
         # CP owner cut replaces the old cleanup of the physical local lease.
         self._release(session_id, holder, compression=False)
@@ -207,16 +255,18 @@ class CPHygiene:
     def turn_lease_expires_at(self, *, session_id: SessionId, holder: str) -> float | None:
         if not session_id or not holder:
             return None
-        if self._ctx is not None:
+        rctx = self._remote_ctx
+        if rctx is not None:
             out = self._session_lease('GET', session_id)
             if out is not None:
                 lease = out.get('lease')
                 if isinstance(lease, dict) and lease.get('holder') == holder and lease.get('expires_at') is not None:
                     return float(lease['expires_at'])
-                if lease is not None or not self._ctx.turn_leases.is_pending(str(session_id), holder):
+                if lease is not None or not rctx.turn_leases.is_pending(str(session_id), holder):
                     return None
+        resolved = self._resolved_turn_key(session_id, write=False)
         def read(state):
-            row = _lease(state, 'turn_leases', 'conversation_id', turn_key(state, session_id))
+            row = _lease(state, 'turn_leases', 'conversation_id', resolved or turn_key(state, session_id))
             return float(row['expires_at']) if row is not None and row['holder'] == holder else None
         return self._transaction.run(read, write=False)
 
@@ -243,11 +293,12 @@ class CPHygiene:
     def request_handoff(self, *, session_id: SessionId, platform: str, require_settled: bool = False) -> bool:
         if not session_id:
             return False
+        resolved = self._resolved_turn_key(session_id, write=True) if require_settled else None
         now = time.time()
         def build(dead):
             def reduce(state):
                 if require_settled:
-                    _settled(state, session_id, now, dead)
+                    _settled(state, session_id, now, dead, extra_key=resolved)
                 row = _lease(state, 'handoffs', 'session_id', session_id)
                 if row is not None and row['handoff_state'] not in (None, 'completed', 'failed'):
                     return False
@@ -263,8 +314,9 @@ class CPHygiene:
         return self._transaction.run(build(frozenset()), write=True)
 
     def check_handoff_settled(self, *, session_id: SessionId) -> None:
+        resolved = self._resolved_turn_key(session_id, write=True)
         now = time.time()
-        self._observed(lambda dead: lambda s: _settled(s, session_id, now, dead), write=True)
+        self._observed(lambda dead: lambda s: _settled(s, session_id, now, dead, extra_key=resolved), write=True)
 
     def claim_handoff(self, *, session_id: SessionId) -> bool:
         def reduce(state):

@@ -17,47 +17,61 @@ class Wire:
         return {'fixture': 'ack'}
 
 
-@pytest.mark.parametrize('path,body', [
-    ('/v1/runtime/recover', {'epoch': 7,
+@pytest.mark.parametrize('method,path,body', [
+    ('POST', '/v1/runtime/recover', {'epoch': 7,
         'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
-    ('/v1/coordination/runtime/latest', {'install_id': 'a'*32, 'profile_home': '/fixture'}),
-    ('/v1/sessions/canonical/admissions', {'epoch': 7,
+    ('POST', '/v1/coordination/runtime/latest', {'install_id': 'a'*32, 'profile_home': '/fixture'}),
+    ('POST', '/v1/sessions/canonical/admissions', {'epoch': 7,
         'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
-    ('/v1/sessions/canonical/lifecycle-state', {
+    ('POST', '/v1/sessions/canonical/lifecycle-state', {
         'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture', 'epoch': 7}}),
+    ('PATCH', '/v1/admissions/adm-1', {'epoch': 7, 'status': 'terminal', 'outcome': 'completed',
+        'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
+    ('POST', '/v1/admissions/adm-1/return-claim', {'epoch': 7, 'generation': 1,
+        'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
 ])
-def test_existing_physical_envelopes_forward_unchanged(path, body):
+def test_existing_physical_envelopes_forward_unchanged(method, path, body):
     wire = Wire()
     transport = PhysicalTransport(wire, Owner('a'*32, '/fixture'))
-    assert transport.request('POST', path, body=body, entity_id='canonical') == {'fixture': 'ack'}
-    assert wire.calls == [('POST', path, {'body': body, 'query': None, 'entity_id': 'canonical'})]
+    assert transport.request(method, path, body=body, entity_id='canonical') == {'fixture': 'ack'}
+    assert wire.calls == [(method, path, {'body': body, 'query': None, 'entity_id': 'canonical'})]
     transport.close()
     with pytest.raises(StoreUnavailable):
-        transport.request('POST', path, body=body)
+        transport.request(method, path, body=body)
     assert len(wire.calls) == 1
 
 
-@pytest.mark.parametrize('path,body', [
-    ('/v1/runtime/epochs', {'profile_name': 'default'}),
-    ('/v1/runtime/recover', {'epoch': True,
+@pytest.mark.parametrize('method,path,body', [
+    ('POST', '/v1/runtime/epochs', {'profile_name': 'default'}),
+    ('POST', '/v1/runtime/recover', {'epoch': True,
         'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
-    ('/v1/runtime/recover', {'epoch': 1,
+    ('POST', '/v1/runtime/recover', {'epoch': 1,
         'physical_owner': {'install_id': 'a'*32, 'profile_home': '/other'}}),
-    ('/v1/runtime/recover', {'epoch': 1, 'profile_name': 'default'}),
-    ('/v1/usage/totals', None),
-    ('/v1/coordination/runtime/latest', {'install_id': 'b'*32, 'profile_home': '/fixture'}),
-    ('/v1/coordination/runtime/latest', {'install_id': 'a'*32, 'profile_home': '/other'}),
-    ('/v1/sessions/canonical', {'profile_name': 'default'}),
-    ('/v1/sessions/canonical/admissions', {'epoch': 1,
+    ('POST', '/v1/runtime/recover', {'epoch': 1, 'profile_name': 'default'}),
+    ('POST', '/v1/usage/totals', None),
+    ('POST', '/v1/coordination/runtime/latest', {'install_id': 'b'*32, 'profile_home': '/fixture'}),
+    ('POST', '/v1/coordination/runtime/latest', {'install_id': 'a'*32, 'profile_home': '/other'}),
+    ('POST', '/v1/sessions/canonical', {'profile_name': 'default'}),
+    ('POST', '/v1/sessions/canonical/admissions', {'epoch': 1,
         'physical_owner': {'install_id': 'a'*32, 'profile_home': '/other'}}),
-    ('/v1/sessions/canonical/admissions', {'epoch': True,
+    ('POST', '/v1/sessions/canonical/admissions', {'epoch': True,
         'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
-    ('/v1/sessions/canonical/lifecycle-state', {
+    ('POST', '/v1/sessions/canonical/lifecycle-state', {
         'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture', 'epoch': 0}}),
+    ('GET', '/v1/admissions/adm-1', {'epoch': 7,
+        'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
+    ('GET', '/v1/admissions/adm-1/original', {'epoch': 7,
+        'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
+    ('PATCH', '/v1/admissions/adm-1', {'epoch': 7,
+        'physical_owner': {'install_id': 'a'*32, 'profile_home': '/other'}}),
+    ('PATCH', '/v1/admissions/adm-1', {'epoch': 0,
+        'physical_owner': {'install_id': 'a'*32, 'profile_home': '/fixture'}}),
+    ('POST', '/v1/admissions/adm-1/return-claim', {'epoch': 7, 'generation': 1, 'profile_name': 'default'}),
+    ('POST', '/v1/sessions/canonical/turn-lease', {'holder': 'h1', 'ttl_seconds': 60.0}),
 ])
-def test_unowned_foreign_or_unfenced_routes_refuse_without_transport(path, body):
+def test_unowned_foreign_or_unfenced_routes_refuse_without_transport(method, path, body):
     wire = Wire()
     transport = PhysicalTransport(wire, Owner('a'*32, '/fixture'))
     with pytest.raises(CapabilityUnsupported):
-        transport.request('POST', path, body=body)
+        transport.request(method, path, body=body)
     assert wire.calls == []

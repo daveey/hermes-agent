@@ -9,6 +9,18 @@ from ...core.errors import CapabilityUnsupported, StoreUnavailable
 from .transaction import Owner
 
 
+def _fenced_admission_write(method: str, path: str) -> bool:
+    if not path.startswith('/v1/admissions/'):
+        return False
+    tail = path[len('/v1/admissions/'):]
+    if method == 'PATCH':
+        return bool(tail) and '/' not in tail
+    if method == 'POST' and tail.endswith('/return-claim'):
+        admission_id = tail[:-len('/return-claim')]
+        return bool(admission_id) and '/' not in admission_id
+    return False
+
+
 class PhysicalTransport:
     def __init__(self, transport, owner: Owner) -> None:
         self._transport = transport
@@ -32,7 +44,8 @@ class PhysicalTransport:
         elif path == '/v1/usage/totals' and method == 'GET' and isinstance(query, dict):
             if all(query.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, query=query, **kwargs)
-        elif (path.startswith('/v1/sessions/') or path == '/v1/runtime/recover' and method == 'POST') and isinstance(body, dict):
+        elif (path.startswith('/v1/sessions/') or _fenced_admission_write(method, path)
+                or path == '/v1/runtime/recover' and method == 'POST') and isinstance(body, dict):
             owner = body.get('physical_owner')
             epoch = owner.get('epoch', body.get('epoch')) if isinstance(owner, dict) else None
             if (isinstance(owner, dict) and all(owner.get(k) == v for k, v in self.owner.wire().items())
