@@ -27,6 +27,7 @@ from urllib.parse import urlparse, parse_qs, urlunparse
 from agent.local_prompt_progress import (
     PromptReadingClock, current_prompt_reading_hook, prompt_progress, prompt_reading_hook, with_prompt_progress)
 from agent import auxiliary_call_outcome, auxiliary_error_policy as aux_errors
+from agent.auxiliary import AuxCallGuard, extract_public_turns
 from agent.error_classifier import (
     FailoverReason,
     UNSUPPORTED_PARAM_MARKERS,
@@ -86,7 +87,6 @@ class _OpenAIProxy:
 
 
 OpenAI = _OpenAIProxy()
-
 
 # Availability probe mode: check_fns only need to know whether a client is RESOLVABLE, so
 # inside `aux_probe_mode()` constructors return a stub instead of importing openai + building
