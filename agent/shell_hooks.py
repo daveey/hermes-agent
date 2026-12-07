@@ -515,7 +515,7 @@ def _spawn(spec: ShellHookSpec, stdin_json: str) -> dict[str, Any]:
             if IS_WINDOWS:
                 argv = _windows_script_argv(argv)
             stdin, stdout, stderr = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(3)]
-            stdin.write(stdin_json.encode("utf-8"))
+            stdin.write(stdin_json.encode("utf-8", errors="replace"))
             stdin.seek(0)
             env = configured_env(build_subprocess_env(scrub_secrets=is_multiplex_active()))
             proc = subprocess.Popen(argv, stdin=stdin, stdout=stdout, stderr=stderr,

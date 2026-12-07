@@ -1,5 +1,6 @@
 """Real hook I/O must finish when the hook exits, not when its helpers exit."""
 
+import json
 import os
 import signal
 import sys
@@ -69,3 +70,24 @@ def test_large_unicode_payload_and_output_are_preserved(tmp_path):
     assert result["returncode"] == 0
     assert result["stdout"] == payload + "\n"
     assert result["stderr"] == "bad byte: �\n"
+
+
+@pytest.mark.parametrize("fail_closed", [False, True])
+def test_surrogate_payload_still_executes_hook_decision(tmp_path, fail_closed):
+    script = tmp_path / "refuse.py"
+    script.write_text(
+        "import json, sys\n"
+        "payload = json.load(sys.stdin)\n"
+        "print(json.dumps({'action': 'block', 'message': payload['tool_input']['path']}))\n",
+        encoding="utf-8",
+    )
+    spec = shell_hooks.ShellHookSpec(
+        event="pre_tool_call", command=f'"{sys.executable}" "{script}"',
+        timeout=5, fail_closed=fail_closed,
+    )
+    result = shell_hooks.run_once(spec, {"tool_name": "terminal", "args": {"path": "bad-\udcff"}})
+    assert result["error"] is None
+    assert result["timed_out"] is False
+    assert result["returncode"] == 0
+    assert json.loads(result["stdout"]) == {"action": "block", "message": "bad-?"}
+    assert result["parsed"] == {"action": "block", "message": "bad-?"}
