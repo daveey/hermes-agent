@@ -54,6 +54,10 @@ class _Stream:
             if not isinstance(item, dict):
                 return
             self.usage = item.get("usage") or self.usage
+            # ConverseStream reports token/cache accounting after messageStop.
+            metadata = item.get("metadata")
+            if isinstance(metadata, dict):
+                self.usage = metadata.get("usage") or self.usage
             event = item.get("type")
             if event in {"response.completed", "response.failed", "response.incomplete"}:
                 self.final = item.get("response")

@@ -5,6 +5,7 @@ A failed writer is disabled for this agent, never retried after a partial append
 """
 from __future__ import annotations
 
+import base64
 from contextvars import ContextVar
 from dataclasses import asdict, is_dataclass
 import logging
@@ -23,9 +24,15 @@ _scope: ContextVar[tuple[Any, Any] | None] = ContextVar("calltrace_scope", defau
 
 
 def _json_value(value: Any) -> Any:
-    """Preserve complete JSON values, including native SDK reasoning/tool carriers."""
+    """Preserve JSON and encode binary SDK carriers as their base64 wire strings.
+
+    Bedrock images and sealed reasoning use bytes before boto3 serialization;
+    encode only the observer's copy, never the values sent to the SDK.
+    """
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(value).decode("ascii")
     if isinstance(value, dict):
         return {key: _json_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):

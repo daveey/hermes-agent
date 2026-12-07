@@ -25,6 +25,11 @@ private Bedrock routing fields and the MoA handshake. OpenAI `extra_body` is mer
 like the SDK's JSON body. Keep traces private, and disable with
 `hermes config set agent.calltrace false`.
 
+Bedrock binary image and sealed-reasoning carriers are copied into the trace as
+base64 JSON strings, matching boto3's wire representation. Original bytes and
+stream events passed to the provider/consumer are not modified. ConverseStream
+usage is retained from the trailing `metadata.usage` event, including cache counts.
+
 ## Internal core API
 
 `Trace` and `trace_dir` below are the internal `agent.calltrace.Trace` and
