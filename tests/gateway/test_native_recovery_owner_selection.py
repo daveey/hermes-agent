@@ -151,3 +151,44 @@ async def test_owned_failures_abort_instead_of_false_empty_success(recovery, sta
         await recover_profile_native_sessions(recovery.runner, authority)
     authority.recover_native_sessions.assert_not_called()
     assert recovery.detached == []
+
+
+def test_release_unknown_turn_markers_fences_foreign_and_absent_routes(recovery):
+    from gateway.run_runtime import release_unknown_turn_markers
+
+    r = recovery
+    r.authorities[r.secondary].logical_owner = lambda sid: r.calls.append(('lineage', r.secondary, sid)) or sid
+    for auth in r.authorities.values():
+        auth.persistence.bindings = SimpleNamespace(lineage_owner=lambda sid: sid)
+        auth.persistence.admissions.pending_targets = lambda **kw: {'unknown'}
+    for entry in r.entries:
+        entry.active_turn_token = f'tok-{entry.session_id}'
+    cleared = []
+    r.runner.session_store.clear_turn_active = lambda key, tok: cleared.append((key, tok))
+    release_unknown_turn_markers(r.runner)
+    assert cleared == [('agent:main:telegram:dm:unknown', 'tok-unknown')]
+    assert ('lineage', r.root, 'foreign') not in r.calls
+    assert ('lineage', r.root, 'absent') not in r.calls
+    assert ('lineage', r.secondary, 'foreign') not in r.calls
+
+
+def test_route_recovery_fences_foreign_shared_index_entry(recovery):
+    from gateway.session_route_recovery import _names_another_conversation, _routed_entry
+
+    r = recovery
+    authority = r.authorities[r.root]
+    foreign_entry = next(e for e in r.entries if e.session_id == 'foreign')
+    assert _routed_entry(authority, 'queued', foreign_entry.session_key) is None
+    assert _names_another_conversation(authority, 'queued', foreign_entry.session_key) is True
+    assert ('lineage', r.root, 'foreign') not in r.calls
+
+
+def test_restored_session_authority_avoids_disk_env_reparse_and_handles_none_source(recovery, monkeypatch):
+    from gateway.run_restored_delivery import restored_session_authority
+
+    r = recovery
+    entry = next(e for e in r.entries if e.session_id == 'queued-tip')
+    monkeypatch.setattr('agent.secret_scope.load_env_file',
+                        lambda *a, **kw: pytest.fail('restored_session_authority must not read .env on disk'))
+    assert restored_session_authority(r.runner, entry, None) is None
+    assert restored_session_authority(r.runner, entry, entry.origin) is r.authorities[r.root]

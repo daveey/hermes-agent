@@ -16,7 +16,10 @@ import pytest
     ("wrong_home", "profile_mismatch"), ("wrong_user", "service_account_mismatch"),
     ("missing_identity", "service_identity_unverified"),
     ("omitted_empty_exec_lists", "deadline"),
-    ("env_file", "service_identity_unverified"), ("dynamic_user", "service_identity_unverified"),
+    ("env_file", "profile_mismatch"), ("env_file_secrets", "deadline"),
+    ("env_file_missing_required", "service_identity_unverified"),
+    ("env_file_glob", "service_identity_unverified"),
+    ("dynamic_user", "service_identity_unverified"),
     ("wrong_command", "service_identity_unverified"), ("command_profile", "profile_mismatch"),
     ("dropin_home", "profile_mismatch"), ("manager_home", "profile_mismatch"),
 ])
@@ -75,6 +78,17 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         env_file = tmp_path / "override.env"
         env_file.write_text(f'HERMES_HOME={tmp_path / "other"}\n', encoding="utf-8")
         props['EnvironmentFiles'] = f'{env_file} (ignore_errors=no)'
+    if case == "env_file_secrets":
+        env_file = tmp_path / "aurora-cp.env"
+        env_file.write_text('HERMES_AURORA_CP_TOKEN=secret-token\nHERMES_AURORA_KANBAN=1\n', encoding="utf-8")
+        props['EnvironmentFiles'] = (
+            f'{tmp_path / "optional-missing.env"} (ignore_errors=yes)\n'
+            f'{env_file} (ignore_errors=no)'
+        )
+    if case == "env_file_missing_required":
+        props['EnvironmentFiles'] = f'{tmp_path / "missing.env"} (ignore_errors=no)'
+    if case == "env_file_glob":
+        props['EnvironmentFiles'] = f'{tmp_path}/*.env (ignore_errors=yes)'
     if case == "dynamic_user":
         props['DynamicUser'] = 'yes'
     if case == "manager_home":
@@ -610,3 +624,59 @@ def test_task_discovery_reads_localized_schtasks_output(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "_run", run)
     found = service.discover_existing_gateway_service(home, deadline=time.monotonic() + 5)
     assert found is not None and found.start_argv == ("schtasks.exe", "/Run", "/TN", name)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX uid/pwd identity check")
+def test_verify_systemd_supports_secret_environment_files_and_catches_overrides(tmp_path):
+    from hermes_cli.gateway_runtime_service_identity import Unverified, verify_systemd
+
+    home = tmp_path / ".hermes"
+    home.mkdir(mode=0o700)
+    secret_env = home / "aurora-cp.env"
+    secret_env.write_text(
+        "# Aurora CP credentials\nHERMES_AURORA_CP_TOKEN=tok_123\nHERMES_AURORA_KANBAN=1\n",
+        encoding="utf-8",
+    )
+    command = f"{sys.executable} -m hermes_cli.main gateway run"
+    base_props = dict(
+        User=str(os.getuid()),
+        DynamicUser="no",
+        Environment=f'"HERMES_HOME={home}" "HERMES_SUPERVISED_CHILD=1"',
+        EnvironmentFiles=f'{tmp_path / "absent.env"} (ignore_errors=yes)\n{secret_env} (ignore_errors=no)',
+        PassEnvironment="",
+        UnsetEnvironment="",
+        PAMName="",
+        RootDirectory="",
+        RootImage="",
+        ExecStartPre="",
+        ExecCondition="",
+        ExecStart=f"{{ path={sys.executable} ; argv[]={command} ; ignore_errors=no ; }}",
+        DropInPaths="",
+    )
+    verify_systemd(base_props, "", home, system=False)
+
+    override_env = tmp_path / "override.env"
+    override_env.write_text(f"HERMES_HOME={tmp_path / 'profiles-other'}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="profile_mismatch"):
+        verify_systemd({**base_props, "EnvironmentFiles": f"{override_env} (ignore_errors=no)"}, "", home, system=False)
+
+    # UnsetEnvironment applies after EnvironmentFiles (systemd.exec(5)): unsetting the override falls back to HOME.
+    verify_systemd(
+        {
+            **base_props,
+            "Environment": "HERMES_SUPERVISED_CHILD=1",
+            "EnvironmentFiles": f"{override_env} (ignore_errors=no)",
+            "UnsetEnvironment": "HERMES_HOME",
+        },
+        f"HOME={tmp_path}",
+        home,
+        system=False,
+    )
+
+    with pytest.raises(Unverified):
+        verify_systemd(
+            {**base_props, "EnvironmentFiles": f"{tmp_path / 'missing.env'} (ignore_errors=no)"},
+            "",
+            home,
+            system=False,
+        )

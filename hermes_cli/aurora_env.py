@@ -135,6 +135,23 @@ def load_profile_aurora_env(home: Path, filename: str = "aurora-cp.env") -> dict
     return read_dotenv_file(home / filename)
 
 
+def is_aurora_kanban_home(home: Path) -> bool:
+    """True when *home* uses Aurora Kanban instead of frozen local ``kanban.db``."""
+    homes = (home, home.parents[1]) if home.parent.name == "profiles" else (home,)
+    file_vals = (
+        load_profile_aurora_env(h, fn).get("HERMES_AURORA_KANBAN")
+        for h in homes
+        for fn in (".env", "aurora-cp.env")
+    )
+    for raw in (os.environ.get("HERMES_AURORA_KANBAN"), *file_vals):
+        norm = str(raw or "").strip().lower()
+        if norm in TRUTHY:
+            return True
+        if norm in FALSY:
+            return False
+    return False
+
+
 def resolve_local_cp_env_token(
     url: str,
     *,

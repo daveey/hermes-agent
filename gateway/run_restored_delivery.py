@@ -1,4 +1,5 @@
 """Candidate selection for resumed sessions, including Relay fronted platforms."""
+import contextlib
 import logging
 from typing import Any, Optional
 
@@ -62,17 +63,21 @@ def restored_session_authority(runner: Any, entry: Any, source: Any, *, expected
     another served home's store. Only a membership owner_mismatch is ineligible;
     real storage failures and all subsequent custody refusals remain fail-closed.
     """
+    if source is None:
+        return None
     from gateway.profile_routing import ProfileRouteRejected
     from gateway.session_authorities import authority_for_home
     from gateway.session_persistence import authority_persistence
+    from hermes_constants import get_hermes_home_override
+    from hermes_scope import push_state
     from persistence.core.errors import AuthorityRefusal
-    from gateway.run import _profile_runtime_scope
-    from hermes_constants import get_process_hermes_home
 
     try:
         # A bare historical origin means the launch home, not the secondary
-        # whose pending scan happens to be running on this thread.
-        with _profile_runtime_scope(get_process_hermes_home(), hydrate_secrets=False):
+        # whose pending scan happens to be running on this thread. Reset only
+        # the ContextVar home override without re-parsing .env/config.yaml.
+        scope = push_state(home=None) if get_hermes_home_override() is not None else contextlib.nullcontext()
+        with scope:
             home = runner._resolve_profile_home_for_source(source)
     except ProfileRouteRejected:
         return None

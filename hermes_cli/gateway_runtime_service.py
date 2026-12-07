@@ -130,7 +130,16 @@ def _systemd(home: Path, deadline: float) -> ExistingService | None:
         command = gw._systemctl_cmd(system)
         result = _run([*command, "show", unit, "--no-pager", "--all",
                        "--property=LoadState,ActiveState,SubState,UnitFileState," + ",".join(SYSTEMD_IDENTITY_PROPERTIES)], deadline)
-        props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        props: dict[str, str] = {}
+        for line in result.stdout.splitlines():
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key == "EnvironmentFiles" and props.get(key):
+                if val:
+                    props[key] = f"{props[key]}\n{val}"
+            else:
+                props[key] = val
         if not _exists(paths[int(system)]) and (result.returncode or props.get("LoadState") == "not-found"):
             # Nothing installed in this scope: an unreachable or empty manager there has no
             # unit that could serve or block this home.

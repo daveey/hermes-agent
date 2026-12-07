@@ -193,6 +193,86 @@ def apply_unset_environment(env: dict[str, str], value: str) -> dict[str, str]:
     return env
 
 
+_SYSTEMD_ENV_FILE_LINE = re.compile(r"(.+) \(ignore_errors=(yes|no)\)")
+_SYSTEMD_IDENTITY_ENV_KEYS = frozenset({"HERMES_HOME", "HOME", "HERMES_DATA_DIR_SUFFIX"})
+
+
+def _unquote_systemd_env_value(raw_path: str, key: str, val: str) -> str:
+    quoted = len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}
+    if key not in _SYSTEMD_IDENTITY_ENV_KEYS:
+        return val[1:-1] if quoted else val
+    if "\\" in val:
+        _unverified(f"EnvironmentFile {raw_path} uses escapes in {key}")
+    if quoted:
+        inner = val[1:-1]
+        if val[0] in inner or "$" in inner:
+            _unverified(f"EnvironmentFile {raw_path} has ambiguous quoting in {key}")
+        return inner
+    if any(ch in val for ch in ('"', "'", "$", "#")):
+        _unverified(f"EnvironmentFile {raw_path} has ambiguous syntax in {key}")
+    return val
+
+
+def _parse_systemd_env_file_line(raw_path: str, raw_line: str) -> tuple[str, str] | None:
+    if raw_line.rstrip("\r").endswith("\\"):
+        _unverified(f"EnvironmentFile {raw_path} uses line continuations")
+    stripped = raw_line.strip()
+    if not stripped or stripped[0] in {"#", ";"}:
+        return None
+    key, sep, val = stripped.partition("=")
+    if not sep:
+        _unverified(f"EnvironmentFile {raw_path} has a line without =")
+    key = key.strip()
+    if key.startswith("export") and len(key) > 6 and key[6].isspace():
+        exported = key[6:].lstrip()
+        if exported in _SYSTEMD_IDENTITY_ENV_KEYS:
+            _unverified(f"EnvironmentFile {raw_path} uses shell export on {exported}")
+        return None
+    if not key:
+        _unverified(f"EnvironmentFile {raw_path} has an empty variable name")
+    return key, _unquote_systemd_env_value(raw_path, key, val.strip())
+
+
+def _read_systemd_env_file_text(raw_path: str, *, optional: bool) -> str | None:
+    if any(ch in raw_path for ch in ("*", "?", "[")) or not Path(raw_path).is_absolute():
+        _unverified(f"EnvironmentFile {raw_path!r} is not a concrete absolute path")
+    try:
+        raw_bytes = read_definition(Path(raw_path))
+    except FileNotFoundError:
+        if optional:
+            return None
+        _unverified(f"EnvironmentFile {raw_path} does not exist")
+    except OSError as exc:
+        _unverified(f"EnvironmentFile {raw_path} cannot be read: {exc.strerror or exc}")
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        _unverified(f"EnvironmentFile {raw_path} is not valid UTF-8")
+    if "\x00" in text:
+        _unverified(f"EnvironmentFile {raw_path} contains NUL bytes")
+    return text
+
+
+def _apply_systemd_environment_files(env: dict[str, str], value: str) -> dict[str, str]:
+    """Apply ``systemctl show`` ``EnvironmentFiles=`` lines after ``Environment=`` and before
+    ``UnsetEnvironment=`` (systemd.exec(5)), failing closed on patterns or unreadable/ambiguous files."""
+    for raw_entry in value.splitlines():
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        match = _SYSTEMD_ENV_FILE_LINE.fullmatch(entry)
+        if not match:
+            _unverified("systemctl show printed an unrecognized EnvironmentFiles entry")
+        text = _read_systemd_env_file_text(match[1], optional=match[2] == "yes")
+        if text is None:
+            continue
+        for raw_line in text.splitlines():
+            pair = _parse_systemd_env_file_line(match[1], raw_line)
+            if pair is not None:
+                env[pair[0]] = pair[1]
+    return env
+
+
 def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, system: bool) -> None:
     import pwd
 
@@ -201,12 +281,12 @@ def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, syste
     props = {**{key: "" for key in SYSTEMD_OMITTED_WHEN_EMPTY}, **props}
     if not all(key in props for key in SYSTEMD_IDENTITY_PROPERTIES):
         _unverified("systemctl show omitted an identity property")
-    # These can change the execution account, environment, mount namespace, or
-    # definitions at start time; show does not expose their resulting identity.
+    # These can change the execution account, mount namespace, or definitions
+    # at start time; show does not expose their resulting identity.
     if props["DynamicUser"] != "no" or any(props[key] for key in (
-        "EnvironmentFiles", "PAMName", "RootDirectory", "RootImage", "ExecStartPre", "ExecCondition",
+        "PAMName", "RootDirectory", "RootImage", "ExecStartPre", "ExecCondition",
     )):
-        _unverified("the unit can change its identity at start (DynamicUser, EnvironmentFiles, PAMName, "
+        _unverified("the unit can change its identity at start (DynamicUser, PAMName, "
                     "RootDirectory, RootImage, ExecStartPre or ExecCondition)")
     user = props["User"]
     uid = os.getuid()  # windows-footgun: ok — native systemd only
@@ -222,6 +302,7 @@ def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, syste
     inherited = environment_pairs(manager_env)
     env = inherited if not system else {k: v for k, v in inherited.items() if k in props["PassEnvironment"].split()}
     env.update(environment_pairs(props["Environment"]))
+    _apply_systemd_environment_files(env, props["EnvironmentFiles"])
     apply_unset_environment(env, props["UnsetEnvironment"])
     configured = env.get("HERMES_HOME", "").strip()
     if not configured:

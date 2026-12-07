@@ -225,12 +225,14 @@ def release_unknown_turn_markers(runner):
     admission recovered ``unknown`` (the owner died before its terminal commit) owes no reply, so
     its marker is cleared rather than ledgered as a delivery the FIFO never committed. A terminal
     admission keeps its marker: its persisted reply is ledgered and sent once, never re-run."""
+    from gateway.run_restored_delivery import restored_session_authority
     from gateway.session_authorities import admission_owner, owner_scope
     from gateway.session_persistence import authority_persistence
-    from persistence.core.errors import StoreUnavailable
+    from persistence.core.errors import AuthorityRefusal, StoreUnavailable
     store = getattr(runner, 'session_store', None)
     if store is None:
         return
+    resolve_home = callable(getattr(runner, '_resolve_profile_home_for_source', None))
     for authority in _authorities(runner):
         with owner_scope(authority):
             if (persistence := authority_persistence(authority)) is None:
@@ -238,8 +240,22 @@ def release_unknown_turn_markers(runner):
             unknown = persistence.admissions.pending_targets(statuses=frozenset({'unknown'}))
             if not unknown:
                 continue
+            owns = getattr(getattr(persistence, 'sessions', None), 'owns_session', None)
             for entry in store.list_sessions():
-                if entry.active_turn_token and admission_owner(authority, entry.session_id) in unknown:
+                if not entry.active_turn_token:
+                    continue
+                if resolve_home and entry.origin is not None:
+                    if restored_session_authority(runner, entry, entry.origin, expected=authority) is None:
+                        continue
+                elif callable(owns):
+                    try:
+                        if not owns(entry.session_id):
+                            continue
+                    except AuthorityRefusal as exc:
+                        if exc.reason != 'owner_mismatch':
+                            raise
+                        continue
+                if admission_owner(authority, entry.session_id) in unknown:
                     store.clear_turn_active(entry.session_key, entry.active_turn_token)
 
 

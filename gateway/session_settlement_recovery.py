@@ -4,7 +4,10 @@ import logging
 
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn
-from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, StoreContention, StoreUnavailable, TransientStoreError
+from persistence.core.errors import (
+    STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreContention, StoreReplaced, StoreUnavailable,
+    TransientStoreError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +43,14 @@ def _transfers(authority, live, row):
 async def recover_failed_settlement(authority, row):
     # A full disk or held SQLite writer may also block the recovery stamp. Retain this owner
     # and its captured result until the storage fence can commit; never manufacture a reply.
+    # A deleted/replaced or corrupt store will never accept another write on this handle.
     while True:
         try:
             from gateway.session_runtime_workers import track_mutation
             writer = track_mutation(authority, asyncio.to_thread(_mark_unknown, authority, row))
             return await asyncio.shield(writer)
+        except (CorruptStoreError, StoreReplaced):
+            raise
         except (OSError, *STORE_FAILURES):
             await asyncio.sleep(1)
 
@@ -218,6 +224,8 @@ async def settle_with_retry(authority, live, ref, row, response, outcome, captur
         try:
             return await asyncio.shield(track_mutation(authority, asyncio.to_thread(
                 commit_and_publish, authority, live, ref, row, response, outcome, captured, settlement)))
+        except (CorruptStoreError, StoreReplaced):
+            raise
         except (OSError, *STORE_FAILURES) as exc:
             if delay is None or 'settled' in settlement:
                 raise
@@ -268,8 +276,8 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                     'result': {'final_response': response, 'failed': outcome == 'failed'}, 'usage': {}})
                 try:
                     status = await recover_failed_settlement(authority, row)
-                except AuthorityRefusal:
-                    # Ownership moved; this owner may only release its process-local observers.
+                except (AuthorityRefusal, CorruptStoreError, StoreReplaced):
+                    # Ownership moved or the underlying store was deleted/replaced; release local observers.
                     authority._pause(ref, 'unknown_execution')
                     return False
                 # Discard can race the off-loop recovery stamp; its terminal decision wins.

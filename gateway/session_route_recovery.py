@@ -28,6 +28,20 @@ from datetime import datetime
 from gateway.config import Platform
 from gateway.session_persistence import authority_persistence, owner_rule
 from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
+from persistence.core.errors import AuthorityRefusal
+
+
+def _owns_routed_session(authority, session_id):
+    """Whether *authority*'s physical store owns *session_id*; foreign routes in the shared index return False."""
+    owns = getattr(getattr(authority_persistence(authority), 'sessions', None), 'owns_session', None)
+    if not callable(owns):
+        return True
+    try:
+        return bool(owns(session_id))
+    except AuthorityRefusal as exc:
+        if exc.reason != 'owner_mismatch':
+            raise
+        return False
 
 
 def _messaging_platform(label):
@@ -46,6 +60,7 @@ def _routed_entry(authority, sid, route):
     with store._lock:
         entry = store._entry_locked(route)
     if (entry is None or entry.origin is None or entry.session_key != route
+            or not _owns_routed_session(authority, entry.session_id)
             or authority.logical_owner(entry.session_id) != sid):
         return None
     return entry
@@ -74,7 +89,10 @@ def _names_another_conversation(authority, sid, route):
     store = authority.runner.session_store
     with store._lock:
         entry = store._entry_locked(route)
-    return entry is not None and authority.logical_owner(entry.session_id) != sid
+    return entry is not None and (
+        not _owns_routed_session(authority, entry.session_id)
+        or authority.logical_owner(entry.session_id) != sid
+    )
 
 
 def _row_entry(row, platform, route, profile):

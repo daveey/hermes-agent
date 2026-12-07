@@ -1000,7 +1000,16 @@ _QUICK_STATE_FILES = (
     "feishu_comment_pairing.json",      # Feishu comment subscription pairings
 )
 
+_QUICK_AURORA_KANBAN_STATE_FILES = frozenset({"kanban.db", "kanban/boards"})
+
 _QUICK_DEFAULT_KEEP = 20
+
+
+def _quick_state_files(home: Path) -> tuple[str, ...]:
+    from hermes_cli.aurora_env import is_aurora_kanban_home
+    if not is_aurora_kanban_home(home):
+        return _QUICK_STATE_FILES
+    return tuple(rel for rel in _QUICK_STATE_FILES if rel not in _QUICK_AURORA_KANBAN_STATE_FILES)
 
 
 def _quick_snapshot_root(hermes_home: Optional[Path] = None) -> Path:
@@ -1202,7 +1211,7 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in _QUICK_STATE_FILES:
+    for rel in _quick_state_files(home):
         src = home / rel
         if not src.exists():
             continue

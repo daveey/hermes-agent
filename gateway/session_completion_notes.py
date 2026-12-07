@@ -77,6 +77,10 @@ def _closed_by_user(authority, session_id):
     from gateway.session_persistence import authority_persistence
     from persistence.conversation.sessions import RECOVERABLE_END_REASONS
     row = authority_persistence(authority).sessions.get(_physical_target(authority, session_id))
+    if row is not None and getattr(row, 'source', None) == 'oneshot':
+        # Single-query CLI invocations exit after their first settled turn and have no returning
+        # viewer; record late background completions as notes rather than waking an unattended turn.
+        return True
     return row is not None and bool(row.ended_at) and row.end_reason not in RECOVERABLE_END_REASONS
 
 

@@ -125,17 +125,27 @@ def _kanban_busy() -> str | None:
     return None
 
 
-def _ledger_busy(runner) -> str | None:
+def _ledger_busy(runner, skipped_homes: set[Path] | None = None) -> str | None:
     from gateway.session_authorities import all_authorities
     from gateway.session_persistence import authority_persistence
-    from persistence.core.errors import StoreUnavailable
+    from persistence.core.errors import StoreReplaced, StoreUnavailable
+    from persistence_assembly import profile_scope, store_location
     for authority in all_authorities(runner):
         if (store := authority_persistence(authority)) is None:
             raise StoreUnavailable(f"no storage handle for {authority.profile_id}")
-        if store.admissions.has_pending(statuses=frozenset({"queued", "started"})):
-            return f"admissions pending in {authority.profile_id}"
-        if store.worker_executions.has_live_worker():
-            return f"managed worker live in {authority.profile_id}"
+        try:
+            if store.admissions.has_pending(statuses=frozenset({"queued", "started"})):
+                return f"admissions pending in {authority.profile_id}"
+            if store.worker_executions.has_live_worker():
+                return f"managed worker live in {authority.profile_id}"
+        except StoreReplaced:
+            home = Path(authority.profile_id)
+            loc = store_location(profile_scope(home=home))
+            if loc is None or loc.exists():
+                raise
+            if skipped_homes is not None:
+                skipped_homes.add(home)
+            continue
         service = getattr(authority, "hosted_room_service", None)
         if service is not None:
             status = service.status()
@@ -156,7 +166,11 @@ def _profile_start_busy(runner) -> str | None:
 def _store_gates_busy(homes) -> str | None:
     from gateway.run_idle_gates import (
         profile_has_active_heartbeat, profile_has_active_loop, profile_has_pending_handoff)
+    from persistence_assembly import profile_scope, store_location
     for home in homes:
+        loc = store_location(profile_scope(home=Path(home)))
+        if loc is not None and not loc.exists():
+            continue
         for label, gate in (("heartbeat", profile_has_active_heartbeat), ("loop", profile_has_active_loop),
                             ("handoff", profile_has_pending_handoff)):
             if gate(home):
@@ -200,9 +214,11 @@ def busy_reason(runner, *, window: float, count_clients: bool = True) -> str | N
             return "agent work in flight"
         if runner._scale_to_zero_has_live_background_work():
             return "background work in flight"
-        homes = _served_homes(runner)
-        return (_messaging_busy(runner) or _ledger_busy(runner) or _profile_start_busy(runner)
-                or _cron_busy(homes) or _kanban_busy() or _store_gates_busy(homes))
+        skipped_homes: set[Path] = set()
+        if reason := (_messaging_busy(runner) or _ledger_busy(runner, skipped_homes) or _profile_start_busy(runner)):
+            return reason
+        homes = [h for h in _served_homes(runner) if h not in skipped_homes]
+        return _cron_busy(homes) or _kanban_busy() or _store_gates_busy(homes)
     except Exception as exc:
         from storage_user_copy import error_type_name
         logger.debug("idle-exit probe failed; staying up", exc_info=True)
