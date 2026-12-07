@@ -37,6 +37,8 @@ Only `base_url` (the API root, excluding `/chat/completions`) and `model` are
 required. All other values above are defaults. Put credentials in the named
 environment variable, never in config. Unauthenticated local providers can leave
 it unset. No SDK, OAuth discovery, retries, streaming or provider fallback is used.
+HTTP redirects are rejected (including same-origin redirects); configure the final
+API root directly so provider credentials never follow a redirect.
 
 Cost uses a compatible provider's `usage.cost` in USD when present; otherwise it
 uses `usage.prompt_tokens` / `usage.completion_tokens` and the configured per-million
@@ -45,6 +47,10 @@ unpriced inference, so they cannot enforce a meaningful dollar limit. A request
 may overshoot the budget by its own cost (unknown until completion); once reached,
 no further request or bash call is started. Turn limits count provider requests.
 A reply without tool calls completes normally, including an empty reply.
+Numeric configuration, reported costs and token counts must be finite,
+nonnegative and representable as Python floats (booleans are not numbers).
+Invalid or overflowing cost arithmetic stops with a sanitized error; the meter
+and stop event retain the last valid cumulative cost rather than infinity.
 
 The only tool is `bash`, with exactly one string argument `command`. Commands run
 in the session directory, without stdin or persistent shell state. All calls in a

@@ -39,7 +39,7 @@ def bash(command, identifier="bash-1"):
 
 
 @contextmanager
-def provider(responses):
+def provider(responses, received_headers=None):
     requests = []
     errors = []
 
@@ -47,8 +47,17 @@ def provider(responses):
         def do_POST(self):
             try:
                 assert self.path == "/v1/chat/completions"
-                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if received_headers is not None:
+                    received_headers.append(dict(self.headers))
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                requests.append(json.loads(body) if body else {})
                 response = responses[len(requests) - 1]
+                if isinstance(response, tuple):
+                    status, location = response
+                    self.send_response(status)
+                    self.send_header("Location", location)
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 if response == "truncated-http":
@@ -62,6 +71,8 @@ def provider(responses):
             except (AssertionError, IndexError, json.JSONDecodeError) as exc:
                 errors.append(exc)
                 self.send_error(500)
+
+        do_GET = do_POST
 
         def log_message(self, *args):
             pass
@@ -234,3 +245,71 @@ def test_repeated_invocation_does_not_overwrite_prior_result(tmp_path):
     assert first.returncode == 0 and second.returncode == 1
     assert len(requests) == 1
     assert (tmp_path / "log/result.md").read_text() == "Original.\n"
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_provider_redirect_cannot_forward_credentials(tmp_path, monkeypatch, status):
+    credential = "synthetic-redirect-test-secret"
+    monkeypatch.setenv("STDLIB_TEST_KEY", credential)
+    source_headers, destination_headers = [], []
+    with provider([reply("Must not follow.")], destination_headers) as (destination, diverted):
+        with provider([(status, destination + "/chat/completions")], source_headers) as (url, requests):
+            process = run_session(tmp_path, url, api_key_env="STDLIB_TEST_KEY")
+    assert len(requests) == 1
+    assert source_headers[0]["Authorization"] == "Bearer " + credential
+    assert diverted == [] and destination_headers == []
+    assert process.returncode == 1
+    assert journal(tmp_path)[-1]["reason"] == "error"
+    assert "meter turn=1" in process.stdout
+    logs = "".join(path.read_text() for path in (tmp_path / "log").glob("*.*"))
+    assert credential not in logs + process.stdout + process.stderr
+    assert "Stopped: error" in (tmp_path / "log/result.md").read_text()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("options,usage", [
+    ({"max_cost_usd": 10**400}, None),
+    ({"input_cost_per_million": 10**400}, None),
+    ({"bash_timeout_seconds": 10**400}, None),
+    ({}, {"cost": 10**400}),
+    ({"input_cost_per_million": 1.0}, {"prompt_tokens": 10**400}),
+    ({"output_cost_per_million": 1.0}, {"completion_tokens": 10**400}),
+    ({"input_cost_per_million": 1e308}, {"prompt_tokens": 10**308}),
+    ({"input_cost_per_million": 1.0}, {"prompt_tokens": -1}),
+    ({"input_cost_per_million": 1.0}, {"prompt_tokens": True}),
+], ids=["budget", "rate", "timeout", "cost", "input-tokens", "output-tokens",
+        "arithmetic", "negative-tokens", "bool-tokens"])
+def test_invalid_numeric_inputs_stop_cleanly(tmp_path, options, usage):
+    response = reply(calls=[bash("echo must-not-run > bad.txt")])
+    if usage is not None:
+        response["usage"] = usage
+    with provider([response]) as (url, requests):
+        process = run_session(tmp_path, url, **options)
+    assert process.returncode == 1
+    assert "Traceback" not in process.stderr
+    assert not (tmp_path / "bad.txt").exists()
+    events = journal(tmp_path)
+    assert events[-1]["event"] == "stop" and events[-1]["reason"] == "error"
+    assert events[-1]["cost_usd"] == 0
+    assert any(event["event"] == "error" for event in events)
+    assert "Stopped: error" in (tmp_path / "log/result.md").read_text()
+    assert len(requests) == (usage is not None)
+    assert len(process.stdout.splitlines()) == (usage is not None)
+
+
+@pytest.mark.platforms("posix")
+def test_accumulated_cost_overflow_preserves_finite_last_cost(tmp_path):
+    with provider([reply(calls=[bash("printf first > ran.txt")], cost=1e308),
+                   reply(calls=[bash("printf second > ran.txt")], cost=1e308)]) as (url, requests):
+        process = run_session(tmp_path, url, max_cost_usd=1.7e308)
+    assert process.returncode == 1
+    assert "Traceback" not in process.stderr
+    assert len(requests) == 2
+    assert (tmp_path / "ran.txt").read_text() == "first"
+    events = journal(tmp_path)
+    assert events[-1] == {"event": "stop", "reason": "error", "turns": 2, "cost_usd": 1e308}
+    meters = [event for event in events if event["event"] == "meter"]
+    assert [event["cost_usd"] for event in meters] == [1e308, 1e308]
+    assert len(process.stdout.splitlines()) == 2
+    assert "Stopped: error" in (tmp_path / "log/result.md").read_text()

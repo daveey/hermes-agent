@@ -20,6 +20,19 @@ import time
 import urllib.request
 
 
+def finite_nonnegative(value):
+    """Keep all numeric inputs and accumulated cost JSON-safe and representable."""
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        raise ValueError("expected a finite nonnegative number")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError("number exceeds the supported finite range") from None
+    if not math.isfinite(number) or number < 0:
+        raise ValueError("expected a finite nonnegative number")
+    return number
+
+
 @dataclass(frozen=True)
 class Config:
     base_url: str
@@ -42,11 +55,7 @@ class Config:
                 raise ValueError(f"{name} must be a nonnegative integer")
         for name in ("max_cost_usd", "bash_timeout_seconds", "request_timeout_seconds",
                      "input_cost_per_million", "output_cost_per_million"):
-            value = getattr(config, name)
-            if isinstance(value, bool) or not isinstance(value, (float, int)):
-                raise ValueError(f"{name} must be a finite nonnegative number")
-            if not math.isfinite(value) or value < 0:
-                raise ValueError(f"{name} must be a finite nonnegative number")
+            finite_nonnegative(getattr(config, name))
         if config.bash_timeout_seconds == 0 or config.request_timeout_seconds == 0:
             raise ValueError("timeouts must be positive")
         for name in ("base_url", "model", "api_key_env"):
@@ -135,6 +144,13 @@ def execute_bash(command, session, spill, config):
     }
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Credentials are authorized only for the configured endpoint, never redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def completion(config, messages):
     payload = {"model": config.model, "messages": messages, "tools": [BASH_TOOL],
                "stream": False}
@@ -146,7 +162,8 @@ def completion(config, messages):
         config.base_url.rstrip("/") + "/chat/completions",
         data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST",
     )
-    with urllib.request.urlopen(request, timeout=config.request_timeout_seconds) as response:
+    opener = urllib.request.build_opener(NoRedirect())
+    with opener.open(request, timeout=config.request_timeout_seconds) as response:
         return json.load(response)
 
 
@@ -183,13 +200,11 @@ def response_cost(response, config):
     # explicitly configured rates; zero rates mean unpriced, not free inference.
     cost = usage.get("cost")
     if cost is None:
-        cost = (usage.get("prompt_tokens", 0) * config.input_cost_per_million
-                + usage.get("completion_tokens", 0) * config.output_cost_per_million) / 1e6
-    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
-        raise ValueError("provider cost must be a finite nonnegative number")
-    if not math.isfinite(cost) or cost < 0:
-        raise ValueError("provider cost must be a finite nonnegative number")
-    return cost
+        prompt = finite_nonnegative(usage.get("prompt_tokens", 0))
+        completion_tokens = finite_nonnegative(usage.get("completion_tokens", 0))
+        cost = (prompt * config.input_cost_per_million
+                + completion_tokens * config.output_cost_per_million) / 1e6
+    return finite_nonnegative(cost)
 
 
 def tool_result(call, turn, index, session, log, config):
@@ -245,7 +260,9 @@ def run(session):
             try:
                 response = completion(config, messages)
                 message, calls = validate_response(response)
-                cost += response_cost(response, config)
+                # Validate before assignment: an overflowing turn must not poison
+                # the meter or final stop event with non-serializable infinity.
+                cost = finite_nonnegative(cost + response_cost(response, config))
                 assistant = {"role": "assistant", "content": message.get("content")}
                 if calls:
                     assistant["tool_calls"] = calls
@@ -263,7 +280,8 @@ def run(session):
                     messages.append(tool_result(call, turns, index, session, log, config))
             finally:
                 meter(log, turns, cost, started)
-    except (OSError, ValueError, TypeError, KeyError, IndexError, http.client.HTTPException) as exc:
+    except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError,
+            http.client.HTTPException) as exc:
         # Do not journal exception text from HTTP errors (may contain credentials).
         reason, status = "error", 1
         result = f"Runner failed ({type(exc).__name__}). Check session inputs and provider availability."
