@@ -23,6 +23,24 @@ _DECLARED_SCOPE_PREFIX = "gwk_"
 _SIBLING_SCOPE_PREFIX = "sub_"
 
 
+def attach_session_routing_header(request: dict[str, Any], session_id: Optional[str], *, enabled: bool) -> None:
+    """Pair a cache-key-enabled request with HTTP session affinity, preserving explicit headers.
+
+    The body key remains content-addressed within its stable conversation scope;
+    the header identifies the physical session to compatible gateway routers.
+    """
+    if not enabled or not session_id:
+        return
+    extra_body = request.get("extra_body")
+    cache_key = extra_body.get("prompt_cache_key") if isinstance(extra_body, dict) else None
+    if not (cache_key or request.get("prompt_cache_key")):
+        return
+    headers = dict(request.get("extra_headers") or {})
+    if not any(str(key).lower() == "session_id" for key in headers):
+        headers["session_id"] = str(session_id)
+    request["extra_headers"] = headers
+
+
 def _lineage_root(session_id: str, session_db: Any, *, persistence: Any = None) -> Optional[str]:
     """Compression-lineage root of *session_id*, or None (tolerates test-double results)."""
     if session_db is None:

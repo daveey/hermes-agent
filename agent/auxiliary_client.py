@@ -1457,14 +1457,10 @@ class _CodexCompletionsAdapter:
             resp_kwargs["_wire_aliases"] = wire_aliases
         # Response normalization is route-sensitive too (popped in ``create()``, never sent).
         resp_kwargs["_issuer_kind"] = issuer_kind
-        # Stable prompt-cache routing: key is content-addressed from the static prefix
-        # (instructions + tool schemas) so it survives across turns, scoped by the owning
-        # conversation (rotation-stable logical scope, else the physical session id). Skip the
-        # key where the main transport does: xAI takes it in extra_body, ``prompt_cache_key=False`` endpoints opt out.
+        # Content-addressed within the owning conversation scope, matching the main transport.
+        # xAI takes its key in extra_body; prompt_cache_key=False endpoints opt out.
         try:
-            # Reuse the Responses transport's single authoritative hash algorithm and session-scope
-            # normalization so equivalent static prefixes route to the same cache bucket across modes,
-            # without concentrating unrelated sessions into one shared bucket (see #78941).
+            # Shared hashing keeps equivalent main/aux prefixes in the same session-scoped bucket.
             from agent.transports.codex import _cache_scope_from_session_id, _content_cache_key
             from agent.transports.codex import _default_prompt_cache_retention_for_request
             if not is_xai and route.endpoint.prompt_cache_key and "prompt_cache_key" not in resp_kwargs:
@@ -1481,6 +1477,10 @@ class _CodexCompletionsAdapter:
         except Exception:
             logger.debug("Codex auxiliary: prompt_cache_key derivation skipped", exc_info=True)
         from agent.transports.codex import _sanitize_astra_request_kwargs
+        from agent.prompt_cache_scope import attach_session_routing_header
+        attach_session_routing_header(
+            resp_kwargs, _runtime_main_value("session_id"), enabled=route.endpoint.prompt_cache_key and not is_xai,
+        )
         apply_developer_instructions_if_needed(resp_kwargs, wire_model, is_xai_responses=is_xai)
         _sanitize_astra_request_kwargs(resp_kwargs, model, host)
         return resp_kwargs, model, timeout

@@ -336,6 +336,8 @@ def _finish_kwargs(api_kwargs: dict[str, Any], sanitized: list, params: dict, co
     )
     for name in compat.unsupported_params:
         api_kwargs.pop(name, None)
+    from agent.prompt_cache_scope import attach_session_routing_header
+    attach_session_routing_header(api_kwargs, params.get("session_id"), enabled=compat.prompt_cache_key)
     return api_kwargs
 
 

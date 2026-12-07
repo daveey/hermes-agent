@@ -891,6 +891,11 @@ class ResponsesApiTransport(ProviderTransport):
         elif params.get("max_tokens") is not None:
             kwargs["max_output_tokens"] = params["max_tokens"]
 
+        from agent.prompt_cache_scope import attach_session_routing_header
+        attach_session_routing_header(
+            kwargs, session_id, enabled=endpoint.prompt_cache_key and not is_codex_backend and not is_xai_responses,
+        )
+
         if is_xai_responses and session_id:
             # Scoped like the body key so cron fires don't each pin a different xAI backend server.
             _merge_extra_headers(kwargs, **{"x-grok-conv-id": _cache_scope})

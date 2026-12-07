@@ -5,6 +5,7 @@ redaction of provider error payloads.
 Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO unchanged.
 """
 import functools
+import itertools
 import json
 import re
 from typing import Any, Dict, Optional
@@ -58,6 +59,69 @@ _XAI_ENTITLEMENT_HINT = (
     "which, or run `/model` to switch providers."
 )
 _ERROR_DETAIL_KEYS = ("message", "detail", "error", "code", "type")
+
+
+def _unwrap_error_value(value: Any, depth: int) -> str:
+    """Follow error fields only; never surface unrelated echoed request metadata."""
+    if depth >= 24:
+        return ""
+    if isinstance(value, dict):
+        keys = ("error", "detail", "message") if isinstance(value.get("error"), (dict, list)) else (
+            "detail", "message", "error"
+        )
+        for key in keys:
+            detail = _unwrap_error_value(value.get(key), depth + 1)
+            if detail:
+                # A structured child owns its code; a wrapper's HTTP code is not the
+                # upstream provider code. Plain leaf messages keep their sibling code.
+                code = value.get("code")
+                if isinstance(value.get(key), str) and detail == value[key] and code is not None:
+                    code = str(code)
+                    if code and code not in detail:
+                        return f"{detail} ({code})"
+                return detail
+        code = value.get("code")
+        return str(code) if isinstance(code, (str, int)) else ""
+    if isinstance(value, list):
+        return next((detail for item in value if (detail := _unwrap_error_value(item, depth + 1))), "")
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    return _unwrap_error_text(value, depth)
+
+
+def _unwrap_error_text(value: str, depth: int) -> str:
+    """Decode error envelopes, not examples/allowed values embedded in plain text."""
+    decoder = json.JSONDecoder()
+    # Try the whole value too: some gateways JSON-encode the error string itself.
+    starts = itertools.chain([0], (match.start() for match in re.finditer(r"[\{\[]", value) if match.start()))
+    skip_until = 0
+    for start in itertools.islice(starts, 64):
+        if start < skip_until:
+            continue
+        try:
+            nested, end = decoder.raw_decode(value, start)
+        except (ValueError, RecursionError):
+            continue
+        skip_until = end
+        if nested == value:
+            continue
+        if isinstance(nested, str) and (start != 0 or value[end:].strip()):
+            continue
+        if isinstance(nested, list):
+            nested = [item for item in nested if isinstance(item, (dict, list))]
+        detail = _unwrap_error_value(nested, depth + 1)
+        if detail:
+            return detail
+    return value
+
+
+def extract_innermost_error(body: str) -> str:
+    """Unwrap JSON embedded in LiteLLM/proxy exception strings, retaining provider codes.
+
+    Malformed/plain text is preserved. Depth and candidate limits bound work on
+    untrusted error bodies. This is diagnostic only, not a retry classification.
+    """
+    return _unwrap_error_value(body, 0) or body
 
 
 def _is_xai_entitlement_text(lower: str) -> bool:
@@ -214,10 +278,10 @@ class ApiErrorSummaryMixin:
 
         # JSON body errors from OpenAI/Anthropic SDKs
         body = getattr(error, "body", None)
-        if isinstance(body, dict):
-            msg = body.get("error", {}).get("message") if isinstance(body.get("error"), dict) else body.get("message")
+        if isinstance(body, (dict, str)):
+            msg = _unwrap_error_value(body, 0)
             if msg:
-                msg = ApiErrorSummaryMixin._coerce_api_error_detail(msg)
+                msg = redact_sensitive_text(msg)
                 return ApiErrorSummaryMixin._decorate_xai_entitlement_error(f"{prefix}{msg[:300]}")
 
         # SDK may leave body empty while httpx has the payload. Redact: the body is attacker-influenced
@@ -232,20 +296,12 @@ class ApiErrorSummaryMixin:
             except Exception:
                 snippet = ""
             if snippet:
-                try:
-                    payload = json.loads(snippet)
-                except (json.JSONDecodeError, TypeError):
-                    payload = None
-                if isinstance(payload, dict):
-                    err = payload.get("error")
-                    if isinstance(err, dict) and err.get("message"):
-                        return redact_sensitive_text(f"{prefix}{str(err['message'])[:300]}")
-                    if payload.get("message"):
-                        return redact_sensitive_text(f"{prefix}{str(payload['message'])[:300]}")
-                return redact_sensitive_text(f"{prefix}{snippet[:300]}")
+                detail = redact_sensitive_text(extract_innermost_error(snippet))
+                return ApiErrorSummaryMixin._decorate_xai_entitlement_error(f"{prefix}{detail[:300]}")
 
         # Fallback: truncate the raw string but give more room than 200 chars
-        return ApiErrorSummaryMixin._decorate_xai_entitlement_error(f"{prefix}{raw[:500]}")
+        detail = redact_sensitive_text(extract_innermost_error(raw))
+        return ApiErrorSummaryMixin._decorate_xai_entitlement_error(f"{prefix}{detail[:500]}")
 
     def _mask_api_key_for_logs(self, key: Any) -> Optional[str]:
         # Azure Foundry Entra ID bearer providers are callables — never invoke them in log

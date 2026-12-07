@@ -4901,6 +4901,9 @@
  },
  "compat:direct-cap": {
   "case": "direct-cap",
+  "extra_headers": {
+   "session_id": "compat-snapshot"
+  },
   "max_completion_tokens": 123,
   "messages": [
    {
@@ -5041,6 +5044,9 @@
  },
  "compat:legacy-explicit-cache": {
   "case": "legacy-explicit-cache",
+  "extra_headers": {
+   "session_id": "compat-snapshot"
+  },
   "messages": [
    {
     "content": "stable",
@@ -5144,6 +5150,9 @@
  },
  "compat:legacy-openai-cache": {
   "case": "legacy-openai-cache",
+  "extra_headers": {
+   "session_id": "compat-snapshot"
+  },
   "messages": [
    {
     "content": "stable",
@@ -5317,6 +5326,9 @@
  },
  "compat:profile-cache-on": {
   "case": "profile-cache-on",
+  "extra_headers": {
+   "session_id": "compat-snapshot"
+  },
   "messages": [
    {
     "content": "stable",
@@ -7474,6 +7486,9 @@
   "api_mode": "codex_responses",
   "base_url": "https://api.meta.ai/v1",
   "high": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -7534,6 +7549,9 @@
   },
   "model": "muse-spark-1.2",
   "off": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [],
    "input": [
     {
@@ -7590,6 +7608,9 @@
    ]
   },
   "unset": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -9218,6 +9239,9 @@
   "api_mode": "codex_responses",
   "base_url": "https://api.openai.com/v1",
   "high": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -9278,6 +9302,9 @@
   },
   "model": "gpt-5.5",
   "off": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [],
    "input": [
     {
@@ -9333,6 +9360,9 @@
    ]
   },
   "unset": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -10556,6 +10586,9 @@
   "api_mode": "codex_responses",
   "base_url": "https://api.router.com/v1",
   "high": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -10615,6 +10648,9 @@
   },
   "model": "openai/gpt-5.5",
   "off": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [],
    "input": [
     {
@@ -10670,6 +10706,9 @@
    ]
   },
   "unset": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],

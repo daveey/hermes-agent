@@ -7585,6 +7585,9 @@
   "api_mode": "codex_responses",
   "base_url": "https://openrouter.ai/api/v1",
   "high": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -7644,6 +7647,9 @@
    ]
   },
   "low": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -7703,6 +7709,9 @@
    ]
   },
   "minimal": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -7763,6 +7772,9 @@
   },
   "model": "openai/gpt-5.5",
   "none": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -7822,6 +7834,9 @@
    ]
   },
   "off": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [],
    "input": [
     {
@@ -7879,6 +7894,9 @@
   },
   "provider": "openrouter",
   "unset": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
@@ -7938,6 +7956,9 @@
    ]
   },
   "xhigh": {
+   "extra_headers": {
+    "session_id": "wire-snapshot"
+   },
    "include": [
     "reasoning.encrypted_content"
    ],
