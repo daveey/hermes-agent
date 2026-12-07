@@ -14,6 +14,7 @@ import logging
 from typing import Any
 
 from agent.message_sanitization import _sanitize_messages_surrogates
+from agent.reasoning_carriers import project_native_reasoning
 from agent.usage_anchor import anchored_context_tokens
 from agent.prompt_caching import build_prompt_cache_plan, effective_cache_ttl
 from agent.turn_context import build_api_messages
@@ -179,6 +180,10 @@ def assemble_api_request(
     from agent.anthropic_thinking_replay import apply_rejected_thinking_suppression
 
     apply_rejected_thinking_suppression(agent, api_messages)
+    # Context engines may return canonical clones containing foreign native replay. Fence
+    # the final outbound copy too, after the last history-replacement hook.
+    for api_msg in api_messages:
+        project_native_reasoning(api_msg, agent.api_mode)
 
     # Runs unconditionally (not gated on context_compressor) so orphaned tool
     # results from session loading or manual message edits are always caught.

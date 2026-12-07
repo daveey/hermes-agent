@@ -141,7 +141,10 @@ def _merge_preflight_warning(cli, result, custom_providers) -> None:
         logger.debug("preflight-compression switch warning failed: %s", exc)
 
 
-def _print_switch_summary(cli, result, old_model, *, one_turn: bool, strict_context: bool) -> None:
+def _print_switch_summary(
+    cli, result, old_model, *, one_turn: bool, strict_context: bool,
+    old_provider=None, old_api_mode=None,
+) -> None:
     """Record the next-turn switch note and print the "Model switched" block.
 
     The note is prepended to the next user message (a mid-history system message would break
@@ -157,6 +160,13 @@ def _print_switch_summary(cli, result, old_model, *, one_turn: bool, strict_cont
         f"via {result.provider_label or result.target_provider}. "
         f"{'This override applies to the next turn only. ' if one_turn else ''}"
         f"Adjust your self-identification accordingly.]")
+    target_format = result.api_mode or getattr(cli, "api_mode", None) or "chat_completions"
+    cross_provider = old_provider is not None and old_provider != result.target_provider
+    cross_format = old_api_mode is not None and old_api_mode != target_format
+    if (cross_provider or cross_format) and getattr(cli, "conversation_history", None):
+        cli._pending_model_switch_note = (
+            f"[harness] model switched from {old_model} to {result.new_model}; "
+            f"history converted to {target_format} and prior provider reasoning items were omitted.")
     _cprint(f"  {t('cli.model.switched', model=_display_new)}")
     _cprint(f"    {t('gateway.model.provider_label', provider=result.provider_label or result.target_provider)}")
     if result.target_provider == "moa":
@@ -357,6 +367,7 @@ def _commit_model_switch(
         _cprint(f"    {ConfigIgnoredError()}")
         persist_global = False
     old_model, old_provider = cli.model, getattr(cli, "provider", None)
+    old_api_mode = getattr(cli, "api_mode", None) or "chat_completions"
     # A second ``--once`` before the turn restores to the route before the first one.
     snapshot = (getattr(cli, "_pending_one_turn_model_restore", None)
                 or cli._snapshot_model_runtime()) if one_turn else None
@@ -383,7 +394,8 @@ def _commit_model_switch(
         cli._pending_one_turn_model_restore = snapshot
         if snapshot is not None and getattr(result, "resolved_via_alias", ""):
             snapshot["one_turn_alias"] = result.resolved_via_alias  # the agent chat rebuilds carries it
-    _print_switch_summary(cli, result, old_model, one_turn=one_turn, strict_context=not picker)
+    _print_switch_summary(cli, result, old_model, one_turn=one_turn, strict_context=not picker,
+                          old_provider=old_provider, old_api_mode=old_api_mode)
     if reasoning_effort:
         _apply_reasoning_after_switch(cli, reasoning_effort, persist_global=persist_global and not one_turn,
                                       one_turn=one_turn)

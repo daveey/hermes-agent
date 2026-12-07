@@ -23,6 +23,37 @@ CARRIER_TYPE = "hermes.native_assistant"
 _GEMINI_KEY = "extra_content"
 
 
+def project_native_reasoning(api_msg: dict, api_mode: str) -> None:
+    """Remove foreign native replay from an outbound assistant COPY, never canonical history.
+
+    Text reasoning remains owned by message_sanitization's destination policy. Native sidecars
+    must also be fenced: adapters ignore some unknown keys, but inline encrypted blocks can
+    otherwise pass straight through a converter. Do not walk tool arguments or user data.
+    """
+    if api_msg.get("role") != "assistant" or api_mode not in {
+        "chat_completions", "anthropic_messages", "codex_responses"
+    }:
+        return
+    if api_mode != "codex_responses":
+        api_msg.pop("codex_reasoning_items", None)
+        api_msg.pop("codex_message_items", None)
+    if api_mode != "anthropic_messages":
+        api_msg.pop("anthropic_content_blocks", None)
+        details = api_msg.get("reasoning_details")
+        if isinstance(details, list):
+            api_msg["reasoning_details"] = [d for d in details if not (
+                isinstance(d, dict) and d.get("type") in {"thinking", "redacted_thinking"}
+            )]
+            if not api_msg["reasoning_details"]:
+                api_msg.pop("reasoning_details")
+    content = api_msg.get("content")
+    if isinstance(content, list):
+        foreign = {"reasoning"}  # Responses reasoning belongs in separate input items, not content.
+        if api_mode != "anthropic_messages":
+            foreign |= {"thinking", "redacted_thinking"}
+        api_msg["content"] = [b for b in content if not (isinstance(b, dict) and b.get("type") in foreign)]
+
+
 def declared_carrier_keys() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """``(opaque keys, text keys)`` declared by the registered profiles, in registration order. Call once per
     message/stream/request, never per delta."""

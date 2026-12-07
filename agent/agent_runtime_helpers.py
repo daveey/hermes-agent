@@ -20,6 +20,7 @@ from hermes_cli.timeouts import get_provider_request_timeout
 from agent.message_sanitization import _FULL_ARGS_LOG_BOUND, coerce_tool_name
 from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants
 from agent.cache_bounds import publish_lru
+from agent.reasoning_carriers import project_native_reasoning
 from agent.agent_init_session import agent_interface
 from agent.prompt_builder import steer_user_row
 from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_result_message
@@ -2404,22 +2405,10 @@ def _pair_tool_calls_positionally(messages: list[dict[str, Any]]) -> list[dict[s
     """Positional tool_call <-> tool_result pairing: strict providers (DeepSeek v4, Kimi) require
     results IMMEDIATELY after their call. Drops positional orphans, stubs unanswered declared
     ids; matching is alias-aware."""
-    # --- Positional tool_call <-> tool_result pairing --- Strict OpenAI-compatible providers (DeepSeek v4,
-    # Kimi) enforce the POSITIONAL invariant: an assistant message carrying tool_calls must be IMMEDIATELY
-    # followed by tool messages covering every tool_call_id. The previous implementation compared global id
-    # sets, which misses the failure mode where a result exists somewhere in the transcript but not in the
-    # run right after its call — an interrupted turn or a compression window can displace a result past a
-    # user turn. The id then survives in the global result set, so the call looks answered, no stub is
-    # injected, and the provider rejects the payload with HTTP 400 "An assistant message with 'tool_calls'
-    # must be followed by tool messages responding to each 'tool_call_id' (insufficient tool messages
-    # following tool_calls message)". Rewritten as a single rolling walk on the per-call copy (#94704): (a)
-    # tool results that do not immediately follow an assistant message declaring their id are dropped
-    # (positional orphans — includes results appearing BEFORE their call, which strict providers also
-    # reject); (b) declared ids not covered by the immediately-following tool run get a stub result injected
-    # at the end of that run, even when a mispositioned result exists elsewhere. Matching is variant-aware
-    # (``tool_call_id_variants`` / ``tool_result_id_variants``): a result keyed on ANY alias spelling
-    # (``id`` / ``call_id`` / ``response_item_id`` / composite bridge) answers the call, preserving the
-    # unified alias policy from #55626/#63000/#93251.
+    # A global id match misses results displaced past a user turn (#94704). Pair only
+    # adjacent tool runs, stub unanswered calls and drop results without an outstanding call.
+    # Match every alias (id / call_id / response_item_id / composite bridge), so moving
+    # between provider envelopes never changes which result answers a call (#55626/#63000).
     paired: list[dict[str, Any]] = []
     declared_calls: dict[str, tuple] = {}
     dropped = 0
@@ -2432,6 +2421,7 @@ def _pair_tool_calls_positionally(messages: list[dict[str, Any]]) -> list[dict[s
             paired.append({
                 "role": "tool", "name": _ra().AIAgent._get_tool_call_name_static(tc),
                 "content": "[Result unavailable — see context summary above]",
+                "_synthetic_tool_error": True,
                 "tool_call_id": coalesce_tool_call_id(tc) or key,
             })
             stubs += 1
@@ -2911,6 +2901,7 @@ def copy_reasoning_content_for_api(agent, source_msg: dict, api_msg: dict) -> No
     """Forward reasoning fields onto an API replay message; policy lives in ``agent.message_sanitization.apply_reasoning_content_policy``."""
     from agent.message_sanitization import apply_reasoning_content_policy
     apply_reasoning_content_policy(source_msg, api_msg, *agent._reasoning_replay_route())
+    project_native_reasoning(api_msg, getattr(agent, "api_mode", "chat_completions"))
 
 
 def reapply_reasoning_echo_for_provider(agent, api_messages: list) -> int:

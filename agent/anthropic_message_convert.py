@@ -475,6 +475,8 @@ def _convert_tool_message_to_result(result: list[dict[str, Any]], m: dict[str, A
         "type": "tool_result", "tool_use_id": _sanitize_tool_id(m.get("tool_call_id", "")),
         "content": _tool_result_content(m),
     }
+    if m.get("_synthetic_tool_error"):
+        tool_result["is_error"] = True
     _carry_cache_control(tool_result, m, copy=True)
     last = result[-1] if result else {}
     last_content = last.get("content") if last.get("role") == "user" else None
