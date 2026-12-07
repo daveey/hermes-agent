@@ -73,6 +73,8 @@ def extract_public_turns(messages: Iterable[Any], max_chars: int = 10000) -> lis
         message = dict(message)
         if message.get("channel") not in _PUBLIC_CHANNELS:
             continue
+        if is_compaction_scaffolding(message):
+            continue
         if message["role"] == "user":
             if is_user_role_scaffolding(message):
                 continue
@@ -82,8 +84,6 @@ def extract_public_turns(messages: Iterable[Any], max_chars: int = 10000) -> lis
             ask = typed_ask_text(message)
             text = ask if ask is not None else _text_content(_strip_stale_todo_snapshot_from_row(view))
         else:
-            if is_compaction_scaffolding(message):
-                continue
             text = _text_content(message.get("content"))
         text = redact_sensitive_text(_strip_private_blocks(text), force=True).strip()
         if text:

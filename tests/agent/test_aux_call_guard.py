@@ -1,7 +1,10 @@
 """Persist-before-bill and public-only context contracts for optional auxiliary work."""
 
 import copy
+import errno
 import json
+import os
+import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -63,6 +66,37 @@ def test_persistence_failure_prevents_dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(guard_module, "atomic_json_write", fail_write)
     with pytest.raises(OSError, match="disk full"):
         guard.run("one", lambda: calls.append("billed"))
+    assert calls == []
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("failure", ["open", "fsync"])
+def test_directory_persistence_failure_prevents_dispatch(tmp_path, monkeypatch, failure):
+    path = tmp_path / "aux.json"
+    guard = AuxCallGuard(path)
+    calls, attempts = [], []
+    real_open, real_fsync = os.open, os.fsync
+
+    def open_directory(path_arg, flags, *args, **kwargs):
+        if failure == "open" and os.fspath(path_arg) == os.fspath(path.parent):
+            attempts.append("open")
+            raise OSError(errno.EIO, "directory persistence failed")
+        return real_open(path_arg, flags, *args, **kwargs)
+
+    def sync_directory(fd):
+        if failure == "fsync" and stat.S_ISDIR(os.fstat(fd).st_mode):
+            attempts.append("fsync")
+            raise OSError(errno.EIO, "directory persistence failed")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "open", open_directory)
+        patcher.setattr(os, "fsync", sync_directory)
+        with pytest.raises(OSError, match="directory persistence failed"):
+            guard.run("one", lambda: calls.append("billed"))
+    assert attempts
+    assert calls == []
+    assert AuxCallGuard(path).run("one", lambda: calls.append("duplicate")) is None
     assert calls == []
 
 
@@ -193,6 +227,22 @@ def test_runtime_scaffolding_is_not_public_and_folded_todos_keep_real_ask():
         {"role": "user", "content": "public ask\n\n" + TODO_INJECTION_HEADER + "\nprivate todo\n" + TODO_INJECTION_FOOTER},
     ]
     assert extract_public_turns(messages) == [{"role": "user", "content": "public ask"}]
+
+
+def test_compactor_marked_restatement_is_not_public():
+    from agent.message_metadata import mark_inflight_restatement
+    from session_rules.turns import _INFLIGHT_TASK_REPLAY_HEADER
+
+    content = _INFLIGHT_TASK_REPLAY_HEADER + "\nreal human ask"
+    restatement = {"role": "user", "content": content}
+    mark_inflight_restatement(restatement)
+    original = copy.deepcopy(restatement)
+    assert extract_public_turns([restatement]) == []
+    assert restatement == original
+    # Provenance, not a human quoting the frame, identifies internal scaffolding.
+    assert extract_public_turns([{"role": "user", "content": content}]) == [
+        {"role": "user", "content": content},
+    ]
 
 
 def test_real_process_death_retains_reservation_and_cancels_on_restart(tmp_path):

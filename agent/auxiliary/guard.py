@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Callable, TypeVar
@@ -22,6 +23,8 @@ class AuxCallGuard:
     completed/cancelled ones) for the session lifetime, otherwise an old turn can
     be billed again. The journal contains identifiers/status only, never context
     or model output. Unreadable/corrupt state and failed writes fail closed.
+    The filesystem must support opening and syncing directories; unsupported
+    platforms/filesystems refuse dispatch rather than weaken durability.
 
     ``run(turn_id, callback)`` calls a synchronous, eager callback at most once.
     Its own internal provider retries are the callback's responsibility. This
@@ -61,7 +64,15 @@ class AuxCallGuard:
         return state
 
     def _write(self, state: dict[str, dict[str, str]]) -> None:
-        atomic_json_write(self.path, state, mode=0o600, fsync_dir=True)
+        atomic_json_write(self.path, state, mode=0o600)
+        # The shared writer's directory sync is best-effort. Billing needs a
+        # strict publication boundary, including any parents the lock created.
+        for directory in self.path.parents:
+            fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     def _reserve(self, turn_id: str) -> bool:
         if not isinstance(turn_id, str) or not turn_id:
