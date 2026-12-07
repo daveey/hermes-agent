@@ -11,6 +11,7 @@ from tools.mcp.errors import _is_method_not_found_error
 from tools.mcp.schema import mcp_prefixed_tool_name
 from tools.mcp.common import _core
 from tools.mcp import registration as _registration
+from tools.mcp.events import handle_resource_notification
 
 logger = logging.getLogger("tools.mcp.client")
 
@@ -95,7 +96,7 @@ class MCPServerHealthMixin:
         return _on_log
 
     def _make_message_handler(self):
-        """``message_handler``: only ``ToolListChangedNotification`` triggers a refresh; prompt/resource changes log."""
+        """Refresh tools asynchronously; resource changes invalidate the session-local cache."""
         async def _handler(message):
             try:
                 if isinstance(message, Exception):
@@ -106,6 +107,7 @@ class MCPServerHealthMixin:
                 # mcp 2.0 made ServerNotification a plain union (payload IS the message) instead of
                 # a RootModel (payload under ``.root``); without this unwrap refreshes silently stop.
                 payload = getattr(message, "root", message)
+                handle_resource_notification(self, payload)
                 if isinstance(payload, _core.ToolListChangedNotification):
                     logger.info("MCP server '%s': received tools/list_changed notification", self.name)
                     # Separate task: refreshing synchronously inside the handler can wedge the stdio
@@ -115,7 +117,7 @@ class MCPServerHealthMixin:
                 elif isinstance(payload, _core.PromptListChangedNotification):
                     logger.debug("MCP server '%s': prompts/list_changed (ignored)", self.name)
                 elif isinstance(payload, _core.ResourceListChangedNotification):
-                    logger.debug("MCP server '%s': resources/list_changed (ignored)", self.name)
+                    logger.debug("MCP server '%s': resources/list_changed", self.name)
             except Exception:
                 logger.exception("Error in MCP message handler for '%s'", self.name)
         return _handler

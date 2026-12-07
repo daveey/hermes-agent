@@ -299,6 +299,10 @@ class MCPServerTransportMixin:
         finally:
             if events_task is not None:
                 events_task.cancel()
+            watch = getattr(self, "_resource_watch", None)
+            if watch is not None:
+                await watch.close()
+                self._resource_watch = None
         if label and reason == "reconnect":
             logger.info("MCP server '%s': reconnect requested — tearing down %s session", self.name, label)
         return reason

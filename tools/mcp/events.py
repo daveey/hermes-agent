@@ -317,6 +317,20 @@ def start_refresh_task(server) -> Optional[asyncio.Task]:
 
 # ---- utility tools ----
 
+def handle_resource_notification(server, payload) -> None:
+    """Resource notifications invalidate data only; they never fetch inside the SDK reader."""
+    watch = getattr(server, "_resource_watch", None)
+    if watch is None or watch.session is not server.session:
+        return
+    method = getattr(payload, "method", None)
+    if method == "notifications/resources/updated":
+        uri = getattr(getattr(payload, "params", None), "uri", None)
+        if uri is not None:
+            watch.invalidate(str(uri))
+    elif method == "notifications/resources/list_changed":
+        watch.invalidate()
+
+
 async def _list_event_types(session, args: dict, server_name: str) -> dict:
     events, cursor, pages = [], None, 0
     while True:

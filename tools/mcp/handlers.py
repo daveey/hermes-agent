@@ -26,6 +26,7 @@ from tools.mcp.content import (
 from tools.mcp.errors import (
     _TOOL_CALL_STATUSES, _auth_error_detail, _is_auth_error, _is_session_expired_error, _mcp_call_failed_message)
 from tools.mcp.liveness import liveness_for
+from tools.mcp.resource_watch import resource_watch
 
 logger = logging.getLogger("tools.mcp.client")
 _MISSING = object()
@@ -1030,8 +1031,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 if still_cleared and _core._tool_read_only_hints.get(hint_key, {}).get(tool_name) is not True:
                     return await _refuse_unconsented_write(server_name, tool_name)
                 _check_call_admission(server)  # after the lock: the session read below is this identity's
-                result = await _call_tool_racing_stdio_death(
-                    server, server_name, tool_name, args, _on_progress if report is not None else None)
+                watch = resource_watch(server)
+                try:
+                    result = await _call_tool_racing_stdio_death(
+                        server, server_name, tool_name, args, _on_progress if report is not None else None)
+                finally:
+                    # Errors/timeouts can follow a mutation too. The generation fence
+                    # prevents an older resources/read response from repopulating it.
+                    watch.invalidate()
             if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
                 server._mark_session_proven()
             image_paths.clear()
@@ -1084,7 +1091,10 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
             async def _call():
                 async with server._rpc_lock:
                     _check_call_admission(server)
-                    result = await rpc(server.session, args, server_name)
+                    if op == "resources/read":
+                        result = await resource_watch(server).read(args["uri"])
+                    else:
+                        result = await rpc(server.session, args, server_name)
                 return json.dumps(render(result, server_name), ensure_ascii=False)
             return _dispatch(
                 server_name, server, op, _call, tool_timeout,
