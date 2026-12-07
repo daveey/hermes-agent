@@ -13,6 +13,7 @@ from threading import Event
 import pytest
 
 from agent.auxiliary_client import AuxCallGuard, extract_public_turns
+from agent.think_scrubber import THINK_TAG_NAMES
 
 
 def test_pending_is_durable_before_call_and_reload_never_replays(tmp_path):
@@ -181,6 +182,19 @@ def test_reasoning_is_removed_before_truncation(private):
     assert extract_public_turns([{"role": "assistant", "content": "visible" + private}], max_chars=7) == [
         {"role": "assistant", "content": "visible"},
     ]
+
+
+@pytest.mark.parametrize("tag", THINK_TAG_NAMES)
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_all_runtime_reasoning_tags_are_private(tag, closed, role):
+    # Mixed case, attributes, nesting, and a small budget must not leak reasoning.
+    private = f'<{tag.upper()} source="model"><analysis>nested</analysis>private reasoning'
+    suffix = f"</{tag.lower()}>tail" if closed else ""
+    message = {"role": role, "content": "public\n" + private + suffix}
+    expected = "public\ntail" if closed else "public"
+    assert extract_public_turns([message]) == [{"role": role, "content": expected}]
+    assert extract_public_turns([message], max_chars=4) == [{"role": role, "content": expected[-4:]}]
 
 
 def test_filter_uses_typed_ask_not_injected_context_and_forces_secret_redaction(monkeypatch):

@@ -15,10 +15,14 @@ from agent.conversation_compression_scaffolding import (
 )
 from agent.message_metadata import is_compaction_scaffolding, typed_ask_text
 from agent.redact import redact_sensitive_text
+from agent.think_scrubber import THINK_TAG_NAMES
 from session_rules.turns import user_originated_turn_view
 
+# Share the runtime vocabulary so newly supported model reasoning stays private.
+_PRIVATE_TAG_NAMES = (*THINK_TAG_NAMES, "analysis", "system", "system-reminder",
+                      "memory-context", "project_context", "tool_call", "tool_result")
 _PRIVATE_TAG = re.compile(
-    r"<(/?)(think|thinking|reasoning|analysis|system|system-reminder|memory-context|project_context|tool_call|tool_result)\b[^>]*>",
+    r"<(/?)(" + "|".join(re.escape(tag) for tag in _PRIVATE_TAG_NAMES) + r")\b[^>]*>",
     re.IGNORECASE,
 )
 _PUBLIC_CHANNELS = (None, "final", "commentary")
