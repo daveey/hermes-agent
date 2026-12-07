@@ -8,6 +8,7 @@ instead of reading an empty answer or touching SQLite.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import typing
@@ -23,12 +24,22 @@ from ..core.context import ProfileScope
 from ..core.errors import CapabilityUnsupported, StoreUnavailable
 from ..core.health import StorageProbe, StorageState
 from ._base import Context, PendingTurnLeases, UnsupportedRepository
+from ._local import LocalCoordination
+from ._local_registry import LOCAL_SERVED
 from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
 from ._transport import AuroraTransport
 from .coordination_cp.transaction import Owner
 
 __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"]
+
+_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _physical_owner_disabled() -> bool:
+    """Return True when HERMES_AURORA_PHYSICAL_OWNER explicitly opts out of physical-owner assembly."""
+    raw = os.environ.get("HERMES_AURORA_PHYSICAL_OWNER", "")  # health: allow HX002 -- temporary production rollback gate for B3 physical-owner cutover via systemd EnvironmentFile
+    return raw.strip().lower() in _DISABLED_VALUES
 
 CAPABILITIES = PersistenceCapabilities(
     full_text_search=True,
@@ -143,12 +154,36 @@ class AuroraStore:
         self._backend = backend
         self.scope = scope
         self.read_only = read_only
+        self.executor = backend.executor
+        self.aio = AwaitableStore(self)
+        if _physical_owner_disabled():
+            self._owner: Owner | None = None
+            ctx = Context(
+                backend.transport,
+                scope,
+                read_only,
+                turn_leases=backend.turn_leases(scope),
+                coordination_owner=None,
+            )
+            self.health = AuroraStorageHealth(scope, backend.transport, context=None)
+            for name, protocol in typing.get_type_hints(PersistenceStore).items():
+                if name in _FACTS:
+                    continue
+                if name in ("coordination", "bindings"):
+                    repository = LOCAL_SERVED[name](backend.local(scope), ctx)
+                elif name in LOCAL_SERVED:
+                    repository = LOCAL_SERVED[name](backend.local(scope))
+                elif name in _SERVED:
+                    repository = _SERVED[name](ctx)
+                else:
+                    repository = _unsupported(name, protocol, ctx)
+                setattr(self, name, repository)
+            return
+
         physical = backend.physical(scope)
         self._owner = physical.owner
         ctx, repositories = physical.bind(scope)
-        self.executor = backend.executor
         self.health = AuroraStorageHealth(scope, backend.transport, context=ctx)
-        self.aio = AwaitableStore(self)
 
         for name, protocol in typing.get_type_hints(PersistenceStore).items():
             if name in _FACTS:
@@ -166,7 +201,12 @@ class AuroraStore:
         transport = self._backend.transport
         if getattr(self._backend, "_closed", False) or getattr(transport, "_closed", False):
             raise StoreUnavailable("aurora backend is closed")
-        key = _probe_cache_key(transport, self._owner.install_id + ':' + self.scope.hermes_home_key)
+        identity = (
+            self._owner.install_id + ':' + self.scope.hermes_home_key
+            if self._owner is not None
+            else self.scope.name
+        )
+        key = _probe_cache_key(transport, identity)
         if _probe_cached_ok(key):
             return
         try:
@@ -199,8 +239,19 @@ class AuroraBackend:
         self._lock = threading.Lock()
         self._executor: Optional[ThreadPoolExecutor] = None
         self._closed = False
+        self._locals: dict[str, LocalCoordination] = {}
         self._physical: dict[str, PhysicalRepositories] = {}
         self._turn_leases: dict[str, PendingTurnLeases] = {}
+
+    def local(self, scope: ProfileScope) -> LocalCoordination:
+        """Only host-local repositories use this auxiliary store; construction touches no file."""
+        with self._lock:
+            if self._closed:
+                raise StoreUnavailable("aurora backend is closed")
+            key = scope.hermes_home_key
+            if key not in self._locals:
+                self._locals[key] = LocalCoordination(scope.profile_dir, read_only=self._read_only)
+            return self._locals[key]
 
     def turn_leases(self, scope: ProfileScope) -> PendingTurnLeases:
         """Per-profile tracker for pre-creation turn leases awaiting Control Plane sync."""
@@ -242,6 +293,8 @@ class AuroraBackend:
         without an install identity retain the legacy disposable-store contract;
         an existing but invalid/unreadable identity must never downgrade or mint.
         """
+        if _physical_owner_disabled():
+            return None
         from hermes_constants import get_default_hermes_root
 
         root = get_default_hermes_root(home=scope.profile_dir).resolve()
@@ -271,7 +324,10 @@ class AuroraBackend:
         with self._lock:
             self._closed = True
             executor, self._executor = self._executor, None
+            locals_, self._locals = tuple(self._locals.values()), {}
             physical, self._physical = tuple(self._physical.values()), {}
+        for local in locals_:
+            local.close()
         for repositories in physical:
             repositories.close()
         self.transport.close()
