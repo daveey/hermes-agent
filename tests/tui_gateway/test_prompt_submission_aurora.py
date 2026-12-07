@@ -175,3 +175,41 @@ def test_aurora_identity_is_reserved_before_forwarding(live, journal, monkeypatc
     monkeypatch.setattr(owner_forward, "forward_prompt", forward)
     assert _submit(sid, "owner work", "aurora-id")["result"]["status"] == "queued"
     assert session["_submission_owner_pending"]["aurora-id"]["status"] == "queued"
+
+
+def test_brand_new_aurora_session_persists_row_before_journal_read(live, journal, monkeypatch):
+    sid, key, _session, db, _ = live
+    persisted = {"created": False}
+    orig_ensure = server._ensure_session_db_row
+    orig_request = journal.transport.request
+
+    def ensure_row(sess):
+        ok = orig_ensure(sess)
+        if ok is not False:
+            persisted["created"] = True
+        return ok
+
+    def request_requiring_row(method, *args, **kwargs):
+        if method == "GET" and not persisted["created"]:
+            # Aurora CP returns HTTP 404 for GET /v1/sessions/{id}/events until the row exists,
+            # which Aurora transport maps to None and _validate_submission_page rejects.
+            return None
+        return orig_request(method, *args, **kwargs)
+
+    monkeypatch.setattr(server, "_ensure_session_db_row", ensure_row)
+    monkeypatch.setattr(journal.transport, "request", request_requiring_row)
+    first = _submit(sid, "First prompt on new draft", "aurora-new-draft")
+    assert first.get("result", {}).get("status") == "started", first
+    assert persisted["created"] is True
+    assert journal.rows[0]["payload"]["state"] == "reserved"
+    assert len(_user_rows(db, key, "First prompt on new draft")) == 1
+
+
+def test_aurora_submission_fails_closed_when_row_persist_fails(live, journal, monkeypatch):
+    sid, key, session, db, _ = live
+    monkeypatch.setattr(server, "_ensure_session_db_row", lambda _sess: False)
+    res = _submit(sid, "Store down", "aurora-row-fail")
+    assert res["error"]["code"] == 4009
+    assert not journal.rows
+    assert not _user_rows(db, key, "Store down")
+    assert not session.get("running")

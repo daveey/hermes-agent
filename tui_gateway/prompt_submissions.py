@@ -181,6 +181,11 @@ def _submission_replay(rid, sid: str, session: dict, submission_id: str, params:
         if state == "admitting":
             return _err(rid, 4009, "session busy: this submission is being admitted")
         if state != "admitted":
+            # Persist a brand-new draft session row before reading its submission journal:
+            # Aurora's GET /v1/sessions/{id}/events returns 404 (not empty) until the row exists,
+            # which fail-closed page validation must reject as unavailable storage.
+            if _ensure_session_db_row(session) is False:
+                return _err(rid, 4009, "submission identity store unavailable; nothing dispatched")
             record = _submission_record(session, submission_id)
             if record is None:
                 return _err(rid, 4009, "submission identity store unavailable; nothing dispatched")
