@@ -62,6 +62,7 @@ from pathlib import Path, PurePosixPath
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import selected_git_env, windows_hide_flags
 from hermes_platform.resolver.git import resolve_usable_git
+from terminal_backends.local import build_subprocess_env
 from typing import Optional
 
 from utils import env_int
@@ -392,6 +393,18 @@ def _project_meta_path(store: Path, dir_hash: str) -> Path:
 # Git env
 # ---------------------------------------------------------------------------
 
+def _isolated_git_env() -> dict:
+    """Select Git without inheriting ambient repository or config controls."""
+    base = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
+    clean = {key: value for key, value in base.items() if not key.upper().startswith("GIT_")}
+    env = selected_git_env(clean)
+    env = {key: value for key, value in env.items() if not key.upper().startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
 def _git_env(
     store: Path,
     working_dir: str,
@@ -414,22 +427,11 @@ def _git_env(
     ``store/indexes/<hash>`` so projects don't race on a shared index.
     """
     normalized_working_dir = _normalize_path(working_dir)
-    # git child with hand-isolated config env; exact preservation — a HOME
-    # rewrite would change which ~/.gitconfig the isolation vars are hiding.
-    from terminal_backends.local import build_subprocess_env
-
-    env = selected_git_env(build_subprocess_env(scrub_secrets=False, inherit_profile_home=False))
+    env = _isolated_git_env()
     env["GIT_DIR"] = str(store)
     env["GIT_WORK_TREE"] = str(normalized_working_dir)
-    env.pop("GIT_NAMESPACE", None)
-    env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
     if index_file is not None:
         env["GIT_INDEX_FILE"] = str(index_file)
-    else:
-        env.pop("GIT_INDEX_FILE", None)
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
-    env["GIT_CONFIG_SYSTEM"] = os.devnull
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
 
 
@@ -464,7 +466,7 @@ def _run_git(
     git = resolve_usable_git(env)
     if git is None:
         return False, "", "git is not installed or not on PATH"
-    cmd = [git, *args]
+    cmd = [git, "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", *args]
     allowed_returncodes = allowed_returncodes or set()
 
     try:
@@ -605,22 +607,14 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
     # ``git init --bare`` rejects GIT_WORK_TREE, so we can't use _run_git
     # here (which always sets GIT_DIR + GIT_WORK_TREE).  Use a raw
     # subprocess with just the config-isolation env vars.
-    from terminal_backends.local import build_subprocess_env
-
-    init_env = selected_git_env(build_subprocess_env(scrub_secrets=False, inherit_profile_home=False))
-    init_env["GIT_CONFIG_GLOBAL"] = os.devnull
-    init_env["GIT_CONFIG_SYSTEM"] = os.devnull
-    init_env["GIT_CONFIG_NOSYSTEM"] = "1"
-    # Drop any inherited GIT_* that would interfere.
-    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
-              "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
-        init_env.pop(k, None)
+    init_env = _isolated_git_env()
     try:
         git = resolve_usable_git(init_env)
         if git is None:
             return "Shadow store init failed: git is not installed or not on PATH"
         result = subprocess.run(
-            [git, "init", "--bare", str(store)],
+            [git, "-c", "core.fsmonitor=false", "-c", "core.quotePath=false",
+             "init", "--bare", str(store)],
             capture_output=True, text=True, encoding='utf-8', errors='replace',
             env=init_env, timeout=_GIT_TIMEOUT,
             stdin=subprocess.DEVNULL,
