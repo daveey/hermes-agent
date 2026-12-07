@@ -600,7 +600,18 @@ it re-runs after **1 and 5 minutes**. A locked-store failure after a tool may
 have run is never re-run automatically, because repeating it could duplicate
 that tool's effects.
 
-Jobs with a pre-run `script` are never re-run this way: the script already ran
+A scheduled canonical fire refused **before submission** because the gateway is
+`draining` or `starting` also re-runs, after **2, 4, and 5 minutes**. These are
+successive delays measured from each failure, not deadlines from the first fire
+(11 minutes total if refusals are immediate). No owner work was admitted, so
+this case is safe even for scripts and monitors: neither source evaluation nor
+model execution has started. An uncertain disconnect after submission, including
+when recovering a previously prepared admission, is never converted into this
+retry. The retry count is durable across scheduler restarts and shared with the
+model/storage ladder: switching failure causes does not reset the count.
+
+For the model/storage failures above, jobs with a pre-run `script` are never
+re-run this way: the script already ran
 before the failure and may have consumed its trigger (for example deleted a
 readiness file), so a re-run could see `wakeAgent: false` and report a silent
 success that did none of the work. The same goes for monitor jobs
