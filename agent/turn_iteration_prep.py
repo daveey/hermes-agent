@@ -252,7 +252,13 @@ def prepare_iteration(
     # tool rows: prefix canonicalization then drops the assistant tool_call whose result fell past the
     # split, the orphaned result is sanitized away, and the model silently loses tool output that
     # state.db still holds. A valid index always lands on this turn's user row; re-anchor otherwise.
-    if user_message is not None and not _anchors_current_turn(messages, current_turn_user_idx, user_message):
+    # A self-prune rollback restores copied rows and may add an API-only explanation.
+    # Its owner identity is authoritative even when persistence overrides change the text.
+    _prune_idx = _prune.turn_start(messages) if _prune is not None and _prune.messages is messages else -1
+    if _prune_idx >= 0:
+        current_turn_user_idx = _prune_idx
+        agent._persist_user_message_idx = _prune_idx
+    elif user_message is not None and not _anchors_current_turn(messages, current_turn_user_idx, user_message):
         _reanchored_idx = _reanchor(agent, messages, user_message)
         request_logger.info(
             "Re-anchored stale current_turn_user_idx %s -> %s (session=%s)",

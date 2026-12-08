@@ -41,6 +41,7 @@ class ContextPruneRuntime:
         self.original_turn_start = 0
         self.effect: dict[str, Any] = {}
         self.messages: list | None = None
+        self.turn_id: str | None = None
 
     @property
     def pending(self) -> bool:
@@ -67,6 +68,7 @@ class ContextPruneRuntime:
         if args.get("action") == "prune" and "error" not in effect:
             self.before, self.edited_length, self.original_turn_start = before, len(messages), start
             self.messages = messages
+            self.turn_id = getattr(agent, "_current_turn_id", None)
             self.effect = {**effect, "attempt_id": uuid.uuid4().hex}
             # A model-directed compression is the same sanctioned cache break as auto-compaction.
             agent._usage_anchor = None
@@ -81,15 +83,25 @@ class ContextPruneRuntime:
 
     @_serialized
     def rollback(self, agent: Any, messages: list, error: Exception) -> bool:
+        original_content = next((m.get("content") for m in reversed(messages) if m.get("role") == "user"), None)
         if not self.pruner.rollback(messages, error):
             return False
         self.turn_user = messages[self.original_turn_start]
-        # Request builders prefer an api_content sidecar. The harness explanation must
-        # also ride that view without rewriting the stored human message.
+        # Keep the human content stable for turn reanchoring and persistence overrides.
+        # Only the request sidecar carries the rollback explanation, including on a steer.
         note_row = next(m for m in reversed(messages) if m.get("role") == "user")
-        if isinstance(note_row.get("api_content"), str):
-            note = str(note_row.get("content", "")).rsplit("[harness]", 1)[-1]
-            note_row["api_content"] += "\n\n[harness]" + note
+        annotated = note_row["content"]
+        note = annotated[-1]["text"] if isinstance(annotated, list) else annotated.rsplit("[harness]", 1)[-1]
+        if not isinstance(annotated, list):
+            note = "[harness]" + note
+        api_content = note_row.get("api_content")
+        if isinstance(api_content, str):
+            note_row["api_content"] = api_content + "\n\n" + note
+        elif isinstance(api_content, list):
+            note_row["api_content"] = [*api_content, {"type": "text", "text": note}]
+        else:
+            note_row["api_content"] = annotated
+        note_row["content"] = original_content
         emit_self_prune_telemetry(agent, self.effect, outcome="rolled_back")
         self.before = None
         return True

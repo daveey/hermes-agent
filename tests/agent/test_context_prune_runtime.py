@@ -172,6 +172,55 @@ def test_live_loop_rebuilds_after_rejection_without_reexecuting_tools(agent, tmp
     assert not agent._context_prune.pending
 
 
+@pytest.mark.parametrize("with_sidecar", [False, True])
+def test_repeated_prompt_rollback_preserves_current_turn_and_persistence_override(agent, tmp_path, with_sidecar):
+    store = attach_store(agent, tmp_path)
+    history = conversation(store, agent.session_id, ConversationRequest(include_row_ids=True))
+    # The current prompt repeats the protected historical initial task verbatim.
+    prompt = history[0]["content"]
+    original = deepcopy(history[0])
+    requests = []
+    bind_turn = agent._context_prune.bind_turn
+
+    def bind_with_sidecar(messages, start):
+        bind_turn(messages, start)
+        if with_sidecar:
+            agent._context_prune.turn_user["api_content"] = "CURRENT API VIEW"
+
+    agent._context_prune.bind_turn = bind_with_sidecar
+
+    def provider(**kwargs):
+        requests.append(deepcopy(kwargs))
+        if len(requests) == 1:
+            return response("prune", [{"start": 1, "end": 6}])
+        if len(requests) == 2:
+            raise HistoryError(422)
+        return response()
+
+    agent.client.chat.completions.create.side_effect = provider
+    result = agent.run_conversation(
+        prompt, conversation_history=history,
+        persist_user_message="CLEAN CURRENT", persist_user_timestamp=12345,
+    )
+    assert result["final_response"] == "done"
+    assert result["current_turn_user_idx"] == 6
+    assert agent._persist_user_message_idx == 6
+    assert result["messages"][0] == original
+    current = result["messages"][6]
+    assert current["content"] == "CLEAN CURRENT"
+    assert current["timestamp"] == 12345
+    assert "[harness] Context prune rolled back" in json.dumps(requests[-1]["messages"])
+    if with_sidecar:
+        assert "CURRENT API VIEW" in json.dumps(requests[-1]["messages"])
+    persisted = conversation(store, agent.session_id)
+    assert persisted[0]["content"] == original["content"]
+    assert persisted[6]["content"] == "CLEAN CURRENT"
+    agent.client.chat.completions.create.side_effect = lambda **kw: response(text="next")
+    next_result = agent.run_conversation("next task", conversation_history=result["messages"])
+    assert next_result["current_turn_user_idx"] == len(result["messages"])
+    assert next_result["messages"][6]["content"] == "CLEAN CURRENT"
+
+
 def test_prune_is_a_batch_barrier_even_inside_deferred_bridge():
     direct = response("inspect").choices[0].message.tool_calls[0]
     reader = SimpleNamespace(id="r", function=SimpleNamespace(name="web_search", arguments='{"query":"x"}'))

@@ -393,6 +393,15 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
     turn_id = str(getattr(agent, "_current_turn_id", "") or "")
     if not isinstance(messages, list) or not turn_id or user_message is None:
         return result
+    from agent.context_pruning.runtime import runtime
+    prune = runtime(agent)
+    # The transaction owns the surviving dict even when a persistence override
+    # deliberately differs from the prompt. A prior turn's identity cannot qualify.
+    owned_idx = prune.turn_start(messages) if prune is not None and prune.turn_id == turn_id else -1
+    if owned_idx >= 0:
+        result["turn_id"] = turn_id
+        result["current_turn_user_idx"] = owned_idx
+        return result
     idx = reanchor_current_turn_user_idx(messages, user_message)
     if idx < 0 or idx >= len(messages):
         return result
