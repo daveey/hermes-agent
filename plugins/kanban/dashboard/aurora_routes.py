@@ -20,9 +20,39 @@ from hermes_cli import aurora_kanban as ak
 from hermes_cli import kanban_db, kanban_workflow
 from hermes_cli.aurora_kanban_common import parse_iso_epoch_ms, parse_iso_epoch_s
 from hermes_cli.aurora_read_cache import poller_reads
+from hermes_cli.config import get_hermes_home
 from hermes_cli.control_plane import ControlPlaneError
+from hermes_cli.swr_cache import SWRCache
 
 log = logging.getLogger("plugins.kanban.dashboard.plugin_api")
+
+_AURORA_BOARD_SWR_CACHE = SWRCache(
+    fresh_ttl_s=10.0,
+    stale_ttl_s=300.0,
+    max_entries=64,
+    should_cache=lambda v: isinstance(v, dict),
+    name="kanban_aurora_board",
+)
+_AURORA_BOARDS_SWR_CACHE = SWRCache(
+    fresh_ttl_s=10.0,
+    stale_ttl_s=300.0,
+    max_entries=64,
+    should_cache=lambda v: isinstance(v, dict),
+    name="kanban_aurora_boards",
+)
+_AURORA_STATS_SWR_CACHE = SWRCache(
+    fresh_ttl_s=10.0,
+    stale_ttl_s=300.0,
+    max_entries=64,
+    should_cache=lambda v: isinstance(v, dict),
+    name="kanban_aurora_stats",
+)
+
+
+def invalidate_aurora_read_caches() -> None:
+    _AURORA_BOARD_SWR_CACHE.invalidate()
+    _AURORA_BOARDS_SWR_CACHE.invalidate()
+    _AURORA_STATS_SWR_CACHE.invalidate()
 
 BOARD_COLUMNS: tuple[str, ...] = tuple(kanban_workflow.DEFAULT_WORKFLOW.keys())
 _ALLOWED_PATCH_STATUSES: frozenset[str] = frozenset({*BOARD_COLUMNS, "archived"})
@@ -56,6 +86,18 @@ def _call(op: str, fn: Callable[[ak.AuroraKanbanClient], Any]) -> Any:
     except _AURORA_ERRORS as exc:
         _raise_aurora_http(op, exc)
         return None
+
+
+def _call_write(op: str, fn: Callable[[ak.AuroraKanbanClient], Any]) -> Any:
+    if not is_enabled():
+        return None
+    try:
+        res = fn(ak.AuroraKanbanClient())
+    except _AURORA_ERRORS as exc:
+        _raise_aurora_http(op, exc)
+        return None
+    invalidate_aurora_read_caches()
+    return res
 
 
 def refuse_local_only(op: str, *, status_code: int = 409) -> None:
@@ -256,7 +298,18 @@ def try_get_board(
             done_limit=int(done_limit),
         )
 
-    return _call("get_board", _run)
+    if not is_enabled():
+        return None
+    cache_key = (
+        str(get_hermes_home()),
+        board or "default",
+        tenant or "",
+        bool(include_archived),
+        workflow_template_id or "",
+        current_step_key or "",
+        int(done_limit),
+    )
+    return _AURORA_BOARD_SWR_CACHE.get_or_compute(cache_key, lambda: _call("get_board", _run))
 
 
 def try_list_boards(current: str) -> Optional[dict[str, Any]]:
@@ -266,7 +319,10 @@ def try_list_boards(current: str) -> Optional[dict[str, Any]]:
             open_cards = cli.list_cards(include_terminal=False, limit=500)
         return translate_boards(lanes, open_cards, current=current or "default")
 
-    return _call("get_boards", _run)
+    if not is_enabled():
+        return None
+    cache_key = (str(get_hermes_home()), current or "default")
+    return _AURORA_BOARDS_SWR_CACHE.get_or_compute(cache_key, lambda: _call("get_boards", _run))
 
 
 def try_get_task(
@@ -326,7 +382,7 @@ def try_create_task(payload: Any, board: Optional[str]) -> Optional[dict[str, An
         task_out = ak.translate_card(created_card, preview_chars=0) if isinstance(created_card, Mapping) and created_card else res["task"]
         return {"task": task_out, "source": "aurora"}
 
-    return _call("create_task", _run)
+    return _call_write("create_task", _run)
 
 
 def _validate_patch_fields(fields: dict[str, Any]) -> None:
@@ -376,7 +432,7 @@ def try_update_task(task_id: str, payload: Any) -> Optional[dict[str, Any]]:
         card = (cli.get_card(task_id) or {}).get("card") or {}
         return {"task": ak.translate_card(card, preview_chars=0) if card else None, "source": "aurora"}
 
-    return _call(f"update_task({task_id})", _run)
+    return _call_write(f"update_task({task_id})", _run)
 
 
 def try_delete_task(task_id: str) -> Optional[dict[str, Any]]:
@@ -384,7 +440,7 @@ def try_delete_task(task_id: str) -> Optional[dict[str, Any]]:
         cli.card_action(task_id, "archive", actor="dashboard")
         return {"deleted": True, "task_id": task_id, "source": "aurora"}
 
-    return _call(f"delete_task({task_id})", _run)
+    return _call_write(f"delete_task({task_id})", _run)
 
 
 def try_add_comment(task_id: str, payload: Any) -> Optional[dict[str, Any]]:
@@ -392,7 +448,7 @@ def try_add_comment(task_id: str, payload: Any) -> Optional[dict[str, Any]]:
         ak.post_card_comment(task_id, payload.body, author=payload.author or "dashboard", client=cli)
         return {"ok": True, "source": "aurora"}
 
-    return _call(f"add_comment({task_id})", _run)
+    return _call_write(f"add_comment({task_id})", _run)
 
 
 def try_add_link(payload: Any) -> Optional[dict[str, Any]]:
@@ -400,7 +456,7 @@ def try_add_link(payload: Any) -> Optional[dict[str, Any]]:
         res = ak.link_cards(payload.parent_id, payload.child_id, client=cli)
         return {"ok": True, "gated": (res.get("card") or {}).get("status") == "blocked", "source": "aurora"}
 
-    return _call("add_link", _run)
+    return _call_write("add_link", _run)
 
 
 def try_delete_link(parent_id: str, child_id: str) -> Optional[dict[str, Any]]:
@@ -408,7 +464,7 @@ def try_delete_link(parent_id: str, child_id: str) -> Optional[dict[str, Any]]:
         ak.unlink_cards(parent_id, child_id, client=cli)
         return {"ok": True, "source": "aurora"}
 
-    return _call("delete_link", _run)
+    return _call_write("delete_link", _run)
 
 
 def _bulk_one(cli: ak.AuroraKanbanClient, tid: str, payload: Any) -> dict[str, Any]:
@@ -455,7 +511,7 @@ def try_bulk_update(payload: Any, ids: list[str]) -> Optional[dict[str, Any]]:
     def _run(cli: ak.AuroraKanbanClient) -> dict[str, Any]:
         return {"results": [_bulk_one(cli, tid, payload) for tid in ids], "source": "aurora"}
 
-    return _call("bulk_update", _run)
+    return _call_write("bulk_update", _run)
 
 
 def try_reclaim_task(task_id: str, payload: Any) -> Optional[dict[str, Any]]:
@@ -463,7 +519,7 @@ def try_reclaim_task(task_id: str, payload: Any) -> Optional[dict[str, Any]]:
         cli.card_action(task_id, "reclaim", actor="dashboard", note=payload.reason)
         return {"ok": True, "task_id": task_id, "source": "aurora"}
 
-    return _call(f"reclaim({task_id})", _run)
+    return _call_write(f"reclaim({task_id})", _run)
 
 
 def try_reassign_task(task_id: str, payload: Any) -> Optional[dict[str, Any]]:
@@ -473,7 +529,7 @@ def try_reassign_task(task_id: str, payload: Any) -> Optional[dict[str, Any]]:
         cli.update_card(task_id, {"assignee": payload.profile or "", "actor": "dashboard"})
         return {"ok": True, "task_id": task_id, "assignee": payload.profile or None, "source": "aurora"}
 
-    return _call(f"reassign({task_id})", _run)
+    return _call_write(f"reassign({task_id})", _run)
 
 
 def try_get_stats(board: Optional[str]) -> Optional[dict[str, Any]]:
@@ -507,7 +563,10 @@ def try_get_stats(board: Optional[str]) -> Optional[dict[str, Any]]:
             "source": "aurora",
         }
 
-    return _call("get_stats", _run)
+    if not is_enabled():
+        return None
+    cache_key = (str(get_hermes_home()), board or "default")
+    return _AURORA_STATS_SWR_CACHE.get_or_compute(cache_key, lambda: _call("get_stats", _run))
 
 
 def try_get_assignees(board: Optional[str]) -> Optional[dict[str, Any]]:

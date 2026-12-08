@@ -20,7 +20,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
 from hermes_cli.session_listing import stamp_automated, subagent_listing_scope
+from hermes_cli.swr_cache import SWRCache
 from hermes_cli.web_deps import late
+from hermes_constants import get_hermes_home
 from hermes_cli.web_routers.session_notices import router as notices_router
 from hermes_cli.web_server_gateway import _strip_session_list_rows
 from hermes_cli.web_server_sessions import _listing_filters, _session_latest_descendant, _session_rows
@@ -42,6 +44,26 @@ list_router = APIRouter()
 search_router = APIRouter()
 manage_router = APIRouter()
 manage_router.include_router(notices_router)
+
+_SESSION_STATS_SWR_CACHE = SWRCache(
+    fresh_ttl_s=30.0,
+    stale_ttl_s=600.0,
+    max_entries=64,
+    name="session_stats",
+)
+
+
+def invalidate_session_stats_cache() -> None:
+    _SESSION_STATS_SWR_CACHE.invalidate()
+
+
+def _invalidate_session_caches() -> None:
+    _SESSION_STATS_SWR_CACHE.invalidate()
+    try:
+        from hermes_cli.web_routers.profiles import invalidate_profile_caches
+        invalidate_profile_caches()
+    except ImportError:
+        _log.debug("profiles router unavailable during session cache invalidation", exc_info=True)
 
 _cron_default_profile = late("_cron_default_profile", "hermes_cli.web_server_cron")
 _cron_profile_home = late("_cron_profile_home", "hermes_cli.web_server_cron")
@@ -539,6 +561,7 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
 
     # skipped: rows a live turn/compression still owns; the UI must keep them listed
     deleted, skipped = await asyncio.to_thread(_with_db, profile, _delete, read_only=False)
+    _invalidate_session_caches()
     return {"ok": True, "deleted": deleted, "skipped_active": skipped}
 
 
@@ -556,9 +579,11 @@ async def import_sessions_endpoint(request: Request):
 
     from hermes_cli.web_server_sessions import _mutate_session_request
     anchor = body.sessions[0].get('id', '') if body.sessions else ''
-    return await _mutate_session_request(request, body.profile, anchor,
+    result = await _mutate_session_request(request, body.profile, anchor,
         request_id=body.request_id, expected_revision=body.expected_revision,
         operation='import', payload={'sessions': body.sessions})
+    _invalidate_session_caches()
+    return result
 
 
 @manage_router.get("/api/sessions/empty/count")
@@ -592,12 +617,11 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
         return len(removed)
 
     deleted = await asyncio.to_thread(_with_db, profile, _delete_empty, read_only=False)
+    _invalidate_session_caches()
     return {"ok": True, "deleted": deleted}
 
 
-@manage_router.get("/api/sessions/stats")
-async def get_session_stats(profile: Optional[str] = None):
-    """Session-store statistics (mirrors `hermes sessions stats`)."""
+def _compute_session_stats(profile: Optional[str] = None):
     def _stats(store):
         count = store.sessions.count_sessions
         out = {
@@ -616,7 +640,16 @@ async def get_session_stats(profile: Optional[str] = None):
             pass
         return out
 
-    return await asyncio.to_thread(_with_db, profile, _stats, read_only=True)
+    return _with_db(profile, _stats, read_only=True)
+
+
+@manage_router.get("/api/sessions/stats")
+async def get_session_stats(profile: Optional[str] = None):
+    """Session-store statistics (mirrors `hermes sessions stats`)."""
+    key = (str(get_hermes_home()), (profile or "").strip())
+    return await _SESSION_STATS_SWR_CACHE.aget_or_compute(
+        key, lambda: _compute_session_stats(profile),
+    )
 
 
 @manage_router.get("/api/sessions/{session_id}")
@@ -976,6 +1009,7 @@ async def delete_session_endpoint(session_id: str, request: Request, profile: Op
     # delete path does (#60207). Idempotent, so an exact retry of the receipt repeats it safely.
     sessions_dir = _session_files_dir(profile)
     await asyncio.to_thread(remove_session_files, sessions_dir, [str(sid) for sid in result.get('deleted_ids') or ()])
+    _invalidate_session_caches()
     return result
 
 
@@ -1024,6 +1058,7 @@ async def backfill_session_owner_profiles(body: SessionOwnerBackfill, request: R
         _log.info(
             "owner-backfill: stamped %d legacy NULL-profile session row(s) with profile %r",
             stamped, stamp)
+        _invalidate_session_caches()
     return {"ok": True, "stamped": stamped, "profile": stamp}
 
 
@@ -1033,9 +1068,11 @@ async def rename_session_endpoint(session_id: str, body: SessionRename, request:
     from hermes_cli.web_server_sessions import _mutate_session_request
     payload = {key: getattr(body, key) for key in ('title', 'archived', 'hidden', 'pinned', 'unread')
                if getattr(body, key) is not None}
-    return await _mutate_session_request(request, body.profile, session_id,
+    result = await _mutate_session_request(request, body.profile, session_id,
         request_id=body.request_id, expected_revision=body.expected_revision,
         expected_generation=body.expected_generation, operation='sidebar', payload=payload)
+    _invalidate_session_caches()
+    return result
 
 
 @manage_router.post("/api/sessions/{session_id}/mute")
@@ -1056,6 +1093,7 @@ async def mute_session_endpoint(session_id: str, body: SessionMute, request: Req
         else:
             if res is None:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            _invalidate_session_caches()
             return {"ok": True, "muted": bool(body.muted), "outcome": res.get("outcome")}
 
     def _check_exists(store):
@@ -1152,4 +1190,6 @@ async def prune_sessions_endpoint(body: SessionPrune):
     body = body.model_copy(update={
         "profile": destructive_profile(body.profile, "POST /api/sessions/prune")})
     from hermes_cli.web_server_sessions import _with_session_maintenance
-    return await asyncio.to_thread(_with_session_maintenance, body.profile, _prune_sessions, body)
+    result = await asyncio.to_thread(_with_session_maintenance, body.profile, _prune_sessions, body)
+    _invalidate_session_caches()
+    return result

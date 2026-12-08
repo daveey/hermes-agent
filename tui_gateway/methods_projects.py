@@ -62,6 +62,15 @@ def _pick(params: dict, *keys: str) -> dict:
     return {k: params.get(k) for k in keys}
 
 
+def _invalidate_projects_tree_cache() -> None:
+    import sys
+    mod = sys.modules.get("hermes_cli.web_routers.profiles")
+    if mod is not None:
+        fn = getattr(mod, "invalidate_profiles_projects_tree_cache", None)
+        if callable(fn):
+            fn()
+
+
 def _register_project_mutator(suffix: str, fn_name: str, takes_path: bool, kwargs_of) -> None:
     """``projects.<suffix>``: resolve ``params['id']`` (5062 when missing), call
     ``pdb.<fn_name>(conn, id[, path], **kwargs_of(params))``, answer with the refreshed project."""
@@ -70,6 +79,7 @@ def _register_project_mutator(suffix: str, fn_name: str, takes_path: bool, kwarg
         proj = _require_project(pdb, conn, params)
         args = (str(params.get("path") or ""),) if takes_path else ()
         getattr(pdb, fn_name)(conn, proj.id, *args, **kwargs_of(params))
+        _invalidate_projects_tree_cache()
         return _ok(rid, {"project": pdb.get_project(conn, proj.id).to_dict()})
 
 
@@ -100,6 +110,7 @@ def _(rid, params, pdb, conn) -> dict:
         **_pick(params, "slug", "primary_path", "description", "icon", "color", "board_slug"))
     if params.get("use"):
         pdb.set_active(conn, pid)
+    _invalidate_projects_tree_cache()
     from hermes_cli.observability.shared_metrics_signals import record_feature_used
     record_feature_used("projects")
     proj = pdb.get_project(conn, pid)
@@ -110,18 +121,21 @@ def _(rid, params, pdb, conn) -> dict:
 def _(rid, params, pdb, conn) -> dict:
     proj = _require_project(pdb, conn, params)
     (pdb.restore_project if params.get("restore") else pdb.archive_project)(conn, proj.id)
+    _invalidate_projects_tree_cache()
     return _ok(rid, _projects_payload(conn))
 
 
 @_projects_method("projects.delete")
 def _(rid, params, pdb, conn) -> dict:
     pdb.delete_project(conn, _require_project(pdb, conn, params).id)
+    _invalidate_projects_tree_cache()
     return _ok(rid, _projects_payload(conn))
 
 
 @_projects_method("projects.set_active")
 def _(rid, params, pdb, conn) -> dict:
     pdb.set_active(conn, _require_project(pdb, conn, params).id if params.get("id") else None)
+    _invalidate_projects_tree_cache()
     return _ok(rid, {"active_id": pdb.get_active_id(conn)})
 
 

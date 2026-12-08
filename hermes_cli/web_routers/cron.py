@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from hermes_cli.web_deps import late
+from hermes_cli.swr_cache import SWRCache
 from hermes_cli.isolated_scope import scope_to_launch_profile
 from hermes_cli.web_server_cron import (
     _create_cron_job_sync, _cron_optional_text, _cron_string_list, _keep_zero_tool_allowlist, _mutate_cron_for_profile, _normalize_dashboard_cron_script, _raise_if_cron_registration_error, _run_cron_dashboard_io, _validate_dashboard_cron_context_from, _validate_dashboard_cron_effective_job, _validate_dashboard_cron_security,
@@ -36,6 +37,17 @@ from hermes_constants import (
 )
 
 router = APIRouter()
+
+_CRON_JOBS_SWR_CACHE = SWRCache(
+    fresh_ttl_s=10.0,
+    stale_ttl_s=180.0,
+    max_entries=64,
+    name="cron_jobs",
+)
+
+
+def invalidate_cron_jobs_cache() -> None:
+    _CRON_JOBS_SWR_CACHE.invalidate()
 
 _find_cron_job_profile = late("_find_cron_job_profile", "hermes_cli.web_server_cron")
 _fire_cron_job_for_profile = late("_fire_cron_job_for_profile", "hermes_cli.web_server_cron")
@@ -765,7 +777,8 @@ _CRON_FIRE_RETRY_AFTER_SECONDS = 60
 
 @router.get("/api/cron/jobs")
 async def list_cron_jobs(profile: str = "all"):
-    return await _run_cron_dashboard_io(_list_cron_jobs_sync, profile)
+    key = (str(_get_hermes_home()), (profile or "all").strip().lower())
+    return await _CRON_JOBS_SWR_CACHE.aget_or_compute(key, lambda: _list_cron_jobs_sync(profile))
 
 
 @router.get("/api/cron/jobs/{job_id}")
@@ -780,7 +793,10 @@ async def list_cron_job_runs(job_id: str, profile: Optional[str] = None, limit: 
 
 @router.post("/api/cron/jobs")
 async def create_cron_job(body: CronJobCreate, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_create_cron_job_sync, body, profile)
+    try:
+        return await _run_cron_dashboard_io(_create_cron_job_sync, body, profile)
+    finally:
+        invalidate_cron_jobs_cache()
 
 
 @router.get("/api/cron/delivery-targets")
@@ -811,32 +827,50 @@ async def get_cron_delivery_targets(profile: Optional[str] = None):
 
 @router.put("/api/cron/jobs/{job_id}")
 async def update_cron_job(job_id: str, body: CronJobUpdate, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_update_cron_job_sync, job_id, body, profile)
+    try:
+        return await _run_cron_dashboard_io(_update_cron_job_sync, job_id, body, profile)
+    finally:
+        invalidate_cron_jobs_cache()
 
 
 @router.post("/api/cron/jobs/{job_id}/pause")
 async def pause_cron_job(job_id: str, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_pause_cron_job_sync, job_id, profile)
+    try:
+        return await _run_cron_dashboard_io(_pause_cron_job_sync, job_id, profile)
+    finally:
+        invalidate_cron_jobs_cache()
 
 
 @router.post("/api/cron/jobs/{job_id}/resume")
 async def resume_cron_job(job_id: str, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_resume_cron_job_sync, job_id, profile)
+    try:
+        return await _run_cron_dashboard_io(_resume_cron_job_sync, job_id, profile)
+    finally:
+        invalidate_cron_jobs_cache()
 
 
 @router.post("/api/cron/jobs/{job_id}/trigger")
 async def trigger_cron_job(job_id: str, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_trigger_cron_job_sync, job_id, profile)
+    try:
+        return await _run_cron_dashboard_io(_trigger_cron_job_sync, job_id, profile)
+    finally:
+        invalidate_cron_jobs_cache()
 
 
 @router.post("/api/cron/jobs/{job_id}/cancel")
 async def cancel_cron_job(job_id: str, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_cancel_cron_job_sync, job_id, profile)
+    try:
+        return await _run_cron_dashboard_io(_cancel_cron_job_sync, job_id, profile)
+    finally:
+        invalidate_cron_jobs_cache()
 
 
 @router.delete("/api/cron/jobs/{job_id}")
 async def delete_cron_job(job_id: str, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_delete_cron_job_sync, job_id, profile)
+    try:
+        return await _run_cron_dashboard_io(_delete_cron_job_sync, job_id, profile)
+    finally:
+        invalidate_cron_jobs_cache()
 
 
 @router.post("/api/cron/fire")
@@ -999,6 +1033,7 @@ async def instantiate_blueprint(body: AutomationBlueprintInstantiate, profile: s
         # with the wrapper's own parameters.
         _create = functools.partial(_call_cron_for_profile, profile, "create_job", **spec)
         created = await _run_cron_dashboard_io(_create)
+        invalidate_cron_jobs_cache()
         # Reconcile the profile-scoped provider (file I/O + NAS calls) off-loop.
         await _run_cron_dashboard_io(_notify_cron_provider_for_profile, profile)
         return created

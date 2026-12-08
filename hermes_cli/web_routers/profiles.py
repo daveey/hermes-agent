@@ -29,6 +29,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Query
 
 from hermes_cli import sessions_projection
+from hermes_cli.swr_cache import SWRCache
+from hermes_constants import get_hermes_home
 from hermes_cli.session_listing import (
     INTERACTIVE_SIDEBAR_SOURCES,
     MESSAGING_SIDEBAR_SOURCES,
@@ -256,6 +258,41 @@ _SIDEBAR_CACHE_MAX_ENTRIES = 32
 _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES = 256
 _SIDEBAR_PROFILE_CACHE = OrderedDict()
 _SIDEBAR_PROFILE_CACHE_LOCK = threading.Lock()
+
+
+def _no_profile_errors(result: Any) -> bool:
+    """Do not cache partial/failed profile scans (200 carrying ``errors[]``)."""
+    return not (isinstance(result, dict) and result.get("errors"))
+
+
+_PROFILES_SESSIONS_SWR_CACHE = SWRCache(
+    fresh_ttl_s=10.0,
+    stale_ttl_s=180.0,
+    max_entries=64,
+    should_cache=_no_profile_errors,
+    name="profiles_sessions",
+)
+
+_PROJECTS_TREE_SWR_CACHE = SWRCache(
+    fresh_ttl_s=15.0,
+    stale_ttl_s=300.0,
+    max_entries=64,
+    should_cache=_no_profile_errors,
+    name="profiles_projects_tree",
+)
+
+
+def invalidate_profiles_sessions_cache() -> None:
+    _PROFILES_SESSIONS_SWR_CACHE.invalidate()
+
+
+def invalidate_profiles_projects_tree_cache() -> None:
+    _PROJECTS_TREE_SWR_CACHE.invalidate()
+
+
+def invalidate_profile_caches() -> None:
+    _PROFILES_SESSIONS_SWR_CACHE.invalidate()
+    _PROJECTS_TREE_SWR_CACHE.invalidate()
 
 
 def _stat_fingerprint(path: Path):
@@ -687,26 +724,12 @@ def _profiles_sidebar_aurora(
     )
 
 
-@sessions_router.get("/api/profiles/sessions")
-def get_profiles_sessions(
-    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
-    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
-    # over-fetches ``limit + offset``.
-    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
-    archived: str = "exclude", order: str = "recent", profile: str = "all",
-    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
-    automated: str = "include"):
-    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
-    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
-    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
-    projection as ``/api/sessions``."""
-    if archived not in ("exclude", "only", "include"):
-        raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
-    if automated not in ("include", "exclude"):
-        raise HTTPException(status_code=400, detail="automated must be one of: include, exclude")
-    if order not in ("created", "recent"):
-        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
-
+def _compute_profiles_sessions(
+    limit: int, offset: int, min_messages: int,
+    archived: str, order: str, profile: str,
+    source: str | None, sources: str | None, exclude_sources: str | None, full: bool,
+    automated: str,
+) -> dict[str, Any]:
     from hermes_cli import aurora_sessions
 
     if aurora_sessions.is_aurora_sessions_enabled():
@@ -775,6 +798,41 @@ def get_profiles_sessions(
     return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
             "limit": limit, "offset": offset, "errors": errors,
             "storage": _corrupt_profile_stores(targets)}
+
+
+@sessions_router.get("/api/profiles/sessions")
+def get_profiles_sessions(
+    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
+    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
+    # over-fetches ``limit + offset``.
+    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
+    archived: str = "exclude", order: str = "recent", profile: str = "all",
+    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
+    automated: str = "include"):
+    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
+    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
+    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
+    projection as ``/api/sessions``."""
+    if archived not in ("exclude", "only", "include"):
+        raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
+    if automated not in ("include", "exclude"):
+        raise HTTPException(status_code=400, detail="automated must be one of: include, exclude")
+    if order not in ("created", "recent"):
+        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+
+    compute = lambda: _compute_profiles_sessions(
+        limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
+        profile=profile, source=source, sources=sources, exclude_sources=exclude_sources,
+        full=full, automated=automated,
+    )
+    if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+        return compute()
+    key = (
+        str(get_hermes_home()),
+        limit, offset, min_messages, archived, order, profile,
+        source, sources, exclude_sources, full, automated,
+    )
+    return _PROFILES_SESSIONS_SWR_CACHE.get_or_compute(key, compute)
 
 
 @sessions_router.get("/api/profiles/sessions/stamps")
@@ -1057,21 +1115,9 @@ def _merge_profile_tree(
         existing["previewSessions"] = previews[:preview_limit]
 
 
-@sessions_router.get("/api/profiles/projects/tree")
-@_sidebar_singleflight_cache
-def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
-    """Project tree for every profile at once, for the all-profiles sidebar.
-
-    ``projects.tree`` over JSON-RPC answers for the backend's own profile only; this runs the
-    same builder once per profile against its ``state.db``, scoping the other inputs
-    (projects.db, repo-scan policy, junk filters) through the home override. Discovery is
-    off: a repo with zero sessions is the same repo in every profile (the disk scan would
-    multiply empty lanes by the profile count), and discovery is the one part of the builder
-    that writes (policy reconciliation), which a read-only fan-out must not do.
-
-    ``profile`` limits the scan to that one profile: a native grant may read only its own, so
-    the Desktop merges one such read per profile by each project's ``mergeKey``.
-    """
+def _compute_profiles_projects_tree(
+    preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None,
+) -> dict[str, Any]:
     from tui_gateway import server as gateway_server
     merged: dict[str, dict[str, Any]] = {}
     scoped_session_ids: list[str] = []
@@ -1091,6 +1137,29 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
     projects = sorted(merged.values(), key=lambda p: p.get("lastActive") or 0, reverse=True)
     return {"projects": projects, "active_id": None, "scoped_session_ids": scoped_session_ids,
             "errors": errors}
+
+
+@sessions_router.get("/api/profiles/projects/tree")
+def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
+    """Project tree for every profile at once, for the all-profiles sidebar.
+
+    ``projects.tree`` over JSON-RPC answers for the backend's own profile only; this runs the
+    same builder once per profile against its ``state.db``, scoping the other inputs
+    (projects.db, repo-scan policy, junk filters) through the home override. Discovery is
+    off: a repo with zero sessions is the same repo in every profile (the disk scan would
+    multiply empty lanes by the profile count), and discovery is the one part of the builder
+    that writes (policy reconciliation), which a read-only fan-out must not do.
+
+    ``profile`` limits the scan to that one profile: a native grant may read only its own, so
+    the Desktop merges one such read per profile by each project's ``mergeKey``.
+    """
+    compute = lambda: _compute_profiles_projects_tree(
+        preview_limit=preview_limit, session_limit=session_limit, profile=profile,
+    )
+    if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+        return compute()
+    key = (str(get_hermes_home()), preview_limit, session_limit, profile)
+    return _PROJECTS_TREE_SWR_CACHE.get_or_compute(key, compute)
 
 
 # `gh pr create` prints the PR url and nothing else, so a tool result whose whole output IS a
@@ -1180,6 +1249,7 @@ async def create_profile_endpoint(body: ProfileCreate):
         # Off the loop: creation asks a live multiplexer to serve the profile now over its control
         # socket, and on the gateway's own listener (the Webapp) that socket answers on this loop.
         result = await asyncio.to_thread(provision_profile, request)
+    invalidate_profile_caches()
     path = result.path
 
     # Hub installs spawn async, scoped via `-p <name>` (a fresh subprocess re-binds
@@ -1229,6 +1299,7 @@ async def set_active_profile_endpoint(body: ProfileActiveUpdate):
     with _profile_errors("POST /api/profiles/active failed"):
         # Stats the target, creates the state directory, writes via temp file + replace.
         await run_in_threadpool(profiles_mod.set_active_profile, body.name)
+    invalidate_profile_caches()
     return {"ok": True, "active": profiles_mod.normalize_profile_name(body.name)}
 
 
@@ -1283,6 +1354,7 @@ async def rename_profile_endpoint(name: str, body: ProfileRename):
         # Stops a running gateway (10 s poll), renames the directory, lets the profile's memory
         # provider re-key its state and regenerates the wrapper script.
         path = await run_in_threadpool(profiles_mod.rename_profile, name, body.new_name)
+    invalidate_profile_caches()
     # For the default profile the rename lands as a presentation-only display_name; the
     # canonical id ("default") is always returned so callers keying on `name` stay correct.
     try:
@@ -1310,8 +1382,10 @@ async def delete_profile_endpoint(name: str):
             # loop that parks every request past the desktop's 10 s WebSocket ready-probe.
             path = await run_in_threadpool(profiles_mod.delete_profile, name, yes=True)
     except ProfileIdentitySettlementPending as exc:
+        invalidate_profile_caches()
         return {"ok": True, "path": str(exc.path), "identity_settled": False,
                 "settlement_pending": True, "retry_command": exc.retry_command}
+    invalidate_profile_caches()
     return {"ok": True, "path": str(path)}
 
 
@@ -1442,6 +1516,7 @@ async def import_profile_endpoint(body: ProfileImport):
                          bad_request=(ValueError, FileExistsError)):
         profile_dir = await run_in_threadpool(
             profiles_mod.import_profile, archive, name=(body.name or "").strip() or None)
+    invalidate_profile_caches()
 
     imported = profile_dir.name
 

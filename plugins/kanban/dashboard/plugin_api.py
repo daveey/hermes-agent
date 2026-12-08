@@ -36,10 +36,19 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
+from hermes_cli.config import get_hermes_home
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
+from hermes_cli.swr_cache import SWRCache
 from plugins.kanban.dashboard import aurora_routes as _aurora
 
 log = logging.getLogger(__name__)
+
+_PROJECTS_SWR_CACHE = SWRCache(
+    fresh_ttl_s=15.0,
+    stale_ttl_s=300.0,
+    max_entries=64,
+    name="kanban_projects",
+)
 
 router = APIRouter()
 
@@ -1453,9 +1462,7 @@ def _annotate_board_meta(meta: dict) -> dict:
     return meta
 
 
-@router.get("/projects")
-def list_kanban_projects():
-    """Live (non-archived) projects available for board scoping."""
+def _compute_kanban_projects() -> dict[str, Any]:
     with _errors_to_500("failed to list projects"):
         from hermes_cli import projects_db as pdb
         with pdb.connect_closing() as pconn:
@@ -1464,6 +1471,14 @@ def list_kanban_projects():
         {"id": p.id, "slug": p.slug, "name": p.name,
          "primary_path": p.primary_path or "", "icon": p.icon or "", "color": p.color or ""}
         for p in projects]}
+
+
+@router.get("/projects")
+def list_kanban_projects():
+    """Live (non-archived) projects available for board scoping."""
+    if _aurora.is_enabled():
+        return _PROJECTS_SWR_CACHE.get_or_compute(str(get_hermes_home()), _compute_kanban_projects)
+    return _compute_kanban_projects()
 
 
 @router.get("/boards")
