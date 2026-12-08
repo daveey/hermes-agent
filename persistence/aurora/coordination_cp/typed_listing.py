@@ -91,7 +91,9 @@ def record(client, sid):
     # Rich typed fields are a selected-target projection, not an original record.
     row = dict(source['metadata'])
     row.update({k: v for k, v in source.items() if k != 'metadata'})
-    for key in ('started_at', 'ended_at', 'last_activity_at'):
+    # The shared listing/unread reducer consumes epoch watermarks, while CP's
+    # typed session columns serialize timestamptz values as ISO text.
+    for key in ('started_at', 'ended_at', 'last_activity_at', 'last_read_at'):
         row[key] = epoch(row.get(key))
     row['source_row_order'] = None
     # Retain the bounded predicate observations without merging legacy markers.
