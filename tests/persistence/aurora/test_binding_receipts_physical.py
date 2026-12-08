@@ -165,3 +165,24 @@ def test_readonly_handle_support_and_closed_handle_before_http(cp, operation):
     with pytest.raises(PersistenceError):
         actual(cp, operation)
     assert cp.reads == 1 and cp.replaces == 0
+
+
+def test_focused_receipt_reads_are_fresh_and_do_not_materialize_graph(cp):
+    raw(cp, POLICY_PREFIX+'logical', json.dumps(receipt()))
+    before = copy.deepcopy(cp.snapshot)
+    assert cp.bindings.receipt('logical').policy == receipt()['policy']
+    updated = receipt()
+    updated['policy'] = {'changed': True}
+    cp.snapshot['authority']['receipts'][0]['value'] = json.dumps(updated)
+    assert cp.bindings.receipt('logical').policy == {'changed': True}
+    assert cp.requests == [('/v1/coordination/runtime/bindings/receipt/read', {'session_id': 'logical'})]*2
+    assert cp.snapshot['revisions'] == before['revisions'] and cp.replaces == 0
+
+
+@pytest.mark.parametrize('reply', [{}, {'value': 1}, {'value': {}}, {'value': 'null', 'extra': True}])
+def test_focused_receipt_response_is_exact_and_never_falls_back(cp, reply):
+    raw(cp, POLICY_PREFIX+'logical', json.dumps(receipt()))
+    cp.read_reply = 200, reply
+    with pytest.raises(PersistenceError):
+        cp.bindings.receipt('logical')
+    assert cp.reads == 1 and cp.replaces == 0

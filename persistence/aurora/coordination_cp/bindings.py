@@ -314,8 +314,15 @@ class CPBindings(BindingSessions):
             or any(r['parent_session_id'] == session_id for r in s.authority['targets']), write=False)
 
     def receipt(self, session_id: SessionId) -> SessionBinding:
-        raw = self._transaction.run(lambda s: raw_get(s, POLICY_PREFIX+session_id) if self._ctx is not None
-            else _receipts(s).get(POLICY_PREFIX+session_id), write=False)
+        if self._ctx is not None:
+            self._transaction.ensure_open()
+            result = self._transaction.client.call('runtime/bindings/receipt/read', session_id=session_id)
+            if (result.keys() != {'value'}
+                    or result['value'] is not None and not isinstance(result['value'], str)):
+                raise PermanentStoreError('Invalid physical binding receipt observation')
+            raw = result['value']
+        else:
+            raw = self._transaction.run(lambda s: _receipts(s).get(POLICY_PREFIX+session_id), write=False)
         if raw is None:
             raise AuthorityRefusal('storage_unavailable')
         try:

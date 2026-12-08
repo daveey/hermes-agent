@@ -91,7 +91,14 @@ def owned_graph(monkeypatch):
                 state.requests.append((self.path, copy.deepcopy(body)))
                 if '/pick-observation/' in self.path:
                     assert body.pop('session_id') == state.snapshot['observation']['session_id']
-                if self.path.endswith('/read'):
+                if self.path == '/v1/coordination/runtime/bindings/receipt/read':
+                    sid = body.pop('session_id')
+                    assert not body
+                    state.reads += 1
+                    value = next((row['value'] for row in state.snapshot['authority']['receipts']
+                                  if row['key'] == 'gateway.local_policy.v1:'+sid), None)
+                    response = (200, {'value': value}) if state.read_reply is None else state.read_reply
+                elif self.path.endswith('/read'):
                     assert not body
                     state.reads += 1
                     response = (200, copy.deepcopy(state.snapshot)) if state.read_reply is None else state.read_reply
