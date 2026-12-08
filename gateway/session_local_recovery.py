@@ -81,6 +81,10 @@ class _MissingStoredSession(ValueError):
     """The receipt's target session row no longer exists in storage."""
 
 
+class _UnroutedDesktopSession(ValueError):
+    """A legacy Desktop row retained a local receipt but has no stored local identity."""
+
+
 def _stored_receipt(authority, sid):
     """*sid*'s stored creation receipt as a dict (``legacy_session_id`` only on an adopted legacy row)."""
     binding = authority_persistence(authority).bindings.receipt(sid)
@@ -158,6 +162,8 @@ def _checked_entry(authority, receipt, source, route):
     if row is None:
         raise _MissingStoredSession('stored identity mismatch')
     if (row.session_key, row.chat_id, row.user_id) != (route, source.chat_id, source.user_id):
+        if row.source == 'desktop' and (row.session_key, row.chat_id, row.user_id) == (None, None, None):
+            raise _UnroutedDesktopSession('legacy desktop row has no local identity')
         raise ValueError('stored identity mismatch')
     return entry
 
@@ -259,6 +265,11 @@ def prepare_local_session(authority, sid, *, catch_up=True):
         bindings.validate_lineage(binding)
     except _CatchUpPending:
         raise
+    except _UnroutedDesktopSession as exc:
+        # Boot and later touches probe retained receipts. This legacy shape is not a
+        # corrupt LOCAL identity: keep refusing it, without a warning on every probe.
+        logging.getLogger(__name__).debug('Local session %s receipt not applicable: %s', sid, exc)
+        raise _ReceiptRefused('storage_unavailable') from exc
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         # The client only sees the bounded code: gateway.log names the check that refused (#140099).
         check = _refused_check(exc)

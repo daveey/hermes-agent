@@ -237,3 +237,51 @@ async def test_recover_local_sessions_quarantines_orphaned_receipt_once(tmp_path
         await connection.close()
         from persistence_assembly import close_stores_under
         close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source, identity, warns', [
+    ('desktop', (None, None, None), False),
+    ('local', (None, None, None), True),
+    ('tui', (None, None, None), True),
+    ('desktop', ('foreign-route', None, None), True),
+    ('desktop', (None, 'foreign-chat', None), True),
+    ('desktop', (None, None, 'foreign-user'), True),
+])
+async def test_unrouted_desktop_receipt_refuses_without_warning_spam(
+        tmp_path, monkeypatch, caplog, source, identity, warns):
+    from gateway.session_local import create_local_session
+    from gateway.session_local_recovery import recover_local_sessions, restore_local_session
+    from persistence_assembly import close_stores_under
+    from tests.fixtures.storage_holder import policy_key, raw_holder
+    from tests.gateway.test_local_receipt_untracked_compression import _owner
+
+    authority, connection = await _owner(tmp_path, monkeypatch, 'legacy-desktop')
+    try:
+        ref = create_local_session(authority, connection.actor, {
+            'request_id': 'legacy-desktop', 'source': 'gui', 'cwd': str(tmp_path),
+            'model': 'm', 'toolsets': [],
+        })
+        sid = ref.session_id
+        store = authority.persistence
+        receipt = store.state_meta.get(policy_key(sid))
+        raw_holder(store)._write_sql(
+            'UPDATE sessions SET source=?, session_key=?, chat_id=?, user_id=? WHERE id=?',
+            (source, *identity, sid))
+        authority.sessions.pop(sid)
+
+        # Both boot recovery and explicit touches retry retained legacy receipts.
+        with caplog.at_level(logging.WARNING, logger='gateway.session_local_recovery'):
+            for _ in range(3):
+                await asyncio.to_thread(recover_local_sessions, authority)
+                with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+                    restore_local_session(authority, sid)
+        warnings = [r.getMessage() for r in caplog.records
+                    if r.name == 'gateway.session_local_recovery' and r.levelno >= logging.WARNING]
+        assert len(warnings) == (6 if warns else 0), warnings
+        assert all('stored identity mismatch' in message for message in warnings)
+        assert sid not in authority.sessions  # No identity check or publication is bypassed.
+        assert store.state_meta.get(policy_key(sid)) == receipt  # No destructive quarantine.
+    finally:
+        await connection.close()
+        close_stores_under(authority.persistence.scope.profile_dir)
