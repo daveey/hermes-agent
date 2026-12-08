@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 # How long a turn waits for its settlement after an interrupt (main: cli_chat_turn_mixin 10 s).
 INTERRUPT_SETTLE_SECONDS = 10.0
+RECONNECT_SECONDS = 180.0
 _POLL = 0.1
 # ``steer()`` / ``redirect()``'s reply when the owner consumed the text as a typed voice stop (TUI-26):
 # truthy, so a caller that only asks "taken?" never re-queues it.
@@ -913,7 +914,13 @@ class GatewayAgent:
             if isinstance(frame, Exception):
                 if lost_before(frame, self._epoch):
                     continue  # the previous connection's loss, already reported; this turn is live
-                return frame
+                from hermes_cli.gateway_owner_restart import _transport_lost
+                if not turn.admission or not _transport_lost(frame):
+                    return frame
+                outcome = self._reconnect_turn(turn)
+                if outcome is not None:
+                    return outcome
+                continue
             params = frame.get("params") if isinstance(frame, dict) else None
             if not isinstance(params, dict) or params.get("session_id") != self.session_id:
                 continue
@@ -943,7 +950,31 @@ class GatewayAgent:
                 logger.debug("event %s dispatch failed", kind, exc_info=True)
         return None
 
-    def _recover(self, turn):
+    def _reconnect_turn(self, turn):
+        """A lost viewer is not a failed admission: resume it, never submit the prompt again.
+
+        Recovery shares the replay-gap snapshot/receipt boundary. Only transport failures are
+        retried; an authoritative unknown or refusal stays unknown. Stop/session replacement
+        still owns this wait, and an unreachable owner has a finite recovery budget.
+        """
+        from hermes_cli.gateway_owner_restart import _transport_lost
+        deadline = time.monotonic() + RECONNECT_SECONDS
+        stop = self._stop(turn)
+        while not stop():
+            try:
+                self.connection.start(timeout=min(2.0, max(deadline - time.monotonic(), 0)))
+                outcome = self._recover(turn, retry_transport=True)
+                self._epoch = self.connection.epoch
+                return outcome
+            except CallStopped:
+                return None
+            except GatewayClientError as exc:
+                if not _transport_lost(exc) or self.connection.final or time.monotonic() >= deadline:
+                    return exc
+            time.sleep(_POLL)
+        return None
+
+    def _recover(self, turn, *, retry_transport=False):
         """``gateway_replay_gap``: re-attach, answer the controls the hole hid, stop painting live text. A
         turn the snapshot no longer lists settles from its receipt; None waits for the live completion."""
         from hermes_cli.gateway_replay_gap import settled
@@ -970,6 +1001,10 @@ class GatewayAgent:
         except CallStopped:
             return None
         except GatewayClientError:
+            if retry_transport:
+                raise
+            return lost
+        if (receipt or {}).get("status") == "unknown":
             return lost
         verdict = settled(receipt or {})
         return {"_receipt": receipt} if verdict else lost if verdict is None else None
