@@ -49,15 +49,8 @@ jobs:
       # not compile without these even for `cargo test --lib`.
       - name: Install Tauri system dependencies
         working-directory: .
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libssl-dev \
-            patchelf
+        timeout-minutes: 10
+        run: bash scripts/ci/install_tauri_deps.sh
 
       # Keyed on Cargo.toml, not Cargo.lock: apps/bootstrap-installer/.gitignore
       # excludes the lockfile (a create-tauri-app scaffold default), so there is
