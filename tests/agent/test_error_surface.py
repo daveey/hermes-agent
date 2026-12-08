@@ -180,6 +180,82 @@ def test_result_disk_full_wins_over_reason():
     assert surface["retryable"] is False
 
 
+@pytest.mark.parametrize("reason", [
+    "session_persistence_failed", "session_persistence_failed:unreachable",
+    "session_persistence_failed:locked", "session_persistence_failed:unknown", "storage_unavailable",
+])
+@pytest.mark.parametrize("retryable", [True, False])
+def test_persistence_result_is_not_a_provider_failure(reason, retryable):
+    detail = "Control Plane timeout during append_message"
+    surface = build_error_surface_from_result(
+        _failed_result(reason, error=detail, failure_retryable=retryable),
+        provider="anthropic", model="test-model",
+    )
+    assert surface["layer"] == LAYER_GATEWAY
+    assert surface["code"] == "session_persistence_failed"
+    assert surface["retryable"] is retryable
+    assert detail in surface["message"]
+    assert reason in surface["message"]
+    assert "provider" not in surface and "model" not in surface
+
+
+def test_persistence_result_without_detail_keeps_reason():
+    surface = build_error_surface_from_result(_failed_result("session_persistence_failed:compression", error=""))
+    assert surface["layer"] == LAYER_GATEWAY
+    assert "session_persistence_failed:compression" in surface["message"]
+
+
+def test_persistence_disk_full_retains_free_space_recovery():
+    surface = build_error_surface_from_result(_failed_result(
+        "session_persistence_failed:disk", error="OSError: [Errno 28] No space left on device"))
+    assert surface["layer"] == LAYER_DISK
+    assert surface["retryable"] is False
+
+
+@pytest.mark.parametrize("kind", ["unavailable", "refusal", "transient", "permanent"])
+def test_typed_storage_exception_is_not_an_api_failure(kind):
+    from persistence.core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable, TransientStoreError
+
+    detail = "Aurora Control Plane timeout during append_message"
+    exc = {
+        "unavailable": StoreUnavailable(detail),
+        "refusal": AuthorityRefusal("storage_unavailable", detail=detail),
+        "transient": TransientStoreError(detail),
+        "permanent": PermanentStoreError(detail),
+    }[kind]
+    surface = build_error_surface_from_exception(exc, provider="openai")
+    assert surface["layer"] == LAYER_GATEWAY
+    assert surface["code"] == "session_persistence_failed"
+    assert detail in surface["message"]
+    assert "provider" not in surface
+    assert surface["retryable"] is (kind != "permanent")
+
+
+def test_persistence_result_defaults_to_retryable():
+    surface = build_error_surface_from_result(_failed_result("session_persistence_failed:unknown"))
+    assert surface["retryable"] is True
+
+
+def test_non_storage_authority_refusal_remains_gateway_error():
+    from persistence.core.errors import AuthorityRefusal
+
+    surface = build_error_surface_from_exception(AuthorityRefusal("permission_denied"))
+    assert surface["code"] == "AuthorityRefusal"
+
+
+@pytest.mark.parametrize("recoverable", [True, False])
+def test_tui_persistence_copy_names_storage_and_retains_detail(recoverable):
+    from tui_gateway.user_messages import turn_error_text
+
+    detail = "Control Plane timeout during append_message"
+    surface = build_error_surface_from_result(_failed_result("session_persistence_failed:unreachable", error=detail))
+    text = turn_error_text(detail, surface, recoverable=recoverable)
+    assert "Session persistence error" in text
+    assert detail in text
+    assert "Control Plane" in text
+    assert "/model" not in text and "provider" not in text
+
+
 # ── build_error_surface_from_exception ───────────────────────────────────
 
 

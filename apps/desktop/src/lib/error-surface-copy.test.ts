@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 
 import { TRANSLATIONS } from '@/i18n'
 
-import { parseErrorSurface } from './error-surface'
+import { errorCardActions, parseErrorSurface } from './error-surface'
 import { errorCardText } from './error-surface-copy'
 
 const codes = [
@@ -18,6 +18,27 @@ const codes = [
   'timeout',
   'ssl_cert_verification'
 ] as const
+
+it.each([true, false])('renders persistence errors without blaming the model (retryable=%s)', retryable => {
+  const message =
+    'Hermes could not persist this session. Details: session_persistence_failed:unreachable: Control Plane timeout during append_message'
+  const surface = parseErrorSurface({ layer: 'gateway', code: 'session_persistence_failed', retryable, message })
+  const copy = errorCardText(TRANSLATIONS.en.assistant.thread, surface)
+
+  expect(copy.title).toBe('Session persistence error')
+  expect(copy.body).toBe(message)
+  expect(copy.body).not.toMatch(/switch provider|AI service/)
+  expect(errorCardActions(surface)).toEqual({ primary: retryable ? 'retry' : null })
+})
+
+it('has storage-specific fallback copy when a persistence descriptor has no detail', () => {
+  const surface = parseErrorSurface({ layer: 'gateway', code: 'session_persistence_failed', retryable: true })
+  const copy = errorCardText(TRANSLATIONS.en.assistant.thread, surface)
+
+  expect(copy.title).toBe('Session persistence error')
+  expect(copy.body).toContain('session storage / Control Plane')
+  expect(copy.body).not.toMatch(/switch provider|AI service/)
+})
 
 it.each(['zh', 'zh-hant', 'ja'] as const)(
   'renders provider errors in %s without losing the failing provider identity',

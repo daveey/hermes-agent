@@ -74,9 +74,10 @@ export function errorCardText(
   if ('code' in key) {
     const copy = thread.errorCodes[key.code]
 
-    // Free-tier and usage-window refusals arrive with the backend's own sentence (the
-    // wait, the model, the way forward); the table body is only the fallback for an older backend.
-    const ownSentence = isFreeTierSurface(surface) || surface?.code === 'usage_window'
+    // These failures carry the backend's own sentence (including storage cause/detail);
+    // the table body is the fallback for descriptors without it.
+    const ownSentence =
+      isFreeTierSurface(surface) || surface?.code === 'usage_window' || surface?.code === 'session_persistence_failed'
 
     const body = surface?.retryable === false && copy.bodyNoRetry ? copy.bodyNoRetry : copy.body
 

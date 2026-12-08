@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
+from persistence.core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable, TransientStoreError
+
 logger = logging.getLogger(__name__)
 
 LAYER_PROVIDER = "provider"
@@ -172,6 +174,17 @@ def _disk_full(candidate: Any) -> bool:
         return False
 
 
+def _persistence_surface(reason: str, detail: str, retryable: bool = True) -> dict:
+    # Storage failed, not the captured model/provider. Keep the cause and backend detail
+    # visible without attributing the failure to that provider or suggesting a model switch.
+    surface = _surface(LAYER_GATEWAY, "session_persistence_failed", retryable)
+    surface["message"] = (
+        "Hermes could not persist this session. Check session storage / Control Plane availability "
+        "before retrying. Details: " + reason + (f": {detail}" if detail else "")
+    )
+    return surface
+
+
 def _result_layer(reason: str, error_text: str, provider: str) -> str:
     if reason in _REASON_TO_LAYER:
         return _REASON_TO_LAYER[reason]
@@ -205,6 +218,8 @@ def build_error_surface_from_result(result: Any, provider: str = "", model: str 
         # provider stack; storage_errors owns the pattern list.
         if error_text and _disk_full(error_text):
             return _surface(LAYER_DISK, "disk_full", False, provider, model)
+        if reason.partition(":")[0] in {"session_persistence_failed", "storage_unavailable"}:
+            return _persistence_surface(reason, error_text, result.get("failure_retryable") is not False)
         if result.get("billing_block") or reason in ("billing", "billing_unverified"):
             if window_message := str(result.get("usage_window_message") or ""):
                 # A window plan's limit, not an empty account: the card shows the stop-line sentence.
@@ -268,6 +283,10 @@ def build_error_surface_from_exception(
         message = str(exc) or type(exc).__name__
         if _disk_full(exc):
             return _surface(LAYER_DISK, "disk_full", False, provider, model)
+        if (isinstance(exc, (StoreUnavailable, TransientStoreError, PermanentStoreError))
+                or isinstance(exc, AuthorityRefusal) and exc.reason == "storage_unavailable"):
+            detail = f"{message}: {exc.detail}" if isinstance(exc, AuthorityRefusal) and exc.detail else message
+            return _persistence_surface(type(exc).__name__, detail, not isinstance(exc, PermanentStoreError))
         api_like = (type(exc).__module__ or "").split(".")[0] in _API_EXC_MODULE_PREFIXES or hasattr(exc, "status_code")
         if not api_like or not isinstance(exc, Exception):
             return _surface(LAYER_GATEWAY, type(exc).__name__, True, provider, model)

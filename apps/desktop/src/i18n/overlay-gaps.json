@@ -68,6 +68,8 @@
   "assistant.thread.errorCodes.context_overflow.title": ["ru"],
   "assistant.thread.errorCodes.disk_full.body": ["ru"],
   "assistant.thread.errorCodes.disk_full.title": ["ru"],
+  "assistant.thread.errorCodes.session_persistence_failed.body": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
+  "assistant.thread.errorCodes.session_persistence_failed.title": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "assistant.thread.errorCodes.empty_response.body": ["ru"],
   "assistant.thread.errorCodes.empty_response.title": ["ru"],
   "assistant.thread.errorCodes.format_error.body": ["ru"],

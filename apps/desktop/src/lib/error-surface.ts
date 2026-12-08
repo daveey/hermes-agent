@@ -71,6 +71,7 @@ export const ERROR_CODE_KEYS = [
   'SESSION_OWNER_UNCONFIRMED',
   'agent_init_failed',
   'disk_full',
+  'session_persistence_failed',
   // Raised by the desktop, never by the backend: the backend reported a turn
   // over after its events stopped, and no reply reached this window.
   'no_reply',
@@ -111,8 +112,8 @@ export interface ErrorSurface {
    *  (OPENAI_API_KEY). Deep-links Settings → Keys to that row. Absent from
    *  older backends. */
   apiKeyEnv?: string
-  /** Free-tier codes: the backend's own plain sentence for this failure (it
-   *  names the wait, the model, the way forward). Shown as the card body. */
+  /** The backend's actionable sentence, including storage diagnostics or
+   *  free-tier/usage-window guidance. Shown as the card body for those codes. */
   message?: string
   /** Epoch seconds when the provider said its limit lifts (Retry-After header /
    *  `resets_at` body field on a 429). Rendered as "Limit resets at HH:mm" next
