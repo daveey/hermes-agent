@@ -65,7 +65,8 @@ def cp(tmp_path, monkeypatch):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             state.requests.append((self.path, body))
             assert self.headers['Authorization'] == 'Bearer fixture-token'
-            assert self.path == PATH
+            assert self.path == PATH or (state.reply == (409, {'detail': {'reason': 'storage_unavailable'}})
+                                         and self.path == PATH.removesuffix('read')+'pages/read')
             assert body.keys() == {'install_id', 'profile_home', 'session_id'}
             assert body['install_id'] == 'b'*32 and body['profile_home'] == str(home)
             status, payload = state.reply or (200, state.override if state.override is not None else wire(state.rows))
@@ -236,7 +237,9 @@ def test_public_readiness_owner_and_unknown_never_fallback_or_replay(cp, verb, r
     repo = AuroraSessions(cp.ctx) if verb == 'list_row' else AuroraLineage(cp.ctx)
     with pytest.raises(PersistenceError):
         getattr(repo, verb)('sid')
-    assert len(cp.requests) == 1
+    # A definitive storage refusal negotiates expansion once, never replays
+    # an unknown outcome and never falls back to a projection/local store.
+    assert len(cp.requests) == (2 if reply == (409, {'detail': {'reason': 'storage_unavailable'}}) else 1)
 
 
 @pytest.mark.parametrize('verb', ['list_row','lineage'])

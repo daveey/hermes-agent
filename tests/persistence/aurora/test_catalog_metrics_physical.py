@@ -120,7 +120,9 @@ def cp(tmp_path,monkeypatch):
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             state.requests.append((self.path,body))
             target_path=PATH.removesuffix('catalog/read')+'read'
-            assert self.path in (PATH,target_path)
+            expanded = PATH.removesuffix('catalog/read')+'pages/read'
+            assert self.path in (PATH,target_path) or (self.path == expanded and
+                state.reply == (409, {'detail': {'reason': 'storage_unavailable'}}))
             expected=dict(install_id='b'*32,profile_home=str(home))
             if self.path==target_path:
                 assert isinstance(body.get('session_id'),str)
@@ -175,7 +177,9 @@ def observe(sessions,messages,verb):
 def test_refused_or_unknown_read_is_not_retried_or_empty(cp,verb,status,reason):
     cp.reply=status,dict(detail=dict(reason=reason))
     assert isinstance(observe(AuroraSessions(cp.ctx),AuroraMessages(cp.ctx),verb),PersistenceError)
-    assert len(cp.requests)==1
+    assert len(cp.requests)==(2 if (status,reason)==(409,'storage_unavailable') else 1)
+    if len(cp.requests)==2:
+        assert cp.requests[1] == (PATH.removesuffix('catalog/read')+'pages/read', cp.requests[0][1])
     assert not cp.ctx.scope.profile_dir.exists()
 
 

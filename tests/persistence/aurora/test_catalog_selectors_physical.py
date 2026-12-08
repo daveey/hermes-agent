@@ -184,7 +184,9 @@ def test_unknown_readiness_and_owner_refusal_never_fallback_empty_or_reread(cp,v
     try:result=call(AuroraSessions(cp.ctx),verb)
     except PersistenceError as exc:result=exc
     assert isinstance(result,PersistenceError)
-    assert len(cp.requests)==1
+    assert len(cp.requests)==(2 if (status,reason)==(409,'storage_unavailable') else 1)
+    if len(cp.requests)==2:
+        assert cp.requests[1] == (PATH.removesuffix('catalog/read')+'pages/read', cp.requests[0][1])
     assert not cp.ctx.scope.profile_dir.exists()
 
 

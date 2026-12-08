@@ -143,4 +143,8 @@ def test_remote_refusal_unknown_outcome_never_replays_or_uses_projection(cp,stat
     cp.reply=(status,dict(detail=dict(reason=reason)))
     result=observed(AuroraSessions(cp.ctx))
     assert isinstance(result,PersistenceError)
-    assert cp.requests==[(PATH,dict(install_id='b'*32,profile_home=str(cp.ctx.scope.profile_dir),session_id='sid'))]
+    body = dict(install_id='b'*32,profile_home=str(cp.ctx.scope.profile_dir),session_id='sid')
+    expected = [(PATH, body)]
+    if (status, reason) == (409, 'storage_unavailable'):
+        expected.append((PATH.removesuffix('read')+'pages/read', body))
+    assert cp.requests == expected

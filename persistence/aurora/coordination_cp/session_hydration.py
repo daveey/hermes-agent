@@ -9,6 +9,7 @@ from ...core.errors import PermanentStoreError
 from ...sqlite.conversation.sessions import session_record
 from .._worker_graph_rows import bad
 from .original_cells import scalar
+from .record_pages import read_cut
 from .session_records import _rows
 from .transaction import CoordinationClient
 
@@ -21,8 +22,8 @@ def _key(value):
     return ('number' if type(value) in (int, float) else type(value).__name__, value)
 
 
-def _prompts(value):
-    if type(value) is not list or len(value) > 10000:
+def _prompts(value, *, bounded=True):
+    if type(value) is not list or (bounded and len(value) > 10000):
         raise bad()
     prompts, orders = {}, set()
     for row in value:
@@ -50,9 +51,12 @@ class HydratedSessionRecords:
             raise ValueError('Title catalogue cannot hydrate a target')
         route = 'runtime/sessions/original-cells/records/hydrated/'
         args = {} if session_id is None else dict(session_id=session_id)
-        value = CoordinationClient(ctx.transport, ctx.coordination_owner).call(
-            route + ('title-catalog/read' if title_catalog else
-                     'catalog/read' if session_id is None else 'read'), **args)
+        client = CoordinationClient(ctx.transport, ctx.coordination_owner)
+        if title_catalog:
+            value, paged = client.call(route + 'title-catalog/read', **args), False
+        else:
+            value, paged = read_cut(client, route + ('catalog/read' if session_id is None else 'read'),
+                                    hydrated=True, **args)
         keys = {'sessions', 'messages', 'receipts', 'routing', 'prompts', 'prompt_revision'}
         if title_catalog:
             keys = keys | {'excluded_typed_legacy'}
@@ -65,11 +69,11 @@ class HydratedSessionRecords:
         revision = value['prompt_revision']
         if type(revision) is not int or not 0 <= revision < 2**63:
             raise bad()
-        self.rows = _rows({key: value[key] for key in ('sessions', 'messages', 'receipts', 'routing')})
+        self.rows = _rows({key: value[key] for key in ('sessions', 'messages', 'receipts', 'routing')}, bounded=not paged)
         if self.rows.keys() & set(excluded):
             raise bad()
         self.excluded_typed_legacy = frozenset(excluded)
-        self.prompts = _prompts(value['prompts'])
+        self.prompts = _prompts(value['prompts'], bounded=not paged)
         self.messages = value['messages']
         self.receipts = value['receipts']
 

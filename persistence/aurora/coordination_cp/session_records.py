@@ -13,6 +13,7 @@ from ...sqlite.conversation._store.messages import _is_explicit_fork_child_row
 from .._worker_graph_rows import bad
 from .original_cells import scalar
 from .original_compression import _order
+from .record_pages import read_cut
 from .transaction import CoordinationClient
 
 # Versioned physical columns of session-record-v1, not SessionRecord's derived
@@ -34,11 +35,11 @@ RECORD_COLUMNS = (
 _KEYS = frozenset(RECORD_COLUMNS) | {'source_row_order'}
 
 
-def _rows(value):
+def _rows(value, *, bounded=True):
     if (type(value) is not dict or value.keys() != {'sessions', 'messages', 'receipts', 'routing'}
             or any(type(value[key]) is not list for key in value)
-            or len(value['sessions']) > 10000 or len(value['messages']) > 100000
-            or len(value['receipts']) > 10000 or len(value['routing']) > 10000):
+            or (bounded and (len(value['sessions']) > 10000 or len(value['messages']) > 100000
+                             or len(value['receipts']) > 10000 or len(value['routing']) > 10000))):
         raise bad()
     rows, ids, orders = [], set(), set()
     for raw in value['sessions']:
@@ -60,7 +61,8 @@ class SessionRecords:
         if ctx.coordination_owner is None:
             raise PermanentStoreError('Physical session records require the existing owner')
         client = CoordinationClient(ctx.transport, ctx.coordination_owner)
-        self.rows = _rows(client.call('runtime/sessions/original-cells/records/read', session_id=session_id))
+        value, paged = read_cut(client, 'runtime/sessions/original-cells/records/read', session_id=session_id)
+        self.rows = _rows(value, bounded=not paged)
 
     def list_row(self, session_id):
         row = self.rows.get(session_id)

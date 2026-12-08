@@ -43,8 +43,11 @@ def cp(tmp_path,monkeypatch):
             state.requests.append((self.path,body))
             assert self.headers['Authorization']=='Bearer fixture-token'
             assert body['install_id']=='b'*32 and body['profile_home']==str(home)
-            assert self.path in (CATALOG,TITLE_CATALOG,ROOT+'/read',ROOT+'/hydrated/read')
-            assert body.keys()==({'install_id','profile_home'} if self.path in (CATALOG,TITLE_CATALOG) else {'install_id','profile_home','session_id'})
+            expanded = self.path in (ROOT+'/pages/read', ROOT+'/hydrated/pages/read')
+            assert self.path in (CATALOG,TITLE_CATALOG,ROOT+'/read',ROOT+'/hydrated/read') or (
+                expanded and state.reply == (409, {'detail': {'reason': 'storage_unavailable'}}))
+            owner_only = self.path in (CATALOG,TITLE_CATALOG) or (expanded and 'session_id' not in body)
+            assert body.keys()==({'install_id','profile_home'} if owner_only else {'install_id','profile_home','session_id'})
             value=original.wire(state.rows)
             value['messages']=state.messages
             if '/hydrated/' in self.path:
@@ -247,7 +250,11 @@ def test_title_holder_excludes_sql_null_and_self_without_bot_retirement(cp,exclu
 def test_all_title_read_refusals_fail_closed_without_replay_or_sqlite(cp,method,status,reason):
     cp.reply=(status,dict(detail=dict(reason=reason)))
     assert isinstance(observed(AuroraSessions(cp.ctx),method,'sid'),PersistenceError)
-    assert len(cp.requests)==1
+    expands = (status,reason)==(409,'storage_unavailable') and method!='get_by_title'
+    assert len(cp.requests)==(2 if expands else 1)
+    if expands:
+        assert cp.requests[1][0].endswith('/pages/read')
+        assert cp.requests[1][1] == cp.requests[0][1]
 
 
 @pytest.mark.parametrize('damage',['missing_prompts','bad_revision','duplicate_order','bad_scalar','no_records'])

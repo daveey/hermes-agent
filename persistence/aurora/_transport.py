@@ -39,7 +39,7 @@ DEFAULT_CONTROL_PLANE_URL = "http://127.0.0.1:8780"
 
 #: Bounded wire reasons a 409/400 body may name (``AuthorityRefusal`` codes the control plane raises).
 _REFUSAL_REASONS = frozenset({
-    "revision_conflict", "stale_epoch", "stale_generation", "admission_conflict", "queue_full", "not_found",
+    "revision_conflict", "original_cut_changed", "stale_epoch", "stale_generation", "admission_conflict", "queue_full", "not_found",
     "invalid_params", "session_idle", "session_busy", "admission_started", "unknown_execution",
     "ownership_conflict", "permission_denied", "runtime_coordination_required", "storage_unavailable",
     "turn_lease_lost", "session_deleted", "notice_receiver_not_enrolled",
