@@ -33,6 +33,7 @@ from ..sqlite.conversation._store.local import POLICY_PREFIX
 from ..sqlite.conversation._store.retirement import RETIRED_PREFIX, _mark_retired, entry_session_id
 from ..sqlite.gateway._routes import ROUTE_FENCE_PREFIX, _reclaim_expired, route_fence_key
 from ._codec import session_record
+from .coordination_cp import routing_shadows
 from ._local import (
     LocalCoordination,
     ensure_routing_table,
@@ -202,6 +203,8 @@ class AuroraRouting:
         params = {"scope": routing_scope, "key": session_key, **_route_retired_params(session_key, entry_json, time.time())}
 
         def _do(conn: sqlite3.Connection) -> None:
+            if routing_shadows.exact_noop(conn, self._local.home, session_key, entry_json, routing_scope):
+                return
             conn.execute(
                 f"""INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at)
                    SELECT :scope, :key, :entry, :now WHERE NOT {_ROUTE_RETIRED_SQL}
@@ -222,12 +225,19 @@ class AuroraRouting:
         ]
 
         def _do(conn: sqlite3.Connection) -> set[str]:
-            conn.execute("DELETE FROM gateway_routing WHERE scope = ?", (routing_scope,))
-            if rows:
+            preserved = routing_shadows.preserved_keys(conn, self._local.home, entries, routing_scope)
+            if preserved:
+                placeholders = ','.join('?' for _ in preserved)
+                conn.execute(f"DELETE FROM gateway_routing WHERE scope = ? AND session_key NOT IN ({placeholders})",
+                             (routing_scope, *sorted(preserved)))
+            else:
+                conn.execute("DELETE FROM gateway_routing WHERE scope = ?", (routing_scope,))
+            writable = [row for row in rows if row['key'] not in preserved]
+            if writable:
                 conn.executemany(
                     "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
                     "SELECT :scope, :key, :entry, :now WHERE NOT " + _ROUTE_RETIRED_SQL,
-                    rows,
+                    writable,
                 )
             kept = {
                 str(r[0]) for r in conn.execute(

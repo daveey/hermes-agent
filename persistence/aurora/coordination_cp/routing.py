@@ -33,6 +33,7 @@ from .._routing import _peer_to_recovered
 from .json_extract import extract
 from .json_numeric import real_text
 from .profile_graph import ProfileSnapshot, ProfileTransaction
+from . import selected_routing
 
 __all__ = ['CPRouting']
 
@@ -125,6 +126,12 @@ def _matches(row: dict[str, Any], key: tuple[str, ...]) -> bool:
 class CPRouting:
     def __init__(self, transaction: ProfileTransaction) -> None:
         self._transaction = transaction
+
+    def replace_selected_routing_entries(self, entries: Mapping[str, str], *,
+            selected: Mapping[str, str], epoch: int, routing_scope: str = '') -> set[str]:
+        """Rewrite only explicit original session/key pairs, never a whole index."""
+        return selected_routing.replace(self._transaction, entries, selected=selected,
+            epoch=epoch, routing_scope=routing_scope, retired=_retired)
 
     def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = '') -> None:
         if not session_key or not entry_json:

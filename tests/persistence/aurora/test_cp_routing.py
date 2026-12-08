@@ -54,7 +54,9 @@ def peer(cp, sid, **changes):
 def test_exact_public_api():
     old = {n for n in vars(AuroraRouting) if not n.startswith('_')}
     new = {n for n in vars(CPRouting) if not n.startswith('_')}
-    assert old == new
+    # The existing portable verbs retain exact signatures. Selected replacement
+    # is an additive physical-only verb, qualified separately over real CP TCP.
+    assert old | {'replace_selected_routing_entries'} == new
     for name in old:
         assert inspect.signature(getattr(AuroraRouting, name)) == inspect.signature(getattr(CPRouting, name)), name
 
