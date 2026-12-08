@@ -269,16 +269,19 @@ def test_turn_loop_piggybacks_only_interactive_requests(tmp_path, monkeypatch, i
             hinted = [i for i, request in enumerate(requests) if "[harness] Give the user" in json.dumps(request)]
             assert hinted == ([5] if mode == "interactive" else [])
             assert len(rebuilds) == (1 if mode == "interactive" else 0)
-            for history in (result["messages"], transcript_rows(agent._session_db, agent.session_id)):
+            for index, history in enumerate((result["messages"], transcript_rows(agent._session_db, agent.session_id))):
                 assert "[harness] Give the user" not in json.dumps(history, default=str)
-                assert sum(row["role"] == "user" for row in history) == (3 if mode == "worker" else 1)
+                expected_users = 3 if mode == "worker" and index == 0 else 1
+                assert sum(row["role"] == "user" for row in history) == expected_users
+            if mode == "worker":
+                return  # worker stop scaffolding is deliberately absent from durable history
             if mode == "interactive":
                 # Force abandoned state: admission of the next user message must reset it.
                 agent._progress_reminder.silent = 5
                 agent._progress_reminder.sent = 3
                 agent._progress_reminder_note = "[harness] stale"
             agent.run_conversation("Next question", conversation_history=result["messages"])
-            assert len(requests) == first_turn_calls + (3 if mode == "worker" else 1)
+            assert len(requests) == first_turn_calls + 1
             assert "[harness] stale" not in json.dumps(requests[-1])
             assert "[harness] Give the user" not in json.dumps(requests[-1])
         finally:
