@@ -26,6 +26,8 @@ async def test_connected_rpc_timeout_names_method_and_unknown_outcome(monkeypatc
             async with gateway_client.connect_gateway() as client:
                 await client.rpc("session.create", _timeout=0.05, secret="not-for-diagnostics")
         assert received.is_set()
+        assert isinstance(caught.value, gateway_client.GatewayRPCTimeoutError)
+        assert isinstance(caught.value, TimeoutError)
         message = str(caught.value)
         assert "session.create" in message and "outcome is unknown" in message
         assert "connection failed" not in message and "not-for-diagnostics" not in message

@@ -56,6 +56,10 @@ class GatewayClientError(ValueError):
     pass
 
 
+class GatewayRPCTimeoutError(GatewayClientError, TimeoutError):
+    """A sent request missed its reply deadline; preserve callers' timeout classification."""
+
+
 DISCONNECTED = ("Gateway disconnected; turn outcome is unknown. "
                 "Resume the printed session ID to check whether it completed or was interrupted; do not resend the work.")
 # A request refused before it reached any socket: nothing is in doubt, so never DISCONNECTED.
@@ -258,7 +262,7 @@ class GatewayClient:
             except TimeoutError as exc:
                 # The request was sent. In particular, session.create may already have committed;
                 # neither a connection failure nor a safe-to-replay refusal describes this cut.
-                raise GatewayClientError(
+                raise GatewayRPCTimeoutError(
                     f"Gateway RPC {method} timed out after {budget:g}s; outcome is unknown. "
                     "Do not resend the work until its session or request has been reconciled.") from exc
         finally:
