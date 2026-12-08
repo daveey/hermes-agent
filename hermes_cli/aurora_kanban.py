@@ -715,11 +715,13 @@ def translate_card(
         }
 
     result_text = card.get("result")
-    latest_summary = (
-        str(result_text)[:preview_chars]
-        if isinstance(result_text, str) and result_text
-        else (str(card.get("last_error"))[:preview_chars] if card.get("last_error") else None)
-    )
+    if isinstance(result_text, str) and result_text:
+        latest_summary = str(result_text)[:preview_chars] if preview_chars > 0 else str(result_text)
+    elif card.get("last_error"):
+        err_text = str(card.get("last_error"))
+        latest_summary = err_text[:preview_chars] if preview_chars > 0 else err_text
+    else:
+        latest_summary = None
     unmet_deps = int(card.get("unmet_dependencies") or 0)
     owning_sid = card.get("owning_session_id") or None
 
@@ -830,6 +832,8 @@ def perform_card_action(
 def get_card_detail(
     card_id: str,
     client: AuroraKanbanClient | None = None,
+    *,
+    preview_chars: int = 0,
 ) -> dict[str, Any]:
     """Translate ``GET /v1/cards/{id}`` into Desktop ``GET /api/plugins/kanban/tasks/{id}`` shape."""
     cli = client or AuroraKanbanClient()
@@ -838,7 +842,7 @@ def get_card_detail(
     runs_raw = raw.get("runs") or []
     comments_raw = raw.get("comments") or []
     deps = list(raw.get("dependencies") or ())
-    task_d = translate_card(enrich_card_active_run(card, runs_raw))
+    task_d = translate_card(enrich_card_active_run(card, runs_raw), preview_chars=preview_chars)
     runs_out = [
         {
             "id": str(r.get("id") or ""),

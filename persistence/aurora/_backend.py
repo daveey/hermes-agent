@@ -36,10 +36,24 @@ __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"
 _DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 
 
-def _physical_owner_disabled() -> bool:
+def _physical_owner_disabled(scope: ProfileScope | None = None) -> bool:
     """Return True when HERMES_AURORA_PHYSICAL_OWNER explicitly opts out of physical-owner assembly."""
-    raw = os.environ.get("HERMES_AURORA_PHYSICAL_OWNER", "")  # health: allow HX002 -- temporary production rollback gate for B3 physical-owner cutover via systemd EnvironmentFile
-    return raw.strip().lower() in _DISABLED_VALUES
+    raw = os.environ.get("HERMES_AURORA_PHYSICAL_OWNER")  # health: allow HX002 -- temporary production rollback gate for B3 physical-owner cutover via systemd EnvironmentFile or aurora-cp.env
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in _DISABLED_VALUES
+    from hermes_cli import aurora_env
+
+    if scope is not None:
+        from hermes_constants import get_default_hermes_root
+
+        file_raw = aurora_env.first_nonempty(
+            ("HERMES_AURORA_PHYSICAL_OWNER",),
+            aurora_env.load_profile_aurora_env(scope.profile_dir),
+            aurora_env.load_profile_aurora_env(get_default_hermes_root(home=scope.profile_dir)),
+        )
+    else:
+        file_raw = str(aurora_env.load_aurora_env_file().get("HERMES_AURORA_PHYSICAL_OWNER") or "")
+    return file_raw.strip().lower() in _DISABLED_VALUES
 
 CAPABILITIES = PersistenceCapabilities(
     full_text_search=True,
@@ -156,7 +170,7 @@ class AuroraStore:
         self.read_only = read_only
         self.executor = backend.executor
         self.aio = AwaitableStore(self)
-        if _physical_owner_disabled():
+        if _physical_owner_disabled(scope):
             self._owner: Owner | None = None
             ctx = Context(
                 backend.transport,
@@ -293,7 +307,7 @@ class AuroraBackend:
         without an install identity retain the legacy disposable-store contract;
         an existing but invalid/unreadable identity must never downgrade or mint.
         """
-        if _physical_owner_disabled():
+        if _physical_owner_disabled(scope):
             return None
         from hermes_constants import get_default_hermes_root
 

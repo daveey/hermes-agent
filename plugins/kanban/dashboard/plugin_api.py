@@ -37,6 +37,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
+from plugins.kanban.dashboard import aurora_routes as _aurora
 
 log = logging.getLogger(__name__)
 
@@ -87,13 +88,13 @@ def _existing_board_slug(slug: str) -> str:
 
 
 def _conn(board: Optional[str] = None):
-    """Connect to the already-normalised ``board`` (``None`` = active).
-
-    ``connect`` runs the schema/migration pass and the integrity probe the first time
-    this process opens a path (so a fresh install still self-heals on its first
-    request) and skips them afterwards. Calling ``init_db`` here forced that pass on
-    every request: on a large board a full ``PRAGMA integrity_check`` per API call."""
-    return kbc.connect(board=board)
+    """Connect to the already-normalised ``board`` (``None`` = active)."""
+    try:
+        return kbc.connect(board=board)
+    except RuntimeError as exc:
+        if "Aurora owns" in str(exc):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise
 
 
 @contextmanager
@@ -297,6 +298,14 @@ def get_board(
     current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key")):
     """Full board grouped by status column; omitting ``board`` uses the active board
     (``HERMES_KANBAN_BOARD`` env → on-disk ``current`` pointer → ``default``)."""
+    if (res := _aurora.try_get_board(
+        board=board,
+        tenant=tenant,
+        include_archived=include_archived,
+        workflow_template_id=workflow_template_id,
+        current_step_key=current_step_key,
+    )) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         tasks = kanban_db.list_tasks(
             conn, tenant=tenant, include_archived=include_archived,
@@ -384,6 +393,10 @@ def get_task(
     board: Optional[str] = Query(None),
     run_state_type: Optional[str] = Query(None, description="With run_state_name: filter runs by column 'status' or 'outcome'"),
     run_state_name: Optional[str] = Query(None, description="With run_state_type: exact value for that run column")):
+    if (res := _aurora.try_get_task(
+        task_id, run_state_type=run_state_type, run_state_name=run_state_name,
+    )) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         if (run_state_type is None) ^ (run_state_name is None):
             raise HTTPException(status_code=400, detail="run_state_type and run_state_name must be passed together or omitted")
@@ -436,6 +449,8 @@ class CreateTaskBody(BaseModel):
 
 @router.post("/tasks")
 def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
+    if (res := _aurora.try_create_task(payload, board)) is not None:
+        return res
     with _board_conn(board) as (board, conn), _value_error_400():
         # CreateTaskBody field names match create_task's keyword parameters.
         task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **payload.model_dump())
@@ -465,6 +480,8 @@ def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
 
 @router.get("/tasks/{task_id}/attachments")
 def list_task_attachments(task_id: str, board: Optional[str] = Query(None)):
+    if (res := _aurora.try_list_attachments(task_id)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
         return {"attachments": [_attachment_dict(a) for a in kanban_db.list_attachments(conn, task_id)]}
@@ -478,6 +495,7 @@ async def upload_task_attachment(
     uploaded_by: Optional[str] = Form(None)):
     """Store an upload under ``attachments_root(board)/<task_id>/`` (sanitised,
     collision-resolved name; ``_safe_attachment_name`` ValueError → 400) and record it."""
+    _aurora.refuse_local_only("attachment upload")
     with _board_conn(board) as (board, conn), _value_error_400():
         _require_task(conn, task_id)
         safe_name = _safe_attachment_name(file.filename or "")
@@ -506,6 +524,7 @@ async def upload_task_attachment(
 
 @router.get("/attachments/{attachment_id}")
 def download_attachment(attachment_id: int, board: Optional[str] = Query(None)):
+    _aurora.refuse_local_only("attachment download", status_code=404)
     with _board_conn(board) as (board, conn):
         att = kanban_db.get_attachment(conn, attachment_id)
         if att is None:
@@ -524,6 +543,7 @@ def download_attachment(attachment_id: int, board: Optional[str] = Query(None)):
 
 @router.delete("/attachments/{attachment_id}")
 def remove_attachment(attachment_id: int, board: Optional[str] = Query(None)):
+    _aurora.refuse_local_only("attachment deletion")
     with _board_conn(board) as (board, conn):
         if kanban_db.delete_attachment(conn, attachment_id) is None:
             raise HTTPException(status_code=404, detail="attachment not found")
@@ -693,6 +713,8 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
+    if (res := _aurora.try_update_task(task_id, payload)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
         # For a combined assignee+review patch, request_review must capture the
@@ -720,6 +742,8 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
 
 @router.delete("/tasks/{task_id}")
 def delete_task(task_id: str, board: Optional[str] = Query(None)):
+    if (res := _aurora.try_delete_task(task_id)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         if not kanban_db.delete_task(conn, task_id):
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
@@ -805,6 +829,8 @@ class CommentBody(BaseModel):
 def add_comment(task_id: str, payload: CommentBody, board: Optional[str] = Query(None)):
     if not payload.body.strip():
         raise HTTPException(status_code=400, detail="body is required")
+    if (res := _aurora.try_add_comment(task_id, payload)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
         kanban_db.add_comment(conn, task_id, author=payload.author or "dashboard", body=payload.body)
@@ -818,6 +844,8 @@ class LinkBody(BaseModel):
 
 @router.post("/links")
 def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
+    if (res := _aurora.try_add_link(payload)) is not None:
+        return res
     with _board_conn(board) as (board, conn), _value_error_400():
         gated = kanban_db.link_tasks(conn, payload.parent_id, payload.child_id)
         return {"ok": True, "gated": gated}
@@ -825,6 +853,8 @@ def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
 
 @router.delete("/links")
 def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: Optional[str] = Query(None)):
+    if (res := _aurora.try_delete_link(parent_id, child_id)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         return {"ok": bool(kanban_db.unlink_tasks(conn, parent_id, child_id))}
 
@@ -864,6 +894,8 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
     ids = [i for i in (payload.ids or []) if i]
     if not ids:
         raise HTTPException(status_code=400, detail="ids is required")
+    if (res := _aurora.try_bulk_update(payload, ids)) is not None:
+        return res
     results: list[dict] = []
     with _board_conn(board) as (board, conn):
         for tid in ids:
@@ -887,6 +919,8 @@ def list_diagnostics(
     severity: Optional[str] = Query(None, description="Filter by severity: warning|error|critical")):
     """Tasks with an active diagnostic, highest severity first then most recent; also
     consumed by ``hermes kanban diagnostics`` when the dashboard runs."""
+    if _aurora.is_enabled():
+        return {"diagnostics": [], "count": 0, "source": "aurora"}
     with _board_conn(board) as (board, conn):
         diags_by_task = _compute_task_diagnostics(conn, task_ids=None)
         if severity and diags_by_task:
@@ -923,6 +957,8 @@ except ImportError:
 def list_active_workers(board: Optional[str] = _BOARD_Q):
     """Every running worker: an open ``task_runs`` row with a ``worker_pid`` whose
     task is ``running``. Returns ``{workers, count, checked_at}``."""
+    if (res := _aurora.try_list_active_workers(board)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         rows = conn.execute(
             "SELECT r.id AS run_id, r.task_id, t.title AS task_title, t.status AS task_status, "
@@ -938,6 +974,7 @@ def list_active_workers(board: Optional[str] = _BOARD_Q):
 @router.get("/runs/{run_id}")
 def get_run_endpoint(run_id: int, board: Optional[str] = _BOARD_Q):
     """``{run: {...}}`` with the same serialisation as ``GET /tasks/{id}``; 404 if unknown."""
+    _aurora.refuse_local_only("run inspection", status_code=404)
     with _board_conn(board) as (board, conn):
         return {"run": asdict(_require_run(conn, run_id))}
 
@@ -946,6 +983,7 @@ def get_run_endpoint(run_id: int, board: Optional[str] = _BOARD_Q):
 def inspect_run_endpoint(run_id: int, board: Optional[str] = _BOARD_Q):
     """Live psutil stats for a run's worker; ``{alive: false, reason}`` when unavailable and
     access-denied reported inline rather than as a 500."""
+    _aurora.refuse_local_only("run process inspection", status_code=404)
     with _board_conn(board) as (board, conn):
         r = _require_run(conn, run_id)
 
@@ -988,10 +1026,8 @@ class TerminateRunBody(BaseModel):
 def terminate_run_endpoint(run_id: int, payload: TerminateRunBody, board: Optional[str] = _BOARD_Q):
     """Terminate an in-flight run via ``reclaim_task`` (same SIGTERM->SIGKILL flow, bookkeeping
     and events as ``POST /tasks/{id}/reclaim``); 409 if already ended / not reclaimable.
-
-    Closes the gap left by PR #28432, which shipped the read-only sibling endpoints (``/workers/active``,
-    ``/runs/{run_id}``, ``/runs/{run_id}/inspect``) but no termination control surface.
     """
+    _aurora.refuse_local_only("run PID termination")
     with _board_conn(board) as (board, conn):
         r = _require_run(conn, run_id)
         if r.ended_at is not None:
@@ -1011,6 +1047,8 @@ class ReclaimBody(BaseModel):
 def reclaim_task_endpoint(task_id: str, payload: ReclaimBody, board: Optional[str] = Query(None)):
     """Release an active worker claim without waiting for the claim TTL
     (``hermes kanban reclaim <task_id> --reason ...``)."""
+    if (res := _aurora.try_reclaim_task(task_id, payload)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         if not kanban_db.reclaim_task(conn, task_id, reason=payload.reason):
             raise _conflict(f"cannot reclaim {task_id}: not in a claimable state (not running, or unknown id)")
@@ -1028,6 +1066,8 @@ class SpecifyBody(BaseModel):
 def specify_task_endpoint(task_id: str, payload: SpecifyBody, board: Optional[str] = Query(None)):
     """Flesh out a triage task via the auxiliary LLM (``hermes kanban specify``). Non-OK is NOT
     an HTTP error — the UI renders the reason inline. Sync ``def`` → runs in the threadpool."""
+    if _aurora.is_enabled():
+        return {"ok": False, "task_id": task_id, "reason": "Aurora owns the Kanban board; local SQLite specify is disabled.", "new_title": None}
     outcome = _run_aux(board, "kanban_specify", "specify_task", task_id, payload.author)
     return {"ok": bool(outcome.ok), "task_id": outcome.task_id, "reason": outcome.reason, "new_title": outcome.new_title}
 
@@ -1042,6 +1082,8 @@ class ReassignBody(BaseModel):
 def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[str] = Query(None)):
     """Reassign to another profile, optionally reclaiming first
     (``hermes kanban reassign <task_id> <profile> [--reclaim]``)."""
+    if (res := _aurora.try_reassign_task(task_id, payload)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         ok = kanban_db.reassign_task(
             conn, task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first), reason=payload.reason)
@@ -1079,6 +1121,8 @@ def estimate_text_endpoint(payload: EstimateBody):
 @router.post("/tasks/{task_id}/estimate")
 def estimate_task_endpoint(task_id: str, board: Optional[str] = Query(None)):
     """Estimate for an existing task; ``{ok, est_tokens, complexity, rationale, model}``."""
+    if (tb := _aurora.try_get_task_title_body(task_id)) is not None:
+        return _run_estimate(tb[0], tb[1], task_id=task_id)
     with _board_conn(board) as (board, conn):
         task = _require_task(conn, task_id)
     return _run_estimate(task.title, task.body, task_id=task_id)
@@ -1152,11 +1196,13 @@ def _load_config_or_empty() -> dict:
 def get_config():
     """Kanban dashboard preferences from the ``dashboard.kanban`` config section."""
     k_cfg = (_load_config_or_empty().get("dashboard") or {}).get("kanban") or {}
-    return {
+    out = {
         "default_tenant": k_cfg.get("default_tenant") or "",
         "lane_by_profile": bool(k_cfg.get("lane_by_profile", True)),
         "include_archived_by_default": bool(k_cfg.get("include_archived_by_default", False)),
         "render_markdown": bool(k_cfg.get("render_markdown", True))}
+    _aurora.merge_governors_config(out)
+    return out
 
 
 # --- Home-channel subscriptions (per-task, per-platform toggles) -------------
@@ -1201,7 +1247,7 @@ def get_home_channels(task_id: Optional[str] = Query(None), board: Optional[str]
     subscribed to it; without ``task_id`` every ``subscribed`` is false."""
     homes = _configured_home_channels()
     subscribed_homes: set[tuple[str, str, str]] = set()
-    if task_id:
+    if task_id and not _aurora.is_enabled():
         with _board_conn(board) as (board, conn):
             subs = kbn.list_notify_subs(conn, task_id)
         subscribed_homes = {
@@ -1214,6 +1260,7 @@ def get_home_channels(task_id: Optional[str] = Query(None), board: Optional[str]
 def subscribe_home(task_id: str, platform: str, board: Optional[str] = Query(None)):
     """Subscribe *task_id* to *platform*'s home channel. Idempotent at the DB
     layer; 404 when the platform has no home or the task doesn't exist."""
+    _aurora.refuse_local_only("home-channel subscription")
     home = _home_for_platform(
         platform,
         f"No home channel configured for platform {platform!r}. "
@@ -1230,6 +1277,7 @@ def subscribe_home(task_id: str, platform: str, board: Optional[str] = Query(Non
 @router.delete("/tasks/{task_id}/home-subscribe/{platform}")
 def unsubscribe_home(task_id: str, platform: str, board: Optional[str] = Query(None)):
     """Remove any notify subscription on *task_id* matching *platform*'s home."""
+    _aurora.refuse_local_only("home-channel subscription")
     home = _home_for_platform(platform, f"No home channel configured for platform {platform!r}.")
     with _board_conn(board) as (board, conn):
         kbn.remove_notify_sub(
@@ -1242,6 +1290,8 @@ def unsubscribe_home(task_id: str, platform: str, board: Optional[str] = Query(N
 @router.get("/stats")
 def get_stats(board: Optional[str] = Query(None)):
     """Per-status + per-assignee counts + oldest-ready age (HUD and router profiles)."""
+    if (res := _aurora.try_get_stats(board)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         return kanban_db.board_stats(conn)
 
@@ -1250,6 +1300,8 @@ def get_stats(board: Optional[str] = Query(None)):
 def get_assignees(board: Optional[str] = Query(None)):
     """Union of on-disk profiles and assignees used on the board, so a fresh
     profile appears in the picker before it has any task."""
+    if (res := _aurora.try_get_assignees(board)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         return {"assignees": kanban_db.known_assignees(conn)}
 
@@ -1258,6 +1310,8 @@ def get_assignees(board: Optional[str] = Query(None)):
 def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_000), board: Optional[str] = Query(None)):
     """Worker stdout/stderr log. ``tail`` caps the response bytes; 404 if the
     task never spawned. On-disk log rotates at 2 MiB with one ``.log.1`` kept."""
+    if (res := _aurora.try_get_task_log(task_id)) is not None:
+        return res
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
     content = kanban_db.read_worker_log(task_id, tail_bytes=tail, board=board)
@@ -1271,6 +1325,8 @@ def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_
 @router.post("/dispatch")
 def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), board: Optional[str] = Query(None)):
     """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick."""
+    if _aurora.is_enabled():
+        return {"spawned": [], "skipped": [], "source": "aurora"}
     with _board_conn(board) as (board, conn):
         result = kbd.dispatch_once(conn, dry_run=dry_run, max_spawn=max_n, board=board)
         try:
@@ -1413,6 +1469,8 @@ def list_kanban_projects():
 @router.get("/boards")
 def list_boards(include_archived: bool = Query(False)):
     """Every board on disk with task counts and the active slug."""
+    if (res := _aurora.try_list_boards(kanban_db.get_current_board())) is not None:
+        return res
     boards = kanban_db.list_boards(include_archived=include_archived)
     current = kanban_db.get_current_board()
     proj_map = _projects_by_id()
@@ -1442,6 +1500,7 @@ def _validate_workdir(raw: str) -> str:
 @router.post("/boards")
 def create_board_endpoint(payload: CreateBoardBody):
     """Create a board. Idempotent — ``slug`` collision returns the existing one."""
+    _aurora.refuse_local_only("board creation")
     default_workdir = _validate_workdir(payload.default_workdir) if payload.default_workdir else None
     # A chosen project's primary repo becomes the default workdir unless one was passed explicitly.
     project_id, _pname, primary_path = _resolve_project(payload.project_id)
@@ -1459,6 +1518,7 @@ def create_board_endpoint(payload: CreateBoardBody):
 @router.patch("/boards/{slug}")
 def rename_board(slug: str, payload: RenameBoardBody):
     """Update display metadata / default workdir / project scope (slug is immutable)."""
+    _aurora.refuse_local_only("board metadata mutation")
     normed = _existing_board_slug(slug)
     # write_board_metadata treats a falsy value as "clear", so pass "" through.
     default_workdir: Optional[str] = None
@@ -1482,6 +1542,7 @@ def rename_board(slug: str, payload: RenameBoardBody):
 @router.delete("/boards/{slug}")
 def delete_board(slug: str, delete: bool = Query(False, description="Hard-delete instead of archive")):
     """Archive (default) or hard-delete a board."""
+    _aurora.refuse_local_only("board deletion")
     with _value_error_400():
         res = kanban_db.remove_board(slug, archive=not delete)
     return {"result": res, "current": kanban_db.get_current_board()}
@@ -1504,6 +1565,7 @@ async def _run_transfer(fn, log_label: str):
 @router.post("/boards/{slug}/export")
 async def export_board_endpoint(slug: str, body: ExportBoardBody):
     """Write ``slug`` to a portable archive; return the path written."""
+    _aurora.refuse_local_only("board export")
     from hermes_cli import kanban_transfer
 
     output = (body.output or "").strip()
@@ -1522,6 +1584,7 @@ async def export_board_endpoint(slug: str, body: ExportBoardBody):
 @router.post("/boards/import")
 async def import_board_endpoint(body: ImportBoardBody):
     """Import a board archive as a NEW board; return the landed board."""
+    _aurora.refuse_local_only("board import")
     from hermes_cli import kanban_transfer
 
     archive = (body.archive or "").strip()
@@ -1537,6 +1600,9 @@ async def import_board_endpoint(body: ImportBoardBody):
 def switch_board(slug: str):
     """Persist ``slug`` as the active board for CLI / slash-command parity
     (dashboard users pick boards client-side via localStorage)."""
+    if _aurora.is_enabled():
+        normed = _normalize_slug_or_400(slug) or kanban_db.DEFAULT_BOARD
+        return {"current": normed, "source": "aurora"}
     normed = _existing_board_slug(slug)
     kanban_db.set_current_board(normed)
     return {"current": normed}
@@ -1605,6 +1671,11 @@ class DecomposeBody(BaseModel):
 def decompose_task_endpoint(task_id: str, payload: DecomposeBody, board: Optional[str] = Query(None)):
     """Fan a triage task out into child tasks via the auxiliary LLM (``hermes kanban decompose``).
     Non-OK is NOT an HTTP error. Sync ``def`` → runs in the threadpool."""
+    if _aurora.is_enabled():
+        return {
+            "ok": False, "task_id": task_id,
+            "reason": "Aurora owns the Kanban board; local SQLite decompose is disabled.",
+            "fanout": False, "child_ids": [], "new_title": None}
     outcome = _run_aux(board, "kanban_decompose", "decompose_task", task_id, payload.author)
     return {
         "ok": bool(outcome.ok), "task_id": outcome.task_id, "reason": outcome.reason,
@@ -1807,6 +1878,8 @@ async def stream_events(ws: WebSocket):
         await ws.close(code=http_status.WS_1008_POLICY_VIOLATION)
         return
     await ws.accept()
+    if await _aurora.try_stream_events(ws):
+        return
     # Board is pinned at the handshake; the UI opens a new WS on board change
     # rather than reconciling two cursors mid-stream.
     raw_board = _ws_board(ws.query_params.get("board"))

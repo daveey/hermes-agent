@@ -66,6 +66,7 @@ def test_physical_owner_disabled_uses_legacy_cp_and_local_coordination(
 
 def test_physical_owner_enabled_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HERMES_AURORA_PHYSICAL_OWNER", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "install_id").write_text("ef08405e74f648ff840c0d10a387843e\n", encoding="utf-8")
     scope = ProfileScope(profile_dir=tmp_path, name="default")
     transport = _StubTransport()
@@ -79,3 +80,31 @@ def test_physical_owner_enabled_by_default(tmp_path: Path, monkeypatch: pytest.M
         assert store.sessions._ctx.coordination_owner == owner
     finally:
         backend.close()
+
+
+def test_physical_owner_disabled_via_aurora_cp_env_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hermes_cli import aurora_env
+
+    monkeypatch.delenv("HERMES_AURORA_PHYSICAL_OWNER", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "aurora-cp.env").write_text(
+        "export HERMES_AURORA_PHYSICAL_OWNER=0 # temporary rollback comment\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "install_id").write_text("ef08405e74f648ff840c0d10a387843e\n", encoding="utf-8")
+    named_profile = tmp_path / "profiles" / "coder"
+    named_profile.mkdir(parents=True)
+    aurora_env._ENV_FILE_CACHE.clear()
+    default_scope = ProfileScope(profile_dir=tmp_path, name="default")
+    named_scope = ProfileScope(profile_dir=named_profile, name="coder")
+    transport = _StubTransport()
+    backend = AuroraBackend(transport=transport)
+    try:
+        for scope in (default_scope, named_scope):
+            assert backend.coordination_owner(scope) is None
+            store = backend.open(scope)
+            assert store._owner is None
+            assert store.sessions._ctx.coordination_owner is None
+    finally:
+        backend.close()
+        aurora_env._ENV_FILE_CACHE.clear()
