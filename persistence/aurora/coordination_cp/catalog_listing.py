@@ -193,7 +193,7 @@ class CatalogListing:
             for k in ('system_prompt', 'system_prompt_hash', 'git_metadata_generation'):
                 row.pop(k, None)
         else:
-            body = prompts.get(_key(row['system_prompt_hash']))
+            body = prompts.get(_key(row.get('system_prompt_hash')))
             if body is not None:
                 row['system_prompt'] = body
         row['last_active'] = self.selectors.last_active(sid)

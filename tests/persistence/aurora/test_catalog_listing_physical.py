@@ -79,12 +79,15 @@ def cp(tmp_path,monkeypatch):
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             state.requests.append((self.path,body))
             from tests.persistence.aurora import listing_wire
-            bounded = self.path.startswith(listing_wire.PATH)
-            assert bounded or self.path in getattr(state, 'paths', {PATH})
+            bounded = self.path.startswith(listing_wire.PATH) or self.path == listing_wire.METADATA_PATH
+            assert bounded or self.path in getattr(state, 'paths', {PATH}) or hasattr(state, 'respond')
             assert {k: body[k] for k in ('install_id', 'profile_home')} == dict(install_id='b'*32,profile_home=str(home))
             assert self.headers['Authorization']=='Bearer fixture'
             if state.reply:
                 self.respond(*state.reply)
+                return
+            if hasattr(state, 'respond'):
+                self.respond(200, state.respond(self.path, body))
                 return
             value = state.value
             if bounded:
@@ -135,8 +138,8 @@ def test_whole_public_list_matches_sqlite(cp,kind,query,compact):
         repo._store.holder=lambda:holder
         expected=repo.list_sessions(query,SessionWindow(limit=1),compact_rows=compact)
     assert AuroraSessions(cp.ctx).list_sessions(query,SessionWindow(limit=1),compact_rows=compact)==expected
-    from tests.persistence.aurora.listing_wire import PATH as bounded_path
-    assert all(path.startswith(bounded_path) for path, _ in cp.requests)
+    from tests.persistence.aurora.listing_wire import PATH as bounded_path, METADATA_PATH
+    assert all(path.startswith(bounded_path) or path == METADATA_PATH for path, _ in cp.requests)
     selected = {str(sid) for row in expected for sid in (row.session.session_id, *row.lineage_ids)}
     assert all(body.get('session_id') in selected for path, body in cp.requests if path.endswith(('/record/read', '/messages/page')))
 
@@ -158,7 +161,7 @@ def test_whole_public_summary_matches_sqlite(cp,kind,sid,compact):
 def test_corruption_fails_closed(cp,verb,damage):
     with database('normal') as conn:cp.value=wire(conn)
     def corrupt(value):
-        if damage == 'version': value['version'] = 2
+        if damage == 'version': value['version'] = 3
         if damage == 'metadata': value['sessions'][0]['session']['id'] = ['integer', '01']
         if damage == 'activity': value['sessions'][0]['activity']['has_messages'] = 'yes'
         if damage == 'timestamp': value['sessions'][0]['activity']['trusted_message_at'] = ['real', 'nan']

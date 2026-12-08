@@ -14,8 +14,10 @@ from ...sqlite.conversation._store.messages import _is_explicit_fork_child_row
 from ...sqlite.conversation._store.sessions import _parse_model_config
 from ...sqlite._schema_ddl import _RESET_END_REASONS
 from .._base import Context
-from .original_compression import _marker, _order
+from .original_compression import _order
+from .catalog_counts import _marker
 from .listing_observation import ListingObservation
+from . import typed_listing
 
 _ASCII_LOWER = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 
@@ -47,6 +49,8 @@ class SessionIdentity:
 
     def fork(self, session_id: str, *, include_reset: bool = False) -> bool:
         row = self.rows.get(session_id)
+        if isinstance(row, typed_listing.TypedListingRow):
+            return typed_listing.fork(row, include_reset=include_reset)
         # This existing helper only inspects detached row values; holder is
         # unused. In particular it retains Python's LAST duplicate JSON key.
         return bool(row and _is_explicit_fork_child_row(None, row, include_reset=include_reset))

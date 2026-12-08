@@ -487,18 +487,21 @@ list/search/summary, other derived catalogues and the remaining write/join gates
 above are NOT qualified by these four consumers; automatic constructor assembly
 remains deliberately unchanged pending complete supported-runtime closure.
 
-## Bounded original catalogue listing observations
+## Bounded mixed catalogue listing observations
 
 Required invariant: list_sessions, summary and prefix resolution transfer no
 owner-wide message corpus, prompt inventory, routing blobs or receipt bodies.
-Keep original scalar storage classes, original row order and predicate inputs.
+Keep original scalar storage classes, original row order and predicate inputs
+for original observations; never invent them for typed legacy projections.
 These read-only observations never authorize adoption or a later mutation.
 
-Suggested mechanism: CP PR380's version-one POSTs below
-`/v1/coordination/runtime/sessions/listing/v1/`. `metadata/page` inventories
+Suggested mechanism: CP PR403's version-two POST
+`/v1/coordination/runtime/sessions/listing/v2/metadata/page` inventories
 physical-owner session metadata, original counter cells and aggregate physical
-message activity. Core restores source_row_order before stable user-facing
-sorting. SessionIdentity resolves exact/unique ASCII prefixes over all metadata
+message activity. Core restores source_row_order before stable user-facing sorting in original-only
+scopes. Mixed scopes retain physical page order for stable ties; a typed row's
+source_row_order stays null, not an inferred SQLite insertion order.
+SessionIdentity resolves exact/unique ASCII prefixes over all metadata
 pages, not by passing a prefix to a session-scoped exact read. Metadata also
 preserves complete parent visibility for backward/reset/conversation selectors.
 
@@ -518,12 +521,24 @@ original cuts and invalidation dependencies. Runtime admission catalogue reads
 remain on their existing coherent runtime cut; this change does not qualify or
 activate those independent callers.
 
-The v1 listing contract is original-only. Migrated NULL-original typed_legacy
-rows are explicitly NOT original scalar records, and are refused rather than
-synthesized or treated as an empty listing. This client change alone does not
-prove successful live hub projects/tree activation on a mixed/legacy owner.
-The separate typed-legacy observation/cutover gate must be qualified before
-claiming that production closure. Constructor assembly is unchanged here.
+The v1 enrichment contract remains original-only. Version-two metadata explicitly
+distinguishes original/source_original/true from typed_legacy/
+aurora_projection_not_source_original/false. Typed rows use a separate projection
+decoder and observation-only compression selector with no validate method. Both
+model_config markers and separate legacy_lineage_markers are observed for fork
+exclusion without merging them into source config. Missing predicates, invalid
+labels, corrupt non-NULL originals and CP409 propagate refusal, never empty data.
+
+Only selected typed targets use original-cells/read and paginated
+original-cells/messages/read. Typed timestamps and physical message IDs are
+display observations, not source cells, source IDs or mutation preconditions.
+Mixed scopes do not request original-only receipts: backward parent edges supply
+an explicitly observational lineage, not receipt-validated authority. Exact-source
+validation/adoption/mutation and runtime=True cuts remain unchanged. The literal
+contract is CP docs/b3-mixed-listing-v2.md at f41d907b698e9922f49bc124cb06f429367361fa.
+Source deployment or an HTTP200 alone does not prove live projects/tree caller
+success; that remains a separate post-merge acceptance. Constructor assembly is
+unchanged here.
 
 ## Original picker, workspace and skill-scaffold consumers
 

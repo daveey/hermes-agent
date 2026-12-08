@@ -11,6 +11,7 @@ from persistence.sqlite.conversation._store import compression, messages, stored
 from tests.persistence.aurora import test_session_identity_physical as identity
 
 cp = identity.cp
+original_cp = identity.original_cp
 owned_graph = identity.owned_graph
 isolated_cp = identity.isolated_cp
 row = identity.original.row
@@ -70,7 +71,7 @@ def test_cycles_dangling_parent_and_distinct_walk_bounds(cp, verb, query):
     with identity.oracle(cp) as holder:
         expected = READS[verb](holder, query)
     assert getattr(public(cp), verb)(query) == (tuple(expected) if isinstance(expected, list) else expected)
-    assert cp.reads == 1 and cp.replaces == 0
+    assert cp.reads == 2 and cp.replaces == 0
 
 
 @pytest.mark.parametrize('verb', ['conversation_root', 'tool_rotation_root'])
@@ -177,13 +178,15 @@ def test_dead_cp_one_attempt_no_sqlite_or_projection(cp, verb, monkeypatch):
     argument = session_record({'id':'absent'}) if verb == 'is_compression_child' else 'absent'
     with pytest.raises(StoreUnavailable):
         getattr(public(cp), verb)(argument)
-    assert calls == [identity.original.PATH]
+    from tests.persistence.aurora.listing_wire import METADATA_PATH
+    assert calls == [METADATA_PATH]
 
 
 def test_readonly_fresh_cut_and_no_projected_followup(cp, monkeypatch):
     prior = cp.remote.transport.request
     def request(method, path, **kw):
-        assert path == identity.original.PATH
+        from tests.persistence.aurora.listing_wire import METADATA_PATH
+        assert path == METADATA_PATH
         return prior(method, path, **kw)
     monkeypatch.setattr(cp.remote.transport, 'request', request)
     repo = AuroraLineage(replace(cp.bindings._ctx, read_only=True))

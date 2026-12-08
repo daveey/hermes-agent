@@ -15,6 +15,7 @@ from .._worker_graph_rows import bad
 from .json_extract import extract
 from .original_compression import _order
 from .session_hydration import HydratedSessionRecords
+from .typed_listing import TypedListingRow, marker as observed_marker
 
 _POLICY = 'gateway.local_policy.v1:'
 
@@ -26,6 +27,8 @@ def _ge(left, right):
 
 
 def _marker(row, field):
+    if isinstance(row, TypedListingRow):
+        return observed_marker(row, field)
     raw = row['model_config']
     try:
         if isinstance(raw, bytes):

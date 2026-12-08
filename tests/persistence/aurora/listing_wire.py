@@ -7,10 +7,11 @@ from persistence.aurora.coordination_cp.original_compression import _trusted
 from tests.persistence.aurora.test_binding_original_cells import tagged
 
 PATH = '/v1/coordination/runtime/sessions/listing/v1/'
+METADATA_PATH = '/v1/coordination/runtime/sessions/listing/v2/metadata/page'
 
 
 def respond(path, body, original, messages=()):
-    route = path.removeprefix(PATH)
+    route = 'metadata/page' if path == METADATA_PATH else path.removeprefix(PATH)
     sessions = original['sessions']
     if route == 'metadata/page':
         rows = []
@@ -22,12 +23,13 @@ def respond(path, body, original, messages=()):
             stamps = [scalar(m['timestamp']) for m in original['messages'] if m['session_id'] == sid]
             valid = [s for s in stamps if _trusted(s)]
             row.setdefault('source_row_order', index)
-            rows.append(dict(representation='original', session={k: tagged(row.get(k)) for k in METADATA},
+            rows.append(dict(representation='original', provenance='source_original', exact_originals_available=True,
+                session={k: tagged(row.get(k)) for k in METADATA},
                 activity=dict(message_count=len(stamps), has_messages=bool(stamps),
                               trusted_message_at=tagged(max(valid) if valid else None))))
         rows.sort(key=lambda r: scalar(r['session']['id']))
         limit = body['limit']
-        return dict(version=1, sessions=rows[:limit],
+        return dict(version=2, sessions=rows[:limit],
                     next_cursor=scalar(rows[limit-1]['session']['id']) if len(rows) > limit else None)
     if route == 'record/read':
         row = next((r for r in sessions if scalar(r['id']) == body['session_id']), None)

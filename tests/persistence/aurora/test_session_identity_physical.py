@@ -21,7 +21,7 @@ def cp(original_cp, monkeypatch):
     state = original_cp
     prior = state.remote.transport.request
     def request(method, path, **kwargs):
-        if path == listing_wire.PATH + 'metadata/page':
+        if path == listing_wire.METADATA_PATH:
             # Exercise the existing transport's refusal/owner checks, but never
             # send the prefix as an exact target or materialize message bodies.
             result = prior(method, original.PATH, body={
@@ -81,7 +81,7 @@ def test_owner_identity_ignores_profile_label_and_projection_cache(cp, monkeypat
     calls = []
     def request(method, path, **kwargs):
         calls.append(path)
-        if path != '/v1/coordination/runtime/sessions/listing/v1/metadata/page':
+        if path != '/v1/coordination/runtime/sessions/listing/v2/metadata/page':
             raise AssertionError('Projected session must not serve physical identity')
         return prior(method, path, **kwargs)
     monkeypatch.setattr(cp.remote.transport, 'request', request)
@@ -94,7 +94,7 @@ def test_owner_identity_ignores_profile_label_and_projection_cache(cp, monkeypat
             actual = str(exc)
         assert actual is expected
     assert cp.reads == 3 and cp.replaces == 0 and cp.snapshot == before
-    assert calls == ['/v1/coordination/runtime/sessions/listing/v1/metadata/page']*3
+    assert calls == ['/v1/coordination/runtime/sessions/listing/v2/metadata/page']*3
 
 
 @pytest.mark.parametrize('ids,prefix', [
@@ -212,7 +212,7 @@ def test_dead_cp_has_no_sqlite_path_and_one_attempt(cp, domain, verb, monkeypatc
     repo, lineage = public(cp)
     with pytest.raises(StoreUnavailable):
         getattr(repo if domain == 'sessions' else lineage, verb)('absent')
-    assert calls == ['/v1/coordination/runtime/sessions/listing/v1/metadata/page']
+    assert calls == ['/v1/coordination/runtime/sessions/listing/v2/metadata/page']
 
 
 def test_valid_absence_not_malformed_empty_or_duplicate_cut(cp):

@@ -10,6 +10,7 @@ from .._worker_graph_rows import bad
 from .original_cells import scalar
 from .original_compression import CompressionCut, _COLUMNS, _trusted
 from .transaction import CoordinationClient
+from . import typed_listing
 
 PATH = 'runtime/sessions/listing/v1/'
 METADATA = frozenset(('source_row_order id parent_session_id source created_source session_key '
@@ -25,9 +26,9 @@ def _object(value, keys):
     return value
 
 
-def _version(value, keys):
+def _version(value, keys, version=1):
     _object(value, keys | {'version'})
-    if type(value['version']) is not int or value['version'] != 1:
+    if type(value['version']) is not int or value['version'] != version:
         raise bad()
     return value
 
@@ -44,8 +45,10 @@ def pages(client, route, label, *, after=None, **args):
     """Follow even empty filtered pages; refuse replay/non-progress cursors."""
     seen = set()
     while True:
-        value = _version(client.call(PATH + route, limit=100, after=after, **args),
-                         {label, 'next_cursor'})
+        metadata = route == 'metadata/page'
+        path = 'runtime/sessions/listing/v2/' if metadata else PATH
+        value = _version(client.call(path + route, limit=100, after=after, **args),
+                         {label, 'next_cursor'}, 2 if metadata else 1)
         rows, cursor = value[label], value['next_cursor']
         if type(rows) is not list or len(rows) > 100:
             raise bad()
@@ -58,9 +61,10 @@ def pages(client, route, label, *, after=None, **args):
             if route in ('metadata/page', 'messages/page'):
                 if not rows:
                     raise bad()
-                last = _object(rows[-1], {'representation', 'session', 'activity'}
+                last = _object(rows[-1], {'representation', 'provenance', 'exact_originals_available', 'session', 'activity'}
                     if route == 'metadata/page' else {'cursor', 'representation', 'message'})
-                expected = _cells(last['session'], METADATA)['id'] if route == 'metadata/page' else last['cursor']
+                expected = (last['session']['id'] if last['representation'] == 'typed_legacy'
+                    else _cells(last['session'], METADATA)['id']) if metadata else last['cursor']
                 if cursor != expected:
                     raise bad()
             if cursor == after or cursor in seen:
@@ -80,19 +84,27 @@ class ListingObservation:
             raise PermanentStoreError('Physical listing requires the existing owner')
         self.client = CoordinationClient(ctx.transport, ctx.coordination_owner)
         rows, orders, activity, presence = {}, set(), {}, set()
+        self.typed = set()
         for page in pages(self.client, 'metadata/page', 'sessions'):
             for item in page:
-                _object(item, {'representation', 'session', 'activity'})
-                if item['representation'] != 'original':
-                    # typed_legacy is a disjoint contract, not exact original cells.
+                _object(item, {'representation', 'provenance', 'exact_originals_available', 'session', 'activity'})
+                typed = item['representation'] == 'typed_legacy'
+                if typed:
+                    row = typed_listing.metadata(item, METADATA)
+                elif (item['representation'] == 'original' and item['provenance'] == 'source_original'
+                        and item['exact_originals_available'] is True):
+                    row = _cells(item['session'], METADATA)
+                else:
                     raise bad()
-                row = _cells(item['session'], METADATA)
                 sid, order = row['id'], row['source_row_order']
-                if type(sid) is not str or not _integer(order) or sid in rows or order in orders:
+                if (type(sid) is not str or typed and not sid or sid in rows
+                        or not typed and (not _integer(order) or order in orders)):
                     raise bad()
+                if typed:
+                    self.typed.add(sid)
                 fact = _object(item['activity'], {'message_count', 'has_messages', 'trusted_message_at'})
                 count, present = fact['message_count'], fact['has_messages']
-                stamp = scalar(fact['trusted_message_at'])
+                stamp = fact['trusted_message_at'] if typed else scalar(fact['trusted_message_at'])
                 if (type(count) is not int or count < 0 or type(present) is not bool
                         or present != (count > 0) or stamp is not None and (not present or not _trusted(stamp))):
                     raise bad()
@@ -101,13 +113,17 @@ class ListingObservation:
                 if stamp is not None:
                     activity[sid] = stamp
                 rows[sid] = row
-                orders.add(order)
-        self.rows = dict(sorted(rows.items(), key=lambda item: item[1]['source_row_order']))
+                if not typed:
+                    orders.add(order)
+        # No source ordering is invented for typed rows. Original-only scopes
+        # retain their historical source-stable tie ordering.
+        self.rows = rows if self.typed else dict(sorted(rows.items(), key=lambda item: item[1]['source_row_order']))
         self.sessions = self.rows
         self.activity = activity
         self.message_sessions = frozenset(presence)
-        self.cut = CompressionCut([{k: row[k] for k in _COLUMNS} for row in self.rows.values()],
-            [dict(session_id=sid, timestamp=stamp) for sid, stamp in activity.items()])
+        self.cut = (typed_listing.ObservationalCompression(self.rows, activity) if self.typed else
+            CompressionCut([{k: row[k] for k in _COLUMNS} for row in self.rows.values()],
+                [dict(session_id=sid, timestamp=stamp) for sid, stamp in activity.items()]))
         self._records, self._messages = {}, {}
         self._receipts = None
 
@@ -115,6 +131,9 @@ class ListingObservation:
         from .session_records import _KEYS
         from .session_hydration import _prompts
         if sid not in self._records:
+            if sid in self.typed:
+                self._records[sid] = typed_listing.record(self.client, sid)
+                return self._records[sid]
             value = _version(self.client.call(PATH + 'record/read', session_id=sid),
                              {'representation', 'session', 'prompts'})
             if value['representation'] != 'original':
@@ -127,6 +146,9 @@ class ListingObservation:
 
     def messages(self, sid):
         if sid not in self._messages:
+            if sid in self.typed:
+                self._messages[sid] = typed_listing.messages(self.client, sid, PREVIEW)
+                return self._messages[sid]
             result, previous = [], 0
             for page in pages(self.client, 'messages/page', 'messages', after=0, session_id=sid):
                 for item in page:
@@ -165,6 +187,9 @@ class ListingObservation:
         return self._receipts
 
     def lineages(self):
+        if self.typed:
+            yield from typed_listing.ObservationalCompression(self.rows, self.activity).lineages()
+            return
         for fact in self.receipts:
             first = fact['first_lineage']
             if not isinstance(first, list) or len(first) <= 1:

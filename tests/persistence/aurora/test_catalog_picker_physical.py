@@ -13,7 +13,7 @@ from tests.persistence.aurora import test_catalog_listing_physical as listing
 
 cp = listing.cp
 loopback_only = listing.loopback_only
-PATH = '/v1/coordination/runtime/sessions/listing/v1/metadata/page'
+PATH = '/v1/coordination/runtime/sessions/listing/v2/metadata/page'
 KINDS = ('normal', 'empty', 'hidden', 'archived', 'branch', 'pin', 'inactive', 'compacted',
          'failed', 'model_only', 'string_zero', 'duplicate_meta', 'nul_meta', 'malformed_meta',
          'empty_blob', 'structured', 'pure_handoff', 'carrier', 'tool_handoff', 'cutoff',
@@ -118,7 +118,7 @@ def test_public_refusal_never_empty_fallback_or_reread(cp,verb,damage):
     with database('normal') as conn: cp.value=listing.wire(conn)
     if damage in ('digest', 'shape'):
         def corrupt(value):
-            if damage == 'digest': value['version'] = 2
+            if damage == 'digest': value['version'] = 3
             else: value['sessions'][0]['session']['cwd'] = ['integer', '01']
         cp.damage = corrupt
     else: cp.reply=(0 if damage=='unknown' else 409,dict(detail=dict(reason='storage_unavailable')))
