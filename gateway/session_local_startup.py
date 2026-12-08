@@ -190,7 +190,9 @@ async def recover_local_sessions_async(authority, *, schedule=False, initial=Fal
             viewers = {sid: live.viewer_revision for sid, live in before.items()}
             try:
                 bundle = await _prepare_joined(authority, schedule, initial)
-            except (StoreUnavailable, TransientStoreError, TimeoutError) as exc:
+            except (StoreUnavailable, TransientStoreError, TimeoutError, AuthorityRefusal) as exc:
+                if isinstance(exc, AuthorityRefusal) and exc.reason not in {'storage_unavailable', 'revision_conflict'}:
+                    raise
                 # Never publish an incomplete cut or treat an unavailable scan as empty.
                 if _stopping(authority):
                     return

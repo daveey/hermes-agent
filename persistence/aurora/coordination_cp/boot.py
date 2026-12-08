@@ -5,6 +5,7 @@ later write. Restore must still recheck the owner, lineage and runtime epoch.
 """
 from __future__ import annotations
 
+from ...core.errors import AuthorityRefusal, StoreUnavailable, TransientStoreError
 from ...core.identity import SessionId
 from ...sqlite.conversation._store.local import POLICY_PREFIX
 from ...sqlite.conversation._store.retirement import VIEWER_CLOSE_PREFIX
@@ -56,4 +57,13 @@ def select(value) -> list[SessionId]:
 
 
 def read(client: CoordinationClient) -> list[SessionId]:
-    return select(client.call('runtime/boot/read'))
+    try:
+        reply = client.call('runtime/boot/read')
+    except (StoreUnavailable, TransientStoreError, TimeoutError) as exc:
+        exc.coordination_retry_safe = True
+        raise
+    except AuthorityRefusal as exc:
+        if exc.reason in {'storage_unavailable', 'revision_conflict'}:
+            exc.coordination_retry_safe = True
+        raise
+    return select(reply)
