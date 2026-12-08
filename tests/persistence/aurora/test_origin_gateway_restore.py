@@ -1,5 +1,6 @@
 """Normal gateway local preparation consumes only explicit retained closure cuts."""
 import copy
+from dataclasses import dataclass
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -124,3 +125,45 @@ def test_always_note_remains_note_with_viewers(gateway, retained):
     assert session_retained_origin.require_note_head(live, row) is True
     assert live.retained_origin_guard['runtime_generation'] == 0
     assert set(live.retained_origin_guard['revisions']) == {'metadata','authority','ledger','workers'}
+
+
+@pytest.mark.asyncio
+async def test_local_retained_note_reaches_common_claim_with_guard(gateway, retained, monkeypatch):
+    """The LOCAL preflight falls through to the common guarded claim, not an early claim/return."""
+    import json
+    from unittest.mock import AsyncMock
+    from gateway.session_authority import SessionAuthority
+    from gateway import session_automation, session_local_mcp
+
+    authority, store = gateway
+    ref = recovery.restore_local_session(authority, retained.sid)
+    live = authority.sessions[retained.sid]
+
+    @dataclass
+    class Queued:
+        admission_id: str = 'retained-head'
+        request_id: str = 'cron:retained'
+        status: str = 'queued'
+        payload: object = None
+
+    head = Queued(payload=dict(text='note', local_automation_v1=dict(
+        identity=json.dumps(['cron', 'r']), owner=retained.sid, target=retained.sid, route=live.route)))
+    claim = Mock(return_value=None)
+    store.admissions = SimpleNamespace(list=Mock(return_value=[head]), claim=claim)
+    authority._classic_turn_holds = AsyncMock(return_value=False)
+    authority._require_admission_open = Mock()
+    authority.gate_refusal = Mock(return_value=None)
+    authority._stamp_claim = Mock(return_value=None)
+    checked = Mock()
+    monkeypatch.setattr(session_automation, 'check_local_automation', checked)
+    forbidden = AsyncMock(side_effect=AssertionError('retained note must not refreeze MCP'))
+    monkeypatch.setattr(session_local_mcp, 'refreeze_editor_mcp', forbidden)
+
+    row, first = await SessionAuthority._claim_next(authority, ref, live)
+    assert row is None and first['admission_id'] == head.admission_id
+    checked.assert_called_once_with(authority, ref, first)
+    claim.assert_called_once_with(epoch=authority.epoch, session_id=retained.sid,
+        gate=None, head=head.admission_id, retained_origin_guard=live.retained_origin_guard)
+    assert live.retained_origin_guard is not None
+    forbidden.assert_not_called()
+    authority._stamp_claim.assert_called_once_with(ref, live, None)
