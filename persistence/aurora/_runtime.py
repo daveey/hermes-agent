@@ -36,7 +36,7 @@ from ..authority.runtime import (
 )
 from ..authority.vocabulary import OwnerRule
 from ..core.canonical import canonical_json
-from ..core.errors import AuthorityRefusal, PermanentStoreError
+from ..core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable, TransientStoreError
 from ..core.identity import SessionId
 from ._base import Context, UnsupportedRepository
 from ._transport import quote
@@ -505,8 +505,16 @@ class _SessionRuntime(UnsupportedRepository):
         from ._sessions import AuroraSessions
 
         self._ctx.require_writable()
-        self._check_epoch(epoch)
-        closes = self.viewer_closes()
+        try:
+            self._check_epoch(epoch)
+            closes = self.viewer_closes()
+        except (StoreUnavailable, TransientStoreError, TimeoutError) as exc:
+            exc.coordination_retry_safe = True
+            raise
+        except AuthorityRefusal as exc:
+            if exc.reason in {'storage_unavailable', 'revision_conflict'}:
+                exc.coordination_retry_safe = True
+            raise
         if not closes:
             return 0
         sessions = AuroraSessions(self._ctx)

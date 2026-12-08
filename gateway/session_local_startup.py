@@ -5,7 +5,7 @@ import logging
 from gateway.config import Platform
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, StoreUnavailable, TransientStoreError
 
 logger = logging.getLogger(__name__)
 
@@ -168,7 +168,13 @@ async def _prepare_joined(authority, schedule, initial):
         raise
 
 
-async def recover_local_sessions_async(authority, *, schedule=False, initial=False):
+async def _deferred_recovery(authority, schedule):
+    # Tracked by the authority: retirement joins this work before releasing its store.
+    await asyncio.sleep(30)
+    await recover_local_sessions_async(authority, schedule=schedule, _defer=False)
+
+
+async def recover_local_sessions_async(authority, *, schedule=False, initial=False, _defer=True):
     """Prepare without live mutations; publish in the caller's step, with no await afterwards.
 
     Initial construction calls this BEFORE registering the authority. Nothing yields between
@@ -177,11 +183,37 @@ async def recover_local_sessions_async(authority, *, schedule=False, initial=Fal
     from gateway.session_authorities import async_owner_scope
     async with async_owner_scope(authority):
         attempt = 0
+        storage_attempt = 0
         while not _stopping(authority):
             before, adapter = dict(authority.sessions), _adapter(authority)
             previous_closes = dict(authority.pending_closes)
             viewers = {sid: live.viewer_revision for sid, live in before.items()}
-            bundle = await _prepare_joined(authority, schedule, initial)
+            try:
+                bundle = await _prepare_joined(authority, schedule, initial)
+            except (StoreUnavailable, TransientStoreError, TimeoutError) as exc:
+                # Never publish an incomplete cut or treat an unavailable scan as empty.
+                if _stopping(authority):
+                    return
+                if getattr(exc, 'coordination_retry_safe', False) is not True:
+                    # Preparation includes writes (adoption and close cleanup). A lost
+                    # publication ACK is not permission to repeat those operations.
+                    logger.warning('Local startup recovery for %s unavailable (%s); '
+                                   'leaving uncertain work for later reconciliation',
+                                   authority.profile_id, type(exc).__name__)
+                    return
+                if storage_attempt < 3:
+                    delay = (0.5, 2, 5)[storage_attempt]
+                    storage_attempt += 1
+                    logger.warning('Local startup recovery for %s unavailable (%s); retry %d in %.1fs',
+                                   authority.profile_id, type(exc).__name__, storage_attempt, delay)
+                    await asyncio.sleep(delay)
+                    continue
+                logger.warning('Local startup recovery for %s still unavailable; %s', authority.profile_id,
+                               'deferring one recovery pass' if _defer else 'leaving durable receipts for later recovery')
+                if _defer:
+                    from gateway.session_runtime_workers import track_mutation
+                    track_mutation(authority, _deferred_recovery(authority, schedule))
+                return
             if _publish(authority, bundle, before, adapter, previous_closes, viewers, schedule):
                 return
             # Route churn or a held store lock: re-prepare, paced so a hot store is not rescanned

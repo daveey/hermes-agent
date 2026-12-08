@@ -159,6 +159,11 @@ def forget_finished_closes(authority):
     try:
         forgotten = authority_persistence(authority).runtime.forget_finished_viewer_closes(authority.epoch)
     except AuthorityRefusal as exc:
+        if exc.reason == 'storage_unavailable':
+            from persistence.core.errors import StoreUnavailable
+            unavailable = StoreUnavailable('finished viewer close scan unavailable')
+            unavailable.coordination_retry_safe = getattr(exc, 'coordination_retry_safe', False)
+            raise unavailable from exc
         logger.info('Finished stored closes left in place: %s', exc)
         return 0
     if forgotten:

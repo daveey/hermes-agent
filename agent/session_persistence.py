@@ -5,6 +5,8 @@ import hashlib
 
 import logging
 import re
+import random
+import time
 from contextlib import nullcontext
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -346,6 +348,30 @@ def _new_message(row: dict[str, Any]) -> NewMessage:
         restored_from_store=row.get(RESTORED_FROM_STORE) is True)
 
 
+def _db_flush_retryable(exc: Exception) -> bool:
+    """Retry refusals, not lost write ACKs (which could duplicate fresh rows)."""
+    from persistence.conversation.messages import batch_progress
+    progress = batch_progress(exc)
+    if progress is not None and progress.outcomes:
+        return False  # a backend that chunked the batch already committed a prefix
+    return getattr(exc, 'transcript_retry_safe', False) is True
+
+
+def _append_batch_with_retry(store, session_id, batch_rows, guards):
+    for attempt in range(4):
+        try:
+            return store.messages.append_batch(session_id, [_new_message(row) for row in batch_rows], **guards)
+        except Exception as exc:  # health: allow BLE001 -- classify safe retries; all other errors propagate unchanged
+            if attempt == 3 or not _db_flush_retryable(exc):
+                raise
+            ceiling = 0.25 * 2 ** attempt
+            delay = random.uniform(ceiling / 2, ceiling)
+            logger.warning('Session DB append transient refusal (%s); retry %d in %.2fs',
+                           type(exc).__name__, attempt + 1, delay)
+            time.sleep(delay)
+    raise AssertionError('unreachable bounded append retry')
+
+
 def _db_flush_write(agent, batch_rows: list[dict[str, Any]], batch_msgs: list[dict], messages: list[dict]) -> None:
     """One transaction for the turn's new rows: on failure nothing lands and no markers are stamped."""
     if not batch_rows:
@@ -356,7 +382,7 @@ def _db_flush_write(agent, batch_rows: list[dict[str, Any]], batch_msgs: list[di
         "turn_lease_ttl_seconds": getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0,
     }
     if (store := agent_interface(agent)) is not None:
-        result = store.messages.append_batch(agent.session_id, [_new_message(row) for row in batch_rows], **guards)
+        result = _append_batch_with_retry(store, agent.session_id, batch_rows, guards)
         # Stamp each row with the state the write gave it, as the store's own writer stamps the dicts it takes. A
         # restored row the store skipped (no row address, no snapshot) is only marked durable, as that writer marks it.
         for row, outcome in zip(batch_rows, result.outcomes):

@@ -15,12 +15,12 @@ from dataclasses import dataclass
 
 from process_identity import holder_process_is_dead
 
-from ...core.errors import AuthorityRefusal, PermanentStoreError, SessionRowMissing
+from ...core.errors import AuthorityRefusal, PermanentStoreError, SessionRowMissing, StoreUnavailable, TransientStoreError
 from .._runtime_physical import observation
 from .._worker_graph_rows import TABLES, bad, clocks, rows as valid_rows
 from .original_cells import scalar
 from .transcript import COLUMNS, prepare as prepare_transcript
-from .transaction import CONFLICT_ATTEMPTS, CoordinationClient, retry_conflict
+from .transaction import CONFLICT_ATTEMPTS, CoordinationClient, proven_conflict, retry_conflict
 
 PATH='runtime/transcript/edit/'
 
@@ -80,9 +80,18 @@ def run(ctx, session_id, reduce, *, on_missing=None, operation=None):
         raise PermanentStoreError('Physical transcript edit requires the existing owner')
     client=CoordinationClient(ctx.transport,ctx.coordination_owner)
     for attempt in range(CONFLICT_ATTEMPTS):
-        epoch=observation(ctx)['epoch']
-        if epoch is None:raise AuthorityRefusal('stale_epoch')
-        reply=client.call(PATH+'read',session_id=session_id,epoch=epoch)
+        try:
+            epoch=observation(ctx)['epoch']
+            if epoch is None:raise AuthorityRefusal('stale_epoch')
+            reply=client.call(PATH+'read',session_id=session_id,epoch=epoch)
+        except (StoreUnavailable, TransientStoreError, TimeoutError) as exc:
+            # The caller may repeat this read-only attempt, never an uncertain replace.
+            exc.transcript_retry_safe = True
+            raise
+        except AuthorityRefusal as exc:
+            if exc.reason in {'storage_unavailable', 'revision_conflict'}:
+                exc.transcript_retry_safe = True
+            raise
         revisions,state=prepare(reply)
         if session_id not in state.sessions:
             if on_missing is not None:return on_missing(state)
@@ -108,6 +117,8 @@ def run(ctx, session_id, reduce, *, on_missing=None, operation=None):
                 raise bad()
         except AuthorityRefusal as exc:
             if not retry_conflict(exc, attempt):
+                if proven_conflict(exc):
+                    exc.transcript_retry_safe = True
                 exc.transcript_plan_result=result
                 raise
             continue

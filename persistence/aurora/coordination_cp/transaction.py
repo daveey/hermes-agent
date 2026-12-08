@@ -18,7 +18,7 @@ from typing import Any, Generic, TypeVar, cast
 from hermes_cli.control_plane import ControlPlaneError
 
 from ...core.context import ProfileScope
-from ...core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable
+from ...core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable, TransientStoreError
 from .._transport import AuroraTransport
 from .._worker_graph_rows import DOMAINS, bad, clocks, snapshots
 
@@ -184,7 +184,15 @@ class GraphTransaction(Generic[S]):
         with self._lock:
             self.ensure_open(write=write)
             for attempt in range(CONFLICT_ATTEMPTS):
-                response = self.client.call(self.path + '/read')
+                try:
+                    response = self.client.call(self.path + '/read')
+                except (StoreUnavailable, TransientStoreError, TimeoutError) as exc:
+                    exc.coordination_retry_safe = True
+                    raise
+                except AuthorityRefusal as exc:
+                    if exc.reason in {'storage_unavailable', 'revision_conflict'}:
+                        exc.coordination_retry_safe = True
+                    raise
                 if response.keys() != {'revisions', *self.domains}:
                     raise bad()
                 revisions = self._clocks(response['revisions'])
