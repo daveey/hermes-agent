@@ -329,7 +329,7 @@ class AuroraSessions(UnsupportedRepository):
 
     def get_by_title(self, title: str) -> Optional[SessionRecord]:
         if self._ctx.coordination_owner is not None:
-            return SessionTitles(self._ctx).get(title)
+            return SessionTitles(self._ctx, title_catalog=True).get(title)
         if not title:
             return None
         holders = self._page({

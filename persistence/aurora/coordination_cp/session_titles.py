@@ -38,8 +38,8 @@ def _numbered(stored, base):
 
 
 class SessionTitles:
-    def __init__(self, ctx):
-        self.cut = HydratedSessionRecords(ctx)
+    def __init__(self, ctx, *, title_catalog=False):
+        self.cut = HydratedSessionRecords(ctx, title_catalog=title_catalog)
         self.rows = self.cut.rows
 
     def _tip(self, sid):
@@ -59,6 +59,10 @@ class SessionTitles:
     def _held(self, title):
         row = next((row for row in self.rows.values() if _equal(row['title'], title)), None)
         if row is not None and title == CANONICAL_BOT_CHAT_TITLE and row['archived']:
+            # A partial original catalogue cannot prove retirement of a mixed
+            # lineage. Refuse rather than release a title held by a typed tip.
+            if self.cut.excluded_typed_legacy:
+                raise bad()
             tip = self.rows.get(self._tip(row['id']), row)
             if bot_chat_title_released(row['archived'], row['auto_archived'], tip['end_reason']):
                 return None

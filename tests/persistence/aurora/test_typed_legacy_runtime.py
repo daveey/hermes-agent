@@ -124,7 +124,7 @@ async def test_gateway_claimed_note_dispatch_carries_authority_and_claim(ctx, mo
     live = SimpleNamespace(subscribers={}, unattended_wakes=0, route='route')
     authority = SimpleNamespace(sessions={'root':live}, epoch=605, pending_results={},
                                persistence=SimpleNamespace(messages=AuroraMessages(ctx)), runner=SimpleNamespace())
-    row = dict(session_id='root', admission_id='admit', generation=29, payload=dict(text='result',
+    row = dict(target_session_id='root', admission_id='admit', generation=29, payload=dict(text='result',
                local_automation_v1={'identity':'["watch_match","proc","event"]'}))
     assert await note_if_unviewed(authority, SimpleNamespace(session_id='root'), row) == ''
     body = ctx.transport.request.call_args.kwargs['body']

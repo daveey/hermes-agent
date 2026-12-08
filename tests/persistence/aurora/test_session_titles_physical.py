@@ -26,13 +26,14 @@ from tests.persistence.aurora.test_session_hydration_physical import prompt
 _SQLITE = original._SQLITE
 ROOT = '/v1/coordination/runtime/sessions/original-cells/records'
 CATALOG = ROOT+'/hydrated/catalog/read'
+TITLE_CATALOG = ROOT+'/hydrated/title-catalog/read'
 
 
 @pytest.fixture
 def cp(tmp_path,monkeypatch):
     for key in ('HERMES_CONTROL_PLANE_URL','HERMES_AURORA_CP_URL','AURORA_CP_URL','HERMES_CP_URL'):
         monkeypatch.setenv(key,'http://127.0.0.1:4')
-    state=SimpleNamespace(rows=[],prompts=[],messages=[],requests=[],reply=None,override=None)
+    state=SimpleNamespace(rows=[],prompts=[],messages=[],requests=[],reply=None,override=None,excluded=[])
     home=tmp_path/'owner'
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):
@@ -42,13 +43,15 @@ def cp(tmp_path,monkeypatch):
             state.requests.append((self.path,body))
             assert self.headers['Authorization']=='Bearer fixture-token'
             assert body['install_id']=='b'*32 and body['profile_home']==str(home)
-            assert self.path in (CATALOG,ROOT+'/read',ROOT+'/hydrated/read')
-            assert body.keys()==({'install_id','profile_home'} if self.path==CATALOG else {'install_id','profile_home','session_id'})
+            assert self.path in (CATALOG,TITLE_CATALOG,ROOT+'/read',ROOT+'/hydrated/read')
+            assert body.keys()==({'install_id','profile_home'} if self.path in (CATALOG,TITLE_CATALOG) else {'install_id','profile_home','session_id'})
             value=original.wire(state.rows)
             value['messages']=state.messages
             if '/hydrated/' in self.path:
                 value.update(prompts=state.prompts,prompt_revision=0)
             status,value=state.reply or (200,state.override if state.override is not None else value)
+            if status == 200 and self.path == TITLE_CATALOG:
+                value.setdefault('excluded_typed_legacy', state.excluded)
             if status==0:
                 self.close_connection=True
                 return
@@ -162,7 +165,8 @@ def test_title_catalog_exact_like_numbering_and_nul_match_original(cp,method,que
         want=expected(holder,method,query)
     assert observed(AuroraSessions(cp.ctx),method,query)==want
     if query or method!='title_holder':
-        assert cp.requests==[(CATALOG,dict(install_id='b'*32,profile_home=str(cp.ctx.scope.profile_dir)))]
+        assert cp.requests==[(TITLE_CATALOG if method=='get_by_title' else CATALOG,
+                             dict(install_id='b'*32,profile_home=str(cp.ctx.scope.profile_dir)))]
     else:
         assert cp.requests==[]
 
@@ -292,4 +296,25 @@ def test_blob_numbered_title_resolution_matches_original_like_without_rewriting(
     before = copy.deepcopy(cp.rows)
     assert observed(AuroraSessions(cp.ctx), 'resolve_by_title', query) == want
     assert cp.rows == before
+    assert len(cp.requests) == 1
+
+
+def test_title_lookup_empty_with_explicit_typed_exclusions_never_hydrates(cp):
+    cp.excluded = ['typed']
+    assert AuroraSessions(cp.ctx).get_by_title('Bot Chat') is None
+    assert [path for path, _ in cp.requests] == [TITLE_CATALOG]
+
+
+@pytest.mark.parametrize('excluded', [None, ['sid'], ['typed', 'typed'], [True], ['']])
+def test_title_lookup_refuses_malformed_or_overlapping_exclusions(cp, excluded):
+    cp.rows = [original.row('sid', title='Topic')]
+    cp.excluded = excluded
+    assert isinstance(observed(AuroraSessions(cp.ctx), 'get_by_title', 'Topic'), PersistenceError)
+    assert len(cp.requests) == 1
+
+
+def test_partial_title_catalog_never_proves_bot_retirement(cp):
+    cp.rows = [original.row('root', title='Bot Chat', archived=1, end_reason='user_close')]
+    cp.excluded = ['typed-tip']
+    assert isinstance(observed(AuroraSessions(cp.ctx), 'get_by_title', 'Bot Chat'), PersistenceError)
     assert len(cp.requests) == 1
