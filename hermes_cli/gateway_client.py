@@ -253,7 +253,14 @@ class GatewayClient:
                 # The frame may have left before the socket died: the same unknown outcome as a lost answer.
                 raise GatewayClientError(DISCONNECTED) from exc
             budget = DEFAULT_RPC_TIMEOUT if _timeout is None else _timeout
-            return await asyncio.wait_for(future, None if budget == float("inf") else budget)
+            try:
+                return await asyncio.wait_for(future, None if budget == float("inf") else budget)
+            except TimeoutError as exc:
+                # The request was sent. In particular, session.create may already have committed;
+                # neither a connection failure nor a safe-to-replay refusal describes this cut.
+                raise GatewayClientError(
+                    f"Gateway RPC {method} timed out after {budget:g}s; outcome is unknown. "
+                    "Do not resend the work until its session or request has been reconciled.") from exc
         finally:
             self.pending.pop(rid, None)
             if future.done() and not future.cancelled():
@@ -386,6 +393,7 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
             raise GatewayUnavailableError(f"Gateway inaccessible: {exc.reason}" + (f" ({detail})" if detail else ""),
                                           "inaccessible", exc.reason) from exc
         url, protocols = gateway_ws_target(endpoint, ticket)
+    connected = False
     try:
         # The gateway is a loopback (or explicitly named) peer, never something to route through the
         # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
@@ -395,8 +403,11 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
             if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
                 raise GatewayClientError("Gateway protocol mismatch; update/restart required")
             async with GatewayClient(ws) as client:
+                connected = True
                 yield client
     except GatewayClientError:
         raise
     except (OSError, TimeoutError) as exc:
+        if connected:
+            raise  # caller I/O or a post-connect failure, not a failed WebSocket dial
         raise GatewayClientError("Gateway connection failed; no local fallback") from exc
