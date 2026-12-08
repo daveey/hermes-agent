@@ -36,6 +36,7 @@ class _Stream:
         self.iterator = iter(raw)
         self.output: list = []
         self.usage: Any = None
+        self._anthropic_usage: dict = {}
         self.terminal = False
         self.final: Any = None
 
@@ -59,6 +60,14 @@ class _Stream:
             if isinstance(metadata, dict):
                 self.usage = metadata.get("usage") or self.usage
             event = item.get("type")
+            if event in {"message_start", "message_delta", "message_stop"}:
+                # Anthropic deltas contain partial cumulative usage, not increments.
+                # SDK models fill omitted fields with None; keep earlier accounting.
+                message = item.get("message")
+                usage = message.get("usage") if isinstance(message, dict) else item.get("usage")
+                if isinstance(usage, dict):
+                    self._anthropic_usage.update({key: value for key, value in usage.items() if value is not None})
+                self.usage = self._anthropic_usage or self.usage
             if event in {"response.completed", "response.failed", "response.incomplete"}:
                 self.final = item.get("response")
                 self.terminal = True
