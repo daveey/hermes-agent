@@ -44,6 +44,7 @@ def owner(retained):
         assert body['expected_epoch'] == 7
         assert body['session_id'] == r.sid
         assert body['expected_runtime_generation'] == body['expected_runtime_revision'] == 0
+        assert body['expected_identity'] == dict(session_key=r.route, user_id='u', chat_id=r.sid)
         assert body['expected_revisions'] == owner.state['revisions']
         owner.state = {key: copy.deepcopy(body[key]) for key in ('metadata','authority','ledger','workers')}
         owner.state['revisions'] = {key: value+1 for key,value in body['expected_revisions'].items()}
@@ -89,7 +90,7 @@ def test_committed_lost_ack_does_not_reread_reduce_or_republish(retained, owner)
     assert owner.ctx.transport.request.call_count == calls+1
 
 
-@pytest.mark.parametrize('damage', ['receipt','absent_marker','target','route','shadow','epoch'])
+@pytest.mark.parametrize('damage', ['receipt','absent_marker','target','route','alias','shadow','epoch'])
 def test_conflicting_destination_refuses_before_attempt(retained, owner, damage):
     r = retained
     rows = owner.frozen.rows()
@@ -97,6 +98,8 @@ def test_conflicting_destination_refuses_before_attempt(retained, owner, damage)
     if damage == 'absent_marker': owner.state['authority']['receipts'] = [dict(key=source.RETIRED_PREFIX+r.sid, value='{}')]
     if damage == 'target': owner.state['authority']['targets'] = [dict(rows['targets'][0], owner_id='foreign')]
     if damage == 'route': owner.state['authority']['routing'] = [dict(rows['routing'][0], entry_json='foreign')]
+    if damage == 'alias': owner.state['authority']['routing'] = [dict(rows['routing'][0],
+        session_key='other-route', entry_json=json.dumps(dict(session_id=r.sid, session_key='other-route')))]
     if damage == 'shadow': owner.state['metadata']['entries'] = [dict(key=source.POLICY_PREFIX+r.sid, value='foreign')]
     if damage == 'epoch': owner.state['authority']['epochs'][0]['epoch'] = 8
     before = copy.deepcopy(owner.state)
@@ -121,3 +124,38 @@ def test_attempt_is_immutable_under_replace(retained, owner):
     def corrupt(c):
         c.execute(f'INSERT OR REPLACE INTO {reconcile.ATTEMPTS} SELECT session_id,payload_digest,99,guard FROM {reconcile.ATTEMPTS}')
     with pytest.raises(PersistenceError): r.local.write(corrupt)
+
+
+@pytest.mark.parametrize('key', ['session_key', 'user_id', 'chat_id'])
+@pytest.mark.parametrize('value', ['foreign', None])
+def test_identity_mismatch_refuses_before_attempt(retained, owner, key, value):
+    r = retained
+    owner.row['metadata'][key] = value
+    before = copy.deepcopy(owner.state)
+    with pytest.raises(PersistenceError): publish(r, owner)
+    assert owner.ctx.transport.request.call_count == 1
+    assert owner.state == before
+    assert not r.local.read(lambda c: origin_source.table_exists(c, reconcile.ATTEMPTS), default=False)
+
+
+@pytest.mark.parametrize('damage', ['alias', 'identity'])
+def test_changed_destination_cannot_pass_readback(retained, owner, damage):
+    r = retained
+    publish(r, owner)
+    if damage == 'identity':
+        owner.row['metadata']['user_id'] = 'foreign'
+    else:
+        owner.state['authority']['routing'].append(dict(owner.frozen.rows()['routing'][0],
+            session_key='alias', entry_json=json.dumps(dict(session_id=r.sid, session_key='alias'))))
+    before = copy.deepcopy(owner.state)
+    with pytest.raises(PersistenceError):
+        reconcile.inspect(r.local, owner.ctx, r.sid, source_epoch=7)
+    assert owner.state == before
+
+
+def test_unrelated_route_is_preserved(retained, owner):
+    r = retained
+    unrelated = dict(scope='', session_key='other', entry_json=json.dumps(dict(session_id='other')), updated_at=1)
+    owner.state['authority']['routing'].append(unrelated)
+    cut = publish(r, owner)
+    assert unrelated in cut.graph.authority['routing']

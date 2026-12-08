@@ -11,8 +11,10 @@ import hashlib
 import json
 
 from ...core.errors import AuthorityRefusal
+from ...sqlite.authority._local import binding_record
 from .._local import table_exists
 from . import origin_observation, origin_source
+from .origin_routing import select as select_routes
 from .binding_rows import raw_get, raw_has, raw_put
 from .transaction import CoordinationClient, GraphTransaction
 
@@ -75,7 +77,7 @@ def _merge(state, frozen, epoch):
     if existing and existing != rows['targets']:
         raise AuthorityRefusal('admission_conflict')
     route = rows['targets'][0]['route']
-    current = [row for row in state.authority['routing'] if row['session_key'] == route]
+    current = select_routes(state.authority['routing'], sid, route)
     if current and current != rows['routing']:
         raise AuthorityRefusal('admission_conflict')
     key, marker = PREFIX + sid, _marker(frozen)
@@ -90,15 +92,27 @@ def _merge(state, frozen, epoch):
     raw_put(state, key, marker)
 
 
+def _identity(frozen, cut):
+    raw = next(row['value'] for row in frozen.rows()['receipts']
+        if row['key'] == origin_source.POLICY_PREFIX + frozen.session_id)
+    binding = binding_record(json.loads(raw))
+    expected = origin_source.binding_identity(binding)
+    record = cut.runtime.record
+    if any(getattr(record, key) != value for key, value in expected.items()):
+        raise AuthorityRefusal('admission_conflict', field='retained_origin_identity')
+    return expected
+
+
 class _GuardedClient(CoordinationClient):
-    def __init__(self, ctx, sid, epoch, guard):
+    def __init__(self, ctx, sid, epoch, guard, identity):
         super().__init__(ctx.transport, ctx.coordination_owner)
-        self.sid, self.epoch, self.guard = sid, epoch, guard
+        self.sid, self.epoch, self.guard, self.identity = sid, epoch, guard, identity
 
     def call(self, path, **body):
         if path == 'worker-graph/replace':
             return super().call('runtime/bindings/typed-legacy-origin/reconcile', **body,
                 session_id=self.sid, expected_epoch=self.epoch,
+                expected_identity=self.identity,
                 **{'expected_' + key: value for key, value in self.guard.items()})
         return super().call(path, **body)
 
@@ -115,11 +129,12 @@ def publish(local, ctx, session_id, *, source_epoch, physical_epoch):
     _check_unattempted(local, session_id)  # before even a remote observation
     frozen = origin_source.read(local, ctx.coordination_owner, session_id, source_epoch)
     cut = origin_observation.read(ctx, session_id)
+    identity = _identity(frozen, cut)
     # Preflight conflict validation is side-effect-free. The guarded server
     # independently rechecks owner, typed provenance, generation and epoch.
     _merge(copy.deepcopy(cut.graph), frozen, physical_epoch)
     _begin(local, frozen, physical_epoch, cut.runtime_revisions)
-    transaction = GraphTransaction(_GuardedClient(ctx, session_id, physical_epoch, cut.runtime_revisions),
+    transaction = GraphTransaction(_GuardedClient(ctx, session_id, physical_epoch, cut.runtime_revisions, identity),
         read_only=False, preserve_epoch=True)
     transaction.run(lambda state: _merge(state, frozen, physical_epoch), write=True)
     return inspect(local, ctx, session_id, source_epoch=source_epoch)
@@ -131,6 +146,7 @@ def inspect(local, ctx, session_id, *, source_epoch):
         raise AuthorityRefusal('storage_unavailable')
     frozen = origin_source.read(local, ctx.coordination_owner, session_id, source_epoch)
     cut = origin_observation.read(ctx, session_id)
+    _identity(frozen, cut)
     if raw_get(cut.graph, PREFIX + session_id) != _marker(frozen):
         raise AuthorityRefusal('storage_unavailable', field='retained_origin_publication')
     before = cut.graph.wire()

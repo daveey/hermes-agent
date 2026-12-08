@@ -25,7 +25,8 @@ def retained(tmp_path):
     route = 'agent:main:local:' + sid
     policy = asdict(LocalSessionPolicy('cli', 'cli', '/workspace', 'm', (), '{}', '{}', '{"TERMINAL_CWD":"/workspace"}'))
     receipt = dict(profile_id=str(tmp_path), principal_id='u', request_id='r', session_id=sid,
-        route=route, entry=dict(session_id=sid, session_key=route), policy=policy)
+        route=route, entry=dict(session_id=sid, session_key=route,
+            origin=dict(platform='local',chat_type='dm',chat_id=sid,user_id='u')), policy=policy)
     # Noncanonical whitespace is retained exactly; freeze never reserializes it.
     raw = json.dumps(receipt, indent=2)
     def setup(conn):

@@ -1,0 +1,145 @@
+"""Bounded retained-origin cold preparation, without constructor activation.
+
+A fresh complete physical cut must match the exported raw closure digest. This
+is not a lease, admission grant or exact-source hydration. Consumers must still
+use the normal FIFO and claimed-note writer, never dispatch from this result.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import datetime
+
+from ...authority.bindings import SessionBinding, local_session_id
+from ...conversation.sessions import BOUNDARY_END_REASONS
+from ...core.errors import AuthorityRefusal
+from ...sqlite.authority._local import binding_record
+from . import origin_observation, origin_reconciliation, origin_source
+from .binding_rows import raw_get
+from .origin_routing import select as select_routes
+
+
+@dataclass(frozen=True)
+class RetainedOrigin:
+    binding: SessionBinding
+    policy: object
+    observation: origin_observation.OriginObservation
+
+
+def refuse(reason='storage_unavailable'):
+    raise AuthorityRefusal(reason, field='retained_origin_restore')
+
+
+def _closure(cut, owner, sid):
+    graph = cut.graph
+    marker = json.loads(raw_get(graph, origin_reconciliation.PREFIX + sid))
+    if (type(marker) is not dict or marker.keys() != {'version', 'representation', 'sha256',
+            'source_epoch', 'install_id', 'profile_home'}
+            or type(marker['version']) is not int or marker['version'] != 1
+            or marker['representation'] != 'retained_auxiliary_closure_not_source_original'
+            or marker['install_id'] != owner.install_id or marker['profile_home'] != owner.profile_home
+            or type(marker['source_epoch']) is not int or not 0 < marker['source_epoch'] < 2**63):
+        refuse()
+    binding = binding_record(json.loads(raw_get(graph, origin_source.POLICY_PREFIX + sid)))
+    if (binding.session_id != sid or binding.lineage != (sid,)
+            or binding.entry.get('session_id') != sid or binding.entry.get('session_key') != binding.route
+            or (sid != local_session_id(binding.profile_id, binding.principal_id, binding.request_id)
+                and binding.legacy_session_id != sid)):
+        refuse()
+    targets = [row for row in graph.authority['targets'] if sid in
+        (row['session_id'], row['owner_id'], row['parent_session_id'])]
+    if (len(targets) != 1 or targets[0]['session_id'] != sid or targets[0]['owner_id'] != sid
+            or targets[0]['parent_session_id'] is not None or targets[0]['route'] != binding.route):
+        refuse()
+    if targets[0]['end_reason'] == 'compression' or targets[0]['end_reason'] in BOUNDARY_END_REASONS:
+        refuse()
+    keys = origin_source.marker_keys(sid, binding.route)
+    receipts = sorted([row for row in graph.authority['receipts'] if row['key'] in keys], key=lambda row: row['key'])
+    if any(row['key'] in {*keys, origin_reconciliation.PREFIX + sid} for row in graph.metadata['entries']):
+        refuse()
+    routes = select_routes(graph.authority['routing'], sid, binding.route)
+    if len(routes) != 1:
+        refuse()
+    payload = origin_source._encode(dict(keys=keys, receipts=receipts, targets=targets, routing=routes))
+    if hashlib.sha256(payload.encode()).hexdigest() != marker['sha256']:
+        refuse()
+    frozen = origin_source.FrozenClosure(owner, sid, marker['source_epoch'], payload)
+    origin_reconciliation._identity(frozen, cut)
+    # This first cold path cannot interpret retirement/close/history/fence
+    # markers as permission. Legacy identity is the sole allowed extra marker.
+    allowed = {origin_source.POLICY_PREFIX + sid}
+    if binding.legacy_session_id is not None:
+        from .._bindings import _legacy_record_matches
+        legacy_key = origin_source.LEGACY_PREFIX + sid
+        if not _legacy_record_matches(raw_get(graph, legacy_key), session_id=sid,
+                profile_id=binding.profile_id, principal_id=binding.principal_id, legacy_session_id=sid):
+            refuse()
+        allowed.add(legacy_key)
+    if any(row['key'] not in allowed for row in receipts):
+        refuse()
+    return binding
+
+
+def validate(cut, owner, session_id, *, epoch):
+    """Pure cold-preparation verdict over one cut; no reread or mutation.
+
+    Only singleton, unleased, unambiguous queued/idle origins qualify. In-flight
+    execution is not reconstructed by cold preparation. Expired leases are judged
+    against the server's own snapshot timestamp, not the worker's wall clock.
+    """
+    try:
+        if type(epoch) is not int or not 0 < epoch < 2**63:
+            refuse('stale_epoch')
+        epochs = cut.graph.authority['epochs']
+        if len(epochs) != 1 or epochs[0]['epoch'] != epoch:
+            refuse('stale_epoch')
+        binding = _closure(cut, owner, session_id)
+        if any(row['session_id'] == session_id for row in cut.graph.authority['peers']):
+            refuse()
+        for row in cut.graph.authority['receipts']:
+            if not row['key'].startswith(origin_source.POLICY_PREFIX) or row['key'] == origin_source.POLICY_PREFIX + session_id:
+                continue
+            try:
+                other = json.loads(row['value'])
+            except (ValueError, TypeError, RecursionError):
+                # An unparseable unrelated receipt supplies no continuation.
+                continue
+            if (type(other) is dict and (session_id in other.get('lineage', [])
+                    or (type(other.get('entry')) is dict and other['entry'].get('session_id') == session_id))):
+                refuse()
+        record, facts = cut.runtime.record, cut.facts
+        if (record.session_id != session_id or record.parent_session_id is not None or record.reset_from is not None
+                or record.end_reason == 'compression' or record.end_reason in BOUNDARY_END_REASONS or facts['children']
+                or facts['conversation_id'] != session_id):
+            refuse()
+        if any(row['status'] == 'unknown' for row in facts['admissions']):
+            refuse('unknown_execution')
+        if any(row['status'] != 'queued' for row in facts['admissions']):
+            refuse('admission_conflict')
+        at = datetime.fromisoformat(facts['observed_at'])
+        if any(datetime.fromisoformat(row['expires_at']) > at for row in facts['native_turn_leases']):
+            refuse('admission_conflict')
+        if any(row['expires_at'] > at.timestamp() for row in facts['imported_turn_leases']):
+            refuse('admission_conflict')
+        workers = cut.graph.workers
+        if any(row['session_id'] == session_id and row['status'] in ('registered', 'running', 'unknown')
+                for row in workers['executions']):
+            refuse('unknown_execution')
+        if any(row['session_id'] == session_id and row['expires_at'] > at.timestamp()
+                for row in workers['compression_locks']):
+            refuse('admission_conflict')
+        if any(row['session_id'] == session_id for row in workers['handoffs']):
+            refuse()
+        from gateway.session_policy import restore_policy
+        return RetainedOrigin(binding, restore_policy(binding.policy), cut)
+    except AuthorityRefusal:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as exc:
+        raise AuthorityRefusal('storage_unavailable', field='retained_origin_restore') from exc
+
+
+def read(ctx, session_id, *, epoch):
+    """Explicit fresh cold preparation; never selected as an exception fallback."""
+    cut = origin_observation.read(ctx, session_id)
+    return validate(cut, ctx.coordination_owner, session_id, epoch=epoch)

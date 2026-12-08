@@ -5,9 +5,10 @@ admission, FIFO claim, claimed note and settlement must share one physically
 fenced owner domain. Unknown executions are never replayed. A typed projection
 is explicitly not a source original and cannot invent missing policy or targets.
 
-The current modules implement only observation and explicit retained-closure
-reconciliation. They DO NOT select a constructor, change rollback configuration,
-cold-restore a session, authorize a turn/note or provide full origin delivery.
+The current modules implement observation, explicit retained-closure
+reconciliation and a bounded cold-preparation verdict. They DO NOT select a
+constructor, change rollback configuration, publish a live session, authorize a
+turn/note or provide full origin delivery.
 Do not invoke them against a live home before coherent routing/authority assembly
 is installed and independently qualified. In particular, the source fence can
 make an old whole-index routing save fail atomically. It must not be activated
@@ -30,6 +31,9 @@ Suggested mechanism (not the only permitted implementation):
    A dedicated CP reconcile route rechecks physical owner, typed provenance,
    readiness, runtime generation/revision and unchanged exact authority epoch
    while holding the graph scopes and target row lock in one write transaction.
+   The required `expected_identity` (route, principal and chat) is derived from
+   the retained embedded origin, checked in core before the attempt journal,
+   and compared to the physical projection again under the CP target lock.
 4. The imported closure marker labels retained auxiliary provenance and carries
    its digest and source epoch. It is not a policy/source-original substitute.
    Raw retained receipt strings, targets, routes and absent marker predicates are
@@ -38,6 +42,26 @@ Suggested mechanism (not the only permitted implementation):
    ACK escapes without automatic reread or replay. A second publish refuses
    locally before any network call. Explicit `inspect` is read-only and verifies
    the marker AND complete retained closure, not the marker alone.
+6. `origin_restore.read(ctx, session_id, epoch=...)` reads one fresh complete
+   physical cut. It reconstructs and hashes the retained raw closure, validates
+   embedded origin/runtime identity, singleton target/routes and absence markers,
+   and returns a labelled `RetainedOrigin` with the decoded frozen policy. It
+   refuses reset/compression ancestry in either target or runtime, foreign
+   continuation, children, handoffs, non-queued/unknown admissions, active native
+   or imported leases, and unfinished workers. Expiry uses the server snapshot's
+   timestamp. This is cold preparation only, not an execution or source-original
+   grant; the existing FIFO/claimed-note/settlement fences remain mandatory.
+
+All three source/publication/cold boundaries share one conservative raw routing
+selector. Exactly one retained route is required for this initial path.
+Relevant duplicate identity keys refuse instead of choosing Python's
+last duplicate or SQLite JSON1's first duplicate. Source SQL triggers inspect
+every top-level session identity, including duplicate fields, so preopened old writers
+cannot insert a hidden alias. Unrelated opaque/malformed routes remain untouched.
+Predicate decoding honors SQLite JSON1's literal-NUL document terminator while
+retaining the complete raw routing cell in the closure digest. Earlier unshipped
+draft trigger definitions are deliberately not upgraded: their sealed cuts refuse
+under this stricter version. No production home has activated this draft path.
 
 There is deliberately no automatic unfreeze or retry. A crash even before HTTP
 can leave a conservative attempted hold. Any future rollback/release must prove
@@ -56,11 +80,14 @@ Verification:
     scripts/run_tests.sh tests/persistence/aurora/test_origin_source.py \
       tests/persistence/aurora/test_origin_reconciliation.py \
       tests/persistence/aurora/test_origin_observation.py \
+      tests/persistence/aurora/test_origin_routing.py \
+      tests/persistence/aurora/test_origin_restore.py \
       tests/persistence/aurora/test_typed_legacy_runtime.py
 
 The CP companion's opt-in `test_origin_core_reconciliation_composed.py` uses this
 checkout via `HERMES_ORIGIN_CORE_ROOT`, authenticated TCP and disposable PostgreSQL.
 It proves retained publication and controlled post-COMMIT ACK discard without
-changing unknown admissions/messages/session rows. It does not prove cold restore
-or the normal origin-admission/claim/note/settlement path. Those remain mandatory
+changing unknown admissions/messages/session rows. Queued positive and unknown
+negative cases also exercise fresh cold preparation. It does not prove live cold
+restore or the normal origin-admission/claim/note/settlement path. Those remain mandatory
 before enabling this path or reporting delivery repaired.

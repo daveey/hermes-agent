@@ -13,6 +13,7 @@ from typing import Never
 
 from ...authority.bindings import local_session_id
 from ...core.errors import AuthorityRefusal
+from ...core.keys import profile_from_session_key_namespace
 from ...gateway.routing import route_namespace
 from ...sqlite.authority._binding_history import BINDING_PREFIX
 from ...sqlite.authority._local import binding_record
@@ -22,6 +23,7 @@ from ...sqlite.conversation._store.retirement import RETIRED_PREFIX, VIEWER_CLOS
 from ...sqlite.gateway._routes import route_fence_key
 from .._local import table_exists
 from .transaction import Owner
+from .origin_routing import select as select_routes
 
 TABLE = 'retained_origin_custody_v1'
 
@@ -33,6 +35,19 @@ def refuse() -> Never:
 def marker_keys(sid, route):
     return sorted({prefix + sid for prefix in (POLICY_PREFIX, BINDING_PREFIX, LEGACY_PREFIX,
         RETIRED_PREFIX, VIEWER_CLOSE_PREFIX)} | {route_fence_key(ns, sid) for ns in ('main', route_namespace(route))})
+
+
+def binding_identity(binding):
+    expected = dict(session_key=binding.route, user_id=binding.principal_id,
+        chat_id=binding.legacy_session_id or binding.session_id)
+    origin = binding.entry.get('origin')
+    if (type(origin) is not dict or origin.get('platform') != 'local' or origin.get('chat_type') != 'dm'
+            or origin.get('user_id') != expected['user_id'] or origin.get('chat_id') != expected['chat_id']):
+        refuse()
+    profile = profile_from_session_key_namespace(route_namespace(binding.route))
+    if origin.get('profile') not in (None, '', profile):
+        refuse()
+    return expected
 
 
 @dataclass(frozen=True)
@@ -53,7 +68,7 @@ def _triggers():
         'state_meta': lambda r: f"EXISTS(SELECT 1 FROM {TABLE} f,json_each(f.keys_json) k WHERE k.value={r}.key)",
         'coordination': lambda r: f"({r}.namespace='state_meta' AND EXISTS(SELECT 1 FROM {TABLE} f,json_each(f.keys_json) k WHERE k.value={r}.key))",
         'binding_targets': lambda r: f"EXISTS(SELECT 1 FROM {TABLE} f WHERE f.session_id={r}.session_id OR f.session_id={r}.owner_id OR f.session_id={r}.parent_session_id)",
-        'gateway_routing': lambda r: f"EXISTS(SELECT 1 FROM {TABLE} f WHERE f.route={r}.session_key OR f.session_id=CASE WHEN json_valid({r}.entry_json) THEN json_extract({r}.entry_json,'$.session_id') END)",
+        'gateway_routing': lambda r: f"EXISTS(SELECT 1 FROM {TABLE} f WHERE f.route={r}.session_key OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid({r}.entry_json) THEN {r}.entry_json ELSE '{{}}' END) j WHERE substr(j.key,1,10)='session_id' AND length(j.key)=10 AND j.value=f.session_id))",
     }
     result = {}
     for table, test in tests.items():
@@ -105,6 +120,7 @@ def _capture(conn, sid):
                     and binding.legacy_session_id != sid)):
             refuse()
         restore_policy(binding.policy)
+        binding_identity(binding)
         if binding.legacy_session_id is not None:
             from .._bindings import _legacy_record_matches
             legacy = conn.execute('SELECT value FROM state_meta WHERE key=?', (LEGACY_PREFIX + sid,)).fetchone()
@@ -125,13 +141,9 @@ def _capture(conn, sid):
         receipts = [dict(row) for row in conn.execute(f'SELECT key,value FROM state_meta WHERE key IN ({marks}) ORDER BY key', keys)]
         if any(type(row['value']) is not str for row in receipts):
             refuse()
-        routes = [dict(row) for row in conn.execute('SELECT * FROM gateway_routing WHERE session_key=? '
-            "OR CASE WHEN json_valid(entry_json) THEN json_extract(entry_json,'$.session_id') END=? ORDER BY scope,session_key",
-            (binding.route, sid))]
-        for row in routes:
-            entry = json.loads(row['entry_json'])
-            if row['session_key'] != binding.route or entry['session_id'] != sid or entry['session_key'] != binding.route:
-                refuse()
+        routes = select_routes(conn.execute('SELECT * FROM gateway_routing ORDER BY scope,session_key'), sid, binding.route)
+        if len(routes) != 1:
+            refuse()
         return dict(keys=keys, receipts=receipts, targets=targets, routing=routes)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
         raise AuthorityRefusal('storage_unavailable', field='retained_origin_custody') from exc
