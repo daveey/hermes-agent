@@ -10,11 +10,13 @@ from pathlib import Path
 import contextlib
 import json
 import os
+import plistlib
 import shlex
 import subprocess
 import sys
 import time
 from xml.sax.saxutils import escape
+from xml.parsers.expat import ExpatError
 from datetime import UTC
 
 from hermes_cli import gateway_service_owner
@@ -489,14 +491,35 @@ _PLIST_PATH_TAIL = "__HERMES_SHELL_PATH__"
 
 
 def normalize_plist_path_for_comparison(text: str) -> str:
-    """Mask only the shell-derived PATH tail so the Hermes-owned prefix stays comparable.
+    """Mask a verified sync gate and shell-derived PATH tail, retaining all other drift.
 
     Blanking the whole payload (the previous rule) also hid the pm-managed Node dir, so a Node update
     left the installed plist "current" forever (#144735).
     """
     import re
     from html import unescape
+    from hermes_cli.gateway_runtime_service_identity import _launchd_command, unwrap_sync_launcher, verify_launchd_plist
 
+    definition = plistlib.loads(text.encode("utf-8"))
+    if not isinstance(definition, dict):
+        raise ValueError("the plist is not a dictionary")
+    argv = definition.get("ProgramArguments", [])
+    if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+        raise ValueError("the plist ProgramArguments is not a list of strings")
+    home = _gw().get_hermes_home()
+    command, wrapped = unwrap_sync_launcher(argv, home)
+    if wrapped:
+        # Do not mask a foreign lock/home or an unverified inner command as harmless drift.
+        verify_launchd_plist(definition, _gw().get_launchd_label(), home)
+        command, _ = _launchd_command(argv, home)
+        definition["ProgramArguments"] = command
+        if "Program" in definition:
+            definition["Program"] = command[0]
+        # Sync stamps the native job name for the launcher's exit-timeout probe.
+        env = definition["EnvironmentVariables"]
+        if env.get("HERMES_LAUNCHD_LABEL") == definition["Label"]:
+            del env["HERMES_LAUNCHD_LABEL"]
+    text = plistlib.dumps(definition).decode("utf-8")
     keep = len(service_path_prefix_entries())
     managed_node_prefix = str(_gw().get_hermes_home() / "tools" / "node-")
 
@@ -521,7 +544,20 @@ def launchd_plist_is_current() -> bool:
         return False
     installed = plist_path.read_text(encoding="utf-8-sig")
     norm = _gw()._normalize_launchd_plist_for_comparison
-    return norm(installed) == norm(_gw().generate_launchd_plist())
+    try:
+        installed_normalized = norm(installed)
+        expected = _gw().generate_launchd_plist()
+        from hermes_cli.gateway_runtime_service_identity import _launchd_command, unwrap_sync_launcher
+        # Sync's signed Python gate replaces osascript on managed Macs. Only a
+        # validated gate permits comparing against the generated command beneath it.
+        _, wrapped = unwrap_sync_launcher(plistlib.loads(installed.encode()).get("ProgramArguments", []), _gw().get_hermes_home())
+        if wrapped:
+            definition = plistlib.loads(expected.encode())
+            definition["ProgramArguments"], _ = _launchd_command(definition["ProgramArguments"], _gw().get_hermes_home())
+            expected = plistlib.dumps(definition).decode()
+        return installed_normalized == norm(expected)
+    except (ValueError, plistlib.InvalidFileException, ExpatError):
+        return False
 
 
 def _spawn_deferred_launchd_reload(

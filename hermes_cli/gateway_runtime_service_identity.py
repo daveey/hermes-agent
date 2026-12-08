@@ -318,17 +318,41 @@ def verify_systemd(props: dict[str, str], manager_env: str, home: Path, *, syste
 
 
 def _verify_launchd_argv(argv: list[str], home: Path) -> None:
-    command, wrapped = _launchd_command(argv)
+    command, wrapped = _launchd_command(argv, home)
     verify_gateway_argv(command, home, wrapped=wrapped)
 
 
-def _launchd_command(argv: list[str]) -> tuple[list[str], bool]:
-    """``(command, wrapped)``: the command the launchd job runs, and whether it came out of the Local
-    Network wrapper (gateway_launchd.launchd_program_arguments, #71206). The wrapper is accepted only when
+def unwrap_sync_launcher(argv: list[str], home: Path) -> tuple[list[str], bool]:
+    """Strip only hermes-sync's fixed Python launcher prefix, bound to this home/root.
+
+    Named profiles may share the root home's stable launcher, but the lock selected by
+    --home must still belong to the requested profile, not merely the same install.
+    """
+    if len(argv) < 2 or Path(argv[1]).name != "hermes-gateway-launcher":
+        return argv, False
+    if (len(argv) < 6 or not Path(argv[0]).is_absolute()
+            or not _PYTHON_EXECUTABLE.fullmatch(Path(argv[0]).name.lower())
+            or argv[2:3] != ["--home"] or argv[4:5] != ["--"]
+            or any(char in arg for arg in argv[:5] for char in "$`;|&<>\r\n\x00")):
+        _unverified("the hermes-sync launcher prefix is not the installed format")
+    resolved = home.resolve()
+    root = resolved.parent.parent if resolved.parent.name == "profiles" else resolved
+    launcher = _absolute(argv[1])
+    if launcher not in {(base / "bin" / "hermes-gateway-launcher").resolve() for base in (resolved, root)}:
+        _unverified("the hermes-sync launcher belongs to another home/root")
+    verify_home(home, argv[3])
+    return argv[5:], True
+
+
+def _launchd_command(argv: list[str], home: Path) -> tuple[list[str], bool]:
+    """``(command, wrapped)`` after the sync gate and/or Local Network wrapper.
+
+    The Local Network wrapper (gateway_launchd.launchd_program_arguments, #71206) is accepted only when
     the installer regenerates it byte for byte from the inner command and the two log paths it carries,
     so no shell operator, substitution, extra JXA or foreign osascript rides along."""
+    argv, wrapped = unwrap_sync_launcher(argv, home)
     if argv[:1] != ["/usr/bin/osascript"]:
-        return argv, False
+        return argv, wrapped
     from hermes_cli.gateway_launchd import launchd_program_arguments
     # Recover the inputs, then let the installer rebuild the whole argv: the comparison is the check.
     script, opener = argv[-1], "$.system("
