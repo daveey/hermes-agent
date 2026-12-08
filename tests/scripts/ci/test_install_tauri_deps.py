@@ -139,6 +139,28 @@ def test_acquisition_failure_is_not_success_or_unbounded_retry(installer, update
     assert len([r for r in rows if "args" in r]) == count
 
 
+@pytest.mark.parametrize("filename,template", [
+    ("sources.list", "deb {uri} noble main universe\n"),
+    ("sources.list.d/ubuntu.sources", "Types: deb\nURIs: {uri}\nSuites: noble noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"),
+])
+def test_blacksmith_mirror_indirection_routes_without_modifying_runner(installer, filename, template):
+    run, sources, *_ = installer
+    uri = "mirror+file:/etc/apt/blacksmith-ubuntu-mirrors.txt"
+    original = template.format(uri=uri)
+    (sources / filename).write_text(original)
+    unrelated = (
+        "deb mirror+file:/etc/apt/vendor-mirrors.txt noble main\n"
+        "deb mirror+file:/etc/apt/blacksmith-ubuntu-mirrors.txt.backup noble main\n"
+    )
+    (sources / "sources.list.d/vendor.list").write_text(unrelated)
+    result, rows = run(workflow=True)
+    assert result.returncode == 0, result.stderr
+    for call in [r for r in rows if "args" in r]:
+        actual = call["main"] if filename == "sources.list" else call["parts"]["ubuntu.sources"]
+        assert actual == template.format(uri="https://archive.ubuntu.com/ubuntu")
+        assert call["parts"]["vendor.list"] == unrelated
+
+
 def test_deb822_only_image_runs_actual_workflow_command(installer):
     run, sources, *_ = installer
     (sources / "sources.list").unlink()

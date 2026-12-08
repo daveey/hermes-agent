@@ -12,7 +12,10 @@ mkdir "$work/sources.list.d"
 copy_source() {
   # Preserve suites, components, Signed-By and unrelated repositories. Both
   # cloud mirrors stalled on the Rust lane; use Ubuntu's signed archive instead.
+  # Blacksmith images also hide the same cloud hosts behind a mirror+file URI.
+  # Replace only that known Ubuntu list; never mutate the runner's mirror file.
   sed -E \
+    -e 's@mirror\+file:/etc/apt/blacksmith-ubuntu-mirrors\.txt([[:space:]]|$)@https://archive.ubuntu.com/ubuntu\1@g' \
     -e 's@https?://([a-z0-9-]+\.)?ec2\.archive\.ubuntu\.com(/|[[:space:]]|$)@https://archive.ubuntu.com\2@g' \
     -e 's@https?://azure\.archive\.ubuntu\.com(/|[[:space:]]|$)@https://archive.ubuntu.com\1@g' \
     "$1" > "$2"
