@@ -111,7 +111,9 @@ def test_status_compares_inside_validated_sync_gate(sync_plist, tmp_path, monkey
     # Use precisely the currently generated inner argv, including its Local Network wrapper.
     definition["ProgramArguments"][5:] = plistlib.loads(gw.generate_launchd_plist().encode())["ProgramArguments"]
     if case in {"signed_gate", "wrong_label_env", "foreign_env"}:
-        definition["ProgramArguments"][5:] = _launchd_gateway_command(tmp_path, monkeypatch, store=True)
+        from hermes_cli.gateway_launchd import _timestamped_stderr_gateway_command
+        definition["ProgramArguments"][5:] = _timestamped_stderr_gateway_command(
+            _home / "logs/gateway.error.log", external_supervisor=True)
         definition["EnvironmentVariables"]["HERMES_LAUNCHD_LABEL"] = "ai.hermes.gateway"
     if case == "wrong_label_env":
         definition["EnvironmentVariables"]["HERMES_LAUNCHD_LABEL"] = "ai.hermes.foreign"
