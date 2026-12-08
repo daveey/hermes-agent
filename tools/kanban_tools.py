@@ -82,7 +82,6 @@ def _is_dispatcher_owned_worker() -> bool:
     return _delegation_ctx("is_dispatcher_owned_worker_context", True)
 
 
-_NON_DAG_MUTATING_WORKER_ROLES = frozenset({"", "worker", "builder"})
 _DAG_MUTATION_TOOLS = frozenset({"kanban_create", "kanban_depend_on", "kanban_link"})
 _WORKER_CANNOT_MUTATE_DAG_ERROR = kanban_aurora_tools.WORKER_CANNOT_MUTATE_DAG_ERROR
 
@@ -100,13 +99,7 @@ def _worker_env_task_id(env: Optional[Mapping[str, str]] = None) -> str:
 
 def _is_restricted_builder_worker_env(env: Optional[Mapping[str, str]] = None) -> bool:
     """True when a dispatcher-owned Aurora builder/worker card run must not mutate the DAG."""
-    if not kanban_aurora_tools.aurora_tools_enabled(env=env):
-        return False
-    src = os.environ if env is None else env
-    if not _worker_env_task_id(src) or not _is_dispatcher_owned_worker():
-        return False
-    role = str(src.get("HERMES_WORKER_CARD_ROLE") or "worker").strip().lower()
-    return role in _NON_DAG_MUTATING_WORKER_ROLES
+    return kanban_aurora_tools.is_restricted_builder_worker_env(env=env)
 
 
 def _visible(*, to_env_worker: bool) -> bool:

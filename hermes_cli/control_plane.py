@@ -175,7 +175,17 @@ class _BaseAuroraClient:
         card_id = str(raw_card_id or "").strip()
         if not card_id:
             return {}
-        role = str(src_env.get("HERMES_WORKER_CARD_ROLE") or "worker").strip() or "worker"
+        raw_role = src_env.get("HERMES_WORKER_CARD_ROLE")  # health: allow HX002 -- propagate leased worker card role to Aurora CP DAG mutation fence
+        if raw_role is not None:
+            role = str(raw_role).strip() or "worker"
+        else:
+            from hermes_cli.kanban_aurora_tools import resolve_worker_card_role
+
+            role = resolve_worker_card_role(
+                env=self._env,
+                base_url=self.base_url,
+                token=self._auth_token(),
+            )
         return {
             "X-Hermes-Worker-Card-Id": card_id,
             "X-Hermes-Worker-Role": role,

@@ -883,3 +883,69 @@ def test_worker_card_id_and_role_headers_stamped_on_aurora_clients(aurora_server
     AuroraKanbanClient(aurora_server.url, api_token="tok").create_card({"title": "C", "lane": "hermes"})
     assert aurora_server.requests[-1][3]["worker_card_id"] == "t_worker_card"
     assert aurora_server.requests[-1][3]["worker_role"] == "builder"
+
+
+def test_pre_restart_worker_daemon_falls_back_to_aurora_card_metadata_role(
+    aurora_server, monkeypatch, no_sqlite
+):
+    from hermes_cli import kanban_aurora_tools as kat
+    from tools import kanban_tools as kt
+    from tools.registry import invalidate_check_fn_cache, registry
+    from tools.schemas import get_tool_definitions
+
+    aurora_server.cards["t_promoter"] = {
+        "id": "t_promoter",
+        "title": "Approved promoter card on pre-restart worker daemon",
+        "status": "running",
+        "priority": 10,
+        "lane": "chromax",
+        "current_run_id": aurora_server.run_id,
+        "metadata": {"role": "promoter"},
+    }
+    kat._WORKER_CARD_ROLE_CACHE.clear()
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", aurora_server.url)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_promoter")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", aurora_server.run_id)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", aurora_server.lease_token)
+    monkeypatch.delenv("HERMES_WORKER_CARD_ROLE", raising=False)
+
+    assert kt._is_restricted_builder_worker_env() is False
+    invalidate_check_fn_cache()
+    defs = get_tool_definitions(["file"], quiet_mode=True, skip_tool_search_assembly=True)
+    visible_kanban = {
+        row["function"]["name"]
+        for row in defs
+        if row["function"]["name"].startswith("kanban_")
+    }
+    assert {"kanban_create", "kanban_depend_on", "kanban_link"} <= visible_kanban
+
+    # Repeated checks hit the in-process (base_url, card_id) role cache without re-fetching
+    assert kt._is_restricted_builder_worker_env() is False
+    get_reqs_before_create = [
+        (m, p) for m, p, _q, _extra in aurora_server.requests if m == "GET" and p == "/v1/cards/t_promoter"
+    ]
+    assert len(get_reqs_before_create) == 1
+
+    created = json.loads(registry.dispatch("kanban_create", {"title": "Approved builder slice", "lane": "chromax"}))
+    assert created["ok"] is True
+    post_reqs = [
+        extra for m, p, _q, extra in aurora_server.requests if m == "POST" and p == "/v1/cards"
+    ]
+    assert post_reqs[-1]["worker_card_id"] == "t_promoter"
+    assert post_reqs[-1]["worker_role"] == "promoter"
+
+    # Transient lookup errors (e.g. missing card 404 / timeout) degrade safely without poisoning the cache
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_transient_promoter")
+    assert kt._is_restricted_builder_worker_env() is True
+    assert (aurora_server.url.rstrip("/"), "t_transient_promoter") not in kat._WORKER_CARD_ROLE_CACHE
+    aurora_server.cards["t_transient_promoter"] = {
+        "id": "t_transient_promoter",
+        "title": "Recovered promoter card",
+        "status": "running",
+        "priority": 10,
+        "lane": "chromax",
+        "current_run_id": aurora_server.run_id,
+        "metadata": {"role": "promoter"},
+    }
+    assert kt._is_restricted_builder_worker_env() is False

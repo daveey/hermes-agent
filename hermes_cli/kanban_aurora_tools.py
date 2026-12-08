@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from typing import Any, Callable, Mapping, Optional
 
 from agent.delegation_context import is_dispatcher_owned_worker_context
@@ -53,6 +54,9 @@ _DAG_MUTATION_TOOLS = frozenset({
     "kanban_link",
 })
 _NON_DAG_MUTATING_WORKER_ROLES = frozenset({"", "worker", "builder"})
+_WORKER_CARD_ROLE_CACHE: dict[tuple[str, str], str] = {}
+_WORKER_CARD_ROLE_CACHE_MAX = 64
+_ROLE_LOOKUP_STATE = threading.local()
 WORKER_CANNOT_MUTATE_DAG_ERROR = (
     "worker_cannot_mutate_dag: builder workers own their assigned card end-to-end and cannot "
     "create review/prerequisite cards or add dependency edges. Deliver in-card, or call "
@@ -84,6 +88,62 @@ def aurora_tools_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     return bool(control_plane.configured_url(env=src_env))
 
 
+def resolve_worker_card_role(
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    base_url: Optional[str] = None,
+    token: Optional[str] = None,
+) -> str:
+    """Resolve the active leased worker card's role, falling back to cached CP card metadata when unset.
+
+    Pre-restart worker daemons export ``HERMES_CONTROL_PLANE_CARD_ID`` / ``RUN_ID`` / ``LEASE_TOKEN``
+    without ``HERMES_WORKER_CARD_ROLE``. Consulting ``GET /v1/cards/{tid}`` once per ``(base_url, tid)``
+    preserves ``kanban_create`` / ``kanban_depend_on`` visibility and ``X-Hermes-Worker-Role`` headers
+    for legitimate meta-role cards (``promoter``, ``retro``, ``accelerate``, ``repo-manager``) during
+    rolling worker upgrades.
+    """
+    src_env = os.environ if env is None else env
+    raw_role = src_env.get("HERMES_WORKER_CARD_ROLE")  # health: allow HX002 -- Aurora worker daemon runtime card-role binding
+    if raw_role is not None:
+        return (str(raw_role).strip() or "worker").lower()
+    tid = _env_task_id(src_env)
+    run_id, lease_token = _lease_creds(tid, tid, src_env)
+    if not (tid and run_id and lease_token and aurora_tools_enabled(env=env)):
+        return "worker"
+    read_file = env is None
+    eff_url = str(base_url or control_plane.configured_url(env=env, read_file=read_file) or "").rstrip("/")
+    if not eff_url:
+        return "worker"
+    cache_key = (eff_url, tid)
+    cached = _WORKER_CARD_ROLE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    active_keys: set[tuple[str, str]] = getattr(_ROLE_LOOKUP_STATE, "active_keys", None) or set()
+    if cache_key in active_keys:
+        return "worker"
+    active_keys.add(cache_key)
+    _ROLE_LOOKUP_STATE.active_keys = active_keys
+    try:
+        eff_token = token if token is not None else control_plane.configured_token(env=env, read_file=read_file)
+        card = ControlPlaneClient(eff_url, token=eff_token, env=env, timeout=2.0).get_card(tid)
+    except (ControlPlaneError, OSError, ValueError):
+        return "worker"
+    finally:
+        active_keys.discard(cache_key)
+    resolved = "worker"
+    meta = card.get("metadata") if isinstance(card, Mapping) else None
+    if isinstance(meta, Mapping):
+        db_role = str(meta.get("role") or "").strip().lower()
+        if db_role:
+            resolved = db_role
+        elif meta.get("non_blocking") is True:
+            resolved = "non_blocking"
+    if len(_WORKER_CARD_ROLE_CACHE) >= _WORKER_CARD_ROLE_CACHE_MAX and cache_key not in _WORKER_CARD_ROLE_CACHE:
+        _WORKER_CARD_ROLE_CACHE.pop(next(iter(_WORKER_CARD_ROLE_CACHE)), None)
+    _WORKER_CARD_ROLE_CACHE[cache_key] = resolved
+    return resolved
+
+
 def is_restricted_builder_worker_env(env: Optional[Mapping[str, str]] = None) -> bool:
     """True when an Aurora dispatcher-owned builder/worker card run must not mutate the DAG."""
     if not aurora_tools_enabled(env=env):
@@ -91,8 +151,7 @@ def is_restricted_builder_worker_env(env: Optional[Mapping[str, str]] = None) ->
     src_env = os.environ if env is None else env
     if not _env_task_id(src_env) or not is_dispatcher_owned_worker_context():
         return False
-    role = str(src_env.get("HERMES_WORKER_CARD_ROLE") or "worker").strip().lower()
-    return role in _NON_DAG_MUTATING_WORKER_ROLES
+    return resolve_worker_card_role(env=env) in _NON_DAG_MUTATING_WORKER_ROLES
 
 
 def _err(message: str, **extra: Any) -> str:
