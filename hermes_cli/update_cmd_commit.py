@@ -93,6 +93,7 @@ POST_MOVE_MODULES = (
     "gateway.status",
     "hermes_cli.config_backups",
     "hermes_cli.gateway",
+    "hermes_cli.gateway_runtime_service_identity",
     "hermes_cli.gateway_runtime_start",
     "hermes_cli.gateway_windows",
     "hermes_cli.github_api",
