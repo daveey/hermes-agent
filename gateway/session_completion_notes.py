@@ -146,7 +146,7 @@ async def note_if_unviewed(authority, ref, row):
     if append_claimed is not None:
         write = partial(append_claimed, target, row['admission_id'], row['payload']['text'],
                         descriptor.get('display_kind', 'internal_notification'), metadata,
-                        epoch=authority.epoch, generation=row['generation'], claimed_session_id=row['session_id'])
+                        epoch=authority.epoch, generation=row['generation'], claimed_session_id=row['target_session_id'])
     else:
         write = partial(messages.append_completion_note, target, row['admission_id'], row['payload']['text'],
                         descriptor.get('display_kind', 'internal_notification'), metadata)

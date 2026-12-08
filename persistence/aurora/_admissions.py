@@ -259,6 +259,7 @@ class AuroraAdmissions(UnsupportedRepository):
         session_id: str,
         gate: AdmissionGate = None,
         head: str | None | AnyHead = ANY_HEAD,
+        retained_origin_guard: dict | None = None,
     ) -> ClaimedAdmission | Literal[False] | None:
         ctx: Context = self._ctx
         ctx.require_writable()
@@ -279,6 +280,10 @@ class AuroraAdmissions(UnsupportedRepository):
             return None
 
         body: dict[str, Any] = {"epoch": epoch, "profile_name": ctx.profile, **ctx.runtime_fields()}
+        if retained_origin_guard is not None:
+            if ctx.coordination_owner is None:
+                raise AuthorityRefusal('owner_mismatch')
+            body['retained_origin_guard'] = retained_origin_guard
         if ctx.coordination_owner is not None:
             decided = gate() if callable(gate) else gate
             body.update(gate=asdict(decided) if decided is not None else None, expect_empty=head is None)

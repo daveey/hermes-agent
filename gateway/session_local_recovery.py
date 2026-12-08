@@ -189,6 +189,10 @@ def restorable_receipt(authority, sid):
     """*sid*'s receipt and entry once ``restore_local_session``'s checks on the stored receipt pass,
     judged read-only: ``owned_receipt`` plus the stored policy and lineage. A compression catch-up
     still to adopt is judged as the restore would commit it (``bindings.restorable``)."""
+    from gateway.session_retained_origin import prepare
+    retained = prepare(authority, sid)
+    if retained is not None:
+        return retained[0], retained[3]
     from gateway.session_local_adoption import _binding
     from gateway.session_policy import restore_policy
     receipt, source, route, entry = owned_receipt(authority, sid)
@@ -252,6 +256,10 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     """
     from gateway.session_policy import restore_policy
     try:
+        from gateway.session_retained_origin import prepare
+        retained = prepare(authority, sid)
+        if retained is not None:
+            return retained
         # The catch-up writes, so the receipt as stored must already be this owner's (#140060).
         receipt, source, route, entry = owned_receipt(authority, sid)
         adopted = _with_untracked_compression(authority, sid, receipt) if catch_up else receipt
@@ -357,6 +365,8 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 raise AuthorityRefusal('admission_conflict')
             else:
                 current.session_id = target
+    authority.sessions[sid].retained_origin = receipt.get('_retained_origin') is True
+    authority.sessions[sid].retained_origin_guard = receipt.get('_retained_guard')
     return SessionRef(authority.profile_id, sid)
 
 

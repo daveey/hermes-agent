@@ -22,10 +22,11 @@ def retained(tmp_path):
     local = LocalCoordination(tmp_path, read_only=False)
     owner = Owner('a' * 32, str(tmp_path))
     sid = local_session_id(str(tmp_path), 'u', 'r')
-    route = 'agent:main:local:' + sid
+    route = 'agent:main:local:dm:' + sid
     policy = asdict(LocalSessionPolicy('cli', 'cli', '/workspace', 'm', (), '{}', '{}', '{"TERMINAL_CWD":"/workspace"}'))
     receipt = dict(profile_id=str(tmp_path), principal_id='u', request_id='r', session_id=sid,
         route=route, entry=dict(session_id=sid, session_key=route,
+            created_at='2026-01-01T00:00:00+00:00', updated_at='2026-01-01T00:00:00+00:00',
             origin=dict(platform='local',chat_type='dm',chat_id=sid,user_id='u')), policy=policy)
     # Noncanonical whitespace is retained exactly; freeze never reserializes it.
     raw = json.dumps(receipt, indent=2)

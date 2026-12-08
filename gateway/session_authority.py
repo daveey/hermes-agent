@@ -114,6 +114,8 @@ class LiveSession:
     # Set while a plugin's turn waits for the session's background work (run_plugin_injection
     # ``admission_turn_scope``): a person's input queued behind it sets it and ends that wait.
     background_wait: threading.Event | None = None
+    retained_origin: bool = False  # explicitly qualified non-original local receipt
+    retained_origin_guard: dict | None = None
 
     def __post_init__(self):
         self.controls = PendingControls(self.event_stream)
@@ -230,7 +232,8 @@ class SessionAuthority:
             raise AuthorityRefusal('profile_mismatch')
         if capability not in actor.capabilities:
             raise AuthorityRefusal('permission_denied')
-        if ref.session_id not in self.sessions:
+        from gateway.session_retained_origin import restore_if_selected
+        if ref.session_id not in self.sessions and not restore_if_selected(self, ref.session_id):
             store = authority_persistence(self)
             row = store.sessions.get(ref.session_id)
             if row is None:
@@ -358,7 +361,10 @@ class SessionAuthority:
         return sorted(rows.values(), key=lambda row: row['seq'])
 
     def _handle(self, ref):
-        row = authority_persistence(self).sessions.get(ref.session_id)
+        sessions = authority_persistence(self).sessions
+        observe = getattr(sessions, 'runtime_observation', None)
+        observation = observe(ref.session_id) if observe is not None else None
+        row = observation.record if observation is not None else sessions.get(ref.session_id)
         if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
             raise AuthorityRefusal('not_found')
         pending = self._pending_rows(ref)
@@ -1196,7 +1202,13 @@ class SessionAuthority:
                 raise AuthorityRefusal('unknown_execution')
             first = next((row for row in pending if row['status'] == 'queued'), None)
             from gateway.config import Platform
-            if live.source.platform == Platform.LOCAL:
+            retained_note = False
+            if first is not None and live.source.platform == Platform.LOCAL:
+                from gateway.session_local_recovery import restore_local_session
+                restore_local_session(self, ref.session_id)
+                from gateway.session_retained_origin import require_note_head
+                retained_note = require_note_head(live, first)
+            if live.source.platform == Platform.LOCAL and not live.retained_origin:
                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
                 # turn boundary.
                 from gateway.session_deferred_pick import apply_deferred_pick
@@ -1206,8 +1218,6 @@ class SessionAuthority:
                 await apply_pending_workspace(self, ref, live)
                 await apply_deferred_pick(self, ref, live)
             if first is not None and live.source.platform == Platform.LOCAL:
-                from gateway.session_local_recovery import restore_local_session
-                restore_local_session(self, ref.session_id)
                 if first['request_id'].startswith('hosted:'):
                     from gateway.session_hosted_transport import check_remote_hosted_admission
                     if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):
@@ -1229,7 +1239,8 @@ class SessionAuthority:
                 # Editor MCP schema drift re-freezes here, at this admission's start (a turn boundary),
                 # once the head is authorized: a refused head spawns no server and commits no change.
                 from gateway.session_local_mcp import refreeze_editor_mcp
-                await refreeze_editor_mcp(self, ref, live)
+                if not retained_note:
+                    await refreeze_editor_mcp(self, ref, live)
                 # The first real turn reopens a finalized row (#85303): mounts are reads, and
                 # SessionStore would route a stamped row as stale onto a FRESH session. A write: off-loop,
                 # tracked so retirement and the shutdown close gate count it.
@@ -1288,8 +1299,9 @@ class SessionAuthority:
                                 await asyncio.sleep(1.0)
                         raise
                 return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
+            claim_args = {'retained_origin_guard': live.retained_origin_guard} if retained_note else {}
             row = await tracked_write(self, lambda: store.admissions.claim(
-                epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(), head=head), then=stamp)
+                epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(), head=head, **claim_args), then=stamp)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.
             return (False if row is None and live.rescan else row), first
