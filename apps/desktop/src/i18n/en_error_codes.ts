@@ -145,8 +145,8 @@ export const enErrorCodes: ThreadCopy['errorCodes'] = {
     body: "Hermes couldn't save this conversation. Free up space, then retry."
   },
   session_persistence_failed: {
-    title: 'Session persistence error',
-    body: 'Hermes could not persist this session. Check session storage / Control Plane availability before retrying.'
+    title: 'Conversation storage error',
+    body: 'Hermes could not save this conversation. Check storage / Control Plane availability before retrying.'
   },
   // Nous free tier. The body is normally the backend's own sentence (it names the wait
   // and the way forward); these bodies stand in for an older backend that sent none.
