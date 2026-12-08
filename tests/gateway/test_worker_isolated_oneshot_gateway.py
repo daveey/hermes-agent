@@ -242,6 +242,7 @@ async def test_isolated_worker_start_gateway_skips_heavy_subsystems(
 ) -> None:
     import tempfile
     import shutil
+    import hermes_startup_watchdog as watchdog
 
     short_root = Path(tempfile.mkdtemp(prefix="hiso-")).resolve()
     home = short_root / "home"
@@ -266,6 +267,8 @@ async def test_isolated_worker_start_gateway_skips_heavy_subsystems(
     observed_ready: dict = {}
 
     async def verify_and_stop(runner):
+        assert handle is not None and handle.disarmed
+        assert runner._gateway_loop is asyncio.get_running_loop()
         observed_ready["state"] = runner.session_runtime_descriptor.get("state")
         observed_ready["platforms"] = list(runner.config.platforms.keys())
         observed_ready["adapters"] = list(runner.adapters.keys())
@@ -275,6 +278,9 @@ async def test_isolated_worker_start_gateway_skips_heavy_subsystems(
         )
 
     monkeypatch.setattr(run_runtime, "wait_gateway_runtime", verify_and_stop)
+    monkeypatch.delenv(watchdog.ENV_STARTUP_WATCHDOG, raising=False)
+    watchdog._reset_for_tests()
+    handle = watchdog.arm_startup_watchdog(timeout_s=60)
     try:
         verdict = await asyncio.wait_for(run_bootstrap.start_gateway(cfg, idle_exit=True), timeout=30.0)
         assert verdict is True
@@ -283,4 +289,7 @@ async def test_isolated_worker_start_gateway_skips_heavy_subsystems(
         assert observed_ready["platforms"] == []
         assert observed_ready["adapters"] == []
     finally:
+        watchdog._reset_for_tests()
+        if handle is not None:
+            handle.join(timeout=2)
         shutil.rmtree(short_root, ignore_errors=True)

@@ -912,8 +912,8 @@ class GatewayStartupMixin:
                     _sigusr2, file=self._open_faulthandler_log(), all_threads=True, chain=False,
                 )
 
-    async def _start_log_startup_environment(self) -> None:
-        """Bind the gateway loop, disarm the startup watchdog, and log the startup environment."""
+    def _start_bind_gateway_loop(self) -> None:
+        """Hand startup liveness to the running loop, including lightweight worker boots."""
         try:
             self._gateway_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -925,6 +925,10 @@ class GatewayStartupMixin:
             with _log_suppressed(logging.DEBUG, "Startup watchdog disarm failed", exc_info=True):
                 from hermes_startup_watchdog import disarm_startup_watchdog
                 disarm_startup_watchdog()
+
+    async def _start_log_startup_environment(self) -> None:
+        """Bind the gateway loop and log the startup environment."""
+        self._start_bind_gateway_loop()
         logger.info("Session storage: %s", self.config.sessions_dir)
         self._start_log_systemd_timing_alignment()
         self._start_log_retired_session_reset()
@@ -1692,6 +1696,7 @@ class GatewayStartupMixin:
         from gateway.run_bootstrap import is_worker_isolated_home
         if is_worker_isolated_home():
             logger.info("Starting Hermes Gateway (worker-isolated oneshot fast path)...")
+            self._start_bind_gateway_loop()
             if await self._abort_startup_if_shutdown_requested():
                 return True
             self._startup_restore_in_progress = False
