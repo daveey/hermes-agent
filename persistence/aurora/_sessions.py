@@ -282,6 +282,15 @@ class AuroraSessions(UnsupportedRepository):
 
     # ── reads ──
 
+    def runtime_observation(self, session_id):
+        """Labelled typed projection for runtime decisions, never exact hydration."""
+        if self._ctx.coordination_owner is None:
+            return None
+        from .coordination_cp.typed_legacy_runtime import observe
+
+        self._ctx.flush_usage_for_read(skip_running_loop=True)
+        return observe(self._ctx, session_id)
+
     def get(self, session_id: SessionId) -> Optional[SessionRecord]:
         if self._ctx.coordination_owner is not None:
             self._ctx.flush_usage_for_read(skip_running_loop=True)

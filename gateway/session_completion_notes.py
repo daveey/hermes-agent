@@ -76,7 +76,11 @@ def _closed_by_user(authority, session_id):
         return True
     from gateway.session_persistence import authority_persistence
     from persistence.conversation.sessions import RECOVERABLE_END_REASONS
-    row = authority_persistence(authority).sessions.get(_physical_target(authority, session_id))
+    sessions = authority_persistence(authority).sessions
+    target = _physical_target(authority, session_id)
+    observe = getattr(sessions, 'runtime_observation', None)
+    observation = observe(target) if observe is not None else None
+    row = observation.record if observation is not None else sessions.get(target)
     if row is not None and getattr(row, 'source', None) == 'oneshot':
         # Single-query CLI invocations exit after their first settled turn and have no returning
         # viewer; record late background completions as notes rather than waking an unattended turn.
@@ -137,9 +141,16 @@ async def note_if_unviewed(authority, ref, row):
                      if key in descriptor})
     target = _physical_target(authority, ref.session_id)
     # Keyed by its admission: a claim is never replayed, and this keeps a write retry exact.
-    await tracked_write(authority, partial(
-        authority_persistence(authority).messages.append_completion_note, target, row['admission_id'], row['payload']['text'],
-        descriptor.get('display_kind', 'internal_notification'), metadata))
+    messages = authority_persistence(authority).messages
+    append_claimed = getattr(messages, 'append_claimed_completion_note', None)
+    if append_claimed is not None:
+        write = partial(append_claimed, target, row['admission_id'], row['payload']['text'],
+                        descriptor.get('display_kind', 'internal_notification'), metadata,
+                        epoch=authority.epoch, generation=row['generation'], claimed_session_id=row['session_id'])
+    else:
+        write = partial(messages.append_completion_note, target, row['admission_id'], row['payload']['text'],
+                        descriptor.get('display_kind', 'internal_notification'), metadata)
+    await tracked_write(authority, write)
     refresh = getattr(authority.runner, '_refresh_agent_cache_message_count', None)
     if refresh is not None:  # the owner's own row: a cached agent stays, as after a turn's writes
         await refresh(live.route, target)

@@ -350,6 +350,19 @@ class AuroraMessages(AuroraAddressedMessages, AuroraSubmissionEvents, AuroraNoti
             NewMessage(role="user", content=content, display_kind=display_kind, display_metadata=merged_meta),
         )
 
+    def append_claimed_completion_note(
+        self, session_id, admission_id, content, display_kind, metadata, *, epoch, generation, claimed_session_id,
+    ):
+        """Explicit runtime note dispatch; exact append_completion_note stays strict."""
+        self._ctx.require_writable()
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.typed_legacy_runtime import append, observe
+
+            if observe(self._ctx, session_id) is not None:
+                return append(self._ctx, session_id, admission_id, content, display_kind, metadata,
+                              epoch=epoch, generation=generation, claimed_session_id=claimed_session_id)
+        return self.append_completion_note(session_id, admission_id, content, display_kind, metadata)
+
     def replace_transcript(
         self,
         session_id: SessionId,
