@@ -37,6 +37,11 @@ def observe(ctx, session_id):
     """
     value = CoordinationClient(ctx.transport, ctx.coordination_owner).call(
         'runtime/sessions/original-cells/records/read', session_id=session_id, allow_typed_legacy=True)
+    return decode(value, ctx.coordination_owner, session_id)
+
+
+def decode(value, owner, session_id):
+    """Decode the disjoint envelope, also inside a composed observation cut."""
     if 'representation' not in value:
         _rows(value)
         return None
@@ -45,7 +50,6 @@ def observe(ctx, session_id):
             or value['exact_originals_available'] is not False or value['messages_endpoint'] != ENDPOINT):
         raise bad()
     row = value['session']
-    owner = ctx.coordination_owner
     if (type(row) is not dict or row.get('id') != session_id
             or row.get('coordination_install_id') != owner.install_id
             or row.get('coordination_profile_home') != owner.profile_home

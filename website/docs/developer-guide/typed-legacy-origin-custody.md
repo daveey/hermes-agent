@@ -1,0 +1,66 @@
+# Retained typed-legacy origin custody (inactive)
+
+Required invariant: receipt policy, target/routes, physical session ownership,
+admission, FIFO claim, claimed note and settlement must share one physically
+fenced owner domain. Unknown executions are never replayed. A typed projection
+is explicitly not a source original and cannot invent missing policy or targets.
+
+The current modules implement only observation and explicit retained-closure
+reconciliation. They DO NOT select a constructor, change rollback configuration,
+cold-restore a session, authorize a turn/note or provide full origin delivery.
+Do not invoke them against a live home before coherent routing/authority assembly
+is installed and independently qualified. In particular, the source fence can
+make an old whole-index routing save fail atomically. It must not be activated
+as a standalone live migration.
+
+Suggested mechanism (not the only permitted implementation):
+
+1. `coordination_cp.origin_source.freeze` captures an existing singleton receipt,
+   target and route plus present/absent history, legacy, retirement, close and
+   route-fence markers under `LocalCoordination.write`'s SQLite `BEGIN IMMEDIATE`.
+   Existing policy decoding and legacy ownership checks are reused. Missing
+   targets, conflicting shadows and non-singleton closures refuse.
+2. An immutable source custody row and SQL triggers commit before any HTTP write.
+   Those triggers fence existing DML writers on independent/preopened connections,
+   including inserts into absent marker keys, re-keying, new children and REPLACE.
+   No source policy/target bytes are rewritten or deleted; no epoch is allocated.
+3. `origin_reconciliation.publish` observes the physical target, checks destination
+   compatibility, then durably records one attempted publication before dispatch.
+   It uses the existing four-clock `GraphTransaction` CAS with `preserve_epoch`.
+   A dedicated CP reconcile route rechecks physical owner, typed provenance,
+   readiness, runtime generation/revision and unchanged exact authority epoch
+   while holding the graph scopes and target row lock in one write transaction.
+4. The imported closure marker labels retained auxiliary provenance and carries
+   its digest and source epoch. It is not a policy/source-original substitute.
+   Raw retained receipt strings, targets, routes and absent marker predicates are
+   preserved; conflicting destination rows are never overwritten.
+5. A successful ACK is followed by exact destination readback. A lost/malformed
+   ACK escapes without automatic reread or replay. A second publish refuses
+   locally before any network call. Explicit `inspect` is read-only and verifies
+   the marker AND complete retained closure, not the marker alone.
+
+There is deliberately no automatic unfreeze or retry. A crash even before HTTP
+can leave a conservative attempted hold. Any future rollback/release must prove
+nonpublication or perform a separately owner/epoch-fenced reverse transfer;
+removing a trigger/marker by hand is not a supported recovery procedure.
+
+Source writer boundaries: `aurora/_local.py::LocalCoordination.write` owns the
+SQLite writer transaction; `_bindings.py` writes receipts/targets and
+`_routing.py::replace_routing_entries` deletes/replaces a whole route scope. A
+Python lock or copied file alone cannot fence old processes. The source SQL
+triggers are tested through preopened independent SQLite connections rather than
+assuming a gateway drain supplies custody.
+
+Verification:
+
+    scripts/run_tests.sh tests/persistence/aurora/test_origin_source.py \
+      tests/persistence/aurora/test_origin_reconciliation.py \
+      tests/persistence/aurora/test_origin_observation.py \
+      tests/persistence/aurora/test_typed_legacy_runtime.py
+
+The CP companion's opt-in `test_origin_core_reconciliation_composed.py` uses this
+checkout via `HERMES_ORIGIN_CORE_ROOT`, authenticated TCP and disposable PostgreSQL.
+It proves retained publication and controlled post-COMMIT ACK discard without
+changing unknown admissions/messages/session rows. It does not prove cold restore
+or the normal origin-admission/claim/note/settlement path. Those remain mandatory
+before enabling this path or reporting delivery repaired.

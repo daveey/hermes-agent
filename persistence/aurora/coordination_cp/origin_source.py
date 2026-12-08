@@ -1,0 +1,202 @@
+"""Explicit retained singleton export custody; never a constructor or restore grant.
+
+The source fence commits BEFORE any remote publication. It has no automatic
+unfreeze: an uncertain remote outcome must keep the source fenced. SQL triggers
+fence old co-resident DML writers too, including whole-index routing saves.
+No caller activates this helper; deploy coherent assembly before live use.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Never
+
+from ...authority.bindings import local_session_id
+from ...core.errors import AuthorityRefusal
+from ...gateway.routing import route_namespace
+from ...sqlite.authority._binding_history import BINDING_PREFIX
+from ...sqlite.authority._local import binding_record
+from ...sqlite.conversation._store.local import POLICY_PREFIX
+from ...sqlite.conversation._store.local_migration import LEGACY_PREFIX
+from ...sqlite.conversation._store.retirement import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
+from ...sqlite.gateway._routes import route_fence_key
+from .._local import table_exists
+from .transaction import Owner
+
+TABLE = 'retained_origin_custody_v1'
+
+
+def refuse() -> Never:
+    raise AuthorityRefusal('storage_unavailable', field='retained_origin_custody')
+
+
+def marker_keys(sid, route):
+    return sorted({prefix + sid for prefix in (POLICY_PREFIX, BINDING_PREFIX, LEGACY_PREFIX,
+        RETIRED_PREFIX, VIEWER_CLOSE_PREFIX)} | {route_fence_key(ns, sid) for ns in ('main', route_namespace(route))})
+
+
+@dataclass(frozen=True)
+class FrozenClosure:
+    owner: Owner
+    session_id: str
+    epoch: int
+    payload: str
+
+    def rows(self):
+        return json.loads(self.payload)
+
+
+def _triggers():
+    # OLD and NEW predicates prevent re-keying into OR away from protected rows.
+    # No user values or callbacks are interpolated into SQL.
+    tests = {
+        'state_meta': lambda r: f"EXISTS(SELECT 1 FROM {TABLE} f,json_each(f.keys_json) k WHERE k.value={r}.key)",
+        'coordination': lambda r: f"({r}.namespace='state_meta' AND EXISTS(SELECT 1 FROM {TABLE} f,json_each(f.keys_json) k WHERE k.value={r}.key))",
+        'binding_targets': lambda r: f"EXISTS(SELECT 1 FROM {TABLE} f WHERE f.session_id={r}.session_id OR f.session_id={r}.owner_id OR f.session_id={r}.parent_session_id)",
+        'gateway_routing': lambda r: f"EXISTS(SELECT 1 FROM {TABLE} f WHERE f.route={r}.session_key OR f.session_id=CASE WHEN json_valid({r}.entry_json) THEN json_extract({r}.entry_json,'$.session_id') END)",
+    }
+    result = {}
+    for table, test in tests.items():
+        for op, refs in [('INSERT', ('NEW',)), ('UPDATE', ('OLD', 'NEW')), ('DELETE', ('OLD',))]:
+            name = f'retained_origin_{table}_{op.lower()}_v1'
+            condition = ' OR '.join(test(ref) for ref in refs)
+            result[name] = (f'CREATE TRIGGER {name} BEFORE {op} ON {table} WHEN {condition} '
+                "BEGIN SELECT RAISE(ABORT,'retained origin source is fenced'); END")
+    for op in ('UPDATE', 'DELETE'):
+        name = f'retained_origin_marker_{op.lower()}_v1'
+        result[name] = (f'CREATE TRIGGER {name} BEFORE {op} ON {TABLE} '
+            "BEGIN SELECT RAISE(ABORT,'retained origin custody is immutable'); END")
+    # REPLACE deletes do not fire DELETE triggers with recursive_triggers=OFF.
+    # Guard its INSERT independently; existing marker identities are immutable.
+    name = 'retained_origin_marker_insert_v1'
+    result[name] = (f'CREATE TRIGGER {name} BEFORE INSERT ON {TABLE} WHEN '
+        f'EXISTS(SELECT 1 FROM {TABLE} f WHERE f.session_id=NEW.session_id OR f.route=NEW.route) '
+        "BEGIN SELECT RAISE(ABORT,'retained origin custody is immutable'); END")
+    return result
+
+
+def _schema(conn):
+    # Do not create missing retained source tables/targets as a side effect.
+    if any(not table_exists(conn, table) for table in ('state_meta', 'binding_targets', 'gateway_routing')):
+        refuse()
+    conn.execute('CREATE TABLE IF NOT EXISTS coordination (namespace TEXT,key TEXT,value TEXT NOT NULL,PRIMARY KEY(namespace,key))')
+    conn.execute(f'CREATE TABLE IF NOT EXISTS {TABLE} (session_id TEXT PRIMARY KEY,install_id TEXT NOT NULL,'
+        'profile_home TEXT NOT NULL,epoch INTEGER NOT NULL,route TEXT NOT NULL UNIQUE,keys_json TEXT NOT NULL,payload TEXT NOT NULL)')
+    for name, sql in _triggers().items():
+        old = conn.execute('SELECT sql FROM sqlite_master WHERE type=\'trigger\' AND name=?', (name,)).fetchone()
+        if old is None:
+            conn.execute(sql)
+        elif old[0] != sql:
+            refuse()
+
+
+def _capture(conn, sid):
+    from gateway.session_policy import restore_policy
+    raw = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + sid,)).fetchone()
+    if raw is None or type(raw[0]) is not str:
+        refuse()
+    try:
+        receipt = json.loads(raw[0])
+        binding = binding_record(receipt)
+        if (binding.session_id != sid or binding.lineage != (sid,)
+                or binding.entry['session_id'] != sid or binding.entry['session_key'] != binding.route
+                or not binding.route or type(binding.route) is not str
+                or (sid != local_session_id(binding.profile_id, binding.principal_id, binding.request_id)
+                    and binding.legacy_session_id != sid)):
+            refuse()
+        restore_policy(binding.policy)
+        if binding.legacy_session_id is not None:
+            from .._bindings import _legacy_record_matches
+            legacy = conn.execute('SELECT value FROM state_meta WHERE key=?', (LEGACY_PREFIX + sid,)).fetchone()
+            if legacy is None or not _legacy_record_matches(legacy[0], session_id=sid,
+                    profile_id=binding.profile_id, principal_id=binding.principal_id, legacy_session_id=sid):
+                refuse()
+        keys = marker_keys(sid, binding.route)
+        targets = [dict(row) for row in conn.execute('SELECT * FROM binding_targets '
+            'WHERE session_id=? OR owner_id=? OR parent_session_id=? ORDER BY session_id', (sid, sid, sid))]
+        if (len(targets) != 1 or targets[0]['session_id'] != sid or targets[0]['owner_id'] != sid
+                or targets[0]['parent_session_id'] is not None or targets[0]['route'] != binding.route):
+            refuse()
+        # Preserve raw marker values AND their absence. Coordination shadows are
+        # a different local representation; refuse instead of silently dropping.
+        marks = ','.join('?' for _ in keys)
+        if conn.execute(f"SELECT 1 FROM coordination WHERE namespace='state_meta' AND key IN ({marks})", keys).fetchone():
+            refuse()
+        receipts = [dict(row) for row in conn.execute(f'SELECT key,value FROM state_meta WHERE key IN ({marks}) ORDER BY key', keys)]
+        if any(type(row['value']) is not str for row in receipts):
+            refuse()
+        routes = [dict(row) for row in conn.execute('SELECT * FROM gateway_routing WHERE session_key=? '
+            "OR CASE WHEN json_valid(entry_json) THEN json_extract(entry_json,'$.session_id') END=? ORDER BY scope,session_key",
+            (binding.route, sid))]
+        for row in routes:
+            entry = json.loads(row['entry_json'])
+            if row['session_key'] != binding.route or entry['session_id'] != sid or entry['session_key'] != binding.route:
+                refuse()
+        return dict(keys=keys, receipts=receipts, targets=targets, routing=routes)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+        raise AuthorityRefusal('storage_unavailable', field='retained_origin_custody') from exc
+
+
+def _read(conn, owner, sid, epoch):
+    row = conn.execute(f'SELECT * FROM {TABLE} WHERE session_id=?', (sid,)).fetchone()
+    if row is None:
+        refuse()
+    if (row['install_id'], row['profile_home'], row['epoch']) != (owner.install_id, owner.profile_home, epoch):
+        refuse()
+    for name, sql in _triggers().items():
+        actual = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,)).fetchone()
+        if actual is None or actual[0] != sql:
+            refuse()
+    captured = _capture(conn, sid)
+    if (_encode(captured) != row['payload'] or _encode(captured['keys']) != row['keys_json']
+            or captured['targets'][0]['route'] != row['route']):
+        refuse()
+    return FrozenClosure(owner, sid, epoch, row['payload'])
+
+
+def _encode(value):
+    try:
+        result = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(',', ':'), allow_nan=False)
+        if len(result.encode()) > 2 * 1024 * 1024:
+            refuse()
+        return result
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise AuthorityRefusal('storage_unavailable', field='retained_origin_custody') from exc
+
+
+def _source_epoch(conn, epoch):
+    if not table_exists(conn, 'runtime_epoch'):
+        refuse()
+    row = conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()
+    if row is None or row[0] != epoch:
+        refuse()
+
+
+def freeze(local, owner: Owner, session_id: str, epoch: int) -> FrozenClosure:
+    if owner.profile_home != str(local.home) or type(epoch) is not int or not 0 < epoch < 2**63:
+        refuse()
+    def write(conn):
+        _schema(conn)
+        # Idempotent observation of a sealed cut does not allocate or advance
+        # clocks. A later unrelated source epoch cannot change its frozen bytes.
+        if conn.execute(f'SELECT 1 FROM {TABLE} WHERE session_id=?', (session_id,)).fetchone():
+            return _read(conn, owner, session_id, epoch)
+        _source_epoch(conn, epoch)
+        rows = _capture(conn, session_id)
+        conn.execute(f'INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?)', (session_id, owner.install_id,
+            owner.profile_home, epoch, rows['targets'][0]['route'], _encode(rows['keys']), _encode(rows)))
+        return _read(conn, owner, session_id, epoch)
+    return local.write(write)
+
+
+def read(local, owner: Owner, session_id: str, epoch: int) -> FrozenClosure:
+    if owner.profile_home != str(local.home) or type(epoch) is not int or not 0 < epoch < 2**63:
+        refuse()
+    def query(conn):
+        if not table_exists(conn, TABLE):
+            refuse()
+        return _read(conn, owner, session_id, epoch)
+    result = local.read(query, default=None, missing_table_default=False)
+    if result is None:
+        refuse()
+    return result
