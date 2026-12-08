@@ -93,6 +93,32 @@ def _csv(values: Optional[Sequence[str]]) -> Optional[str]:
     return ",".join(values) if values else None
 
 
+def _push_local_created_sources(
+    params: dict[str, Any],
+    exclude_sources: Optional[Sequence[str]],
+    local_created_sources: Optional[Sequence[str]],
+) -> bool:
+    """Push ``local_created_sources`` into CP query ``params`` when representable on wire.
+
+    ``ControlPlaneClient.request`` omits empty-string query values, so an empty
+    ``local_created_sources=()`` tuple (exclude all ``source='local'`` rows) is
+    expressed by appending ``'local'`` to ``exclude_sources``. Returns ``False``
+    only for malformed tokens containing commas or leading/trailing whitespace,
+    falling back to client-side filtering.
+    """
+    if local_created_sources is None:
+        return True
+    items = list(local_created_sources)
+    if not items:
+        merged = list(dict.fromkeys([*(exclude_sources or ()), "local"]))
+        params["exclude_sources"] = _csv(merged)
+        return True
+    if all(isinstance(x, str) and x and x.strip() == x and "," not in x for x in items):
+        params["local_created_sources"] = ",".join(items)
+        return True
+    return False
+
+
 def _cwd_matches(cwd: Optional[str], prefix: str) -> bool:
     if not cwd:
         return False
@@ -501,9 +527,12 @@ class AuroraSessions(UnsupportedRepository):
             "cwd_prefix": query.cwd_prefix,
             "min_messages": query.min_message_count or None,
         }
-        has_client_filters = any(
+        pushed_local_cs = _push_local_created_sources(
+            params, query.exclude_sources, query.local_created_sources
+        )
+        has_client_filters = (not pushed_local_cs) or any(
             getattr(query, f) is not None
-            for f in ("id_query", "search_text", "session_key", "local_created_sources", "workspace_key")
+            for f in ("id_query", "search_text", "session_key", "workspace_key")
         )
         if not has_client_filters:
             rows: list[dict[str, Any]] = []
@@ -670,10 +699,12 @@ class AuroraSessions(UnsupportedRepository):
             "cwd_prefix": query.cwd_prefix,
             "min_messages": query.min_message_count or None,
         }
-        if query.local_created_sources is None:
+        if _push_local_created_sources(
+            params, query.exclude_sources, query.local_created_sources
+        ):
             page = self._page({**params, "limit": 0})
             return int(page.get("total") or 0)
-        local_set = set(query.local_created_sources)
+        local_set = set(query.local_created_sources or ())
         rows = self._fetch_all_raw(params)
         return sum(
             1

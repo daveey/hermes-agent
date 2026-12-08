@@ -18,7 +18,9 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 
 ROWS = {
     'cron_job1_20261001_120000': ('cron', {}),
+    'local-4cc49a4d_cron': ('cron', {'chat_id': 'local-4cc49a4d_cron'}),
     'sub-1': ('subagent', {}),
+    'local-sub_1': ('subagent', {'chat_id': 'local-sub_1'}),
     'api-1': ('api_server', {'session_key': 'agent:main:api_server:dm:api-1', 'chat_id': 'api-1'}),
     'webui-1': ('webui', {'session_key': 'webui-1', 'origin_json': json.dumps({'platform': 'webui'})}),
     'cc-1': ('claude-code', {'origin_json': json.dumps({'imported_from': {'tool': 'claude-code', 'path': '/x'}})}),
@@ -229,3 +231,73 @@ async def test_push_to_talk_reads_voice_off_on_a_mount(tmp_path, monkeypatch):
     runner.session_authority = conn.authority
     monkeypatch.setattr(run_api, '_ACTIVE_RUNNER', runner)
     assert local_voice_enabled(ref.session_id) is False
+
+
+@pytest.mark.asyncio
+async def test_receiptless_local_client_session_still_refuses_storage_unavailable(tmp_path, monkeypatch):
+    """Only non-client sources (cron, subagent, etc.) with ``local-*`` chat_ids fall through to
+    ``mount_history``; a ``source='local'`` row missing its creation receipt must still fail closed."""
+    conn, _ = await _connect(tmp_path, monkeypatch, 'cron_job1_20261001_120000')
+    db = conn.authority.persistence
+    seed_session(db, 'local-missing-receipt', 'local', model='m-old')
+    raw_holder(db)._write_sql('UPDATE sessions SET chat_id=? WHERE id=?', ('local-missing-receipt', 'local-missing-receipt'))
+    bad_ref = SessionRef(str(tmp_path), 'local-missing-receipt')
+    with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+        await conn.resume(bad_ref, {})
+    assert 'local-missing-receipt' not in conn.authority.sessions
+
+
+@pytest.mark.asyncio
+async def test_cron_recover_succeeds_for_terminal_cron_admission_without_local_policy_receipt(
+    tmp_path, monkeypatch
+):
+    """A terminal cron run committed before a coordination-store cutover has its session + terminal
+    admission + saved result in persistence, ``chat_id='local-...'``, and no local ``policy:*`` row.
+    ``cron.recover`` must return the saved terminal result without raising ``storage_unavailable``."""
+    from cron import jobs as cron_jobs
+    from gateway.session_authority import admission_row
+    from gateway.session_cron import cron_request_id, operation
+    from gateway.session_results import retain_result
+    from persistence.authority.bindings import local_session_id
+    from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+
+    conn, _ = await _connect(tmp_path, monkeypatch, 'cron_job1_20261001_120000')
+    authority = conn.authority
+    db = authority.persistence
+    job_id, exec_id = '78103028d7ce', 'd8c5228bf54146d9be5433bd2b3f01d4'
+    req_id = cron_request_id(job_id, exec_id)
+    sid = local_session_id(authority.profile_id, CRON_PRINCIPAL_ID, req_id)
+    seed_session(db, sid, 'cron', model='m-old')
+    raw_holder(db)._write_sql('UPDATE sessions SET chat_id=? WHERE id=?', (sid, sid))
+    adm, _ = db.admissions.admit(
+        epoch=authority.epoch, principal_id=CRON_PRINCIPAL_ID,
+        session_id=sid, request_id=req_id, payload={'text': ''},
+    )
+    claimed = db.admissions.claim(epoch=authority.epoch, session_id=sid, head=adm.admission_id)
+    assert claimed is not None
+    retain_result(
+        db,
+        epoch=authority.epoch,
+        row=admission_row(claimed),
+        result={'result': {'cron_result': [True, '# Out\n', 'Recovered answer', None], 'cron_job_flags': {}}, 'usage': {}},
+    )
+    monkeypatch.setattr(
+        cron_jobs, 'get_job',
+        lambda jid: {'id': jid, 'name': 'Case watch', 'deliver': 'origin'} if jid == job_id else None,
+    )
+
+    # Opening the receipt-less cron session read-only in a viewer first must not block cron.recover.
+    await conn.resume(SessionRef(authority.profile_id, sid), {})
+    recovered = await operation(
+        authority, 'recover', {'job_id': job_id, 'request_id': exec_id, 'extra_prompt': None}
+    )
+    assert recovered['status'] == 'terminal'
+    assert recovered['session_id'] == sid
+    assert recovered['result'] == [True, '# Out\n', 'Recovered answer', None]
+    assert recovered['job']['id'] == job_id
+
+    # Mismatched extra_prompt still fails closed with admission_conflict.
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+        await operation(
+            authority, 'recover', {'job_id': job_id, 'request_id': exec_id, 'extra_prompt': 'tampered'}
+        )

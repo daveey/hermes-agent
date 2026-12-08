@@ -137,7 +137,7 @@ def _read_timeout() -> float:
             return max(0.2, float(raw))
         except ValueError:
             pass
-    return 5.0
+    return 15.0
 
 
 def _write_timeout() -> float:
@@ -316,7 +316,7 @@ def list_sessions(
 
     def _fetch_list_bytes() -> bytes:
         try:
-            resp = _get_client().get("/v1/sessions", params=params)
+            resp = _get_with_retry("/v1/sessions", params=params)
             resp.raise_for_status()
             return encode_json_bytes(resp.json())
         except Exception as exc:

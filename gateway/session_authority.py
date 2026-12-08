@@ -236,7 +236,10 @@ class SessionAuthority:
             if row is None:
                 raise AuthorityRefusal('not_found')
             marks = store.bindings.binding_marks(ref.session_id)
-            if marks.policy or marks.legacy or str(row.chat_id or '').startswith('local-'):
+            from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
+            if (marks.policy or marks.legacy
+                    or (str(row.chat_id or '').startswith('local-')
+                        and row.source in (LEGACY_LOCAL_SOURCES | {'local'}))):
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)
             else:

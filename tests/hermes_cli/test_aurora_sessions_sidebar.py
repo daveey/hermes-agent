@@ -424,3 +424,34 @@ def test_aurora_outcome_muted_stamps_and_endpoints_parity(fake_cp, monkeypatch, 
     assert mute_resp["ok"] is True
     assert mute_resp["muted"] is True
     assert mute_resp["outcome"]["kind"] == "muted"
+
+
+def test_aurora_sessions_read_timeout_default_and_list_sessions_retry(monkeypatch):
+    monkeypatch.delenv("HERMES_AURORA_CP_TIMEOUT_S", raising=False)
+    assert aurora_sessions._read_timeout() == 15.0
+    monkeypatch.setenv("HERMES_AURORA_CP_TIMEOUT_S", "7.5")
+    assert aurora_sessions._read_timeout() == 7.5
+
+    # Verify list_sessions routes through _get_with_retry so transient keep-alive resets retry cleanly.
+    attempts = {"n": 0}
+
+    def _flaky_handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return httpx.Response(
+            200,
+            json={"sessions": [_sample_cp_session("s-retried")], "total": 1, "profile_totals": {"default": 1}},
+        )
+
+    flaky_client = httpx.Client(base_url="http://127.0.0.1:8780", transport=httpx.MockTransport(_flaky_handler))
+    try:
+        aurora_sessions.set_http_client_for_tests(None)
+        monkeypatch.setattr(aurora_sessions, "_GET_RETRY_DELAYS_S", (0.0,))
+        monkeypatch.setattr(aurora_sessions, "_get_client", lambda: flaky_client)
+        monkeypatch.setattr(aurora_sessions, "_detach_stale_client", lambda _c: None)
+        out = aurora_sessions.list_sessions(limit=5)
+        assert attempts["n"] == 2
+        assert [s["id"] for s in out["sessions"]] == ["s-retried"]
+    finally:
+        flaky_client.close()

@@ -108,6 +108,14 @@ def control_plane(monkeypatch, tmp_path):
                     rows = [r for r in rows if r["source"] in query["sources"].split(",")]
                 if query.get("exclude_sources"):
                     rows = [r for r in rows if r["source"] not in query["exclude_sources"].split(",")]
+                if "local_created_sources" in query:
+                    allowed_cs = {s.strip() for s in query["local_created_sources"].split(",") if s.strip()}
+                    rows = [
+                        r for r in rows
+                        if r["source"] != "local"
+                        or ((r.get("created_source") or (r.get("metadata") or {}).get("created_source")) in allowed_cs
+                            and (r.get("created_source") or (r.get("metadata") or {}).get("created_source")) not in (None, ""))
+                    ]
                 if query.get("cwd_prefix"):
                     rows = [r for r in rows if (r["cwd"] or "").startswith(query["cwd_prefix"])]
                 rows = [r for r in rows if r["message_count"] >= int(query.get("min_messages", 0))]

@@ -180,6 +180,16 @@ class _FakeControlPlane:
             rows = [r for r in rows if r.get("source") in sources_filter]
         if excl:
             rows = [r for r in rows if r.get("source") not in excl]
+        if "local_created_sources" in params:
+            local_cs = {s.strip() for s in (params.get("local_created_sources") or "").split(",") if s.strip()}
+            rows = [
+                r for r in rows
+                if r.get("source") != "local"
+                or (
+                    (r.get("created_source") or (r.get("metadata") or {}).get("created_source")) in local_cs
+                    and (r.get("created_source") or (r.get("metadata") or {}).get("created_source")) not in (None, "")
+                )
+            ]
         if parent_filter:
             rows = [r for r in rows if r.get("parent_session_id") == parent_filter]
         if title_filter:

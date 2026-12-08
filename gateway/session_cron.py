@@ -162,6 +162,50 @@ CRON_SESSION_READ_ONLY_SURFACE = {'layer': 'gateway', 'code': 'cron_session_read
 RUN_JOB_FLAGS = ('_model_unreachable', '_session_storage_busy', '_quota_hold_seconds')
 
 
+def _recover_job_for_admission(authority, sid, row, params, status):
+    marks = authority_persistence(authority).bindings.binding_marks(sid)
+    if marks.policy or marks.legacy:
+        from gateway.session_local_recovery import restore_local_session
+        restore_local_session(authority, sid)
+        from gateway.config import Platform
+        from gateway.session_local_recovery import local_adapter_map
+        policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
+        frozen = json.loads(policy.request_json)
+        if frozen['extra_prompt'] != params['extra_prompt']:
+            raise AuthorityRefusal('admission_conflict')
+        return frozen['cron_job']
+    payload = row.payload if isinstance(row.payload, dict) else {}
+    if (payload.get('text') or '') != (params['extra_prompt'] or ''):
+        raise AuthorityRefusal('admission_conflict')
+    from cron.jobs import get_job
+    from gateway.session_authorities import owner_scope
+    with owner_scope(authority):
+        job = get_job(params['job_id'])
+    if job is None:
+        if status != 'terminal':
+            raise AuthorityRefusal('storage_unavailable')
+        job = {'id': params['job_id']}
+    return job
+
+
+async def _authorize_cron_admission(authority, store, actor, ref, name):
+    from gateway.session_history_mount import is_history_mount
+    live = authority.sessions.get(ref.session_id)
+    if name == 'status' and (live is None or is_history_mount(live)):
+        def _is_unreceipted_cron():
+            marks = store.bindings.binding_marks(ref.session_id)
+            if marks.policy or marks.legacy:
+                return False
+            stored_session = store.sessions.get(ref.session_id)
+            if stored_session is None:
+                raise AuthorityRefusal('not_found')
+            return stored_session.source == 'cron'
+
+        if await asyncio.to_thread(_is_unreceipted_cron):
+            return
+    authority.authorize(actor, ref, 'session:submit')
+
+
 async def operation(authority, name, params, actor=None):
     actor = _actor(authority, actor)
     from gateway.session_authorities import require_serving
@@ -183,15 +227,7 @@ async def operation(authority, name, params, actor=None):
         if row is None:
             return {'status': 'missing', 'result': None}
         state = await operation(authority, 'status', {'session_id': sid, 'admission_id': row.admission_id}, actor)
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, sid)
-        from gateway.config import Platform
-        from gateway.session_local_recovery import local_adapter_map
-        policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
-        frozen = json.loads(policy.request_json)
-        if frozen['extra_prompt'] != params['extra_prompt']:
-            raise AuthorityRefusal('admission_conflict')
-        state['job'] = frozen['cron_job']
+        state['job'] = _recover_job_for_admission(authority, sid, row, params, state['status'])
         # The receipt a firer whose submit answer was lost polls, exactly as if it had arrived.
         state.update(session_id=sid, admission_id=row.admission_id)
         return state
@@ -220,10 +256,11 @@ async def operation(authority, name, params, actor=None):
     if set(params) != {'session_id', 'admission_id'} or name not in {'status', 'cancel'}:
         raise AuthorityRefusal('invalid_params')
     ref = SessionRef(authority.profile_id, params['session_id'])
-    authority.authorize(actor, ref, 'session:submit')
+    store = authority_persistence(authority)
+    await _authorize_cron_admission(authority, store, actor, ref, name)
     # The firer polls this every <= 2 s per running job: one worker hop reads the row (and a terminal
     # row's saved result), so slow storage delays the poll, never the owner loop.
-    row, saved = await asyncio.to_thread(_read_admission, authority_persistence(authority), params['admission_id'],
+    row, saved = await asyncio.to_thread(_read_admission, store, params['admission_id'],
                                          name == 'status')
     from gateway.owner_identity import same_owner
     if row is None or row['target_session_id'] != ref.session_id or not same_owner(row['principal_id'], actor.subject):

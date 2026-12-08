@@ -136,6 +136,46 @@ def test_session_list_filters_count_and_paging(store, control_plane):
     assert len(cp.calls) == before
 
 
+def test_session_list_and_count_push_local_created_sources_server_side(store, control_plane):
+    cp = control_plane
+    cp.sessions["s_gui"] = cp.session_wire(
+        "s_gui", "work", source="local", created_source="gui", metadata={"created_source": "gui"}, message_count=2
+    )
+    cp.sessions["s_cli"] = cp.session_wire(
+        "s_cli", "work", source="local", created_source="cli", metadata={"created_source": "cli"}, message_count=2
+    )
+    cp.sessions["s_empty_cs"] = cp.session_wire(
+        "s_empty_cs", "work", source="local", created_source="", metadata={"created_source": ""}, message_count=2
+    )
+    cp.sessions["s_tg"] = cp.session_wire("s_tg", "work", source="telegram", message_count=2)
+
+    cp.calls.clear()
+    q = SessionQuery(local_created_sources=("gui", "desktop"))
+    entries = store.sessions.list_sessions(q, SessionWindow(limit=5))
+    assert [e.session.session_id for e in entries] == ["s_gui", "s_tg"]
+    # Single paginated GET (limit=5), never _fetch_all_raw (limit=500).
+    assert len(cp.calls) == 1
+    assert cp.calls[0][2]["local_created_sources"] == "gui,desktop"
+    assert cp.calls[0][2]["limit"] == "5"
+
+    cp.calls.clear()
+    total = store.sessions.count_sessions(SessionCountQuery(local_created_sources=("gui", "desktop")))
+    assert total == 2
+    assert len(cp.calls) == 1
+    assert cp.calls[0][2]["local_created_sources"] == "gui,desktop"
+    assert cp.calls[0][2]["limit"] == "0"
+
+    # Empty tuple () excludes all source='local' rows via exclude_sources without _fetch_all_raw.
+    cp.calls.clear()
+    empty_entries = store.sessions.list_sessions(
+        SessionQuery(exclude_sources=("tool",), local_created_sources=()), SessionWindow(limit=5)
+    )
+    assert [e.session.session_id for e in empty_entries] == ["s_tg"]
+    assert len(cp.calls) == 1
+    assert cp.calls[0][2]["exclude_sources"] == "tool,local"
+    assert cp.calls[0][2]["limit"] == "5"
+
+
 def test_transcript_paging_visibility_latest_and_cursor(store, control_plane):
     cp = control_plane
     cp.sessions["paging"] = cp.session_wire("paging", "work")
