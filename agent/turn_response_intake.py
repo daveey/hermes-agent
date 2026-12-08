@@ -6,6 +6,8 @@ continuation guards. Nothing here imports ``agent.conversation_loop`` at module 
 
 from __future__ import annotations
 
+from agent.progress_reminder import observe_response
+
 from dataclasses import dataclass
 import json
 import logging
@@ -202,6 +204,7 @@ def normalize_model_response(
     record_reply_content(agent, response, assistant_message)
 
     content = assistant_message.content
+    observe_response(agent, content)
     if content and not agent.quiet_mode:
         if agent.verbose_logging:
             agent._vprint(f"{agent.log_prefix}🤖 Assistant: {content}")

@@ -19,6 +19,7 @@ from agent.usage_anchor import anchored_context_tokens
 from agent.prompt_caching import build_prompt_cache_plan, effective_cache_ttl
 from agent.turn_context import build_api_messages
 from agent.turn_empty_response import add_empty_response_retry_hint
+from agent.progress_reminder import add_request_note
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -238,6 +239,7 @@ def assemble_api_request(
     _sanitize_messages_surrogates(api_messages)
 
     _empty_retry_suffix = add_empty_response_retry_hint(agent, api_messages)
+    _progress_suffix = add_request_note(agent, api_messages)
 
     # No send-time pad loop here: ``repair_empty_non_final_messages`` (inside
     # ``_sanitize_api_messages``) is the single owner of empty-turn repair.
@@ -297,7 +299,7 @@ def assemble_api_request(
     _anchored_pressure = anchored_context_tokens(messages, getattr(agent, "_usage_anchor", None))
     agent._request_pressure_anchored = _anchored_pressure is not None
     if _anchored_pressure is not None:
-        request_pressure_tokens = _anchored_pressure + estimate_tokens_rough(_empty_retry_suffix)
+        request_pressure_tokens = _anchored_pressure + estimate_tokens_rough(_empty_retry_suffix + _progress_suffix)
     else:
         # Rough fallback only: floor at the provider's last REAL prompt size (an anchored
         # figure is provider-exact and is never floored — on MoA turns that would re-add

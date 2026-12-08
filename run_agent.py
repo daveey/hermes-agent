@@ -280,9 +280,10 @@ class AIAgent(
         capabilities: dict[str, bool] | None = None, cwd: str | None = None,
         side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
         tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
+        progress_reminders: bool | None = None,
     ):
         """Forwarder — see ``agent.agent_init.init_agent`` (same keyword parameters, minus ``tool_delay``)."""
-        init_kwargs = {k: v for k, v in locals().items() if k not in ("self", "tool_delay")}
+        init_kwargs = {k: v for k, v in locals().items() if k not in ("self", "tool_delay", "progress_reminders")}
         if session_db is None and persistence is not None and not persistence.read_only:
             # A writer's storage interface handle passed alone is the agent's store as well.
             init_kwargs["session_db"] = persistence
@@ -293,6 +294,7 @@ class AIAgent(
         from hermes_cli.profiles_run_elsewhere import require_home_runs_here
         require_home_runs_here()  # no agent on this host for a profile a plugin runs elsewhere
         init_agent(self, **init_kwargs)
+        self._progress_reminders_requested = progress_reminders
 
     def _get_session_db_for_recall(self):
         """The agent's store for recall, opening the current home's store when no ``session_db`` was passed so the

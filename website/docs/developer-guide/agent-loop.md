@@ -38,6 +38,22 @@ result = agent.run_conversation(
 
 `chat()` is a thin wrapper around `run_conversation()` that extracts the `final_response` field from the result dict.
 
+## Interactive progress reminders
+
+`AIAgent(progress_reminders=None)` enables silence-budget reminders by default for
+attended CLI, TUI, Desktop and ACP turns. Pass `False` to disable them. Library
+callers without a platform and other headless sources default to disabled;
+Kanban workers, delegated/side agents and one-shot admissions remain excluded.
+
+`agent/progress_reminder.py` tracks only visible assistant text, never tool output
+or reasoning blocks. After five silent responses or sixty seconds with at least
+one silent response, the next existing model request carries a concise `[harness]`
+note on its copied user/tool tail. No extra model call is made, and neither the
+system prompt nor durable history is changed. Request rebuilds retain the same
+pending note until response intake. The budget re-arms after each reminder,
+stops after three reminders without visible progress, and resets on visible
+assistant text or a new user message.
+
 ## API Modes
 
 Hermes supports three API execution modes, resolved from provider selection, explicit args, and base URL heuristics:
