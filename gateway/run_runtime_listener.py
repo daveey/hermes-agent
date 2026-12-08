@@ -167,5 +167,7 @@ async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDR
             if own := bind_origin(host, port):  # a specific address: the one a browser opens
                 runner.webapp_status["address"] = own
     runner.session_runtime_descriptor['api_origin'] = runner.session_api.api_origin
-    for authority in run_runtime._authorities(runner):
-        await run_runtime._recover_profile_bot_mailbox(runner, authority)
+    from gateway.run_bootstrap import is_worker_isolated_home
+    if not is_worker_isolated_home(home):
+        for authority in run_runtime._authorities(runner):
+            await run_runtime._recover_profile_bot_mailbox(runner, authority)

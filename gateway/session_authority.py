@@ -1608,22 +1608,26 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
         raise StoreUnavailable('the session store has no storage interface handle')
     store_key = persistence.scope.hermes_home_key
     epoch = await asyncio.to_thread(persistence.runtime.begin_epoch, instance_id=instance_id)
-    # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
-    await asyncio.to_thread(persistence.admissions.recover, epoch=epoch)
-    # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
-    from gateway.session_unattended_unknown import settle_recovered_unattended
-    await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)
-    await asyncio.to_thread(backfill_legacy_session_owners, persistence)
-    await asyncio.to_thread(backfill_compression_created_sources, persistence)
-    from gateway.session_local_recovery import release_handed_off_receipts
-    await asyncio.to_thread(release_handed_off_receipts, persistence, epoch=epoch)
-    from gateway.session_bot import release_superseded_bot_chat_at_boot
-    await asyncio.to_thread(release_superseded_bot_chat_at_boot, persistence, runner.session_store)
+    from gateway.run_bootstrap import is_worker_isolated_home
+    virgin_isolated_worker = epoch == 1 and is_worker_isolated_home(profile_id)
+    if not virgin_isolated_worker:
+        # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
+        await asyncio.to_thread(persistence.admissions.recover, epoch=epoch)
+        # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
+        from gateway.session_unattended_unknown import settle_recovered_unattended
+        await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)
+        await asyncio.to_thread(backfill_legacy_session_owners, persistence)
+        await asyncio.to_thread(backfill_compression_created_sources, persistence)
+        from gateway.session_local_recovery import release_handed_off_receipts
+        await asyncio.to_thread(release_handed_off_receipts, persistence, epoch=epoch)
+        from gateway.session_bot import release_superseded_bot_chat_at_boot
+        await asyncio.to_thread(release_superseded_bot_chat_at_boot, persistence, runner.session_store)
     authority = SessionAuthority(runner, profile_id=profile_id, instance_id=instance_id, epoch=epoch,
                                  persistence=persistence)
-    # Prepare while private; publish and register in one loop step, with no intervening await.
-    from gateway.session_local_startup import recover_local_sessions_async
-    await recover_local_sessions_async(authority, initial=True)
+    if not virgin_isolated_worker:
+        # Prepare while private; publish and register in one loop step, with no intervening await.
+        from gateway.session_local_startup import recover_local_sessions_async
+        await recover_local_sessions_async(authority, initial=True)
     if register:
         runner.session_authority = authority
     from gateway.session_cron import bind_owner

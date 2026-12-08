@@ -506,8 +506,8 @@ def test_only_a_supervised_gateway_waits_for_the_address(monkeypatch, tmp_path, 
     monkeypatch.setattr(run_api, "preload_session_socket", lambda: None)
     monkeypatch.setattr(run_bootstrap, "preload_stop_path_modules", lambda: None)
 
-    async def run_runner(r, sig):
-        return None
+    async def run_runner(r, sig, *, isolated_worker=False):
+        assert isolated_worker is False
 
     monkeypatch.setattr(run_bootstrap, "_start_gateway_run_runner", run_runner)
     binds = []

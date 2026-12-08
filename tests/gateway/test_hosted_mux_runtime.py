@@ -270,7 +270,8 @@ def test_startup_preserves_queued_work_until_ready(mux, monkeypatch):
     async def ready():
         runner._running = True
         # Only listener-liveness metadata is needed; the private socket is real.
-        runner.session_api = SimpleNamespace(task=loop.create_future())
+        runner.session_api = SimpleNamespace(
+            task=loop.create_future(), server=SimpleNamespace(started=True))
         publish_gateway_runtime_ready(runner)
     call(ready())
     deadline = time.monotonic() + 5

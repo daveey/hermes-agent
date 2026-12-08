@@ -305,11 +305,10 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
     companion = None
     try:
         _bind_primary(listener, address, state.loopback_companion)
-        if port:
-            # Under SO_REUSEADDR another socket may bind a fixed port too, and the first to listen
-            # owns it. Listening now settles that before the dashboard mounts, so a lost race falls
-            # back at once instead of after the mount is up.
-            listener.listen(config.backlog)
+        # Put the TCP listen backlog live immediately (ephemeral loopback port 0 included): under
+        # SO_REUSEADDR the first fixed-port listener wins, and for private ephemeral ports any local
+        # client dialing right after READY queues in the kernel instead of hitting ECONNREFUSED.
+        listener.listen(config.backlog)
         listener.setblocking(False)
         state.bound_port = listener.getsockname()[1]
         if state.loopback_companion:
@@ -337,9 +336,12 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
         await mount.close()
         raise
 
+    serving = asyncio.Event()
+
     async def serve():
         global _ACTIVE_RUNNER
         try:
+            serving.set()
             await server.main_loop()
         finally:
             try:
@@ -354,6 +356,7 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
                     _ACTIVE_RUNNER = None
 
     task = asyncio.create_task(serve(), name="gateway-api")
+    await serving.wait()
     return GatewayAPIHandle(
         # The address the socket bound, never a name: native clients accept only a numeric loopback
         # origin, and ``localhost`` may resolve to either family.
@@ -401,7 +404,7 @@ def preload_session_socket() -> "asyncio.Task | None":
     return task
 
 
-async def await_session_socket_preload(task: "asyncio.Task | None", *, timeout: float = 30.0) -> None:
+async def await_session_socket_preload(task: "asyncio.Task | None", *, timeout: float = 45.0) -> None:
     """Let the preload finish before READY, for at most ``timeout`` seconds. Never raises: a failed or
     still-running import is finished (or retried) by the first attach (:func:`session_socket_handler`)."""
     if task is None:

@@ -30,6 +30,7 @@ from pathlib import Path
 logger = logging.getLogger("gateway.run")
 
 DEFAULT_IDLE_EXIT_SECONDS = 600.0
+WORKER_ISOLATED_IDLE_EXIT_SECONDS = 3.0
 IDLE_EXIT_REASON = "idle_exit"
 # Head of the ``exit_reason`` persisted with ``stopped``: a reconnecting client's ``--recover``
 # (ui-tui/scripts/gateway_bootstrap.py) tells this self-ended exit from an operator stop by it.
@@ -39,18 +40,24 @@ _KANBAN_DUE_STATUSES = ("scheduled", "ready", "running", "review")
 
 
 def idle_exit_seconds(runner) -> float:
-    """``gateway.unmanaged_idle_exit_seconds`` from the launch home; 0 disables, junk keeps the default."""
+    """``gateway.unmanaged_idle_exit_seconds`` from the launch home; 0 disables, junk keeps the default.
+
+    Isolated per-slot worker homes (``.worker-isolated-run-v1``) default to 3s instead of 600s when
+    ``unmanaged_idle_exit_seconds`` is unset so finished oneshot runs do not linger for 10 minutes.
+    """
     from gateway.run import _load_gateway_config
+    from gateway.run_bootstrap import is_worker_isolated_home
+    default_seconds = WORKER_ISOLATED_IDLE_EXIT_SECONDS if is_worker_isolated_home() else DEFAULT_IDLE_EXIT_SECONDS
     section = (_load_gateway_config() or {}).get("gateway")
     value = section.get("unmanaged_idle_exit_seconds") if isinstance(section, dict) else None
     if value is None:
-        return DEFAULT_IDLE_EXIT_SECONDS
+        return default_seconds
     try:
         seconds = float(value)
     except (TypeError, ValueError):
         logger.warning("gateway.unmanaged_idle_exit_seconds=%r is not a number; using %.0f", value,
-                       DEFAULT_IDLE_EXIT_SECONDS)
-        return DEFAULT_IDLE_EXIT_SECONDS
+                       default_seconds)
+        return default_seconds
     return max(0.0, seconds)
 
 
@@ -217,6 +224,9 @@ def busy_reason(runner, *, window: float, count_clients: bool = True) -> str | N
         skipped_homes: set[Path] = set()
         if reason := (_messaging_busy(runner) or _ledger_busy(runner, skipped_homes) or _profile_start_busy(runner)):
             return reason
+        from gateway.run_bootstrap import is_worker_isolated_home
+        if is_worker_isolated_home():
+            return None
         homes = [h for h in _served_homes(runner) if h not in skipped_homes]
         return _cron_busy(homes) or _kanban_busy() or _store_gates_busy(homes)
     except Exception as exc:

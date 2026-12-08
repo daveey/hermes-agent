@@ -38,6 +38,9 @@ EVENT_OVERFLOW_BYTES = 8 * 1024 * 1024
 # so this bounds long Bot Chats: any dial that can receive a resume must pass it (``connect_gateway``
 # and ``tui_gateway.owner_forward.connect_owner`` both read it, so the two paths cannot drift).
 DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024
+# Loopback WebSocket upgrade budget: absorbs multi-slot cold-start CPU contention and transient
+# control-plane latency spikes on pool workers without aborting the run before token 1.
+DEFAULT_WS_OPEN_TIMEOUT = 45
 
 
 def gateway_ws_target(endpoint, ticket):
@@ -386,9 +389,9 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
     try:
         # The gateway is a loopback (or explicitly named) peer, never something to route through the
         # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
-        # cannot reach 127.0.0.1 turns every launch into a 10 s open timeout.
-        async with connect(url, subprotocols=protocols, open_timeout=10, max_size=max_size,
-                           proxy=None) as ws:
+        # cannot reach 127.0.0.1 turns every launch into an open timeout.
+        async with connect(url, subprotocols=protocols, open_timeout=DEFAULT_WS_OPEN_TIMEOUT,
+                           max_size=max_size, proxy=None) as ws:
             if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
                 raise GatewayClientError("Gateway protocol mismatch; update/restart required")
             async with GatewayClient(ws) as client:

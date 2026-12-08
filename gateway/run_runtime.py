@@ -217,7 +217,9 @@ async def initialize_gateway_runtime(runner):
     # Publish this boot's verdict (an empty map clears a previous run's parked set).
     _record_parked_profiles(parked_profile_map(runner))
     runner.session_ticket_store = TicketStore(instance_id, registry.profile_ids())
-    release_unknown_turn_markers(runner)
+    from gateway.run_bootstrap import is_worker_isolated_home
+    if not (registry.launch.epoch == 1 and is_worker_isolated_home(homes[0][1])):
+        release_unknown_turn_markers(runner)
 
 
 def release_unknown_turn_markers(runner):
@@ -730,7 +732,9 @@ async def recover_profile_native_sessions(runner, authority):
 
 def publish_gateway_runtime_ready(runner):
     descriptor = runner.session_runtime_descriptor
-    if runner.session_api.task.done() or not runner._running or runner._draining:
+    if (runner.session_api is None or runner.session_api.task.done()
+            or not getattr(runner.session_api.server, 'started', True)
+            or not runner._running or runner._draining):
         raise RuntimeError('gateway stopped before session API readiness')
     descriptor.update(state='ready', capabilities=[
         'session-authority-v1', 'durable-admission-v1', 'event-replay-v1'])

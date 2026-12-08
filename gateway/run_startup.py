@@ -1689,6 +1689,21 @@ class GatewayStartupMixin:
             await self._start_flush_runtime_status()
 
     async def _start_impl(self) -> bool:
+        from gateway.run_bootstrap import is_worker_isolated_home
+        if is_worker_isolated_home():
+            logger.info("Starting Hermes Gateway (worker-isolated oneshot fast path)...")
+            if await self._abort_startup_if_shutdown_requested():
+                return True
+            self._startup_restore_in_progress = False
+            self._startup_restore_queue = []
+            self._startup_restore_tasks = []
+            self._startup_parked_platforms = False
+            self._startup_ownership_conflict = self._startup_secondary_retry_queued = False
+            self.delivery_router.adapters = self.adapters
+            self._running = True
+            self._install_plugin_message_injector()
+            self._update_runtime_status(self._serving_state())
+            return True
         logger.info("Starting Hermes Gateway...")
         await self._note_boot_platform_signature()  # before boot builds adapters from the config it read
         self._start_install_faulthandler()

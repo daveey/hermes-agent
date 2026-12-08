@@ -226,6 +226,9 @@ class GatewayControlServer:
         # symlinked component, so an unresolved symlinked ~/.hermes would never mint tickets.
         self._home = Path(home).resolve()
         self.ticket_store = None
+        # Optional readiness predicate set by the runtime bootstrap so tickets are never handed out
+        # before the WebSocket listener is actively serving.
+        self.ticket_gate: Optional[Callable[[], bool]] = None
         # ``resolve-profile`` (gateway.control_resolve); None keeps the unknown-verb answer.
         self.resolve_handler: Optional[Callable[[dict, Path], dict[str, Any]]] = None
         self.private_handlers = {}
@@ -418,7 +421,8 @@ class GatewayControlServer:
         return encoded + b"\n"
 
     def _session_ticket(self, request: dict, peer_subject: Optional[str]) -> dict:
-        if not peer_subject or self.ticket_store is None:
+        if (not peer_subject or self.ticket_store is None
+                or (self.ticket_gate is not None and not self.ticket_gate())):
             raise PermissionError("authenticated runtime bootstrap unavailable")
         if set(request) - {"protocol", "verb", "id", "params"} or request.get("protocol") != 1:
             raise PermissionError("invalid bootstrap envelope")
