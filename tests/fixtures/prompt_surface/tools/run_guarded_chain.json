@@ -1,0 +1,66 @@
+{
+  "description": "Run ordered foreground shell steps without model round-trips while deterministic guards pass. Every step retains terminal safety and approval checks. Stop at the first failure; return compact passed receipts and full failing output. No automatic retry or rollback.",
+  "name": "run_guarded_chain",
+  "parameters": {
+    "properties": {
+      "steps": {
+        "items": {
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "cwd": {
+              "description": "Per-step absolute working directory; omission inherits terminal session cwd.",
+              "type": "string"
+            },
+            "guard": {
+              "properties": {
+                "exit_code": {
+                  "default": 0,
+                  "type": "integer"
+                },
+                "file_exists": {
+                  "description": "Path relative to the step cwd (or absolute).",
+                  "type": "string"
+                },
+                "non_empty_diff": {
+                  "description": "Require tracked staged/unstaged changes against HEAD in the step cwd; untracked-only changes do not count.",
+                  "type": "boolean"
+                },
+                "stderr_not_regex": {
+                  "type": "string"
+                },
+                "stdout_regex": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "name": {
+              "type": "string"
+            },
+            "timeout_s": {
+              "default": 180,
+              "maximum": 600,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "command"
+          ],
+          "type": "object"
+        },
+        "maxItems": 20,
+        "minItems": 1,
+        "type": "array"
+      }
+    },
+    "required": [
+      "steps"
+    ],
+    "type": "object"
+  }
+}

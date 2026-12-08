@@ -117,6 +117,7 @@ _TOOL_MODULES: tuple[str, ...] = (
     "tools.skill_manager_tool",
     "tools.skills_tool",
     "tools.terminal_tool",
+    "tools.guarded_chain.tool",
     "tools.tip_tool",
     "tools.todo_tool",
     "tools.tour_tool",

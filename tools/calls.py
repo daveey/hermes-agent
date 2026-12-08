@@ -17,6 +17,7 @@ from typing import Any, Optional
 from tools import context as tool_context, schemas
 from tools.arg_coercion import coerce_tool_args
 from tools.context import CallIds
+from tools.guarded_chain.runtime import replay_metadata
 from tools.registry import registry, tool_error
 from tools.results import _sanitize_tool_error
 from tools.todo_tool import TODO_LEGACY_ALIASES, TODO_SCHEMA
@@ -72,6 +73,7 @@ def _tool_result_observer_fields(tool_name: str, result: Any) -> tuple[str, Opti
     return "ok", None, None
 
 
+
 def _emit_post_tool_call_hook(
     *, function_name: str, function_args: dict[str, Any], result: Any,
     task_id: Optional[str] = None, session_id: Optional[str] = None, tool_call_id: Optional[str] = None,
@@ -94,6 +96,7 @@ def _emit_post_tool_call_hook(
             **CallIds(task_id, session_id, tool_call_id, turn_id, api_request_id, conversation_id).hook_kwargs(),
             duration_ms=duration_ms, status=status, error_type=error_type, error_message=error_message,
             middleware_trace=list(middleware_trace or []),
+            **replay_metadata(),
         )
     except Exception as _hook_err:
         logger.debug("post_tool_call hook error: %s", _hook_err)
@@ -241,6 +244,9 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
     with the approval observability context bound for the duration."""
     dispatch_kwargs: dict[str, Any] = {
         "task_id": ids.task_id, "session_id": ids.session_id, "conversation_id": ids.conversation_id}
+    if function_name == "run_guarded_chain":
+        dispatch_kwargs.update(tool_call_id=ids.tool_call_id, turn_id=ids.turn_id,
+                               api_request_id=ids.api_request_id)
     if function_name == "execute_code":
         dispatch_kwargs["turn_id"] = ids.turn_id
         # Prefer the caller's list so subagents can't overwrite the parent's

@@ -237,6 +237,44 @@ CLI and non-notifying processes, and preserves the producer's profile context in
 reader threads. Receipt redaction is forced independently of live-output opt-out;
 retention is bounded by age and count.
 
+## Guarded terminal chains (V1)
+
+`run_guarded_chain` belongs to the terminal toolset. It executes an ordered recipe
+without another model call between passing steps. Each step goes through the same
+terminal request/execution middleware, workspace guards and command approvals as
+an individual terminal call. A recipe is not an approval grant.
+
+```json
+{"steps": [
+  {"name": "build", "command": "make build", "cwd": "/workspace/project", "timeout_s": 180},
+  {"name": "test", "command": "make test", "cwd": "/workspace/project", "guard": {"stdout_regex": "passed", "stderr_not_regex": "ERROR"}},
+  {"name": "verify edits", "command": "git status --short", "cwd": "/workspace/project", "guard": {"file_exists": "dist/app", "non_empty_diff": true}}
+]}
+```
+
+`guard.exit_code` defaults to zero. Regex guards use Python `re.search` on the
+separate raw stdout/stderr streams, with a bounded evaluation time; returned output
+is secret-redacted. `file_exists` uses the backend filesystem and is relative to
+the step's starting cwd unless absolute. `non_empty_diff` requires tracked staged
+or unstaged edits against `HEAD` in that cwd; untracked-only files and Git errors
+do not count. Explicit per-step cwd is transient; omitted cwd inherits the terminal
+session's directory, including prior successful `cd` commands.
+
+Recipes allow 1–20 steps, per-step timeouts of 1–600 seconds (default 180), and at
+most 1800 seconds of declared execution time. Foreground execution only: background
+promotion is refused. Timeouts, guard errors and approval/policy refusals stop the
+chain; there is no automatic retry or rollback, and earlier effects remain.
+
+Passed receipts omit output. The first failing receipt includes full redacted
+stdout/stderr and exit status when execution reached the backend. Every receipt
+and terminal `post_tool_call` event carries `execution_mode: "guarded_replay"`,
+`chain_id`, zero-based `step_index`, and `guard_passed`. A private per-profile
+`logs/guarded-chains/<chain_id>.jsonl` journal links the commissioning session,
+turn and tool call to fsynced step spans, without copying commands or output.
+The tool result provides `trace_path`. Consumers should mask these replay steps
+from per-step policy credit; the outer model-selected recipe is still a policy
+decision. V2 skill recipes and training-consumer changes are outside this tool.
+
 ## Concurrency
 
 Tool calls may execute sequentially or concurrently depending on the tool mix and interaction requirements.

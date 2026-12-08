@@ -27,6 +27,8 @@ import threading
 import atexit
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List
+from tools.guarded_chain.runtime import current_step, execute_step
+from tools.context import clear_current_thread_interrupt
 
 logger = logging.getLogger(__name__)
 
@@ -1425,17 +1427,26 @@ def _run_foreground(
     """Execute in the foreground with retry on transient errors, then finalize. ``metered``
     is False for Hermes' own control-plane commands (``_host_local``)."""
     from hermes_cli.observability.shared_metrics_harness import record_terminal_outcome
+    # Clear stale approval-wait interrupts once, never genuine interrupts during execution.
+    if clear_interrupt:
+        clear_current_thread_interrupt()
+    replay = current_step()
+    if replay is not None:
+        command_cwd = _resolve_command_cwd(
+            workdir=workdir, default_cwd=plan.cwd, session_key=cwd_key, env_type=plan.env_type,
+            mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd, env=env,
+        )
+        # All pre-exec and approval checks above this boundary still see the
+        # exact command. Replay never retries or yields an uncertain execution.
+        result = execute_step(replay, command, env, cwd=command_cwd, timeout=plan.effective_timeout)
+        observed_cwd = result.pop("cwd", None)
+        if result.pop("cwd_observed", False) and observed_cwd and not workdir:
+            record_session_cwd(cwd_key, observed_cwd)
+        if approval_note:
+            result["approval"] = approval_note
+        return json.dumps(result, ensure_ascii=False)
     max_retries = 3
     env_type, eff, effective_timeout = plan.env_type, plan.effective_task_id, plan.effective_timeout
-
-    # Clean interrupt slate for an approved command, ONCE before the retry
-    # loop: drop a stale bit that landed during the approval-wait so it
-    # can't SIGINT the just-approved run. Do NOT re-clear inside the loop —
-    # a genuine interrupt during the backoff sleep must survive and abort
-    # the next attempt (rc 130).
-    if clear_interrupt:
-        from tools.context import clear_current_thread_interrupt
-        clear_current_thread_interrupt()
 
     for retry_count in range(max_retries + 1):
         try:
@@ -1611,6 +1622,10 @@ def terminal_tool(
             command, task_id=task_id, timeout=timeout, background=background, _host_local=_host_local,
         )
         auto_bg = getattr(plan, "auto_background_command", None)
+        if current_step() is not None and (
+            background or auto_bg is not None or plan.promoted_from_foreground_timeout is not None
+        ):
+            raise _Rejected(_error_json("Guarded steps must finish in the foreground; command did not run"))
         if auto_bg is not None:
             # From here on this IS a background=true call for the stripped command: every guard
             # below (lifecycle, workdir, self-repo, dangerous-command approval) sees what runs.
