@@ -12,7 +12,26 @@ from persistence.core.errors import PersistenceError, StoreUnavailable
 from persistence.sqlite.conversation._store import compression, core, messages, sessions
 from tests.persistence.aurora import test_binding_original_cells as original
 
-cp = original.cp
+original_cp = original.cp
+
+
+@pytest.fixture
+def cp(original_cp, monkeypatch):
+    from tests.persistence.aurora import listing_wire
+    state = original_cp
+    prior = state.remote.transport.request
+    def request(method, path, **kwargs):
+        if path == listing_wire.PATH + 'metadata/page':
+            # Exercise the existing transport's refusal/owner checks, but never
+            # send the prefix as an exact target or materialize message bodies.
+            result = prior(method, original.PATH, body={
+                **{k: kwargs['body'][k] for k in ('install_id', 'profile_home')}, 'session_id': ''})
+            if state.read_reply is not None:
+                return result
+            return listing_wire.respond(path, kwargs['body'], result)
+        return prior(method, path, **kwargs)
+    monkeypatch.setattr(state.remote.transport, 'request', request)
+    return state
 owned_graph = original.owned_graph
 isolated_cp = original.isolated_cp
 
@@ -62,7 +81,7 @@ def test_owner_identity_ignores_profile_label_and_projection_cache(cp, monkeypat
     calls = []
     def request(method, path, **kwargs):
         calls.append(path)
-        if path != original.PATH:
+        if path != '/v1/coordination/runtime/sessions/listing/v1/metadata/page':
             raise AssertionError('Projected session must not serve physical identity')
         return prior(method, path, **kwargs)
     monkeypatch.setattr(cp.remote.transport, 'request', request)
@@ -75,7 +94,7 @@ def test_owner_identity_ignores_profile_label_and_projection_cache(cp, monkeypat
             actual = str(exc)
         assert actual is expected
     assert cp.reads == 3 and cp.replaces == 0 and cp.snapshot == before
-    assert calls == [original.PATH]*3
+    assert calls == ['/v1/coordination/runtime/sessions/listing/v1/metadata/page']*3
 
 
 @pytest.mark.parametrize('ids,prefix', [
@@ -92,7 +111,7 @@ def test_resolve_exact_or_unique_escaped_ascii_prefix(cp, ids, prefix):
         expected = sessions.resolve_session_id(holder, prefix)
     repo, _ = public(cp)
     assert repo.resolve_id(prefix) == expected
-    assert cp.reads == 1 and cp.replaces == 0 and cp.original_target == prefix
+    assert cp.reads == 1 and cp.replaces == 0 and cp.original_target == ''
 
 
 @pytest.mark.parametrize('source,parent,config', [
@@ -150,7 +169,7 @@ def test_resume_cycle_bound_missing_and_empty_match_actual_oracle(cp, query):
     with oracle(cp) as holder:
         expected = tuple(messages._resume_lineage_ids(holder, query))
     assert public(cp)[1].resume_lineage_ids(query) == expected
-    assert cp.reads == 1
+    assert cp.reads == 2
 
 
 @pytest.mark.parametrize('query', ['root', 'missing', '', 'card_sess_root'])
@@ -193,7 +212,7 @@ def test_dead_cp_has_no_sqlite_path_and_one_attempt(cp, domain, verb, monkeypatc
     repo, lineage = public(cp)
     with pytest.raises(StoreUnavailable):
         getattr(repo if domain == 'sessions' else lineage, verb)('absent')
-    assert calls == [original.PATH]
+    assert calls == ['/v1/coordination/runtime/sessions/listing/v1/metadata/page']
 
 
 def test_valid_absence_not_malformed_empty_or_duplicate_cut(cp):
@@ -236,7 +255,7 @@ def test_forward_bound_and_cycle_match_original_not_resume_bound(cp):
         expected = tuple(compression.get_compression_chain(holder, 's-0'))
     assert len(expected) == 1001
     assert public(cp)[1].chain('s-0') == expected
-    assert cp.reads == 1 and cp.replaces == 0
+    assert cp.reads == 11 and cp.replaces == 0
 
 
 @pytest.mark.parametrize('boundary', [dict(source='tool'),

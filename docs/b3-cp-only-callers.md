@@ -487,50 +487,53 @@ list/search/summary, other derived catalogues and the remaining write/join gates
 above are NOT qualified by these four consumers; automatic constructor assembly
 remains deliberately unchanged pending complete supported-runtime closure.
 
-## Coherent original catalogue listing prerequisite
+## Bounded original catalogue listing observations
 
-Owner-bound list_sessions and summary use a new owner-only
-`runtime/sessions/original-cells/catalog/read` cut. It joins full original messages,
-source sequence, full session records, original prompts, receipts/routing and
-existing delegation/topic domains without a fabricated target or epoch. Core
-verifies the outer digest, typed domains, source message/timestamp consistency,
-source ordering and literal cells. It does not allocate an epoch, retry unknown
-results, open SQLite (including memory), or use projected GETs on error.
+Required invariant: list_sessions, summary and prefix resolution transfer no
+owner-wide message corpus, prompt inventory, routing blobs or receipt bodies.
+Keep original scalar storage classes, original row order and predicate inputs.
+These read-only observations never authorize adoption or a later mutation.
 
-The pure listing consumes one cut for filtering, pin backfill after the page,
-compact/rich prompt distinction, raw recency, compression projection, local reset
-lineage annotation, unread and original preview shaping. BLOB SUBSTR byte offsets
-remain different from mixed-type INSTR character offsets; invalid receipt JSON
-is excluded by the original index predicate rather than refusing an otherwise
-valid catalogue. Whole public SQLite-oracle files and actual core -> owned CP TCP
--> disposable PostgreSQL qualify the exercised matrix, not every damaged-source
-storage-class combination. Remaining exotic source/lineage cases require final
-adversarial qualification before automatic assembly.
+Suggested mechanism: CP PR380's version-one POSTs below
+`/v1/coordination/runtime/sessions/listing/v1/`. `metadata/page` inventories
+physical-owner session metadata, original counter cells and aggregate physical
+message activity. Core restores source_row_order before stable user-facing
+sorting. SessionIdentity resolves exact/unique ASCII prefixes over all metadata
+pages, not by passing a prefix to a session-scoped exact read. Metadata also
+preserves complete parent visibility for backward/reset/conversation selectors.
 
-Required prerequisite: CP PR299, separately reviewed/CI/merged and deployed by the
-production owner before eventual activation; it adds no migration or clock.
-Existing original-session/message/prompt readiness and original message sequence,
-the four graph scopes and topics scope must be prepared. Existing owned-session
-message joins still cannot establish orphan-message admission completeness; do
-not silently drop orphan or non-TEXT source identities. The CP documentation
-states its broader relation-lock serialization and joined 8MiB bound.
+Only selected listing rows (and projected compression tips) request `record/read`
+and `messages/page`. Prompt bodies are scoped to those records' references;
+preview sorting uses original timestamps/IDs, not CP physical message cursors.
+`receipts/page` is lazy, returning compact first-JSON1/last-Python lineage facts,
+not complete receipts. Include-children listings and identity reads skip it.
+Unknown, malformed, foreign or unready results refuse without SQLite fallback
+or retry. Empty filtered receipt pages still follow a non-null cursor.
 
-Required invariant remains the complete supported public repository closure and
-exact joined mutations before PRIMARY selects CP-only construction. These two
-consumers do not qualify search/derived catalogue families, general session or
-worker-receipted mutation, binding/policy/hosted cross-domain joins, purge/rewind,
-event custody or source admission. Constructor assembly is unchanged. No import,
-activation, live tests, SQLite writes or service stops are authorized here.
+Pages and enrichment requests are independent owner/readiness-fenced MVCC
+observations, NOT one coherent cross-request cut. Concurrent disappearance of a
+selected rich record refuses instead of constructing an incomplete listing.
+Exact-source binding validation, adoption and mutations retain their existing
+original cuts and invalidation dependencies. Runtime admission catalogue reads
+remain on their existing coherent runtime cut; this change does not qualify or
+activate those independent callers.
+
+The v1 listing contract is original-only. Migrated NULL-original typed_legacy
+rows are explicitly NOT original scalar records, and are refused rather than
+synthesized or treated as an empty listing. This client change alone does not
+prove successful live hub projects/tree activation on a mixed/legacy owner.
+The separate typed-legacy observation/cutover gate must be qualified before
+claiming that production closure. Constructor assembly is unchanged here.
 
 ## Original picker, workspace and skill-scaffold consumers
 
 With an explicit physical owner, `picker_session_facts`,
-`sessions_in_workspace` and `list_skill_scaffolded_sessions` consume the same
-CP PR299 original catalogue boundary. These are real public operations, not
+`sessions_in_workspace` and `list_skill_scaffolded_sessions` consume bounded
+original listing observations. These are real public operations, not
 an alternate LocalStore facade or automatic PRIMARY assembly.
 
 Required invariant: all picker roots, segment facts and reply candidates come
-from one owner/readiness-fenced original cut; a read-only handle must not repair
+from owner/readiness-fenced original observations; a read-only handle must not repair
 display indexes, allocate an epoch or publish clocks. Preserve physical-segment
 reply eligibility, the newest-eight-by-ID cutoff before projection, structured
 content decoding and compaction display projection (including tool calls).
@@ -541,14 +544,15 @@ timestamp/ID, not the first visible/active row; preserve raw title/content stora
 classes, negative/zero LIMIT behavior and source insertion-order ties. Supported
 empty results are not permission to return empty on a missing or unknown CP cut.
 
-Suggested mechanism: `CatalogPicker` shares the validated `CatalogListing` cut
+Suggested mechanism: `CatalogPicker` shares validated `CatalogListing` metadata
 and existing side-effect-free preview, recency, JSON predicate and display
 projection functions. The original SQL repository is used only as a test oracle.
 The accompanying whole-consumer tests veto both SQLite connection entrypoints,
 including memory, and exercise public methods through owned authenticated HTTP;
 composed evidence also exercises the real CP route against disposable UTF8 PG.
-No projected GET, detached per-ID observation, unknown retry or local fallback is
-part of these physical paths.
+Only requested segment/reply targets fetch message pages; workspace membership
+uses metadata alone. No projected GET, unknown retry or local fallback is part
+of these physical paths.
 
 The listing search now preserves escaped literal percent/underscore/backslash
 and pattern NUL termination in both title and ID queries, including compact-title

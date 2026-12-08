@@ -1,6 +1,7 @@
-"""Original session identity/lineage reads from one physically owned CP cut.
+"""Original session identity/lineage reads from paginated physical metadata.
 
-Never use profile labels, cached projected lineage, or follow-up session GETs.
+Never use profile labels, cached projected lineage, or full message corpora.
+Pages are independent read-only observations, not mutation/adoption authority.
 Forward compression and display resume deliberately use different predicates.
 """
 from __future__ import annotations
@@ -14,8 +15,7 @@ from ...sqlite.conversation._store.sessions import _parse_model_config
 from ...sqlite._schema_ddl import _RESET_END_REASONS
 from .._base import Context
 from .original_compression import _marker, _order
-from .original_cells import observe
-from .transaction import CoordinationClient
+from .listing_observation import ListingObservation
 
 _ASCII_LOWER = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 
@@ -24,7 +24,7 @@ class SessionIdentity:
     def __init__(self, ctx: Context, session_id: str) -> None:
         if ctx.coordination_owner is None:
             raise PermanentStoreError('Physical session identity requires the existing owner')
-        self.observation = observe(CoordinationClient(ctx.transport, ctx.coordination_owner), session_id)
+        self.observation = ListingObservation(ctx)
         self.rows = self.observation.sessions
 
     def owns(self, session_id: str) -> bool:

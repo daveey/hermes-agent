@@ -78,13 +78,22 @@ def cp(tmp_path,monkeypatch):
         def do_POST(self):
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             state.requests.append((self.path,body))
-            assert self.path in getattr(state, 'paths', {PATH})
-            assert body==dict(install_id='b'*32,profile_home=str(home))
+            from tests.persistence.aurora import listing_wire
+            bounded = self.path.startswith(listing_wire.PATH)
+            assert bounded or self.path in getattr(state, 'paths', {PATH})
+            assert {k: body[k] for k in ('install_id', 'profile_home')} == dict(install_id='b'*32,profile_home=str(home))
             assert self.headers['Authorization']=='Bearer fixture'
             if state.reply:
                 self.respond(*state.reply)
                 return
             value = state.value
+            if bounded:
+                value = listing_wire.respond(self.path, body, value['source']['transcript']['original'],
+                                             value['source']['transcript']['messages'])
+                if hasattr(state, 'damage'):
+                    state.damage(value)
+                self.respond(200, value)
+                return
             if self.path != PATH and 'admissions' in value.get('source', {}):
                 value = copy.deepcopy(value)
                 value['source'].pop('admissions')
@@ -126,7 +135,10 @@ def test_whole_public_list_matches_sqlite(cp,kind,query,compact):
         repo._store.holder=lambda:holder
         expected=repo.list_sessions(query,SessionWindow(limit=1),compact_rows=compact)
     assert AuroraSessions(cp.ctx).list_sessions(query,SessionWindow(limit=1),compact_rows=compact)==expected
-    assert cp.requests==[(PATH,dict(install_id='b'*32,profile_home=str(cp.ctx.scope.profile_dir)))]
+    from tests.persistence.aurora.listing_wire import PATH as bounded_path
+    assert all(path.startswith(bounded_path) for path, _ in cp.requests)
+    selected = {str(sid) for row in expected for sid in (row.session.session_id, *row.lineage_ids)}
+    assert all(body.get('session_id') in selected for path, body in cp.requests if path.endswith(('/record/read', '/messages/page')))
 
 
 @pytest.mark.parametrize('kind',KINDS)
@@ -138,18 +150,19 @@ def test_whole_public_summary_matches_sqlite(cp,kind,sid,compact):
         holder=repo._store.holder();holder.flush_token_counts=lambda:None;repo._store.holder=lambda:holder
         expected=repo.summary(sid,compact_rows=compact)
     assert AuroraSessions(cp.ctx).summary(sid,compact_rows=compact)==expected
-    assert len(cp.requests)==1
+    assert len(cp.requests) == (3 if expected is not None else 1)
 
 
 @pytest.mark.parametrize('verb',['list','summary'])
-@pytest.mark.parametrize('damage',['digest','ledger','topics','timestamp'])
+@pytest.mark.parametrize('damage',['version','metadata','activity','timestamp'])
 def test_corruption_fails_closed(cp,verb,damage):
     with database('normal') as conn:cp.value=wire(conn)
-    if damage=='digest':cp.value['cut']='0'*64
-    if damage=='ledger':cp.value['source']['ledger']['delegations']=[{}]
-    if damage=='topics':cp.value['source']['topics']['modes']=[{}]
-    if damage=='timestamp':cp.value['source']['transcript']['messages'][0]['timestamp']=['integer','01']
-    if damage!='digest':cp.value['cut']=_digest(cp.value['source'])
+    def corrupt(value):
+        if damage == 'version': value['version'] = 2
+        if damage == 'metadata': value['sessions'][0]['session']['id'] = ['integer', '01']
+        if damage == 'activity': value['sessions'][0]['activity']['has_messages'] = 'yes'
+        if damage == 'timestamp': value['sessions'][0]['activity']['trusted_message_at'] = ['real', 'nan']
+    cp.damage = corrupt
     refused=False
     try:
         repo=AuroraSessions(cp.ctx)

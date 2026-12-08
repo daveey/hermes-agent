@@ -14,6 +14,7 @@ from .._worker_graph_rows import TABLES, bad, revision, rows as validate_rows
 from .catalog_counts import CatalogCounts, _cwd, _marker, _like_chars
 from .catalog_selectors import CatalogSelectors, _lower
 from .original_cells import scalar
+from .listing_observation import ListingObservation
 from .original_compression import CompressionCut, _COLUMNS, _order
 from .profile_graph import EXTRA_TABLES
 from .session_hydration import _prompts, _key
@@ -139,7 +140,8 @@ def _contains(value, needle):
 class CatalogListing:
     def __init__(self, ctx, *, runtime=False):
         try:
-            self.cut = _cut(ctx, runtime=runtime)
+            self.cut = _cut(ctx, runtime=True) if runtime else ListingObservation(ctx)
+            self.bounded = not runtime
         except PersistenceError:
             # AuthorityRefusal is also ValueError, but is not malformed source.
             raise
@@ -148,11 +150,17 @@ class CatalogListing:
         self.rows = self.cut.rows
         self.counts = CatalogCounts.__new__(CatalogCounts)
         self.counts.rows = self.rows
-        self.counts.receipts = {r['key']:r['value'] for r in self.cut.receipts}
+        if self.bounded:
+            self.counts._superseded = self._superseded
+        else:
+            self.counts.receipts = {r['key']:r['value'] for r in self.cut.receipts}
         self.selectors = CatalogSelectors.__new__(CatalogSelectors)
         self.selectors.cut = self.cut
         self.selectors.rows = self.rows
-        self.selectors.activity = {}
+        self.selectors.activity = dict(self.cut.activity) if self.bounded else {}
+        if self.bounded:
+            self.compression = self.cut.cut
+            return
         from .original_compression import _trusted
         for m in self.cut.messages:
             stamp = scalar(m['timestamp'])
@@ -162,19 +170,34 @@ class CatalogListing:
         self.compression = CompressionCut([{k:r[k] for k in _COLUMNS} for r in self.rows.values()],
             [dict(session_id=m['session_id'], timestamp=scalar(m['timestamp'])) for m in self.cut.messages])
 
+    def _superseded(self):
+        result = set()
+        for lineage in self.cut.lineages():
+            starts = [sid for i, sid in enumerate(lineage) if i == 0
+                      or self.rows.get(lineage[i-1], {}).get('end_reason') == 'session_reset']
+            result.update(starts[:-1])
+        return result
+
     def rich(self, sid, compact):
         if sid not in self.rows:
             return None
-        row = dict(self.rows[sid])
+        if self.bounded:
+            original, prompts = self.cut.record(sid)
+            if original is None:
+                # The target disappeared between independent observations.
+                raise bad()
+            row = dict(original)
+        else:
+            row, prompts = dict(self.rows[sid]), self.cut.prompts
         if compact:
             for k in ('system_prompt', 'system_prompt_hash', 'git_metadata_generation'):
                 row.pop(k, None)
         else:
-            body = self.cut.prompts.get(_key(row['system_prompt_hash']))
+            body = prompts.get(_key(row['system_prompt_hash']))
             if body is not None:
                 row['system_prompt'] = body
         row['last_active'] = self.selectors.last_active(sid)
-        row['preview'] = _preview(self.cut.full_messages, sid)
+        row['preview'] = _preview(self.cut.messages(sid) if self.bounded else self.cut.full_messages, sid)
         return row
 
     def summary(self, sid, compact=False):
@@ -236,7 +259,12 @@ class CatalogListing:
             seen = {r['id'] for r in selected}
             selected += [r for r in pins if r['pinned'] == 1 and r['id'] not in seen]
         heads = {}
-        if not query.include_children:
+        if not query.include_children and self.bounded:
+            for lineage in self.cut.lineages():
+                starts = [s for i, s in enumerate(lineage) if i == 0
+                          or self.rows.get(lineage[i-1], {}).get('end_reason') == 'session_reset']
+                heads[starts[-1]] = lineage
+        elif not query.include_children:
             for key, raw in self.counts.receipts.items():
                 if not key.startswith('gateway.local_policy.v1:'):
                     continue

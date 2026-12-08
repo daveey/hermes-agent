@@ -13,7 +13,7 @@ from tests.persistence.aurora import test_catalog_listing_physical as listing
 
 cp = listing.cp
 loopback_only = listing.loopback_only
-PATH = listing.PATH
+PATH = '/v1/coordination/runtime/sessions/listing/v1/metadata/page'
 KINDS = ('normal', 'empty', 'hidden', 'archived', 'branch', 'pin', 'inactive', 'compacted',
          'failed', 'model_only', 'string_zero', 'duplicate_meta', 'nul_meta', 'malformed_meta',
          'empty_blob', 'structured', 'pure_handoff', 'carrier', 'tool_handoff', 'cutoff',
@@ -88,7 +88,9 @@ def test_public_picker_is_one_readonly_original_cut(cp,kind,roots,segments,repli
     before=copy.deepcopy(cp.value)
     assert checked(AuroraSessions(cp.ctx).picker_session_facts,roots,segments,replies)==expected
     assert cp.value==before
-    assert cp.requests==[(PATH,dict(install_id='b'*32,profile_home=str(cp.ctx.scope.profile_dir)))]
+    assert cp.requests[0][0] == PATH
+    assert all(body['session_id'] in set(segments) | set(replies) for _, body in cp.requests[1:])
+    assert all(path.endswith('/messages/page') for path, _ in cp.requests[1:])
     assert not cp.ctx.scope.profile_dir.exists()
 
 
@@ -114,10 +116,11 @@ def test_public_workspace_preserves_sql_identity_and_like(cp,workspace,root,cwd)
 @pytest.mark.parametrize('damage',['digest','shape','unknown','unready','owner'])
 def test_public_refusal_never_empty_fallback_or_reread(cp,verb,damage):
     with database('normal') as conn: cp.value=listing.wire(conn)
-    if damage=='digest': cp.value['cut']='0'*64
-    elif damage=='shape':
-        cp.value['source']['transcript']['messages'][0]['content']=['integer','01']
-        cp.value['cut']=listing._digest(cp.value['source'])
+    if damage in ('digest', 'shape'):
+        def corrupt(value):
+            if damage == 'digest': value['version'] = 2
+            else: value['sessions'][0]['session']['cwd'] = ['integer', '01']
+        cp.damage = corrupt
     else: cp.reply=(0 if damage=='unknown' else 409,dict(detail=dict(reason='storage_unavailable')))
     refused=False
     try:
@@ -140,7 +143,7 @@ def test_both_operations_observe_fresh_whole_cut(cp):
     assert checked(repo.picker_session_facts,['old'],['old'],['old'])==first
     cp.value=newer
     assert checked(repo.picker_session_facts,['old'],['old'],['old'])==second
-    assert len(cp.requests)==2
+    assert len(cp.requests)==4
 
 
 @pytest.mark.parametrize('verb',['picker','workspace'])
@@ -162,4 +165,4 @@ def test_readonly_handle_can_read_without_repair_or_clock_changes(cp):
         cp.value=listing.wire(conn)
         expected=listing.helpers.original(conn).picker_session_facts(['old'],['old'],['old'])
     assert checked(AuroraSessions(replace(cp.ctx,read_only=True)).picker_session_facts,['old'],['old'],['old'])==expected
-    assert len(cp.requests)==1
+    assert len(cp.requests)==2

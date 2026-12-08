@@ -1,7 +1,7 @@
-"""Read-only picker enrichment from one owner-bound original catalogue cut.
+"""Read-only picker enrichment from bounded original owner observations.
 
-No per-ID remote observations, index repair, rich-record coercion or SQL
-execution participates in these physical public consumers.
+Only selected segments/replies fetch message pages. No index repair,
+rich-record coercion or SQL execution participates in these consumers.
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ class CatalogPicker:
         prefixes = [_like_chars(pattern[:-1].encode('utf-8'))
                     for pattern in (SKILL_SCAFFOLD_SQL_LIKE, AUTO_LOAD_SCAFFOLD_SQL_LIKE)]
         first_by_sid = {}
-        for message in self.listing.cut.full_messages:
+        for message in (m for sid in self.listing.rows for m in self.listing.cut.messages(sid)):
             if message['role'] == 'user' and message['content'] is not None:
                 sid = message['session_id']
                 previous = first_by_sid.get(sid)
@@ -55,7 +55,8 @@ class CatalogPicker:
         rows = self.listing.rows
         roots = {SessionId(sid): PickerRoot(cwd=rows[sid]['cwd'], git_repo_root=rows[sid]['git_repo_root'])
                  for sid in set(root_ids) if sid in rows}
-        messages = self.listing.cut.full_messages
+        messages = [m for sid in set(segment_ids) | set(reply_ids) if sid in rows
+                    for m in self.listing.cut.messages(sid)]
         segments = {SessionId(sid): PickerSegment(
             preview=_preview(messages, sid), git_branch=rows[sid]['git_branch'],
             pinned=bool(rows[sid]['pinned']), last_active=self.listing.selectors.last_active(sid))

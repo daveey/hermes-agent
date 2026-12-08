@@ -1,0 +1,183 @@
+"""Bounded original listing observations, never adoption/mutation cuts.
+
+Pages are independent owner-fenced observations, not an exported snapshot.
+Only selected sessions fetch rich records, prompts and preview messages.
+"""
+from __future__ import annotations
+
+from ...core.errors import PermanentStoreError
+from .._worker_graph_rows import bad
+from .original_cells import scalar
+from .original_compression import CompressionCut, _COLUMNS, _trusted
+from .transaction import CoordinationClient
+
+PATH = 'runtime/sessions/listing/v1/'
+METADATA = frozenset(('source_row_order id parent_session_id source created_source session_key '
+    'end_reason model_config started_at ended_at last_activity_at message_count title cwd '
+    'git_repo_root git_branch model archived pinned hidden profile_name').split())
+PREVIEW = frozenset(('id session_id role content timestamp active compacted _compressed_summary '
+    'display_kind display_metadata display_identity display_order tool_calls').split())
+
+
+def _object(value, keys):
+    if type(value) is not dict or value.keys() != keys:
+        raise bad()
+    return value
+
+
+def _version(value, keys):
+    _object(value, keys | {'version'})
+    if type(value['version']) is not int or value['version'] != 1:
+        raise bad()
+    return value
+
+
+def _cells(value, keys):
+    return {key: scalar(cell) for key, cell in _object(value, keys).items()}
+
+
+def _integer(value):
+    return type(value) is int and -(2**63) <= value < 2**63
+
+
+def pages(client, route, label, *, after=None, **args):
+    """Follow even empty filtered pages; refuse replay/non-progress cursors."""
+    seen = set()
+    while True:
+        value = _version(client.call(PATH + route, limit=100, after=after, **args),
+                         {label, 'next_cursor'})
+        rows, cursor = value[label], value['next_cursor']
+        if type(rows) is not list or len(rows) > 100:
+            raise bad()
+        if cursor is not None:
+            if route == 'metadata/page':
+                if type(cursor) is not str or not cursor:
+                    raise bad()
+            elif not _integer(cursor):
+                raise bad()
+            if route in ('metadata/page', 'messages/page'):
+                if not rows:
+                    raise bad()
+                last = _object(rows[-1], {'representation', 'session', 'activity'}
+                    if route == 'metadata/page' else {'cursor', 'representation', 'message'})
+                expected = _cells(last['session'], METADATA)['id'] if route == 'metadata/page' else last['cursor']
+                if cursor != expected:
+                    raise bad()
+            if cursor == after or cursor in seen:
+                raise bad()
+            if route != 'metadata/page' and after is not None and cursor <= after:
+                raise bad()
+            seen.add(cursor)
+        yield rows
+        if cursor is None:
+            return
+        after = cursor
+
+
+class ListingObservation:
+    def __init__(self, ctx):
+        if ctx.coordination_owner is None:
+            raise PermanentStoreError('Physical listing requires the existing owner')
+        self.client = CoordinationClient(ctx.transport, ctx.coordination_owner)
+        rows, orders, activity, presence = {}, set(), {}, set()
+        for page in pages(self.client, 'metadata/page', 'sessions'):
+            for item in page:
+                _object(item, {'representation', 'session', 'activity'})
+                if item['representation'] != 'original':
+                    # typed_legacy is a disjoint contract, not exact original cells.
+                    raise bad()
+                row = _cells(item['session'], METADATA)
+                sid, order = row['id'], row['source_row_order']
+                if type(sid) is not str or not _integer(order) or sid in rows or order in orders:
+                    raise bad()
+                fact = _object(item['activity'], {'message_count', 'has_messages', 'trusted_message_at'})
+                count, present = fact['message_count'], fact['has_messages']
+                stamp = scalar(fact['trusted_message_at'])
+                if (type(count) is not int or count < 0 or type(present) is not bool
+                        or present != (count > 0) or stamp is not None and (not present or not _trusted(stamp))):
+                    raise bad()
+                if present:
+                    presence.add(sid)
+                if stamp is not None:
+                    activity[sid] = stamp
+                rows[sid] = row
+                orders.add(order)
+        self.rows = dict(sorted(rows.items(), key=lambda item: item[1]['source_row_order']))
+        self.sessions = self.rows
+        self.activity = activity
+        self.message_sessions = frozenset(presence)
+        self.cut = CompressionCut([{k: row[k] for k in _COLUMNS} for row in self.rows.values()],
+            [dict(session_id=sid, timestamp=stamp) for sid, stamp in activity.items()])
+        self._records, self._messages = {}, {}
+        self._receipts = None
+
+    def record(self, sid):
+        from .session_records import _KEYS
+        from .session_hydration import _prompts
+        if sid not in self._records:
+            value = _version(self.client.call(PATH + 'record/read', session_id=sid),
+                             {'representation', 'session', 'prompts'})
+            if value['representation'] != 'original':
+                raise bad()
+            row = None if value['session'] is None else _cells(value['session'], _KEYS)
+            if row is not None and (row['id'] != sid or not _integer(row['source_row_order'])):
+                raise bad()
+            self._records[sid] = (row, _prompts(value['prompts']))
+        return self._records[sid]
+
+    def messages(self, sid):
+        if sid not in self._messages:
+            result, previous = [], 0
+            for page in pages(self.client, 'messages/page', 'messages', after=0, session_id=sid):
+                for item in page:
+                    _object(item, {'cursor', 'representation', 'message'})
+                    cursor = item['cursor']
+                    if not _integer(cursor) or cursor <= previous or item['representation'] != 'original':
+                        raise bad()
+                    row = _cells(item['message'], PREVIEW)
+                    if row['session_id'] != sid:
+                        raise bad()
+                    previous = cursor
+                    result.append(row)
+            self._messages[sid] = result
+        return self._messages[sid]
+
+    @property
+    def receipts(self):
+        if self._receipts is None:
+            result, previous, keys = [], None, set()
+            fields = {'source_row_order', 'key', 'first_lineage', 'first_entry_session_id',
+                'first_policy_cron_job_id', 'body_valid', 'body_is_object', 'session_id', 'lineage'}
+            for page in pages(self.client, 'receipts/page', 'receipts'):
+                for item in page:
+                    row = dict(_object(item, fields))
+                    order, key = row['source_row_order'], row['key']
+                    if (not _integer(order) or previous is not None and order <= previous
+                            or type(key) is not str or not key.startswith('gateway.local_policy.v1:') or key in keys
+                            or type(row['body_valid']) is not bool or type(row['body_is_object']) is not bool):
+                        raise bad()
+                    for field in ('first_entry_session_id', 'first_policy_cron_job_id'):
+                        row[field] = scalar(row[field])
+                    previous = order
+                    keys.add(key)
+                    result.append(row)
+            self._receipts = result
+        return self._receipts
+
+    def lineages(self):
+        for fact in self.receipts:
+            first = fact['first_lineage']
+            if not isinstance(first, list) or len(first) <= 1:
+                continue
+            if not fact['body_valid'] or not fact['body_is_object']:
+                raise bad()
+            owner, lineage = fact['session_id'], fact['lineage']
+            if not isinstance(owner, str):
+                continue
+            if not isinstance(lineage, (list, str, dict)):
+                raise bad()
+            if not all(isinstance(sid, str) for sid in lineage):
+                continue
+            if not lineage or isinstance(lineage, dict) and len(lineage) > 1:
+                raise bad()
+            yield lineage

@@ -1,4 +1,10 @@
-"""Decode the typed original-cell CP cut, without projected timestamp/JSON guesses."""
+"""Decode exact original-cell CP cuts, never projected timestamp/JSON guesses.
+
+This decoder remains on the exact-source receipt-validation path. Ordinary
+listing and identity use listing_observation's bounded metadata and lazy facts;
+those independent pages must never be passed to validate/adoption. A disjoint
+CP typed_legacy response is not an exact cut and is deliberately refused here.
+"""
 from __future__ import annotations
 
 import base64
