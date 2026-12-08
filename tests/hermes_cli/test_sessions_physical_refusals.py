@@ -83,7 +83,13 @@ def test_flat_physical_success_is_distinct_from_unavailable(cp, flat, empty):
     assert response.json()['total'] == flat.total
     assert len(response.json()['sessions']) == flat.total
     assert flat.closed == flat.counts == 1
-    assert len(cp.requests) == 1
+    from tests.persistence.aurora.listing_wire import METADATA_PATH, PATH
+    assert len(cp.requests) == (2 if empty else 8)
+    assert [path for path, _ in cp.requests].count(METADATA_PATH) == 1
+    assert all(path == METADATA_PATH or path.startswith(PATH) for path, _ in cp.requests)
+    selected = {row['id'] for row in response.json()['sessions']}
+    assert all(body['session_id'] in selected for path, body in cp.requests
+               if path.endswith(('/record/read', '/messages/page')))
 
 
 @pytest.mark.parametrize('status,reason,expected', [
@@ -109,13 +115,16 @@ def test_flat_physical_refusals_are_not_empty_or_retried(cp, flat, status, reaso
 def test_malformed_source_remains_permanent_and_http500(cp, flat, damage):
     with listing.database('normal') as conn:
         cp.value = listing.wire(conn)
-    if damage == 'envelope':
-        cp.value.pop('revisions')
-    elif damage == 'row':
-        cp.value['source']['ledger']['delegations'] = [{}]
-        cp.value['cut'] = listing._digest(cp.value['source'])
-    else:
-        cp.value['revisions']['metadata'] = -1
+    def corrupt(value):
+        # Normal listings no longer consume the owner-wide coherent cut.
+        # Damage the actual bounded HTTP response, not an unused fixture cut.
+        if damage == 'envelope':
+            value.pop('version')
+        elif damage == 'row':
+            value['sessions'][0]['session']['id'] = ['integer', '01']
+        else:
+            value['sessions'][0]['activity']['trusted_message_at'] = ['real', 'nan']
+    cp.damage = corrupt
     with pytest.raises(PermanentStoreError):
         CatalogListing(cp.ctx)
     response = flat.client.get('/api/sessions?limit=100')
@@ -123,6 +132,26 @@ def test_malformed_source_remains_permanent_and_http500(cp, flat, damage):
     assert 'sessions' not in response.json()
     assert len(cp.requests) == 2  # One explicit reader call, then one route call.
     assert flat.closed == 1 and flat.counts == 0
+
+
+@pytest.mark.parametrize('damage', ['envelope', 'row', 'clock'])
+def test_coherent_runtime_cut_still_rejects_original_damage(cp, damage):
+    from persistence.aurora.coordination_cp.catalog_listing import _cut
+    runtime_path = listing.PATH.replace('/read', '/runtime-read')
+    cp.paths = {runtime_path}
+    with listing.database('normal') as conn:
+        cp.value = listing.wire(conn)
+    cp.value['source']['admissions'] = {}
+    if damage == 'envelope':
+        cp.value.pop('revisions')
+    elif damage == 'row':
+        cp.value['source']['ledger']['delegations'] = [{}]
+    else:
+        cp.value['revisions']['metadata'] = -1
+    cp.value['cut'] = listing._digest(cp.value['source'])
+    with pytest.raises(PermanentStoreError):
+        _cut(cp.ctx, runtime=True)
+    assert [path for path, _ in cp.requests] == [runtime_path]
 
 
 def test_reason_attribute_without_authority_type_is_not_unavailable(cp, flat, monkeypatch):
