@@ -444,7 +444,13 @@ import { readPreUpdateBackupEnabled } from './pre-update-backup-config'
 import { registerPreparedSubmissions } from './prepared-submissions'
 import { attachPresenceSource, sendToEveryWindow } from './presence'
 import { capturePreviewContents } from './preview-capture'
-import { onPreviewWatchOwnerDestroyed, sendPreviewFileChangedToOwner } from './preview-file-watch'
+import {
+  matchesPreviewWatchFilename,
+  onPreviewWatchOwnerDestroyed,
+  resolvePreviewDirectoryWatchTarget,
+  resolvePreviewFileWatchTarget,
+  sendPreviewFileChangedToOwner
+} from './preview-file-watch'
 import { previewGuestInputAction } from './preview-guest-escape'
 import { registerPreviewGuestIpc } from './preview-guest-ipc'
 import { commandFocusedGuest } from './preview-guest-offscreen'
@@ -5604,17 +5610,11 @@ async function normalizePreviewTarget(rawTarget, baseDir) {
   }
 }
 
-async function filePathFromPreviewUrl(rawUrl) {
-  const { resolvedPath } = await resolveReadableFileForIpc(String(rawUrl || ''), { purpose: 'Preview file' })
-
-  return resolvedPath
-}
-
 async function watchPreviewFile(owner, rawUrl) {
-  let filePath
+  let resolvedFile
 
   try {
-    filePath = await filePathFromPreviewUrl(rawUrl)
+    resolvedFile = await resolveReadableFileForIpc(String(rawUrl || ''), { purpose: 'Preview file' })
   } catch (error) {
     // A restored tab probing a file that is gone is an expected outcome —
     // answer it like the read handlers do instead of rejecting (Electron logs
@@ -5626,8 +5626,7 @@ async function watchPreviewFile(owner, rawUrl) {
     throw error
   }
 
-  const watchDir = path.dirname(filePath)
-  const targetName = path.basename(filePath)
+  const { logicalPath: filePath, targetNames, watchDir } = resolvePreviewFileWatchTarget(resolvedFile)
   const id = crypto.randomBytes(12).toString('base64url')
   let timer = null
 
@@ -5651,9 +5650,7 @@ async function watchPreviewFile(owner, rawUrl) {
     platform: process.platform,
     watch: listener => fs.watch(watchDir, listener),
     onEvent: (_eventType, filename) => {
-      const changedName = filename ? path.basename(String(filename)) : ''
-
-      if (changedName && changedName !== targetName) {
+      if (!matchesPreviewWatchFilename(filename, targetNames)) {
         return
       }
 
@@ -5733,6 +5730,7 @@ function watchDirectory(owner, rawDir) {
     throw new Error(`Not a directory: ${watchDir}`)
   }
 
+  const { logicalPath, realWatchDir } = resolvePreviewDirectoryWatchTarget(watchDir)
   const id = crypto.randomBytes(12).toString('base64url')
   let timer = null
 
@@ -5741,7 +5739,7 @@ function watchDirectory(owner, rawDir) {
   const offOwnerDestroyed = onPreviewWatchOwnerDestroyed(owner, () => stopPreviewFileWatch(id))
 
   const emit = () => {
-    sendPreviewFileChangedToOwner(owner, { id, path: watchDir, url: pathToFileURL(watchDir).toString() }, () =>
+    sendPreviewFileChangedToOwner(owner, { id, path: logicalPath, url: pathToFileURL(logicalPath).toString() }, () =>
       stopPreviewFileWatch(id)
     )
   }
@@ -5750,7 +5748,7 @@ function watchDirectory(owner, rawDir) {
   // closes the raw watch and falls back to the readdir poll it replaced.
   const watcher = guardedWatch({
     platform: process.platform,
-    watch: listener => fs.watch(watchDir, listener),
+    watch: listener => fs.watch(realWatchDir, listener),
     onEvent: () => {
       if (timer) {
         clearTimeout(timer)
@@ -5761,10 +5759,12 @@ function watchDirectory(owner, rawDir) {
         emit()
       }, PREVIEW_WATCH_DEBOUNCE_MS)
     },
-    snapshot: () => fs.readdirSync(watchDir).sort().join('\0'),
+    snapshot: () => fs.readdirSync(realWatchDir).sort().join('\0'),
     onPollChange: emit,
     onTrip: ({ events, windowMs }) =>
-      console.warn(`[hermes] fs.watch storm on ${watchDir} (${events} events within ${windowMs}ms); polling instead`)
+      console.warn(
+        `[hermes] fs.watch storm on ${realWatchDir} (${events} events within ${windowMs}ms); polling instead`
+      )
   })
 
   previewWatchers.set(id, {
@@ -5780,7 +5780,7 @@ function watchDirectory(owner, rawDir) {
     }
   })
 
-  return { id, path: watchDir }
+  return { id, path: logicalPath }
 }
 
 // Best-effort read of a gateway's advertised auth providers, cached per base
