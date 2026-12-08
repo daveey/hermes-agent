@@ -13,7 +13,7 @@ import logging
 import os
 import time
 from contextlib import ExitStack, contextmanager
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
@@ -82,14 +82,31 @@ def _is_dispatcher_owned_worker() -> bool:
     return _delegation_ctx("is_dispatcher_owned_worker_context", True)
 
 
-def _worker_env_task_id() -> str:
+_NON_DAG_MUTATING_WORKER_ROLES = frozenset({"", "worker", "builder"})
+_DAG_MUTATION_TOOLS = frozenset({"kanban_create", "kanban_depend_on", "kanban_link"})
+_WORKER_CANNOT_MUTATE_DAG_ERROR = kanban_aurora_tools.WORKER_CANNOT_MUTATE_DAG_ERROR
+
+
+def _worker_env_task_id(env: Optional[Mapping[str, str]] = None) -> str:
     """Task/card id exported by either local dispatcher (``HERMES_KANBAN_TASK``)
     or Aurora worker daemon (``HERMES_CONTROL_PLANE_CARD_ID``)."""
+    src = os.environ if env is None else env
     return (
-        os.environ.get("HERMES_KANBAN_TASK")
-        or os.environ.get("HERMES_CONTROL_PLANE_CARD_ID")  # health: allow HX002 -- Aurora worker daemon runtime card-id binding
+        src.get("HERMES_KANBAN_TASK")
+        or src.get("HERMES_CONTROL_PLANE_CARD_ID")  # health: allow HX002 -- Aurora worker daemon runtime card-id binding
         or ""
     ).strip()
+
+
+def _is_restricted_builder_worker_env(env: Optional[Mapping[str, str]] = None) -> bool:
+    """True when a dispatcher-owned Aurora builder/worker card run must not mutate the DAG."""
+    if not kanban_aurora_tools.aurora_tools_enabled(env=env):
+        return False
+    src = os.environ if env is None else env
+    if not _worker_env_task_id(src) or not _is_dispatcher_owned_worker():
+        return False
+    role = str(src.get("HERMES_WORKER_CARD_ROLE") or "worker").strip().lower()
+    return role in _NON_DAG_MUTATING_WORKER_ROLES
 
 
 def _visible(*, to_env_worker: bool) -> bool:
@@ -106,6 +123,14 @@ def _visible(*, to_env_worker: bool) -> bool:
 def _check_kanban_mode() -> bool:
     """Lifecycle tools: dispatcher workers + profiles with the ``kanban`` toolset."""
     return _visible(to_env_worker=True)
+
+
+@no_cache_check_fn
+def _check_dag_mutation_mode() -> bool:
+    """DAG-mutation tools (kanban_create, kanban_depend_on, kanban_link): hidden from Aurora builder/worker runs."""
+    if _is_restricted_builder_worker_env():
+        return False
+    return _check_kanban_mode()
 
 
 @no_cache_check_fn
@@ -139,8 +164,8 @@ _WORKER_OWNED_TOOLS = _RUN_LIFECYCLE_TOOLS | frozenset({
 class _Reject(Exception):
     """Carries a finished ``tool_error`` payload out of a validation helper."""
 
-    def __init__(self, message: str):
-        super().__init__(tool_error(message))
+    def __init__(self, message: str, **extra: Any):
+        super().__init__(tool_error(message, **extra))
 
 
 def _check(cond: Any, message: str) -> None:
@@ -197,6 +222,13 @@ def _kanban_handler(tool_name: str) -> Callable:
                 if kanban_aurora_tools.aurora_tools_enabled():
                     if tool_name not in _READ_ONLY_TOOLS:
                         _reject_delegated_child_mutation(tool_name)
+                    if tool_name in _DAG_MUTATION_TOOLS and _is_restricted_builder_worker_env():
+                        raise _Reject(
+                            _WORKER_CANNOT_MUTATE_DAG_ERROR,
+                            ok=False,
+                            source="aurora",
+                            code="worker_cannot_mutate_dag",
+                        )
                     if tool_name in _ORCHESTRATOR_TOOLS:
                         _require_orchestrator_tool(tool_name)
                     if tool_name in _WORKER_OWNED_TOOLS:
@@ -294,10 +326,15 @@ def _reject_inherited_task_mutation(tid: str, env_tid: Optional[str] = None) -> 
     without owning it; naming it explicitly must not stand in for the dispatcher's grant."""
     env_tid = env_tid if env_tid is not None else _worker_env_task_id()
     if env_tid and tid == env_tid and not owned_kanban_task():
+        followup_action = (
+            "leave a note with kanban_comment"
+            if _is_restricted_builder_worker_env()
+            else "file a new card with kanban_create"
+        )
         raise _Reject(
             f"refusing to mutate task {tid}: this run inherited it from the Kanban worker that "
-            "fired it and does not own it. Report findings in this run's output or file a new "
-            "card with kanban_create; only the card's own worker may change it.")
+            f"fired it and does not own it. Report findings in this run's output or {followup_action}; "
+            "only the card's own worker may change it.")
 
 
 def _enforce_worker_task_ownership(tid: str) -> None:
@@ -316,9 +353,14 @@ def _enforce_worker_task_ownership(tid: str) -> None:
         _reject_inherited_task_mutation(tid, env_tid)
         return
     if env_tid and tid != env_tid:
+        followup_hint = (
+            "or call kanban_block if blocked by an out-of-scope prerequisite."
+            if _is_restricted_builder_worker_env()
+            else "or kanban_create to spawn follow-up work."
+        )
         raise _Reject(
             f"worker is scoped to task {env_tid}; refusing to mutate {tid}. Use kanban_comment "
-            f"to hand off information to other tasks, or kanban_create to spawn follow-up work.")
+            f"to hand off information to other tasks, {followup_hint}")
 
 
 def _worker_guard(tool_name: str, args: dict) -> str:
@@ -360,6 +402,12 @@ def _require_orchestrator_tool(tool_name: str) -> None:
     """The check_fn already hides orchestrator tools from workers; this catches
     a stale registration or test harness routing a worker here anyway."""
     if _worker_env_task_id():
+        if _is_restricted_builder_worker_env():
+            raise _Reject(
+                f"{tool_name} is orchestrator-only; dispatcher-spawned workers must use "
+                "kanban_complete, kanban_request_review, kanban_request_changes, kanban_ask_human, "
+                "kanban_wait, kanban_block, kanban_heartbeat, or kanban_comment "
+                "for their assigned task.")
         raise _Reject(
             f"{tool_name} is orchestrator-only; dispatcher-spawned workers must use "
             "kanban_complete, kanban_request_review, kanban_request_changes, kanban_ask_human, "
@@ -1390,6 +1438,8 @@ for _name, _sch, _handler, _emoji in _TOOLS:
         _gate = _check_kanban_orchestrator_mode
     elif _name == "kanban_continue":
         _gate = _check_continue_mode
+    elif _name in _DAG_MUTATION_TOOLS:
+        _gate = _check_dag_mutation_mode
     else:
         _gate = _check_kanban_mode
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,

@@ -103,3 +103,75 @@ def test_aurora_failure_surfaces_error_instead_of_falling_back(monkeypatch, caps
     assert try_cli_dispatch("create", args, client=_FailingClient()) == 1
     assert "request_id_conflict" in capsys.readouterr().err
     assert read_body(args) == ("full body", None)
+
+
+def _parse_kanban(argv: list[str]):
+    import argparse
+    from hermes_cli.kanban_parser import build_parser
+
+    root = argparse.ArgumentParser()
+    build_parser(root.add_subparsers(dest="command"))
+    return root.parse_args(["kanban", *argv])
+
+
+def test_cli_and_tool_create_project_slug_defaults_lane_and_explicit_lane_overrides(monkeypatch, tmp_path):
+    from hermes_cli import kanban_aurora_tools as kat
+    from hermes_cli import projects_db
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    cli = _CreateClient()
+
+    # 1. --project <slug> defaults lane to normalized project slug instead of 'default'
+    ns_proj = _parse_kanban(["create", "Saturate chromax", "--project", "Chromax", "--body", "spec"])
+    assert try_cli_dispatch("create", ns_proj, client=cli) == 0
+    assert cli.posted[-1]["lane"] == "chromax"
+    assert cli.posted[-1]["project_id"] == "Chromax"
+
+    # 2. Explicit --lane overrides --project and --board
+    ns_lane = _parse_kanban([
+        "--board", "board-lane", "create", "Explicit lane", "--project", "chromax", "--lane", "custom-lane",
+    ])
+    assert try_cli_dispatch("create", ns_lane, client=cli) == 0
+    assert cli.posted[-1]["lane"] == "custom-lane"
+    assert cli.posted[-1]["project_id"] == "chromax"
+
+    # 3. Explicit --board still wins over --project when --lane is omitted
+    ns_board = _parse_kanban(["--board", "board-lane", "create", "Board lane", "--project", "chromax"])
+    assert try_cli_dispatch("create", ns_board, client=cli) == 0
+    assert cli.posted[-1]["lane"] == "board-lane"
+
+    # 4. Unknown internal p_<hex> UUID never leaks into lane (falls back to tenant or 'default')
+    ns_unknown_pid = _parse_kanban(["create", "Opaque pid", "--project", "p_1a2b3c4d"])
+    assert try_cli_dispatch("create", ns_unknown_pid, client=cli) == 0
+    assert cli.posted[-1]["lane"] == "default"
+    assert cli.posted[-1]["project_id"] == "p_1a2b3c4d"
+
+    # 5. Registered internal p_<hex> UUID in projects.db resolves its board_slug / slug as lane
+    (tmp_path / "home").mkdir(parents=True, exist_ok=True)
+    with projects_db.connect_closing() as conn:
+        pid = projects_db.create_project(conn, name="Chromax", slug="chromax")
+        pid_board = projects_db.create_project(
+            conn, name="Custom Board", slug="custom-proj", board_slug="custom-board-lane",
+        )
+    ns_known_pid = _parse_kanban(["create", "Known pid", "--project", pid])
+    assert try_cli_dispatch("create", ns_known_pid, client=cli) == 0
+    assert cli.posted[-1]["lane"] == "chromax"
+
+    ns_board_pid = _parse_kanban(["create", "Known board_slug pid", "--project", pid_board])
+    assert try_cli_dispatch("create", ns_board_pid, client=cli) == 0
+    assert cli.posted[-1]["lane"] == "custom-board-lane"
+
+    # 6. Tool kanban_create(project=<slug>) from non-worker session also defaults lane to normalized project slug
+    tool_out = json.loads(
+        kat.try_tool_dispatch(
+            "kanban_create",
+            {"title": "Tool project card", "project": "chromax"},
+            client=cli,
+            env={"HERMES_AURORA_KANBAN": "1"},
+        )
+        or "{}"
+    )
+    assert tool_out["ok"] is True
+    assert cli.posted[-1]["lane"] == "chromax"
+    assert cli.posted[-1]["project_id"] == "chromax"

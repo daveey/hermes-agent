@@ -165,10 +165,18 @@ def _tool_defs_cache_key(
     except (FileNotFoundError, OSError, ImportError):
         cfg_fp = None
     from terminal_backends.hosted_scope import hosted_scope
+    worker_task_bound = bool(
+        os.environ.get("HERMES_KANBAN_TASK")
+        or os.environ.get("HERMES_CONTROL_PLANE_CARD_ID")  # health: allow HX002 -- Aurora worker daemon runtime card-id binding
+    )
+    worker_card_role = (
+        os.environ.get("HERMES_WORKER_CARD_ROLE")  # health: allow HX002 -- Aurora worker daemon runtime card-role binding
+        or ""
+    ).strip().lower()
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
         frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
-        bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
+        worker_task_bound, worker_card_role, bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
         hosted_scope() is not None,
     )

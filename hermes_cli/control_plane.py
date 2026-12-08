@@ -161,12 +161,25 @@ class _BaseAuroraClient:
     """Shared HTTP transport, pytest isolation guard, error mapping, and card/lease operations."""
 
     base_url: str = ""
+    _env: Optional[Mapping[str, str]] = None
 
     def _auth_token(self) -> Optional[str]:
         return None
 
     def _request_timeout(self) -> float:
         return 15.0
+
+    def _worker_provenance_headers(self) -> dict[str, str]:
+        src_env = os.environ if self._env is None else self._env
+        raw_card_id = src_env.get("HERMES_CONTROL_PLANE_CARD_ID")  # health: allow HX002 -- propagate leased worker card id to Aurora CP DAG mutation fence
+        card_id = str(raw_card_id or "").strip()
+        if not card_id:
+            return {}
+        role = str(src_env.get("HERMES_WORKER_CARD_ROLE") or "worker").strip() or "worker"
+        return {
+            "X-Hermes-Worker-Card-Id": card_id,
+            "X-Hermes-Worker-Role": role,
+        }
 
     def _make_error(
         self,
@@ -234,6 +247,8 @@ class _BaseAuroraClient:
             if actor_sid:
                 # Advisory provenance for self-notice suppression, never authority.
                 req.add_header("X-Hermes-Session-ID", actor_sid)
+        for name, value in self._worker_provenance_headers().items():
+            req.add_header(name, value)
         for name, value in (extra_headers or {}).items():
             req.add_header(name, value)
         try:
@@ -269,8 +284,9 @@ class _BaseAuroraClient:
                 for k, v in (query or {}).items()
                 if (v not in (None, "") if omit_empty_query else v is not None)
             }
+            merged_headers = {**self._worker_provenance_headers(), **(extra_headers or {})}
             try:
-                resp = test_client.request(method, path, params=params or None, json=body, headers=extra_headers or None)
+                resp = test_client.request(method, path, params=params or None, json=body, headers=merged_headers or None)
             except Exception as exc:
                 raise self._make_error(f"{method} {path} failed: {exc}") from exc
             raw = resp.text
@@ -488,11 +504,14 @@ class _BaseAuroraClient:
 
 class ControlPlaneClient(_BaseAuroraClient):
     def __init__(self, base_url: Optional[str] = None, *, token: Optional[str] = None,
-                 timeout: Optional[float] = None) -> None:
-        self.base_url = (base_url or configured_url()).rstrip("/")
+                 timeout: Optional[float] = None, env: Optional[Mapping[str, str]] = None) -> None:
+        self._env = env
+        self.base_url = (
+            base_url or (configured_url() if env is None else configured_url(env=env))
+        ).rstrip("/")
         if not self.base_url:
             raise ControlPlaneError("control_plane.url is not configured")
-        self.token = token if token is not None else configured_token()
+        self.token = token if token is not None else (configured_token() if env is None else configured_token(env=env))
         self._explicit_timeout = timeout
         self.timeout = 15.0 if timeout is None else timeout
 
@@ -561,7 +580,7 @@ class ControlPlaneClient(_BaseAuroraClient):
         test_client = _get_test_client_override()
         if test_client is not None:
             try:
-                resp = test_client.request("GET", path)
+                resp = test_client.request("GET", path, headers=self._worker_provenance_headers() or None)
             except Exception as exc:
                 raise ControlPlaneError(f"GET {path} failed: {exc}") from exc
             if resp.status_code >= 400:

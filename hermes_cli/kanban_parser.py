@@ -245,6 +245,8 @@ _SPECS = [
              help="Link to a project (id or slug). Anchors the task's "
                   "worktree under the project's primary repo with a "
                   "deterministic branch. See `hermes project list`."),
+        _arg("--lane",
+             help="Target lane name on Aurora Kanban (defaults to --board, --project slug, or --tenant)"),
         _TENANT,
         _PRIORITY,
         _arg("--triage", action="store_true",

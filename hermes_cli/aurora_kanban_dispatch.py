@@ -138,7 +138,13 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     # Stdin is now drained: hand any read body back to args before calling Aurora.
     args.body, args.body_file = body_in, None
     body = str(body_in or "")
-    lane = str(getattr(args, "board", None) or getattr(args, "tenant", None) or "default").strip() or "default"
+    project_id = getattr(args, "project", None) or getattr(args, "project_id", None)
+    lane = ak.resolve_create_lane(
+        lane=getattr(args, "lane", None),
+        board=getattr(args, "board", None),
+        project=project_id,
+        tenant=getattr(args, "tenant", None),
+    )
     raw_st = getattr(args, "status", None) or getattr(args, "initial_status", None)
     if getattr(args, "triage", False):
         status = "triage"

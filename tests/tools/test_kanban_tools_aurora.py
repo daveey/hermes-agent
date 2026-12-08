@@ -79,7 +79,12 @@ def aurora_server():
                 self.command,
                 u.path,
                 {k: v[0] for k, v in parse_qs(u.query).items()},
-                {"auth": self.headers.get("Authorization"), "body": body},
+                {
+                    "auth": self.headers.get("Authorization"),
+                    "worker_card_id": self.headers.get("X-Hermes-Worker-Card-Id"),
+                    "worker_role": self.headers.get("X-Hermes-Worker-Role"),
+                    "body": body,
+                },
             ))
             return u
 
@@ -212,6 +217,7 @@ def no_sqlite(monkeypatch, tmp_path):
         "HERMES_CONTROL_PLANE_CARD_ID",
         "HERMES_CONTROL_PLANE_RUN_ID",
         "HERMES_CONTROL_PLANE_LEASE_TOKEN",
+        "HERMES_WORKER_CARD_ROLE",
         "HERMES_DELEGATED_CHILD_CONTEXT",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -559,10 +565,18 @@ def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server
 
     aurora_server.cards["t_aaa"]["status"] = "running"
     aurora_server.cards["t_aaa"]["current_run_id"] = aurora_server.run_id
+    denied_dep = json.loads(registry.dispatch("kanban_depend_on", {
+        "prerequisite_card_ids": ["t_bbb"],
+    }))
+    assert denied_dep["ok"] is False and denied_dep["code"] == "worker_cannot_mutate_dag"
+    assert ("t_aaa", "t_bbb") not in aurora_server.dependencies
+
+    monkeypatch.setenv("HERMES_WORKER_CARD_ROLE", "promoter")
     dep = json.loads(registry.dispatch("kanban_depend_on", {
         "prerequisite_card_ids": ["t_bbb"],
     }))
     assert dep["ok"] is True and ("t_aaa", "t_bbb") in aurora_server.dependencies
+    monkeypatch.delenv("HERMES_WORKER_CARD_ROLE", raising=False)
 
     # Runtime hooks never open SQLite under Aurora
     assert kt.register_current_worker_from_env() is True
@@ -596,6 +610,8 @@ def test_partial_worker_binding_fails_closed(aurora_server, monkeypatch, no_sqli
     monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aaa")
     monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", aurora_server.run_id)
     monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", aurora_server.lease_token)
+    if tool_name == "kanban_depend_on":
+        monkeypatch.setenv("HERMES_WORKER_CARD_ROLE", "promoter")
     monkeypatch.delenv(missing)
     result = json.loads(registry.dispatch(tool_name, {}))
     assert result["ok"] is False and missing in result["error"]
@@ -730,3 +746,140 @@ def test_aurora_wait_accepts_typed_non_clock_wait_without_wake_check_and_continu
     assert err_out["code"] == "ephemeral_wake_check_path"
     assert err_out["status"] == 400
     assert len(aurora_server.requests) == reqs_before
+
+
+@pytest.mark.parametrize("restricted_role", [None, "", "  ", "worker", "builder", "Builder"])
+def test_builder_worker_hides_and_rejects_dag_mutation_tools(
+    aurora_server, monkeypatch, no_sqlite, restricted_role
+):
+    from hermes_cli import kanban_aurora_tools as kat
+    from tools import kanban_tools as kt
+    from tools.registry import invalidate_check_fn_cache, registry
+    from tools.schemas import get_tool_definitions
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", aurora_server.url)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aaa")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", aurora_server.run_id)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", aurora_server.lease_token)
+    if restricted_role is None:
+        monkeypatch.delenv("HERMES_WORKER_CARD_ROLE", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_WORKER_CARD_ROLE", restricted_role)
+
+    assert kt._is_restricted_builder_worker_env() is True
+    assert kat.is_restricted_builder_worker_env() is True
+
+    # 1. Tool registration check_fn hides kanban_create, kanban_depend_on, and kanban_link
+    invalidate_check_fn_cache()
+    defs = get_tool_definitions(["file"], quiet_mode=True, skip_tool_search_assembly=True)
+    visible_kanban = {
+        row["function"]["name"]
+        for row in defs
+        if row["function"]["name"].startswith("kanban_")
+    }
+    assert {"kanban_show", "kanban_complete", "kanban_block", "kanban_wait", "kanban_ask_human"} <= visible_kanban
+    assert not ({"kanban_create", "kanban_depend_on", "kanban_link"} & visible_kanban)
+
+    # 2. Runtime _kanban_handler AND try_tool_dispatch reject all 3 DAG-mutation tools with zero HTTP writes
+    before_reqs = len(aurora_server.requests)
+    for tool_name, payload in (
+        ("kanban_create", {"title": "Ceremony review card", "assignee": "reviewer"}),
+        ("kanban_depend_on", {"prerequisite_card_ids": ["t_bbb"]}),
+        ("kanban_link", {"parent_id": "t_bbb", "child_id": "t_aaa"}),
+    ):
+        via_registry = json.loads(registry.dispatch(tool_name, payload))
+        assert via_registry["ok"] is False
+        assert via_registry["code"] == "worker_cannot_mutate_dag"
+        assert via_registry["error"].startswith("worker_cannot_mutate_dag:")
+
+        via_aurora = json.loads(kat.try_tool_dispatch(tool_name, payload) or "{}")
+        assert via_aurora["ok"] is False
+        assert via_aurora["code"] == "worker_cannot_mutate_dag"
+        assert via_aurora["error"].startswith("worker_cannot_mutate_dag:")
+
+    assert len(aurora_server.requests) == before_reqs
+
+    # 3. Error hints recommend kanban_comment / kanban_block instead of kanban_create / kanban_depend_on
+    foreign_err = json.loads(kt._handle_complete({"task_id": "t_bbb", "summary": "wrong card"}))
+    assert "kanban_create" not in foreign_err["error"]
+    assert "kanban_comment" in foreign_err["error"] and "kanban_block" in foreign_err["error"]
+
+    orch_err = json.loads(registry.dispatch("kanban_list", {}))
+    assert "kanban_depend_on" not in orch_err["error"]
+    assert "kanban_block" in orch_err["error"] and "kanban_comment" in orch_err["error"]
+
+
+@pytest.mark.parametrize("allowed_role", ["promoter", "orchestrator", "repo-manager"])
+def test_dag_mutating_worker_roles_and_local_sqlite_retain_dag_tools(
+    aurora_server, monkeypatch, no_sqlite, allowed_role
+):
+    from tools import kanban_tools as kt
+    from tools.registry import invalidate_check_fn_cache, registry
+    from tools.schemas import get_tool_definitions
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", aurora_server.url)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aaa")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", aurora_server.run_id)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", aurora_server.lease_token)
+    monkeypatch.setenv("HERMES_WORKER_CARD_ROLE", allowed_role)
+
+    assert kt._is_restricted_builder_worker_env() is False
+    invalidate_check_fn_cache()
+    defs = get_tool_definitions(["file"], quiet_mode=True, skip_tool_search_assembly=True)
+    visible_kanban = {
+        row["function"]["name"]
+        for row in defs
+        if row["function"]["name"].startswith("kanban_")
+    }
+    assert {"kanban_create", "kanban_depend_on", "kanban_link"} <= visible_kanban
+
+    created = json.loads(registry.dispatch("kanban_create", {"title": "Promoted card", "lane": "hermes"}))
+    assert created["ok"] is True
+
+    # Local SQLite (HERMES_AURORA_KANBAN=0 and no CP URL) keeps visibility untouched even for default role
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_URL", raising=False)
+    monkeypatch.delenv("HERMES_WORKER_CARD_ROLE", raising=False)
+    monkeypatch.setattr(control_plane, "_section", lambda config: {})
+    assert kt._is_restricted_builder_worker_env() is False
+    invalidate_check_fn_cache()
+    sqlite_defs = get_tool_definitions(["file"], quiet_mode=True, skip_tool_search_assembly=True)
+    sqlite_kanban = {
+        row["function"]["name"]
+        for row in sqlite_defs
+        if row["function"]["name"].startswith("kanban_")
+    }
+    assert {"kanban_create", "kanban_depend_on", "kanban_link"} <= sqlite_kanban
+
+
+def test_worker_card_id_and_role_headers_stamped_on_aurora_clients(aurora_server, monkeypatch, no_sqlite):
+    from hermes_cli.aurora_kanban import AuroraKanbanClient
+    from hermes_cli.control_plane import ControlPlaneClient
+
+    # Without HERMES_CONTROL_PLANE_CARD_ID, no worker provenance headers are sent
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_CARD_ID", raising=False)
+    monkeypatch.delenv("HERMES_WORKER_CARD_ROLE", raising=False)
+    ControlPlaneClient(aurora_server.url, token="tok").get_card("t_aaa")
+    AuroraKanbanClient(aurora_server.url, api_token="tok").get_card("t_aaa")
+    assert aurora_server.requests[-2][3]["worker_card_id"] is None
+    assert aurora_server.requests[-2][3]["worker_role"] is None
+    assert aurora_server.requests[-1][3]["worker_card_id"] is None
+    assert aurora_server.requests[-1][3]["worker_role"] is None
+
+    # With HERMES_CONTROL_PLANE_CARD_ID set and role unset/blank, defaults X-Hermes-Worker-Role to 'worker'
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_worker_card")
+    monkeypatch.setenv("HERMES_WORKER_CARD_ROLE", "   ")
+    ControlPlaneClient(aurora_server.url, token="tok").create_card({"title": "A", "lane": "hermes"})
+    AuroraKanbanClient(aurora_server.url, api_token="tok").create_card({"title": "B", "lane": "hermes"})
+    assert aurora_server.requests[-2][3]["worker_card_id"] == "t_worker_card"
+    assert aurora_server.requests[-2][3]["worker_role"] == "worker"
+    assert aurora_server.requests[-1][3]["worker_card_id"] == "t_worker_card"
+    assert aurora_server.requests[-1][3]["worker_role"] == "worker"
+
+    # Explicit role ('builder' / 'promoter') propagates verbatim
+    monkeypatch.setenv("HERMES_WORKER_CARD_ROLE", "builder")
+    AuroraKanbanClient(aurora_server.url, api_token="tok").create_card({"title": "C", "lane": "hermes"})
+    assert aurora_server.requests[-1][3]["worker_card_id"] == "t_worker_card"
+    assert aurora_server.requests[-1][3]["worker_role"] == "builder"

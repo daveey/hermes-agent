@@ -279,6 +279,7 @@ class AuroraKanbanClient(_BaseAuroraClient):
         timeout_s: float = 10.0,
         env: Mapping[str, str] | None = None,
     ) -> None:
+        self._env = env
         self.base_url = (base_url or control_plane_url(env)).rstrip("/")
         self.api_token = api_token if api_token is not None else control_plane_token(env)
         self.timeout_s = float(timeout_s)
@@ -937,11 +938,80 @@ def _resolve_create_owning_session(
     return env_sid or None
 
 
+_INTERNAL_PROJECT_ID_RE = re.compile(r"^p_[0-9a-f]{6,}$", re.IGNORECASE)
+_CLEAN_LANE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9\-_]{0,63}$")
+
+
+def _project_lane_slug(project: Any) -> str | None:
+    """Resolve a clean lane slug from ``--project`` / ``project_id`` without leaking ``p_<hex>`` IDs."""
+    import sqlite3
+
+    raw = str(project or "").strip()
+    if not raw:
+        return None
+    norm = raw.lower()
+    if _INTERNAL_PROJECT_ID_RE.fullmatch(norm):
+        try:
+            from hermes_cli import projects_db
+
+            if is_primary() or projects_db.projects_db_path().exists():
+                with projects_db.connect_closing() as conn:
+                    proj = projects_db.get_project(conn, raw)
+                if proj is not None:
+                    resolved = str(proj.board_slug or proj.slug or "").strip().lower()
+                    if (
+                        resolved
+                        and not _INTERNAL_PROJECT_ID_RE.fullmatch(resolved)
+                        and _CLEAN_LANE_SLUG_RE.fullmatch(resolved)
+                    ):
+                        return resolved
+        except (
+            ImportError,
+            OSError,
+            sqlite3.Error,
+            AuroraKanbanError,
+            ControlPlaneError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+        ):
+            _log.debug("aurora_kanban: project lane lookup for %r unavailable", raw, exc_info=True)
+        return None
+    if _CLEAN_LANE_SLUG_RE.fullmatch(norm):
+        return norm
+    return None
+
+
+def resolve_create_lane(
+    *,
+    lane: Any = None,
+    board: Any = None,
+    project: Any = None,
+    tenant: Any = None,
+) -> str:
+    """Resolve the Aurora target lane for card creation.
+
+    Precedence: explicit ``lane`` -> explicit ``board`` -> clean ``project`` slug
+    (or ``projects_db`` slug for ``p_<hex>`` project IDs) -> ``tenant`` -> ``"default"``.
+    """
+    for explicit in (lane, board):
+        val = str(explicit or "").strip()
+        if val:
+            return val
+    proj_lane = _project_lane_slug(project)
+    if proj_lane:
+        return proj_lane
+    ten = str(tenant or "").strip()
+    if ten:
+        return ten
+    return "default"
+
+
 def create_card_from_fields(
     *,
     title: str,
     body: str = "",
-    lane: str = "default",
+    lane: str | None = None,
     status: str = "ready",
     priority: int = 0,
     created_by: str = "user",
@@ -979,10 +1049,15 @@ def create_card_from_fields(
         meta["kanban_requirements"] = requirement_meta
     if isinstance(human_request, Mapping) and human_request:
         meta["human_request"] = dict(human_request)
+    resolved_lane = resolve_create_lane(
+        lane=lane,
+        project=(extra_fields or {}).get("project_id"),
+        tenant=(extra_fields or {}).get("tenant"),
+    )
     payload: dict[str, Any] = {
         "title": title.strip(),
         "body": body or "",
-        "lane": (lane or "default").strip() or "default",
+        "lane": resolved_lane,
         "status": status or "ready",
         "priority": int(priority or 0),
         "created_by": created_by or "user",

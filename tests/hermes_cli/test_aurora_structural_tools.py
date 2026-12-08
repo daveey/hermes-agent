@@ -539,12 +539,25 @@ def test_readers_never_regex_parse_wake_check() -> None:
 def test_kanban_depend_on_links_and_releases_leased_run(tmp_path: Path) -> None:
     res_file = tmp_path / "dep.json"
     cp = StructuralFakeCP(unmet_dependencies=2)
+    # Leased builder/worker runs are fenced from mutating the DAG; DAG-capable roles (e.g. promoter) link & release.
+    denied = json.loads(
+        ak.try_tool_dispatch(
+            "kanban_depend_on",
+            {"prerequisite_card_ids": ["t_pre_a"], "note": "Builder attempt"},
+            client=cp,
+            env=_leased_env(res_file),
+        )
+        or "{}"
+    )
+    assert denied["ok"] is False and denied["code"] == "worker_cannot_mutate_dag"
+    assert cp.calls == []
+
     out = json.loads(
         ak.try_tool_dispatch(
             "kanban_depend_on",
             {"prerequisite_card_ids": ["t_pre_a", "t_pre_b"], "note": "Needs schema + worker PRs"},
             client=cp,
-            env=_leased_env(res_file),
+            env={**_leased_env(res_file), "HERMES_WORKER_CARD_ROLE": "promoter"},
         )
         or "{}"
     )
@@ -731,7 +744,7 @@ def test_depend_on_stale_lease_precheck_and_domain_404_not_swallowed() -> None:
             "kanban_depend_on",
             {"prerequisite_card_ids": ["t_pre_1"]},
             client=cp_stale,
-            env=_leased_env(),
+            env={**_leased_env(), "HERMES_WORKER_CARD_ROLE": "promoter"},
         )
         or "{}"
     )

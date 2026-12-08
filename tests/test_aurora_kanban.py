@@ -1391,6 +1391,7 @@ def test_tool_and_cli_create_do_not_forward_parent_project_inbox_session(monkeyp
         "HERMES_AURORA_KANBAN": "1",
         "HERMES_AURORA_CP_URL": "http://127.0.0.1:8780",
         "HERMES_CONTROL_PLANE_CARD_ID": "t_inbox_parent",
+        "HERMES_WORKER_CARD_ROLE": "promoter",
         "HERMES_SESSION_ID": "local-worker-oneshot",
     }
     out = json.loads(
@@ -1428,7 +1429,8 @@ def test_tool_create_prefers_control_plane_card_over_kanban_task(monkeypatch: py
     _no_session_env(monkeypatch)
     fc = _OwnerClient({"t_cp": "sess_cp", "t_legacy": "sess_legacy"})
     env = {"HERMES_AURORA_KANBAN": "1", "HERMES_AURORA_CP_URL": "http://127.0.0.1:8780",
-           "HERMES_CONTROL_PLANE_CARD_ID": "t_cp", "HERMES_KANBAN_TASK": "t_legacy"}
+           "HERMES_CONTROL_PLANE_CARD_ID": "t_cp", "HERMES_KANBAN_TASK": "t_legacy",
+           "HERMES_WORKER_CARD_ROLE": "promoter"}
     out = json.loads(ak.try_tool_dispatch("kanban_create", {"title": "Child"}, client=fc, env=env) or "{}")
     assert ("GET", "/v1/cards/t_cp", None) in fc.calls
     assert not any(path == "/v1/cards/t_legacy" for _m, path, _b in fc.calls)

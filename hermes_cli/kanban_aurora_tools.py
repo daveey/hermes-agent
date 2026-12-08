@@ -17,6 +17,7 @@ import logging
 import os
 from typing import Any, Callable, Mapping, Optional
 
+from agent.delegation_context import is_dispatcher_owned_worker_context
 from hermes_cli import control_plane
 from hermes_cli.aurora_kanban_common import (
     COMPLETION_MARK,
@@ -24,6 +25,7 @@ from hermes_cli.aurora_kanban_common import (
     completion_digest,
     create_stamp as _create_stamp,
     current_session_id as _current_session_id,
+    env_task_id as _env_task_id,
     lease_creds as _lease_creds,
     normalize_human_request_and_choices as _normalize_human_request_and_choices,
     redact_dict as _redact_metadata,
@@ -44,6 +46,18 @@ def _ak():
     return aurora_kanban
 
 logger = logging.getLogger(__name__)
+
+_DAG_MUTATION_TOOLS = frozenset({
+    "kanban_create",
+    "kanban_depend_on",
+    "kanban_link",
+})
+_NON_DAG_MUTATING_WORKER_ROLES = frozenset({"", "worker", "builder"})
+WORKER_CANNOT_MUTATE_DAG_ERROR = (
+    "worker_cannot_mutate_dag: builder workers own their assigned card end-to-end and cannot "
+    "create review/prerequisite cards or add dependency edges. Deliver in-card, or call "
+    "kanban_block with exact file:line evidence if blocked by an out-of-scope cross-repo prerequisite."
+)
 
 _LEASED_TOOLS = frozenset({
     "kanban_complete",
@@ -68,6 +82,17 @@ def aurora_tools_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     if _ak().is_enabled(env=env):
         return True
     return bool(control_plane.configured_url(env=src_env))
+
+
+def is_restricted_builder_worker_env(env: Optional[Mapping[str, str]] = None) -> bool:
+    """True when an Aurora dispatcher-owned builder/worker card run must not mutate the DAG."""
+    if not aurora_tools_enabled(env=env):
+        return False
+    src_env = os.environ if env is None else env
+    if not _env_task_id(src_env) or not is_dispatcher_owned_worker_context():
+        return False
+    role = str(src_env.get("HERMES_WORKER_CARD_ROLE") or "worker").strip().lower()
+    return role in _NON_DAG_MUTATING_WORKER_ROLES
 
 
 def _err(message: str, **extra: Any) -> str:
@@ -198,7 +223,12 @@ def _tool_create(
     title = _redact_opt(a.get("title"))
     if not title:
         return _err("title is required")
-    lane = str(a.get("lane") or a.get("board") or a.get("tenant") or "default").strip() or "default"
+    lane = _ak().resolve_create_lane(
+        lane=a.get("lane"),
+        board=a.get("board"),
+        project=a.get("project") if "project" in a else a.get("project_id"),
+        tenant=a.get("tenant"),
+    )
     parents = _coerce_list(a.get("parents") if a.get("parents") is not None else a.get("depends_on"))
     skills = _coerce_list(a.get("skills"))
     caps, requirement_meta = _ak()._requirements_payload(a.get("runs_on"), a.get("requires"))
@@ -470,10 +500,15 @@ def _tool_block(
         and raw_kind.lower() in HUMAN_ASK_BLOCK_KINDS
         and clear_authority != "owning_session"
     ):
+        dep_hint = (
+            ""
+            if is_restricted_builder_worker_env(env)
+            else "kanban_depend_on for card dependencies, "
+        )
         return _err(
             "Unstructured human asks via kanban_block are retired. Call kanban_ask_human with structured "
-            "title, situation, tried, why_human, and choices (or use kanban_wait for CI/deploy/timer waits, "
-            "kanban_depend_on for card dependencies, or clear_authority='owning_session' for Repo Manager triage).",
+            f"title, situation, tried, why_human, and choices (or use kanban_wait for CI/deploy/timer waits, "
+            f"{dep_hint}or clear_authority='owning_session' for Repo Manager triage).",
             code="use_kanban_ask_human",
             task_id=tid,
         )
@@ -778,6 +813,12 @@ def try_tool_dispatch(
     a = dict(args or {})
     tid, default_tid = _resolve_tid(a, src_env)
 
+    if tool_name in _DAG_MUTATION_TOOLS and is_restricted_builder_worker_env(env):
+        return _err(
+            WORKER_CANNOT_MUTATE_DAG_ERROR,
+            code="worker_cannot_mutate_dag",
+        )
+
     # Never promote a partially bound worker to the unfenced operator write path.
     if tool_name in _LEASED_TOOLS and default_tid:
         if tid != default_tid:
@@ -816,7 +857,7 @@ def try_tool_dispatch(
     try:
         url = control_plane.configured_url(env=env, read_file=(env is None))
         token = control_plane.configured_token(env=env, read_file=(env is None))
-        cli = client or ControlPlaneClient(url, token=token)
+        cli = client or ControlPlaneClient(url, token=token, env=env)
         if tool_name == "kanban_create" and isinstance(extra_kw.get("selfwork_intent"), Mapping):
             return _dispatch_selfwork_create(
                 a,
