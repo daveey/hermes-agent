@@ -126,6 +126,75 @@ def test_absent_failed_symlinked_helper_and_broken_promise_refuse(quota_home):
         gate.enforce_quota_readiness()
 
 
+@pytest.mark.parametrize('exit_code,stdout_chars', [(75, 0), (0, 131073), (-9, 12)])
+def test_failed_helper_preserves_bounded_redacted_cause(quota_home, monkeypatch, exit_code, stdout_chars):
+    helper(quota_home)
+    # Redact before taking the tail: the credential begins outside the retained
+    # window, and even an operator's redaction opt-out must not expose it.
+    monkeypatch.setenv('HERMES_REDACT_SECRETS', 'false')
+    secret = 'very-private-' + 'x' * 3000
+    stderr = ('prefix-not-retained\n' + '界' * 900 + '\nAuthorization: Bearer ' + secret
+              + '\npostgresql://operator:db-password@example.com/db?token=query-secret'
+              + '\nDenied: CP read unavailable\x1b[31m\x00')
+    result = subprocess.CompletedProcess([], exit_code, '界' * stdout_chars, stderr)
+    monkeypatch.setattr(gate.subprocess, 'run', lambda *a, **k: result)
+    with pytest.raises(gate.QuotaReadinessRefusal) as caught:
+        gate.enforce_quota_readiness()
+    message = str(caught.value)
+    assert f'exit_code={exit_code}' in message
+    assert f'stdout_chars={stdout_chars}' in message
+    assert f'stdout_bytes={len(result.stdout.encode("utf-8"))}' in message
+    assert f'stderr_bytes={len(stderr.encode("utf-8"))}' in message
+    tail = message.split('stderr_tail=', 1)[1]
+    assert len(tail.encode('utf-8')) <= 2048
+    assert 'Denied: CP read unavailable' in tail
+    assert 'prefix-not-retained' not in tail
+    assert all(char.isprintable() for char in tail)
+    assert 'very-private' not in message and 'x' * 20 not in message
+    assert 'db-password' not in message and 'query-secret' not in message
+
+
+def test_short_helper_stderr_is_redacted_without_losing_error(quota_home, monkeypatch):
+    source = helper(quota_home)
+    source.write_text('import sys\nprint("Authorization: Bearer opaque-private-value", file=sys.stderr)\n'
+                      'print("postgresql://operator:db-password@example.com/db?token=query-secret", file=sys.stderr)\n'
+                      'print("Denied: authority unreachable", file=sys.stderr)\nraise SystemExit(75)\n')
+    monkeypatch.setenv('HERMES_REDACT_SECRETS', 'false')
+    with pytest.raises(gate.QuotaReadinessRefusal) as caught:
+        gate.enforce_quota_readiness()
+    message = str(caught.value)
+    assert 'exit_code=75' in message and 'stdout_bytes=0' in message
+    assert 'Denied: authority unreachable' in message
+    for secret in ('opaque-private-value', 'db-password', 'query-secret'):
+        assert secret not in message
+
+
+@pytest.mark.parametrize('stdout_chars', [131072, 131073])
+def test_output_character_limit_and_successful_stderr_are_unchanged(quota_home, monkeypatch, stdout_chars):
+    helper(quota_home)
+    proof = dict(version=1, backend='aurora', home=str(quota_home),
+                 path=str(quota_home / 'logs/github-quota/audit.sqlite'), cp_read_verified=True,
+                 detail='界')
+    stdout = json.dumps(proof, ensure_ascii=False).ljust(stdout_chars)
+    result = subprocess.CompletedProcess([], 0, stdout, 'Denied: incidental stderr')
+    monkeypatch.setattr(gate.subprocess, 'run', lambda *a, **k: result)
+    if stdout_chars == 131072:
+        assert gate.enforce_quota_readiness() == proof
+    else:
+        with pytest.raises(gate.QuotaReadinessRefusal, match='exit_code=0'):
+            gate.enforce_quota_readiness()
+
+
+def test_empty_stderr_still_preserves_exit_and_sizes(quota_home, monkeypatch):
+    helper(quota_home)
+    result = subprocess.CompletedProcess([], 75, '', '')
+    monkeypatch.setattr(gate.subprocess, 'run', lambda *a, **k: result)
+    with pytest.raises(gate.QuotaReadinessRefusal) as caught:
+        gate.enforce_quota_readiness()
+    assert str(caught.value).endswith(
+        'exit_code=75 stdout_chars=0 stdout_bytes=0 stderr_bytes=0 stderr_tail=')
+
+
 def test_durable_intent_does_not_fall_back_when_promise_removed(quota_home):
     (quota_home / 'github-quota-cp-required.json').unlink()
     intent = quota_home / 'logs/github-quota/audit.sqlite.exclusive-intent.json'

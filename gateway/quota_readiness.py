@@ -53,6 +53,20 @@ def installed_readiness_helper(root: Path) -> Path:
     return helper
 
 
+def _helper_failure_detail(result: subprocess.CompletedProcess[str]) -> str:
+    # Only failures need the support redactor; keep unarmed/successful startup
+    # free of its import closure. Never truncate before redaction: that could
+    # remove a credential's identifying prefix while retaining its secret tail.
+    from hermes_cli.debug_redaction import redact_debug_support_text
+
+    redacted = redact_debug_support_text(result.stderr)
+    printable = ''.join(char if char.isprintable() else ' ' for char in redacted)
+    tail = printable.encode('utf-8')[-2048:].decode('utf-8', 'ignore')
+    return (f'exit_code={result.returncode} stdout_chars={len(result.stdout)} '
+            f'stdout_bytes={len(result.stdout.encode("utf-8"))} '
+            f'stderr_bytes={len(result.stderr.encode("utf-8"))} stderr_tail={tail}')
+
+
 def enforce_quota_readiness() -> dict | None:
     # Gateway HERMES_HOME may be .bb-hermes or a profile. Quota supervisors use
     # the account's physical ~/.hermes ledger, not that runtime configuration.
@@ -81,7 +95,7 @@ def enforce_quota_readiness() -> dict | None:
             stdin=subprocess.DEVNULL, check=False,
         )
         if result.returncode != 0 or len(result.stdout) > 131072:
-            raise QuotaReadinessRefusal('quota CP-only readiness unavailable')
+            raise QuotaReadinessRefusal('quota CP-only readiness unavailable: ' + _helper_failure_detail(result))
         proof = json.loads(result.stdout)
         if (not isinstance(proof, dict) or type(proof.get('version')) is not int
                 or proof['version'] != 1 or proof.get('backend') != 'aurora'
