@@ -14,8 +14,8 @@ from tools.registry import registry, tool_error
 CONTEXT_PRUNE_SCHEMA = {
     "name": "context_prune",
     "description": (
-        "Inspect conversation message indices and estimated token weights, then prune stale ranges "
-        "at subtask boundaries. Inspect again after an edit: indices are zero-based, end-exclusive "
+        "Inspect token weights and prune stale conversation ranges. "
+        "Inspect again after an edit: indices are zero-based, end-exclusive "
         "and all ranges refer to the same pre-edit history. System/developer prompts, the initial "
         "task, the entire current user turn and partial tool-call/result groups are protected. "
         "An optional concise summary replaces a range; omit it to drop the range. Edits are "

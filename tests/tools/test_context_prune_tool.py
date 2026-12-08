@@ -96,6 +96,20 @@ def test_pending_transaction_refuses_second_edit_but_allows_inspect(history):
     assert "items" in json.loads(context_prune_tool("inspect", messages=history, pruner=pruner, current_turn_start=6))
     assert history == before
 
+@pytest.mark.parametrize("selection", [[], ["terminal"], ["session_search"]])
+def test_platform_selection_does_not_silently_add_context_prune(selection):
+    from tools.toolsets import _get_platform_tools
+    assert "context_prune" not in _get_platform_tools({"platform_toolsets": {"cli": selection}}, "cli")
+
+
+def test_platform_can_select_and_disable_context_prune():
+    from tools.toolsets import _get_platform_tools
+    selected = {"platform_toolsets": {"cli": ["context_prune"]}}
+    assert _get_platform_tools(selected, "cli") == {"context_prune"}
+    selected["agent"] = {"disabled_toolsets": ["context_prune"]}
+    assert _get_platform_tools(selected, "cli") == set()
+
+
 def test_tool_is_discoverable_in_named_and_default_core_toolsets():
     from tools.schemas import get_tool_definitions
     for toolsets in (["context_prune"], ["hermes-cli"]):
