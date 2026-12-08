@@ -1235,6 +1235,10 @@ def _run_prompt_submit(
         finally:
             _release_turn_scopes(sid, session, st)
             try:  # a raising settle step must not skip the trim / HERMES_HOME reset
+                status = ("error" if st.error_retained else
+                          _result_status(st.result) if isinstance(st.result, dict) else "complete")
+                # Publish before running=False admits a successor; compression may have rotated the id.
+                _persist_turn_failure_detail(st.agent, status, st.error_detail)
                 _current_runtime_session_record.reset(runtime_session_token)
                 reset_transport(transport_token)
                 # A stale interim closure must not fire during a later turn.
@@ -1253,10 +1257,6 @@ def _run_prompt_submit(
                 # Closing bookend of "tui prompt accepted" — exactly one per accepted prompt.
                 # agent.session_id is re-read because compression may have rotated it (an
                 # accepted/finished pair whose id changed IS a rotation trace).
-                if isinstance(st.result, dict):
-                    status = _result_status(st.result)
-                else:
-                    status = "error" if st.error_retained else "complete"
                 logger.info(
                     "tui turn finished: ui_session=%s session_key=%s agent_session_id=%s status=%s "
                     "error_retained=%s duration=%.1fs%s",

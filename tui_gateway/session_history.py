@@ -530,15 +530,29 @@ def _turn_failure_detail(error: Any, reason: Any = None, prompt: Any = None) -> 
     try:
         from agent.redact import redact_sensitive_text
         message = redact_sensitive_text(message, force=True)
+        reason_text = redact_sensitive_text(reason_text, force=True)
     except Exception:
         message = "<unredactable>"  # never fail open
+        reason_text = ""
     message = " ".join(message.split())
     # After the collapse (same shape both sides), before truncation (a quote must not survive the cut).
     message = _strip_prompt_echo(message, prompt)
     if len(message) > _TURN_FAILURE_DETAIL_LIMIT:
         message = message[:_TURN_FAILURE_DETAIL_LIMIT] + "\u2026"
-    out = " failure_reason={}".format(" ".join(reason_text.split())) if reason_text else ""
+    reason_text = _strip_prompt_echo(" ".join(reason_text.split()), prompt)
+    out = f" failure_reason={reason_text}" if reason_text else ""
     return out + (f" cause={message!r}" if message else "")
+
+
+def _persist_turn_failure_detail(agent, status: str, detail: str) -> None:
+    """Publish only sanitized diagnostics, while the finishing turn still owns the session."""
+    if status not in ("error", "complete"):
+        return
+    from hermes_cli.aurora_sessions_turn import sync_active_turn_state
+
+    sync_active_turn_state(
+        getattr(agent, "session_id", "") or "", "failed" if status == "error" else "idle",
+        last_turn_error=detail if status == "error" else None)
 
 
 def register(server) -> None:

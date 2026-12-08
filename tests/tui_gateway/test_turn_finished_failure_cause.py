@@ -179,6 +179,116 @@ class TestTheReportedRecordNowNamesItsCause:
 
 
 
+@pytest.fixture()
+def aurora_turn_store(monkeypatch):
+    """Exercise the real Aurora writer against a row-like HTTP transport."""
+    import httpx
+
+    from hermes_cli import aurora_sessions
+
+    rows = {}
+    writes = []
+
+    def patch_row(request):
+        import json
+
+        sid = request.url.path.removeprefix("/v1/sessions/")
+        payload = json.loads(request.content)
+        row = rows.setdefault(sid, {"metadata": {"unrelated": "keep"}})
+        row["metadata"].update(payload.pop("metadata", {}))
+        row.update(payload)
+        writes.append(sid)
+        return httpx.Response(200, json={"session": row})
+
+    client = httpx.Client(transport=httpx.MockTransport(patch_row), base_url="http://localhost")
+    monkeypatch.setattr(aurora_sessions, "_get_client", lambda: client)
+    monkeypatch.setattr(aurora_sessions, "is_aurora_primary_enabled", lambda: True)
+    yield rows, writes
+    client.close()
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_turn_persists_sanitized_cause_and_completion_clears_it(
+    turn_env, aurora_turn_store, raises
+):
+    rows, writes = aurora_turn_store
+    prompt = "the confidential marmalade inventory for the northern division"
+    secret = "sk-" + "testsecret" * 5
+    error = f"402 insufficient credits; Bearer {secret}; rejected {prompt}; " + "x" * 900
+    result = {"final_response": "", "error": error, "failed": True}
+    agent = _agent_returning(result)
+    if raises:
+        def fail(*a, **k):
+            raise RuntimeError(error)
+        agent.run_conversation = fail
+    session = _session(agent=agent)
+
+    _run(session, prompt)
+
+    stored = rows[agent.session_id]["metadata"]
+    detail = stored["last_turn_error"]
+    assert detail == detail.strip()
+    assert 0 < len(detail) <= 300
+    assert "402 insufficient credits" in detail
+    assert secret not in detail
+    assert "marmalade" not in detail
+    assert "<prompt>" in detail
+    assert stored["unrelated"] == "keep"
+    assert rows[agent.session_id]["active_turn_state"] == "failed"
+    assert "ui-sid" not in writes
+    assert "gw-session-key" not in writes
+
+    agent.run_conversation = lambda *a, **k: {"final_response": "recovered"}
+    _run(session)
+
+    assert rows[agent.session_id]["metadata"]["last_turn_error"] is None
+    assert rows[agent.session_id]["active_turn_state"] == "idle"
+    assert rows[agent.session_id]["metadata"]["unrelated"] == "keep"
+
+
+@pytest.mark.parametrize("state", ["running", "idle"])
+def test_recovery_state_clears_previous_failure_without_replacing_metadata(aurora_turn_store, state):
+    from hermes_cli.aurora_sessions_turn import sync_active_turn_state
+
+    rows, _ = aurora_turn_store
+    rows["recovering"] = {"metadata": {"last_turn_error": "old failure", "unrelated": "keep"}}
+    assert sync_active_turn_state("recovering", state)
+    assert rows["recovering"]["metadata"] == {"last_turn_error": None, "unrelated": "keep"}
+
+
+def test_failure_reason_is_also_sanitized_before_persistence(turn_env, aurora_turn_store):
+    rows, _ = aurora_turn_store
+    prompt = "the confidential marmalade inventory for the northern division"
+    secret = "sk-" + "testsecret" * 5
+    agent = _agent_returning({
+        "final_response": "", "failed": True, "error": "request rejected",
+        "failure_reason": f"billing_wall Bearer {secret} {prompt}",
+    })
+    _run(_session(agent=agent), prompt)
+    detail = rows[agent.session_id]["metadata"]["last_turn_error"]
+    assert "billing_wall" in detail
+    assert secret not in detail
+    assert "marmalade" not in detail
+    assert "<prompt>" in detail
+
+
+def test_failure_after_compression_targets_current_agent_session(
+    turn_env, aurora_turn_store
+):
+    rows, writes = aurora_turn_store
+    agent = _agent_returning(None)
+
+    def fail_after_rotation(*a, **k):
+        agent.session_id = "compression-tip"
+        return {"failed": True, "error": "upstream unavailable", "final_response": ""}
+
+    agent.run_conversation = fail_after_rotation
+    _run(_session(agent=agent))
+
+    assert "upstream unavailable" in rows["compression-tip"]["metadata"]["last_turn_error"]
+    assert "agent-sid-1" not in writes
+
+
 class TestContentDiscipline:
     """#86865's rule — the record logs identities, never content."""
 
