@@ -143,6 +143,53 @@ def test_profile_survives_fresh_agent_restore_and_compression(original, changed,
     assert sp.build_system_prompt(restored) == stored
 
 
+@pytest.mark.parametrize("resolved_before_switch", [False, True])
+@pytest.mark.parametrize("reconstruct", [False, True])
+@pytest.mark.parametrize("target_profile, current_profile", [
+    ("frontier_minimal", "standard"), ("standard", "frontier_minimal"),
+])
+def test_existing_session_switch_adopts_target_profile(
+    target_profile, current_profile, reconstruct, resolved_before_switch, quiet_prompt, monkeypatch,
+):
+    from hermes_cli.cli_session_switch import _sync_agent_to_session
+    from run_agent import AIAgent
+
+    monkeypatch.setattr(sp._pb, "load_soul_md", lambda *a, **kw: "")
+    monkeypatch.setattr(sp._pb, "build_context_files_prompt", lambda **kw: "")
+    target = _make_agent(_harness_profile=target_profile)
+    target_prompt = sp.build_system_prompt(target)
+    # Both the old cached bytes and the old selection must be discarded; neither
+    # the current config nor the previous conversation owns the target's profile.
+    agent = _make_agent(_harness_profile=current_profile, session_id="old",
+                        _transition_context_engine_session=lambda **kw: None,
+                        _use_prompt_caching=True)
+    agent._cached_system_prompt = sp.build_system_prompt(agent)
+    if not resolved_before_switch:
+        # A restored old prompt may not have assembled a static prefix yet.
+        del agent._resolved_harness_profile
+    agent._session_db = SimpleNamespace(get_session=lambda sid: {
+        "system_prompt": target_prompt if sid == "target" else None,
+    })
+    agent.reset_session_state = lambda: AIAgent.reset_session_state(agent)
+    agent._invalidate_system_prompt = lambda: sp.invalidate_system_prompt(agent)
+    cli = SimpleNamespace(agent=agent, conversation_history=[])
+    _sync_agent_to_session(cli, "target", parent_session_id="", reason="resume")
+    if reconstruct:
+        agent._cached_system_prompt = target_prompt
+        sp.reconstruct_static_prefix(agent)
+        assert agent._cached_system_prompt_static == target._cached_system_prompt_static
+    sp.invalidate_system_prompt(agent)
+    assert sp.build_system_prompt(agent) == target_prompt
+    # A subsequent /new has no persisted prompt: select today's configuration,
+    # never the previous session's cached bytes or frozen selection.
+    agent._cached_system_prompt = target_prompt
+    agent.session_id = "new"
+    agent.reset_session_state()
+    agent._invalidate_system_prompt()
+    assert sp._harness_profile(agent) == current_profile
+    assert sp.build_system_prompt(agent) != target_prompt
+
+
 def test_tool_enabled_stock_base_budget(quiet_prompt, monkeypatch):
     monkeypatch.setattr(sp._pb, "load_soul_md", lambda *a, **kw: "")
     monkeypatch.setattr(sp._pb, "build_context_files_prompt", lambda **kw: "")

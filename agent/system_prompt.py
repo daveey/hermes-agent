@@ -87,8 +87,10 @@ def _harness_profile(agent: Any) -> str:
     if snapshot is None or snapshot[0] != epoch:
         # The persisted prompt itself carries minimal-mode provenance. Legacy
         # unmarked conversations are standard, regardless of today's config.
-        # On a reset of this same object, ignore its old prompt and select anew.
-        stored = _session_prompt(agent) if snapshot is None else None
+        # After a session switch the cache still belongs to the old conversation.
+        # Read the target row instead: resume/branch adopt its provenance, while
+        # /new has no stored prompt and selects from the current configuration.
+        stored = _session_prompt(agent, use_cached=epoch == 0)
         profile = (
             "frontier_minimal" if stored.startswith(_MINIMAL_HARNESS_MARKER) else "standard"
         ) if stored else resolve_harness_profile(
@@ -756,10 +758,10 @@ def _persisted_workspace_block(prompt: str, key: str) -> Optional[str]:
     return None
 
 
-def _session_prompt(agent: Any) -> Optional[str]:
-    """Prompt bytes this session already sends: the cached copy, else its persisted row."""
+def _session_prompt(agent: Any, *, use_cached: bool = True) -> Optional[str]:
+    """Prompt bytes this session already sends; ignore old cache at a session switch."""
     cached = getattr(agent, "_cached_system_prompt", None)
-    if isinstance(cached, str) and cached:
+    if use_cached and isinstance(cached, str) and cached:
         return cached
     db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
     if db is None or not isinstance(session_id, str) or not session_id:
