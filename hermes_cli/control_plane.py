@@ -488,12 +488,23 @@ class _BaseAuroraClient:
 
 class ControlPlaneClient(_BaseAuroraClient):
     def __init__(self, base_url: Optional[str] = None, *, token: Optional[str] = None,
-                 timeout: float = 15.0) -> None:
+                 timeout: Optional[float] = None) -> None:
         self.base_url = (base_url or configured_url()).rstrip("/")
         if not self.base_url:
             raise ControlPlaneError("control_plane.url is not configured")
         self.token = token if token is not None else configured_token()
-        self.timeout = timeout
+        self._explicit_timeout = timeout
+        self.timeout = 15.0 if timeout is None else timeout
+
+    def _open(self, method: str, path: str, *, timeout: Optional[float] = None, **kwargs):
+        # Physical publication can wait on two independent 25s CP lock fences.
+        # The old 15s socket timeout abandoned an otherwise valid commit, turning
+        # contention into an unknown save outcome. Keep this single attempt
+        # bounded, leave other routes alone, and honor caller-selected deadlines.
+        if (timeout is None and self._explicit_timeout is None and method.upper() == "POST"
+                and path == "/v1/coordination/runtime/transcript/edit/replace"):
+            timeout = 75.0
+        return super()._open(method, path, timeout=timeout, **kwargs)
 
     def _auth_token(self) -> Optional[str]:
         return self.token

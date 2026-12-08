@@ -31,6 +31,13 @@ location and profile-reader doors follow the selected backend; a control-plane
 failure raises a store error and never falls back to a local session database.
 An explicitly named database file remains a physical SQLite reader/admin target.
 
+Physical transcript publication (`POST /v1/coordination/runtime/transcript/edit/replace`)
+uses a 75-second default HTTP response budget: the CP can acquire two independent
+25-second writer/turn-lease fences before committing. Other control-plane requests
+retain their 15-second default, and explicitly supplied client/socket deadlines
+still win. This changes one attempt's budget, not retry policy: a timed-out or lost
+publication acknowledgment remains an unknown outcome and is never replayed.
+
 Selection is not migration or an online writer handoff: already-bound shared
 stores keep their backend until released. Do not select an operational home
 before proving its destination identity and complete key/content parity and
