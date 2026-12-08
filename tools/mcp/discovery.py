@@ -18,7 +18,12 @@ from tools.mcp import errors as _errors
 from tools.mcp import lifecycle as _lifecycle
 from tools.mcp import loop as _loop
 from tools.mcp import registration as _registration
-from tools.mcp.schema import MCP_TOOL_NAME_PREFIX
+from tools.mcp.schema import MCP_TOOL_NAME_PREFIX, _convert_mcp_schema
+from tools.registry import registry
+from tools.mcp.schema_cache import get_cached_entry, tools_from_cache_entry
+from tools.mcp.common import mcp_field
+from tools.context import hosted_tool_refusal
+from agent.safe_worker_policy import safe_worker_enabled
 from tools.mcp.scope import _key_name, _key_scope, _key_visible_in_scope, _resolve_server_key, _server_key
 
 logger = logging.getLogger("tools.mcp.client")
@@ -591,6 +596,42 @@ def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
     _run_discovery_pass(new_servers)
     _log_summary("MCP: registered", new_servers, lazy_tools=lazy_registered, lazy_servers=lazy_server_count)
     return _registration._existing_tool_names()
+
+
+def programmatic_tool_catalog(enabled_tools=None) -> dict[str, list[dict]]:
+    """Snapshot visible live/cached native tools, without connecting or issuing RPC.
+
+    Registry ownership is authoritative after filtering/collision resolution. Hidden
+    entries are an explicit programmatic grant; ordinary entries still require the
+    session's tool grant. An empty grant never broadens to all tools.
+    """
+    if enabled_tools == [] or safe_worker_enabled() or hosted_tool_refusal("mcp_call"):
+        return {}
+    scope = _core._mcp_registry_scope()
+    with _core._lock:
+        live = [(key, list(server._tools)) for key, server in _core._servers.items()
+                if _core._server_visible_in_scope(key, scope)]
+        lazy = [(key, fingerprint) for key, fingerprint in _core._lazy_server_fingerprints.items()
+                if key not in _core._servers and _core._server_visible_in_scope(key, scope)]
+    for key, fingerprint in lazy:
+        entry = get_cached_entry(_key_name(key), fingerprint)
+        live.append((key, _registration._cached_tools(tools_from_cache_entry(entry)) if entry else []))
+    catalog = {}
+    for key, tools in live:
+        server = _key_name(key)
+        for tool in tools:
+            name = _convert_mcp_schema(server, tool)["name"]
+            registered = registry.get_entry(name)
+            if registered is None or registered.source_identity != (server, tool.name):
+                continue
+            if enabled_tools is not None and registered.expose_in_tool_schema and name not in enabled_tools:
+                continue
+            catalog.setdefault(server, []).append({
+                "name": tool.name, "description": tool.description or "",
+                "inputSchema": mcp_field(tool, "input_schema", "inputSchema") or {},
+                "registry_name": name,
+            })
+    return catalog
 
 
 def _acquire_discovery_lock_with_retry():

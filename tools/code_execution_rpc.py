@@ -14,6 +14,7 @@ import shlex
 import socket
 import threading
 import time
+from contextlib import nullcontext
 
 from agent.thread_scoped_output import thread_scoped_silence
 from tools.registry import tool_error
@@ -92,7 +93,18 @@ def _rpc_token_ok(request: dict, rpc_token: str) -> bool:
 
 def _handle_rpc_request(request: dict, *, allowed_tools: frozenset, tool_call_counter: list,
                         max_tool_calls: int, dispatch, tool_call_log: list, call_start: float,
-                        where: str) -> str:
+                        where: str, request_lock=None) -> str:
+    """Serialize admission across transports when the dispatcher shares a cell budget."""
+    with request_lock if request_lock is not None else nullcontext():
+        return _dispatch_rpc_request(
+            request, allowed_tools=allowed_tools, tool_call_counter=tool_call_counter,
+            max_tool_calls=max_tool_calls, dispatch=dispatch, tool_call_log=tool_call_log,
+            call_start=call_start, where=where)
+
+
+def _dispatch_rpc_request(request: dict, *, allowed_tools: frozenset, tool_call_counter: list,
+                          max_tool_calls: int, dispatch, tool_call_log: list, call_start: float,
+                          where: str) -> str:
     """Enforce allow-list + budget, then dispatch one authenticated request. Only a dispatched
     call consumes budget and is logged; refusals are free."""
     tool_name = request.get("tool", "")
@@ -144,7 +156,7 @@ def tool_errors_since(tool_call_log: list, start: int = 0) -> list:
 
 def _rpc_server_loop(server_sock: socket.socket, task_id: str, tool_call_log: list,
                      tool_call_counter: list, max_tool_calls: int, allowed_tools: frozenset,
-                     stop_event: threading.Event, rpc_token: str, dispatch=None):
+                     stop_event: threading.Event, rpc_token: str, dispatch=None, request_lock=None):
     """Accept one client and serve newline-delimited JSON requests until it disconnects, idles
     300s, or the call limit is reached. ``tool_call_counter`` is a mutable ``[int]``. ``dispatch``
     overrides how an allowed, budgeted call runs: per-call sandboxes use the default (the thread
@@ -187,7 +199,7 @@ def _rpc_server_loop(server_sock: socket.socket, task_id: str, tool_call_log: li
                     resp = _handle_rpc_request(
                         request, allowed_tools=allowed_tools, tool_call_counter=tool_call_counter,
                         max_tool_calls=max_tool_calls, dispatch=dispatch, tool_call_log=tool_call_log,
-                        call_start=call_start, where="sandbox",
+                        call_start=call_start, where="sandbox", request_lock=request_lock,
                     ) if _rpc_token_ok(request, rpc_token) else tool_error("Unauthorized RPC request")
                 conn.sendall((resp + "\n").encode())
     except TimeoutError:

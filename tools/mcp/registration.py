@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
 from tools.mcp.common import _parse_boolish, _core, _resolve_tool_timeout, mcp_field, mcp_server_enabled
 from tools.mcp import config as _config
+from hermes_cli import config as _hermes_config
 from tools.mcp import events as _events
 from tools.mcp import handlers as _handlers
 from tools.mcp import schema as _schema
@@ -304,6 +305,7 @@ class _Candidate:
     origin: str
     schema: dict
     handler: Callable
+    source_identity: tuple[str, str] | None = None
 
     @property
     def is_utility(self) -> bool:
@@ -322,7 +324,7 @@ def _tool_candidates(name: str, tools: Iterable[Any], should_register: Callable[
         _schema._scan_mcp_description(name, t.name, t.description or "")
         schema = _schema._convert_mcp_schema(name, t)
         handler = _handlers._make_tool_handler(name, t.name, tool_timeout, native_images=True)
-        out.append(_Candidate(schema["name"], f"tool {t.name!r}", schema, handler))
+        out.append(_Candidate(schema["name"], f"tool {t.name!r}", schema, handler, (name, t.name)))
     return out
 
 
@@ -381,7 +383,8 @@ def _resolve_name_collisions(name: str, candidates: list[_Candidate]) -> list[_C
 
 
 def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: Callable,
-                         scope: Callable[[], Optional[str]], lazy: bool, key=None, execution_timeout=None) -> list[str]:
+                         scope: Callable[[], Optional[str]], lazy: bool, key=None, execution_timeout=None,
+                         expose_in_tool_schema: bool = True) -> list[str]:
     """Register candidates under toolset ``mcp-{name}``; returns the names that landed. The
     ownership pre-check is advisory (servers connect in parallel): ``registry.register()`` is
     the atomic gate and its verdict is re-read after every call. *key* is the connection whose
@@ -409,7 +412,8 @@ def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: C
         registry.register(
             name=c.registry_name, toolset=toolset_name, schema=c.schema, handler=c.handler, check_fn=check_fn,
             is_async=False, description=c.schema.get("description") or "", scope=scope_value,
-            execution_timeout=execution_timeout)
+            execution_timeout=execution_timeout, expose_in_tool_schema=expose_in_tool_schema,
+            source_identity=c.source_identity)
         if registry.get_toolset_for_tool(c.registry_name) == toolset_name:
             _track_mcp_tool_server(c.registry_name, name)
             if scope_value is not None:
@@ -454,6 +458,16 @@ def _write_schema_cache(name: str, server: "MCPServerTask", config: dict, should
         logger.debug("MCP schema cache write failed for '%s': %s", name, exc)
 
 
+def _expose_in_tool_schema(config: dict) -> bool:
+    """Per-server visibility overrides the profile-wide mcp.cli_only default.
+
+    Hidden tools retain normal handlers, trust/cost metadata and lazy bookkeeping.
+    """
+    if "expose_in_tool_schema" in config:
+        return _parse_boolish(config["expose_in_tool_schema"], default=True)
+    return not _parse_boolish((_hermes_config.load_config_readonly().get("mcp") or {}).get("cli_only"), default=False)
+
+
 def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> list[str]:
     """Register a connected server's tools plus utilities (initial discovery and list_changed
     refresh); returns the names. Toolset aliases derive from the live registry, not
@@ -477,7 +491,7 @@ def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> 
     registered = _register_candidates(
         name, _resolve_name_collisions(name, candidates),
         check_fn=_make_check_fn(name), scope=lambda: _core._server_registry_scope(key), lazy=False, key=key,
-        execution_timeout=config.get("timeout"))
+        execution_timeout=config.get("timeout"), expose_in_tool_schema=_expose_in_tool_schema(config))
     if registered and not (_core._server_registry_scope(key) or '').startswith('editor-session:'):
         _write_schema_cache(name, server, config, should_register)
     return registered
@@ -646,7 +660,7 @@ def _register_connected_into_current_scope(servers: dict) -> int:
         names = _register_candidates(
             name, _resolve_name_collisions(name, candidates),
             check_fn=_make_check_fn(name), scope=lambda: scope, lazy=False, key=key,
-            execution_timeout=config.get("timeout"))
+            execution_timeout=config.get("timeout"), expose_in_tool_schema=_expose_in_tool_schema(config))
         if names:
             registered_servers += 1
             with _core._lock:
@@ -671,7 +685,7 @@ def _register_from_cache_sync(name: str, config: dict, entry: dict) -> list[str]
     candidates += _utility_candidates(name, utility_tools_from_cache_entry(entry), tool_timeout)
     registered = _register_candidates(
         name, candidates, check_fn=_make_check_fn(name), scope=_core._mcp_registry_scope, lazy=True,
-        execution_timeout=config.get("timeout"))
+        execution_timeout=config.get("timeout"), expose_in_tool_schema=_expose_in_tool_schema(config))
     if registered:
         with _core._lock:
             key = _server_key(name)

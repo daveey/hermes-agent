@@ -54,6 +54,7 @@ mcp_servers:
 | `client_cert` | string or list | HTTP | mTLS client certificate. String = path to a PEM file containing cert + key. List `[cert, key]` = separate files. List `[cert, key, password]` = encrypted key |
 | `client_key` | string | HTTP | Path to the client private key, when `client_cert` is a string and the key is in a separate file |
 | `enabled` | bool | both | Skip the server entirely when false |
+| `expose_in_tool_schema` | bool | both | Default `true`. Set `false` to keep this server's tools and generated utilities out of the model tool snapshot while retaining native tools for local `execute_code` discovery/calls. Overrides the profile-wide `mcp.cli_only` default |
 | `timeout` | number | both | Tool call timeout in seconds (default: `300`) |
 | `connect_timeout` | number | both | Initial connection timeout in seconds (default: `60`) |
 | `protocol` | string | both | Protocol-era negotiation: `auto` (default — legacy `initialize` handshake first, falling back to the 2026-07-28 `server/discover` stateless probe when the server rejects the handshake as modern-only), `stateless` (probe `server/discover` first; one legacy retry), or `legacy` (handshake only, no fallback) |
@@ -74,6 +75,53 @@ mcp_servers:
 | `tool_costs` | mapping | both | What each tool spends, keyed by the MCP tool name: a non-negative number, a `[min, max]` range, or `{credits: <number or range>, note: "per animation"}`. The approval prompt names the cost and the chat's running total. Undeclared and zero-cost tools are unaffected. See [Tool costs and spend limits](../user-guide/features/mcp.md#tool-costs-and-spend-limits) |
 | `spend_limit` | number | both | Per-chat budget for this server's costed tools (`0`/absent = no limit). A costed call that would take the chat past it asks first, even on a `trust: full` server, and is refused where nobody can answer (cron, `chat -q`) |
 | `cost_unit` | string | both | Label shown with costs and totals (default: `credits`) |
+
+## CLI-only MCP tools in `execute_code`
+
+Set `mcp.cli_only: true` to default all servers to hidden schemas, or set
+`mcp_servers.<name>.expose_in_tool_schema: false` for one server. A server can
+override the global default with `expose_in_tool_schema: true`. Hidden tools add
+zero MCP schemas to the model tool snapshot; they remain enabled and retain the
+same filters, trust/approval checks, credentials and spend limits. This setting
+takes effect when tools are discovered for a new session; it does not rewrite an
+existing conversation's cached prompt.
+
+On a POSIX local terminal backend, `execute_code` provides these Python helpers
+when the session has accessible native MCP tools (including CLI-only tools):
+
+```python
+from hermes_tools import mcp_search, mcp_call
+tools = mcp_search("issue")["tools"]  # Local manifest lookup, no server RPC
+for tool in tools:
+    print(tool["server"], tool["tool"], tool["inputSchema"])
+result = mcp_call("github", "list_issues", {"state": "open"})
+print(result)
+```
+
+Each cell also prepends a private directory under the active profile's
+`cache/mcp-bin/` to its `PATH`. Use `subprocess` to run `search`, a tool's `--help`,
+or its `--flag VALUE` / `--json OBJECT` wrapper. Duplicate tool names use
+`server:tool` command names; use `search` to find the exact command. Search/help
+are local and never invoke the MCP server. Helpers and CLI calls share the cell's
+tool-call limit. The wrappers/socket disappear when the cell settles, so retain
+data, not executable paths, between cells. A fresh projection is created for the
+next cell with that cell's profile, session and approval authority. A thread keeps
+its birth cell's authority even if it starts later: retired threads cannot borrow
+new authority through helpers or ordinary `subprocess` calls. `subprocess` stamps
+a private child environment, so shell pipelines and nested subprocesses inherit
+the caller's cell, not the process-global `PATH` owner's authority. Other launch
+APIs that do not carry this provenance cannot invoke cell CLI tools. This is an
+accidental cross-cell custody fence, not a sandbox against arbitrary code running
+as the same OS user.
+
+CLI requests queued behind other calls are checked for expiry again at serialized
+admission and do not spend budget or invoke the handler after expiry. A call that
+was already admitted when its response times out retains an unknown outcome;
+verify effects before retrying.
+
+This bridge does not expose host MCP connections to hosted sandboxes, remote
+terminal backends or Windows. Generated resource/prompt/event utilities remain
+subject to schema visibility but are not native CLI/PTC commands.
 
 ## Environment variable references
 

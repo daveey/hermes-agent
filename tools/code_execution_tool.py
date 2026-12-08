@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from tools.context import propagate_context_to_thread
 from tools.registry import registry, tool_error
+from tools.mcp.discovery import programmatic_tool_catalog
 
 from hermes_time import get_timezone_name
 from tools.code_execution_env import _resolve_child_cwd, _resolve_child_python
@@ -124,6 +125,12 @@ def check_sandbox_requirements() -> bool:
 
 # Per-tool stub templates: (signature, docstring, args_dict_expr — the JSON payload sent over RPC).
 _TOOL_STUBS = {
+    "mcp_search": ('query: str = ""',
+        '"""Search the cell-local MCP catalog without issuing server RPC. Returns {tools: [...]} with server/tool identities and bounded input schemas."""',
+        '{"query": query}'),
+    "mcp_call": ('server: str, tool: str, arguments: dict = None',
+        '"""Invoke an exact MCP server/tool discovered by mcp_search, under normal trust and cost gates."""',
+        '{"server": server, "tool": tool, "arguments": arguments if arguments is not None else {}}'),
     "web_search": ("query: str, limit: int = 5",
         '"""Search the web. Returns dict with data.web list of {url, title, description}."""',
         '{"query": query, "limit": limit}'),
@@ -201,13 +208,63 @@ def generate_hermes_tools_module(enabled_tools: list[str],
     """Source of the hermes_tools.py stub module for SANDBOX_ALLOWED_TOOLS ∩ *enabled_tools*.
     ``transport``: ``"uds"`` (local socket client) or ``"file"`` (file RPC, remote backends)."""
     header = _FILE_TRANSPORT_HEADER if transport == "file" else _UDS_TRANSPORT_HEADER
-    return header + "\n".join(
+    mcp_binding = _MCP_CELL_BINDING if set(enabled_tools) & {"mcp_call", "mcp_search"} else ""
+    return header + mcp_binding + "\n".join(
         f"def {name}({sig}):\n    {doc}\n    return _call({name!r}, {args_expr})\n"
         for name, (sig, doc, args_expr) in sorted(_TOOL_STUBS.items()) if name in set(enabled_tools)
     )
 
 
 # ---- Shared helpers section (embedded in both transport headers) ----------
+
+_MCP_CELL_BINDING = '''\
+# A persistent module is reused by the main cell thread. Descendant threads
+# inherit the cell at birth, never a later cell's approval authority.
+_thread_init = threading.Thread.__init__
+
+def _mcp_thread_init(thread, *args, **kwargs):
+    _thread_init(thread, *args, **kwargs)
+    thread._hermes_mcp_cell = getattr(threading.current_thread(), "_hermes_mcp_cell", "")
+
+threading.Thread.__init__ = _mcp_thread_init
+
+# A nested Python process may import these stubs before spawning CLI work.
+# Adopt its immutable birth provenance once, never from the environment per call.
+_inherited_mcp_cell = os.environ.pop("HERMES_MCP_CELL", "")
+if _inherited_mcp_cell:
+    threading.current_thread()._hermes_mcp_cell = _inherited_mcp_cell
+
+# PATH is process-wide, so it cannot identify the thread launching a wrapper.
+# Stamp a private child environment at the actual Popen boundary instead. Shells
+# and nested subprocesses inherit this token, but no later cell publishes it into
+# os.environ where retired threads could accidentally acquire it.
+import subprocess
+_popen_init = subprocess.Popen.__init__
+
+def _mcp_popen_init(process, *args, **kwargs):
+    # Popen permits env positionally (argument 11 after self) as well as by name.
+    positional = list(args)
+    env = positional[10] if len(positional) > 10 else kwargs.get("env")
+    child_env = dict(os.environ if env is None else env)
+    child_env["HERMES_MCP_CELL"] = getattr(threading.current_thread(), "_hermes_mcp_cell", "")
+    if len(positional) > 10:
+        positional[10] = child_env
+    else:
+        kwargs["env"] = child_env
+    _popen_init(process, *positional, **kwargs)
+
+subprocess.Popen.__init__ = _mcp_popen_init
+_ordinary_call = _call
+
+def _call(tool_name, args):
+    if tool_name in {"mcp_call", "mcp_search"}:
+        args = dict(args, _mcp_cell=getattr(threading.current_thread(), "_hermes_mcp_cell", ""))
+    return _ordinary_call(tool_name, args)
+
+def _bind_mcp_cell(token):
+    threading.current_thread()._hermes_mcp_cell = token
+
+'''
 
 _COMMON_HELPERS = '''\
 
@@ -798,10 +855,17 @@ def execute_code(
     from tools.code_kernel import execute_in_session_kernel
     _cfg = _load_config()
     _mode = _get_execution_mode()
+    # The CLI dependency is POSIX/UDS-only; do not import it on Windows or for
+    # sessions without MCP tools (ordinary execute_code keeps its old import path).
+    mcp_catalog = programmatic_tool_catalog(enabled_tools) if os.name != "nt" else {}
+    sandbox_tools = _sandbox_tools_for(enabled_tools)
+    if mcp_catalog:
+        from tools.mcp.ptc import BRIDGE_TOOLS  # health: allow PLC0415 -- optional POSIX UDS dependency must not load on Windows
+        sandbox_tools = sandbox_tools | BRIDGE_TOOLS
     return record_execution_backend("code", "local", execute_in_session_kernel(
         code, task_id=task_id or "", mode=_mode, child_python=_resolve_child_python(_mode),
         child_cwd=_resolve_child_cwd(_mode, "", task_id=task_id or ""),
-        sandbox_tools=frozenset(_sandbox_tools_for(enabled_tools)),
+        sandbox_tools=frozenset(sandbox_tools), mcp_catalog=mcp_catalog,
         timeout=_cfg.get("timeout", DEFAULT_TIMEOUT),
         max_tool_calls=_cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS),
         reset=bool(reset), is_interrupted=_is_interrupted,

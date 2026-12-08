@@ -184,6 +184,10 @@ class ToolEntry:
     # Platforms a plugin tool's toolset defaults on for (empty: every platform). On the entry so the
     # restore path brings it back with the handler it was registered with.
     default_platforms: frozenset = frozenset()
+    # Callable without adding a model-facing schema.
+    expose_in_tool_schema: bool = True
+    # Exact adapter-native provenance, never inferred from a lossy model name.
+    source_identity: tuple[str, str] | None = None
 
 
 class _PluginOverridePolicy:
@@ -786,7 +790,8 @@ class ToolRegistry:
         dynamic_schema_overrides: Callable | None = None, override: bool = False,
         scope: Optional[str] = None, execution_timeout: float | None = None,
         compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
-        deadline_floor: Callable | None = None, default_platforms: Iterable[str] = ()):
+        deadline_floor: Callable | None = None, default_platforms: Iterable[str] = (),
+        expose_in_tool_schema: bool = True, source_identity: tuple[str, str] | None = None):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -853,7 +858,8 @@ class ToolRegistry:
                 max_result_size_chars=max_result_size_chars, execution_timeout=execution_timeout,
                 dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
-                deadline_floor=deadline_floor, default_platforms=frozenset(map(str, default_platforms)))
+                deadline_floor=deadline_floor, default_platforms=frozenset(map(str, default_platforms)),
+                expose_in_tool_schema=expose_in_tool_schema, source_identity=source_identity)
             self._generation += 1
 
     def deregister(self, name: str, *, scope: Optional[str] = None) -> None:
@@ -963,7 +969,7 @@ class ToolRegistry:
         entries_by_name = {entry.name: entry for entry in self._snapshot_entries()}
         for name in sorted(tool_names):
             entry = entries_by_name.get(name)
-            if not entry:
+            if not entry or not entry.expose_in_tool_schema:
                 continue
             if entry.check_fn and not _memo_check(entry.check_fn, check_results):
                 if not quiet:
@@ -976,7 +982,7 @@ class ToolRegistry:
         """``name``'s definition as ``get_definitions`` builds it (runtime overrides applied), without the
         ``check_fn`` gate: for a tool a session already carries whose probe fails in this process."""
         entry = self.get_entry(name)
-        return self._definition(entry) if entry else None
+        return self._definition(entry) if entry and entry.expose_in_tool_schema else None
 
     @staticmethod
     def _definition(entry) -> dict:

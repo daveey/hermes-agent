@@ -112,7 +112,20 @@ def run_cell(request, execution_count):
     stale_modules = _scan_edited_modules(True)
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            exec(compile(request["code"], "<cell>", "exec"), GLOBALS)
+            previous_path = os.environ.get("PATH")
+            mcp_bin = request.get("mcp_bin")
+            if mcp_bin:
+                os.environ["PATH"] = mcp_bin + os.pathsep + (previous_path or "")
+                import hermes_tools
+                hermes_tools._bind_mcp_cell(request["mcp_cell"])
+            try:
+                exec(compile(request["code"], "<cell>", "exec"), GLOBALS)
+            finally:
+                if mcp_bin:
+                    if previous_path is None:
+                        os.environ.pop("PATH", None)
+                    else:
+                        os.environ["PATH"] = previous_path
     except SystemExit as exc:
         status, trace = "exit", "SystemExit: " + repr(exc.code)
     except BaseException:
@@ -278,6 +291,8 @@ class CellAuthority:
         self.conversation_id = conversation_id
         self.ctx = contextvars.copy_context()
         self.active = True
+        self.mcp_bridge = None
+        self.mcp_cell = uuid.uuid4().hex
         # ((getter, setter), captured value) per thread-local prompt callback (approval, sudo, vault unlock…)
         self._callbacks: list = []
         try:
@@ -317,6 +332,10 @@ class CellAuthority:
             if self.conversation_id is not None:
                 identity["conversation_id"] = self.conversation_id
             with programmatic_file_read():
+                if self.mcp_bridge is not None and tool_name in {"mcp_search", "mcp_call"}:
+                    if tool_args.get("_mcp_cell") != self.mcp_cell:
+                        return json.dumps({"error": "MCP helper belongs to a retired execute_code cell"})
+                    return self.mcp_bridge.dispatch(tool_name, tool_args, task_id=self.task_id, **identity)
                 return handle_function_call(tool_name, tool_args, task_id=self.task_id, **identity)
         finally:
             if previous is not None:
@@ -370,6 +389,7 @@ class SessionKernel:
 
     def __init__(self, key: tuple):
         self.key, self.owner, self.lock = key, key[0], threading.Lock()
+        self.rpc_request_lock = threading.Lock()
         self.proc: Optional[subprocess.Popen] = None
         self.tmpdir = self.rpc_token = self.sentinel = ""
         self.sock_path: Optional[str] = None
@@ -567,7 +587,7 @@ def _rpc_forever(kernel: SessionKernel, max_tool_calls: int,
     while not kernel.stop_event.is_set():
         _rpc_server_loop(kernel.server_sock, "", kernel.tool_call_log, kernel.tool_call_counter,
                          max_tool_calls, sandbox_tools, kernel.stop_event, kernel.rpc_token,
-                         dispatch=_dispatch)
+                         dispatch=_dispatch, request_lock=kernel.rpc_request_lock)
 
 
 def _stdout_reader(kernel: SessionKernel) -> None:
@@ -1020,6 +1040,7 @@ def execute_in_session_kernel(
     code: str, *, task_id: str, mode: str, child_python: str, child_cwd: str,
     sandbox_tools: frozenset, timeout: int, max_tool_calls: int, reset: bool, is_interrupted,
     session_id: str | None = None, turn_id: str | None = None, conversation_id: str | None = None,
+    mcp_catalog: dict | None = None,
 ) -> str:
     """Run one cell in the (owner, mode, python, cwd, tools) session kernel. The owner is the
     session key (``_resolve_owner``), not the per-turn task id, so state survives across turns."""
@@ -1031,7 +1052,8 @@ def execute_in_session_kernel(
         return _run_cell(kernel, key, code, task_id=task_id, child_python=child_python, child_cwd=child_cwd,
                          sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
                          is_interrupted=is_interrupted, exec_start=exec_start, state_reset=state_reset,
-                         session_id=session_id, turn_id=turn_id, conversation_id=conversation_id)
+                         session_id=session_id, turn_id=turn_id, conversation_id=conversation_id,
+                         mcp_catalog=mcp_catalog)
     finally:
         with _REGISTRY.lock:
             kernel.attached -= 1
@@ -1047,13 +1069,19 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
               child_cwd: str, sandbox_tools: frozenset, timeout: int, max_tool_calls: int,
               is_interrupted, exec_start: float, state_reset: bool,
               session_id: str | None = None, turn_id: str | None = None,
-              conversation_id: str | None = None) -> str:
+              conversation_id: str | None = None, mcp_catalog: dict | None = None) -> str:
     reused = kernel.proc is not None
     # Captured on the calling thread BEFORE the cell runs (the snapshot a per-call RPC thread
     # would get) and installed on the kernel so RPC dispatches under THIS cell's identity.
     authority = CellAuthority(task_id, session_id, turn_id, conversation_id)
+    projection = None
     with kernel.lock:
         try:
+            if mcp_catalog:
+                from tools.mcp.ptc import MCPBridge, CellProjection  # health: allow PLC0415 -- optional POSIX projection only loads for granted MCP cells
+                authority.mcp_bridge = MCPBridge(mcp_catalog)
+                if not _IS_WINDOWS:
+                    projection = CellProjection(authority.mcp_bridge, authority, kernel, max_tool_calls).start()
             if kernel.proc is None:
                 _spawn(kernel, task_id=task_id, child_python=child_python, child_cwd=child_cwd,
                        sandbox_tools=sandbox_tools, max_tool_calls=max_tool_calls)
@@ -1063,7 +1091,9 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             kernel.cell_log_start = len(kernel.tool_call_log)
             kernel.raw.drain(), kernel.stderr.drain()  # raw output leaked between cells belongs to no cell
             kernel.cell_authority = authority
-            kernel.proc.stdin.write((json.dumps({"id": uuid.uuid4().hex, "code": code}) + "\n").encode("utf-8"))
+            kernel.proc.stdin.write((json.dumps({"id": uuid.uuid4().hex, "code": code,
+                                                "mcp_cell": authority.mcp_cell,
+                                                "mcp_bin": str(projection.directory) if projection else None}) + "\n").encode("utf-8"))
             kernel.proc.stdin.flush()
             status, payload = _await_cell(kernel, timeout, is_interrupted)
             result = _cell_result(
@@ -1082,3 +1112,5 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             # The cell has settled on every path: its tool authority retires with it, so
             # nothing the cell left running can dispatch under it.
             authority.retire()
+            if projection is not None:
+                projection.close()
