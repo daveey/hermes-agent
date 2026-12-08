@@ -5257,6 +5257,7 @@
                 "read_file",
                 "read_terminal",
                 "read_window_below",
+                "run_guarded_chain",
                 "search_files",
                 "session_search",
                 "set_theme",

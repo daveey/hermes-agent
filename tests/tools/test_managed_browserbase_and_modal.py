@@ -110,6 +110,7 @@ def _install_fake_tools_package():
     # tool_backend_helpers) imports sanitize_borrowed_credential_payload.
     sys.modules["agent.redact"] = types.SimpleNamespace(
         redact_cdp_url=lambda value: str(value),
+        redact_terminal_output=lambda value, command=None: str(value),
     )
     sys.modules["agent.credential_persistence"] = types.SimpleNamespace(
         sanitize_borrowed_credential_payload=lambda entry, provider_id=None: entry,
@@ -206,7 +207,9 @@ def _install_fake_tools_package():
         BaseEnvironment=_DummyEnvironment,
         EnvironmentConnectionError=_DummyConnectionError,
     )
-    sys.modules["terminal_backends.local"] = types.SimpleNamespace(LocalEnvironment=_DummyEnvironment)
+    sys.modules["terminal_backends.local"] = types.SimpleNamespace(
+        LocalEnvironment=_DummyEnvironment, build_subprocess_env=dict,
+    )
     sys.modules["terminal_backends.ssh"] = types.SimpleNamespace(SSHEnvironment=_DummyEnvironment)
     sys.modules["terminal_backends.docker"] = types.SimpleNamespace(DockerEnvironment=_DummyEnvironment)
     sys.modules["terminal_backends.modal"] = types.SimpleNamespace(ModalEnvironment=_DummyEnvironment)

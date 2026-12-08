@@ -15,7 +15,7 @@ from tools.terminal_tool import check_terminal_requirements
 
 SCHEMA = {
     "name": "run_guarded_chain",
-    "description": "Run ordered foreground shell steps without model round-trips while deterministic guards pass. Every step retains terminal safety and approval checks. Stop at the first failure; return compact passed receipts and full failing output. No automatic retry or rollback.",
+    "description": "Run shell steps sequentially with per-step guards and safety checks. No model round-trips while deterministic guards pass. Every step retains terminal safety and approval checks. Stop at the first failure; return compact passed receipts and full failing output. No automatic retry or rollback.",
     "parameters": {"type": "object", "required": ["steps"], "properties": {
         "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {
             "type": "object", "required": ["name", "command"], "properties": {

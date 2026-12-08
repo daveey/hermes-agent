@@ -1,5 +1,5 @@
 {
-  "description": "Run ordered foreground shell steps without model round-trips while deterministic guards pass. Every step retains terminal safety and approval checks. Stop at the first failure; return compact passed receipts and full failing output. No automatic retry or rollback.",
+  "description": "Run shell steps sequentially with per-step guards and safety checks. No model round-trips while deterministic guards pass. Every step retains terminal safety and approval checks. Stop at the first failure; return compact passed receipts and full failing output. No automatic retry or rollback.",
   "name": "run_guarded_chain",
   "parameters": {
     "properties": {
