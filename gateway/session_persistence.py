@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 from utils import atomic_json_write
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, PermanentStoreError
 
 if TYPE_CHECKING:
     from gateway.session import SessionEntry, SessionSource
@@ -812,6 +812,10 @@ class SessionPersistenceMixin:
                     # age out (a prune's), and the next start's legacy import would restore it.
                     if retired:
                         data = {k: v for k, v in data.items() if k not in retired}
+                except (AuthorityRefusal, PermanentStoreError):
+                    # A custody/schema refusal is not an unavailable primary. Publishing a
+                    # divergent mirror would let the next startup resurrect rejected state.
+                    raise
                 except Exception as exc:
                     logger.warning("gateway.session: state.db routing save failed: %s", exc)
             if getattr(self, "_write_sessions_json", True) or not db_saved:
@@ -874,6 +878,9 @@ class SessionPersistenceMixin:
                     store.routing.upsert_routing_entry(session_key, entry_json, routing_scope=self._routing_scope())
                     fast_persisted[session_key] = (revision, entry_json)
                 return
+            except (AuthorityRefusal, PermanentStoreError):
+                # A full rewrite cannot override a rejected single-row mutation either.
+                raise
             except Exception as exc:
                 logger.warning(
                     "gateway.session: single-entry routing save failed for %r (%s); falling back "

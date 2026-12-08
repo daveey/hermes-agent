@@ -1,6 +1,7 @@
 """Durable source fences exercise existing auxiliary DML paths, not Python mocks."""
 import json
 import sqlite3
+import threading
 from dataclasses import asdict
 from types import SimpleNamespace
 
@@ -135,3 +136,45 @@ def test_missing_trigger_is_not_trusted_export(retained):
     # broken guards rather than trusting a durable marker's presence alone.
     r.local.write(lambda c: c.execute('DROP TRIGGER retained_origin_state_meta_update_v1'))
     with pytest.raises(PersistenceError): source.read(r.local, r.owner, r.sid, 7)
+
+
+@pytest.mark.parametrize('fast', [False, True])
+@pytest.mark.parametrize('mirror', [False, True])
+def test_routing_refusal_never_publishes_mirror_or_generation(retained, tmp_path, fast, mirror):
+    from gateway.session import SessionEntry, SessionStore
+    from gateway.config import GatewayConfig
+    from persistence.aurora._routing import AuroraRouting
+    from persistence_assembly import Persistence, profile_scope
+
+    r = retained
+    freeze(r)
+    sessions = SessionStore.__new__(SessionStore)
+    sessions.config = GatewayConfig()
+    sessions._lock = threading.Lock()
+    sessions.sessions_dir = tmp_path / 'sessions'
+    sessions.sessions_dir.mkdir()
+    sessions._db = Persistence(profile_scope(home=tmp_path), read_only=False,
+        bind=lambda: SimpleNamespace(routing=AuroraRouting(r.local)), release=r.local.close)
+    sessions._write_sessions_json = mirror
+    sessions._routing_generation = 41
+    sessions._persisted_routing_generation = 40
+    sessions._entries = {r.route: SessionEntry.from_dict(json.loads(r.raw)['entry'])}
+    sessions._fast_persisted_entries = {r.route: (40, json.dumps(json.loads(r.raw)['entry']))}
+    sessions._save_sessions_json({'sentinel': 'unchanged'})
+    path = sessions.sessions_dir / 'sessions.json'
+    before = path.read_bytes()
+    candidate = {**sessions._entries[r.route].to_dict(), 'last_prompt_tokens': 99}
+    fast_before = dict(sessions._fast_persisted_entries)
+    frozen_before = source.read(r.local, r.owner, r.sid, 7)
+
+    with pytest.raises(PersistenceError):
+        if fast:
+            sessions._save_entry(r.route, entry_data=candidate)
+        else:
+            sessions._persist_routing_data({r.route: candidate}, 42)
+
+    assert path.read_bytes() == before
+    assert sessions._persisted_routing_generation == 40
+    assert sessions._fast_persisted_entries == fast_before
+    assert source.read(r.local, r.owner, r.sid, 7) == frozen_before
+    sessions._db.close()
