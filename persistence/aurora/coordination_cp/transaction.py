@@ -6,8 +6,10 @@ proven revision conflict may recompute them. Unknown write outcomes escape.
 from __future__ import annotations
 
 import copy
+import random
 import re
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
@@ -21,6 +23,7 @@ from .._transport import AuroraTransport
 from .._worker_graph_rows import DOMAINS, bad, clocks, snapshots
 
 T = TypeVar('T')
+CONFLICT_ATTEMPTS = 16
 
 
 @dataclass(frozen=True)
@@ -89,6 +92,20 @@ def proven_conflict(exc: AuthorityRefusal) -> bool:
     cause = exc.__cause__
     return (exc.reason == 'revision_conflict' and isinstance(cause, ControlPlaneError)
             and cause.status == 409)
+
+
+def retry_conflict(exc: AuthorityRefusal, attempt: int) -> bool:
+    """Yield to shared-owner writers only after a definitive CAS rollback.
+
+    All slots share authority clocks. Four immediate attempts can exhaust before
+    a busy peer finishes; bounded equal jitter breaks synchronized retry waves.
+    Unknown publication outcomes and storage/ownership refusals never replay.
+    """
+    if not proven_conflict(exc) or attempt >= CONFLICT_ATTEMPTS - 1:
+        return False
+    ceiling = 0.025 * 2 ** min(attempt, 5)
+    time.sleep(random.uniform(ceiling / 2, ceiling))
+    return True
 
 
 def detached(value: Any) -> None:
@@ -166,7 +183,7 @@ class GraphTransaction(Generic[S]):
         """
         with self._lock:
             self.ensure_open(write=write)
-            for attempt in range(4):
+            for attempt in range(CONFLICT_ATTEMPTS):
                 response = self.client.call(self.path + '/read')
                 if response.keys() != {'revisions', *self.domains}:
                     raise bad()
@@ -188,7 +205,7 @@ class GraphTransaction(Generic[S]):
                 try:
                     ack = self.client.call(self.path + '/replace', expected_revisions=revisions, **proposed)
                 except AuthorityRefusal as exc:
-                    if attempt == 3 or not proven_conflict(exc):
+                    if not retry_conflict(exc, attempt):
                         raise
                     continue
                 if ack.keys() != {'revisions'}:

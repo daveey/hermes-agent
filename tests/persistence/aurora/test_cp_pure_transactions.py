@@ -12,6 +12,7 @@ from hermes_cli.control_plane import ControlPlaneError
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.state_meta import CPStateMeta
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
+from persistence.aurora.coordination_cp import transaction
 from persistence.core.context import ProfileScope
 from persistence.core.errors import AuthorityRefusal, PermanentStoreError, PersistenceError, StoreUnavailable
 from tests.persistence.aurora import worker_graph_helpers as helpers
@@ -131,11 +132,60 @@ def test_unproven_conflict_cannot_replay(cp, monkeypatch, cause):
     assert seen == ['worker-graph/read', 'worker-graph/replace']
 
 
+def test_shared_owner_contention_survives_more_than_four_rounds(cp):
+    def competing(state, body):
+        if state.replaces <= 7:
+            state.snapshot['revisions']['authority'] += 1
+            state.snapshot['metadata']['entries'] = [{'key': 'peer', 'value': str(state.replaces)}]
+
+    cp.before_replace = competing
+    cp.meta.set('mine', 'saved')
+    assert cp.reads == cp.replaces == 8
+    assert cp.meta.get('peer') == '7'
+    assert cp.meta.get('mine') == 'saved'
+
+
 def test_revision_conflict_attempt_bound(cp):
     cp.before_replace = lambda s, b: s.snapshot['revisions'].__setitem__('metadata', s.replaces)
     with pytest.raises(AuthorityRefusal, match='revision_conflict'):
         cp.meta.set('x', 'v')
-    assert cp.reads == cp.replaces == 4
+    assert cp.reads == cp.replaces == 16
+
+
+def test_conflict_backoff_is_jittered_capped_and_finite(monkeypatch):
+    sleeps = []
+    ranges = []
+
+    def uniform(low, high):
+        ranges.append((low, high))
+        return low
+
+    monkeypatch.setattr(transaction.random, 'uniform', uniform)
+    monkeypatch.setattr(transaction.time, 'sleep', sleeps.append)
+    conflict = AuthorityRefusal('revision_conflict')
+    conflict.__cause__ = ControlPlaneError('rollback', status=409)
+    assert all(transaction.retry_conflict(conflict, n) for n in range(15))
+    assert not transaction.retry_conflict(conflict, 15)
+    assert len(sleeps) == len(ranges) == 15
+    assert ranges[:3] == [(0.0125, 0.025), (0.025, 0.05), (0.05, 0.1)]
+    assert ranges[5:] == [(0.4, 0.8)] * 10
+    assert sleeps == [low for low, high in ranges]
+
+
+@pytest.mark.parametrize('reason,status', [
+    ('storage_unavailable', 409), ('owner_mismatch', 409), ('stale_epoch', 409),
+    ('revision_conflict', 422), ('revision_conflict', 503), ('revision_conflict', None),
+])
+def test_non_conflicts_neither_back_off_nor_retry(monkeypatch, reason, status):
+    def forbidden(*args):
+        pytest.fail('Unproven rollback cannot back off or replay')
+
+    monkeypatch.setattr(transaction.time, 'sleep', forbidden)
+    monkeypatch.setattr(transaction.random, 'uniform', forbidden)
+    error = AuthorityRefusal(reason)
+    if status is not None:
+        error.__cause__ = ControlPlaneError('refusal', status=status)
+    assert not transaction.retry_conflict(error, 0)
 
 
 @pytest.mark.parametrize('cancel', [RuntimeError, KeyboardInterrupt, SystemExit])

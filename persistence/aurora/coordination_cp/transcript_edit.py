@@ -20,7 +20,7 @@ from .._runtime_physical import observation
 from .._worker_graph_rows import TABLES, bad, clocks, rows as valid_rows
 from .original_cells import scalar
 from .transcript import COLUMNS, prepare as prepare_transcript
-from .transaction import CoordinationClient, proven_conflict
+from .transaction import CONFLICT_ATTEMPTS, CoordinationClient, retry_conflict
 
 PATH='runtime/transcript/edit/'
 
@@ -79,7 +79,7 @@ def run(ctx, session_id, reduce, *, on_missing=None, operation=None):
     if ctx.coordination_owner is None:
         raise PermanentStoreError('Physical transcript edit requires the existing owner')
     client=CoordinationClient(ctx.transport,ctx.coordination_owner)
-    for attempt in range(4):
+    for attempt in range(CONFLICT_ATTEMPTS):
         epoch=observation(ctx)['epoch']
         if epoch is None:raise AuthorityRefusal('stale_epoch')
         reply=client.call(PATH+'read',session_id=session_id,epoch=epoch)
@@ -107,7 +107,7 @@ def run(ctx, session_id, reduce, *, on_missing=None, operation=None):
             if type(ack) is not dict or ack.keys() != {'revisions'} or clocks(ack['revisions']) != expected:
                 raise bad()
         except AuthorityRefusal as exc:
-            if attempt==3 or not proven_conflict(exc):
+            if not retry_conflict(exc, attempt):
                 exc.transcript_plan_result=result
                 raise
             continue

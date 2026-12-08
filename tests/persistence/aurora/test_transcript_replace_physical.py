@@ -14,6 +14,7 @@ from persistence import ProfileScope
 from persistence.aurora._base import Context
 from persistence.aurora._messages import AuroraMessages
 from persistence.aurora._transport import AuroraTransport
+from persistence.aurora.coordination_cp import transaction
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.conversation.messages import NewMessage, ReplaceMode
 from persistence.core.errors import PersistenceError, TurnLeaseLost, CompressionInProgress, CompressionClosed
@@ -190,6 +191,28 @@ def test_proven_conflict_recomputes_fresh_plan(cp):
     writes=[b for p,b in cp.requests if p==PATH+'replace']
     assert len(writes)==2 and cp.commits==1
     assert writes[1]['expected_revisions']['authority']==writes[0]['expected_revisions']['authority']+1
+
+
+def test_shared_owner_contention_does_not_drop_the_fifth_save(cp):
+    cp.conflicts=7
+    cp.repo.replace_transcript('root',[],ReplaceMode.ARCHIVE_DROPPED)
+    writes=[b for p,b in cp.requests if p==PATH+'replace']
+    assert len(writes)==8 and cp.commits==1
+    assert [b['expected_revisions']['authority'] for b in writes]==list(range(3,11))
+    assert all(not r['active'] for r in cp.messages if r['session_id']=='root')
+
+
+def test_continuous_contention_still_refuses_without_commit(cp,monkeypatch):
+    waits=[]
+    monkeypatch.setattr(transaction.time,'sleep',waits.append)
+    cp.conflicts=100
+    before=copy.deepcopy(wire(cp))
+    with pytest.raises(PersistenceError) as caught:
+        cp.repo.replace_transcript('root',[],ReplaceMode.ARCHIVE_DROPPED)
+    assert caught.value.reason=='revision_conflict'
+    assert len([p for p,b in cp.requests if p==PATH+'replace'])==16
+    assert len(waits)==15 and cp.commits==0 and wire(cp)==before
+    assert hasattr(caught.value,'transcript_plan_result')
 
 
 def test_read_only_refuses_before_observation(cp):
