@@ -248,6 +248,10 @@ class CompressionFacadeMixin:
             CompressionCommitFence, compress_context, reset_context_compression_timeout_outcome,
             resolve_context_compression_timeouts,
         )
+        from agent.context_pruning.runtime import runtime
+        _prune = runtime(self)
+        if _prune is not None:
+            _prune.cancel(self, messages)
         reset_context_compression_timeout_outcome(self)
         from agent.portal_tags import (
             get_affinity_scope, get_conversation_context, reset_affinity_scope, reset_conversation_context,

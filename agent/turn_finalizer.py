@@ -677,6 +677,9 @@ def finalize_turn(
     from agent.conversation_loop import logger
     from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON
 
+    from agent.context_pruning.runtime import cancel_prune
+    cancel_prune(agent, messages)
+
     vetoed = _turn_exit_reason == PRE_LLM_BLOCK_EXIT_REASON  # a pre_llm_call block: no model call at all
 
     agent._empty_response_retry_hint = None

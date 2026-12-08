@@ -189,6 +189,13 @@ def prepare_iteration(
     _maybe_inject_iteration_budget_warning(agent, messages)
 
     request_logger = getattr(agent, "logger", None) or logger  # same name as the origin module
+    from agent.context_pruning.runtime import runtime
+    _prune = runtime(agent)
+    if _prune is not None and _prune.pending:
+        # A pending edit is append-only until validated. Send-path sanitizers still
+        # repair the outbound copy, without corrupting rollback suffix offsets.
+        return IterationPrep("fallthrough", messages, request_logger, _prune.turn_start(messages))
+
     # Per-agent validation cursor skips re-parsing tool_call args already validated.
     # Identity-keyed; a rewritten list breaks the prefix match and forces a re-scan.
     _sanitize_cursor = getattr(agent, "_sanitize_args_cursor", None)
@@ -523,6 +530,10 @@ def apply_retry_restarts(
         return _verdict("continue")
 
     if _retry.restart_with_rebuilt_messages:
+        from agent.context_pruning.runtime import runtime
+        _prune = runtime(agent)
+        if _prune is not None and _prune.turn_start(messages) >= 0:
+            current_turn_user_idx = _prune.turn_start(messages)
         restart_count += 1
         if restart_count > max_retries:
             # A stall/failure keeps re-escalating to the fallback chain: stop refunding the

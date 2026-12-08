@@ -6,8 +6,12 @@ must never import that module at module level (import cycle).
 
 from __future__ import annotations
 
+import json
+import logging
 import uuid
 from typing import Any
+
+from agent.usage_pricing import normalize_usage
 
 from agent.model_metadata import estimate_messages_tokens_rough
 from agent.model_metadata_token_memo import forget_message_token_memo
@@ -19,6 +23,31 @@ def _safe_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def emit_self_prune_telemetry(
+    agent: Any, effect: dict[str, Any], *, outcome: str, response: Any = None,
+) -> dict[str, Any]:
+    """Content-free local telemetry; cache ratio belongs to the first accepted post-edit call.
+
+    Never record previews, summaries, ranges' contents or provider errors here.
+    A rollback reports zero effective reclaim, not the rejected candidate's saving.
+    """
+    usage = getattr(response, "usage", None)
+    ratio = None
+    if usage:
+        normalized = normalize_usage(usage, provider=agent.provider, api_mode=agent.api_mode)
+        if normalized.prompt_tokens > 0:
+            ratio = normalized.cache_read_tokens / normalized.prompt_tokens
+    record = {
+        "event": "context_self_prune", "session_id": getattr(agent, "session_id", "") or "",
+        "main_provider": getattr(agent, "provider", "") or "", "main_model": getattr(agent, "model", "") or "",
+        **effect, "outcome": outcome,
+        "tokens_reclaimed": effect["tokens_before_est"] - effect["tokens_after_est"] if outcome == "accepted" else 0,
+        "post_prune_cache_hit_ratio": ratio, "token_count_method": "estimate_rough",
+    }
+    logging.getLogger(__name__).info("self prune telemetry: %s", json.dumps(record, sort_keys=True))
+    return record
 
 
 class CompressionTelemetryMixin:

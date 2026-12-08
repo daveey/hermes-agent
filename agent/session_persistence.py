@@ -577,7 +577,10 @@ class SessionPersistenceMixin:
         with _persist_lock(self):
             from agent.turn_meter_integration import attach_pending_turn_meter
             attach_pending_turn_meter(self, messages)
-            return self._flush_messages_to_session_db_unlocked(messages, conversation_history)
+            from agent.context_pruning.runtime import runtime
+            _prune = runtime(self)
+            source = _prune.persistence_messages(messages) if _prune is not None else messages
+            return self._flush_messages_to_session_db_unlocked(source, conversation_history)
 
     def _flush_messages_to_session_db_unlocked(
         self, messages: list[dict], conversation_history: Optional[list[dict]] = None, _adoption_budget: int = 1,

@@ -90,6 +90,12 @@ def handle_api_error(
             "failure_reason": "model_routing", "failure_retryable": False,
         })
 
+    from agent.context_pruning.runtime import runtime
+    _prune = runtime(agent)
+    if _prune is not None and _prune.rollback(agent, messages, api_error):
+        _retry.restart_with_rebuilt_messages = True
+        return _verdict("break")
+
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
         active_system_prompt=active_system_prompt,

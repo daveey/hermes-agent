@@ -36,6 +36,46 @@ This is Bedrock-specific, not the direct xAI API window. Existing compression
 rules still apply: without output reservation or an explicit token cap, the
 small-window 75% threshold floor yields a 375,000-token trigger at this window.
 
+## Model-directed context pruning
+
+The `context_prune` core tool provides a structured compression boundary without
+filesystem transcript editing. `{"action":"inspect"}` returns the current
+zero-based message index, role, tool name, rough token estimate and at most 80
+characters of preview per row. `{"action":"prune","ranges":[{"start":2,"end":8,
+"summary":"Completed the old investigation"}]}` replaces a half-open range with
+a compact harness marker; omit the summary to drop it. All ranges address the
+same pre-edit list; inspect again after an edit. Estimates cover messages, not
+system/tool-schema request overhead.
+
+Required invariants:
+
+- System/developer rows, the initial user task and the entire current user turn
+  cannot be pruned. Partial tool-call/result groups and overlapping ranges are
+  rejected atomically. Summaries are limited to 1,000 characters, batches to 64.
+- Edits remain pending until the next complete provider response validates.
+  HTTP 400/422 and pairing-specific stream errors restore a private deep
+  `last_good` snapshot, retain newly appended tool results, add a harness
+  explanation and rebuild the request once without re-executing tools.
+- While pending, tool-result persistence uses the unedited source. On acceptance,
+  the existing held-row CAS archive/compaction writer publishes the edited active
+  history. Full originals remain in the out-of-band session store, not trace
+  files in the model's working directory. Every turn exit resolves pending state.
+- Automatic compaction remains enabled. Competing history rewrites wait for the
+  validation call; an overflow-driven compaction cancels the pending edit first.
+
+Suggested mechanism: prune at completed subtask boundaries when old output is
+no longer needed; keep a concise summary of facts needed for the remaining work.
+The inline executor owns the live list (`run_agent.py`,
+`agent/context_pruning/runtime.py`); standalone registry invocation refuses
+because it has no conversation custody. Both inspect and prune are sequential
+batch barriers, including behind the deferred-tool bridge.
+
+Content-free local `context_self_prune` telemetry records candidate estimates,
+effective reclaimed tokens (zero for rollback/cancellation), outcome and the first
+accepted post-prune response's cache-read / total-prompt token ratio. Missing
+usage produces a null ratio, never a fabricated zero. No summary, preview, raw
+message or provider error is included in these records.
+
 ## Pluggable Context Engine
 
 Context management is built on the `ContextEngine` ABC (`agent/context_engine.py`). The built-in `ContextCompressor` is the default implementation, but plugins can replace it with alternative engines (e.g., Lossless Context Management).

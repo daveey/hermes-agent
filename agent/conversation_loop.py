@@ -1839,10 +1839,7 @@ def run_conversation(
 ) -> dict[str, Any]:
     """Run one turn (see ``_run_conversation_turn``) and export the current-turn boundary.
 
-    Every envelope that leaves the loop — success, partial/error, interrupt, retry-exhausted,
-    tool-limit, preflight timeout, codex runtime — passes through here, so the
-    ``{turn_id, current_turn_user_idx}`` pair is stamped beside the exact ``messages`` it
-    addresses, after every history rewrite including post-turn micro-compaction.
+    Every exit exports the exact ``{turn_id, current_turn_user_idx}`` after history rewrites.
     """
     from agent.turn_context import export_current_turn_boundary
     from agent.turn_finalizer import fence_result_reply, settle_held_final
@@ -1878,6 +1875,8 @@ def run_conversation(
                 prelude=prelude,
             )
         finally:
+            from agent.context_pruning.runtime import finish_prune_turn
+            finish_prune_turn(agent)
             end_final_admission(agent, result)
             end_voice_turn_route(agent)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
@@ -1969,7 +1968,7 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
             return
         if (
             result.get("compression_exhausted") or result.get("compression_deferred")
-            or result.get("failure_reason") in ("context_overflow", "content_policy_blocked")
+            or result.get("failure_reason") in ("context_overflow", "content_policy_blocked", "session_persistence_failed")
         ):
             return
         messages = result.get("messages")

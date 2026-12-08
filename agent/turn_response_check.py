@@ -157,6 +157,14 @@ def check_api_response(
     from agent.turn_usage import note_response_reasoning_tokens
     note_response_reasoning_tokens(agent, response)
     finish_reason = _derive_finish_reason(agent, response, messages)
+    from agent.context_pruning.runtime import runtime
+    _prune = runtime(agent)
+    if _prune is not None and not _prune.accept(agent, messages, response):
+        return _verdict("return", {
+            "final_response": "Context prune could not be made durable; reload the conversation before retrying.",
+            "messages": messages, "api_calls": api_call_count, "completed": False, "failed": True,
+            "failure_reason": "session_persistence_failed", "failure_retryable": False,
+        })
     from hermes_cli.observability.shared_metrics_harness import record_reply_finish
     record_reply_finish(agent, response, finish_reason)
 

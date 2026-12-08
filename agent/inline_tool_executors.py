@@ -313,6 +313,8 @@ _RAW_INLINE_TOOL_EXECUTORS: dict[str, InlineToolExecutor] = {
         ("constraints", "constraints", ""), ("expecting", "expecting", ""),
         task_id=lambda agent, ctx: ctx.effective_task_id, agent=lambda agent, ctx: agent,
     ),
+    "context_prune": lambda agent, args, ctx: agent._context_prune.tool(
+        agent, args, ctx.messages, ctx.effective_task_id),
     "session_search": _session_search,
     "memory": _memory,
     "clarify": _tool(

@@ -120,6 +120,7 @@ _TOOL_MODULES: tuple[str, ...] = (
     "tools.guarded_chain.tool",
     "tools.tip_tool",
     "tools.todo_tool",
+    "tools.context_prune_tool",
     "tools.tour_tool",
     "tools.tts_tool",
     "tools.video_generation_tool",

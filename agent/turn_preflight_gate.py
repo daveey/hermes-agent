@@ -43,6 +43,9 @@ def run_preflight_gate(
         _last_preflight_pressure=None,
     )
 
+    from agent.context_pruning.runtime import prune_pending
+    if prune_pending(agent):
+        return v  # one validation call before any competing rewrite; provider overflow still recovers
     _runtime_context_error = _ollama_context_limit_error(agent, request_pressure_tokens)
     if _runtime_context_error:
         v.final_response = _runtime_context_error

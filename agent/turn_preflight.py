@@ -269,6 +269,9 @@ def compress_after_tool_results(
             current_turn_user_idx=current_turn_user_idx,
         )
 
+    from agent.context_pruning.runtime import prune_pending
+    if prune_pending(agent):
+        return _verdict(False)
     _compressor = agent.context_compressor
     # A new checkpoint must reach the provider before stale usage can trigger
     # local compression, overflow warnings, or destructive tool-result pruning.
@@ -391,6 +394,9 @@ def _proactive_tool_result_prune(
     compressor, also covers engines that override the hook. Suppression, not refusal (it runs per
     tool iteration); the material stays in context for the checkpointed threshold compaction.
     """
+    from agent.context_pruning.runtime import prune_pending
+    if prune_pending(agent):
+        return messages
     if getattr(agent, "compression_checkpoint_required", False) is True:
         from agent.conversation_compression_checkpoint import (
             _prune_would_have_run, _record_checkpoint_gate_suppression,

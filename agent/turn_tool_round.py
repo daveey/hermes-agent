@@ -171,7 +171,10 @@ def run_tool_round(
     from agent.prepared_compaction import maybe_prepare
     maybe_prepare(agent, messages, origin="tool-batch")
 
+    from agent.context_pruning.runtime import bind_prune_turn, prune_turn_start
+    bind_prune_turn(agent, messages, current_turn_user_idx)
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+    current_turn_user_idx = prune_turn_start(agent, messages, current_turn_user_idx)
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)

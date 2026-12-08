@@ -294,6 +294,8 @@ class AIAgent(
         from hermes_cli.profiles_run_elsewhere import require_home_runs_here
         require_home_runs_here()  # no agent on this host for a profile a plugin runs elsewhere
         init_agent(self, **init_kwargs)
+        from agent.context_pruning.runtime import ContextPruneRuntime
+        self._context_prune = ContextPruneRuntime()
         self._progress_reminders_requested = progress_reminders
 
     def _get_session_db_for_recall(self):
@@ -1367,8 +1369,7 @@ class AIAgent(
     def _execute_tool_calls(self, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
         """Execute the assistant's tool calls and append results to ``messages``.
 
-        The segment planner splits the batch into runs of parallel-safe calls (read-only, non-overlapping file
-        targets, opted-in MCP) separated by sequential barriers, run in emission order.
+        Runs parallel-safe segments in emission order, separated by sequential barriers.
         """
         tool_calls = assistant_message.tool_calls
         args = (assistant_message, messages, effective_task_id, api_call_count)

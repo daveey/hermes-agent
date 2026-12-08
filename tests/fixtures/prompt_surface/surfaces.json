@@ -5,12 +5,13 @@
       "stable": 1836,
       "volatile": 1268
     },
-    "tool_tokens": 9765,
+    "tool_tokens": 10027,
     "tools": [
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
       "clarify",
+      "context_prune",
       "delegate_task",
       "execute_code",
       "memory",
@@ -37,12 +38,13 @@
       "stable": 1225,
       "volatile": 1268
     },
-    "tool_tokens": 9765,
+    "tool_tokens": 10027,
     "tools": [
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
       "clarify",
+      "context_prune",
       "delegate_task",
       "execute_code",
       "memory",
@@ -69,12 +71,13 @@
       "stable": 1646,
       "volatile": 1266
     },
-    "tool_tokens": 9765,
+    "tool_tokens": 10027,
     "tools": [
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
       "clarify",
+      "context_prune",
       "delegate_task",
       "execute_code",
       "memory",
@@ -101,12 +104,13 @@
       "stable": 2420,
       "volatile": 1264
     },
-    "tool_tokens": 9845,
+    "tool_tokens": 10108,
     "tools": [
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
       "clarify",
+      "context_prune",
       "delegate_task",
       "execute_code",
       "memory",
@@ -133,12 +137,13 @@
       "stable": 1225,
       "volatile": 1268
     },
-    "tool_tokens": 9765,
+    "tool_tokens": 10027,
     "tools": [
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
       "clarify",
+      "context_prune",
       "delegate_task",
       "execute_code",
       "memory",
@@ -165,12 +170,13 @@
       "stable": 1018,
       "volatile": 1268
     },
-    "tool_tokens": 9765,
+    "tool_tokens": 10027,
     "tools": [
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
       "clarify",
+      "context_prune",
       "delegate_task",
       "execute_code",
       "memory",
@@ -197,12 +203,13 @@
       "stable": 1495,
       "volatile": 1269
     },
-    "tool_tokens": 10420,
+    "tool_tokens": 10683,
     "tools": [
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
       "clarify",
+      "context_prune",
       "delegate_task",
       "execute_code",
       "memory",
@@ -230,12 +237,13 @@
       "stable": 1244,
       "volatile": 1269
     },
-    "tool_tokens": 9765,
+    "tool_tokens": 10027,
     "tools": [
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
       "clarify",
+      "context_prune",
       "delegate_task",
       "execute_code",
       "memory",
@@ -262,12 +270,13 @@
       "stable": 1330,
       "volatile": 1269
     },
-    "tool_tokens": 9765,
+    "tool_tokens": 10027,
     "tools": [
       "browser_cdp",
       "browser_dialog",
       "browser_exec",
       "clarify",
+      "context_prune",
       "delegate_task",
       "execute_code",
       "memory",
