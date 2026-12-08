@@ -5484,6 +5484,7 @@ export interface CanonicalSnapshotInfo {
 export interface CanonicalResumeParams {
   profile?: string | null
   session_id?: string
+  request_id?: string | null
   title?: string | null
   latest?: 'cli' | 'tui' | null
   workspace?: string | null

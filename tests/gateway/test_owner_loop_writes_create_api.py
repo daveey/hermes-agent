@@ -74,6 +74,39 @@ async def test_session_create_commit_never_runs_on_the_owner_loop_thread(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_resume_creation_request_never_mints_missing_session(tmp_path, monkeypatch):
+    store, authority, owner = _owner(tmp_path, monkeypatch, _handle)
+    try:
+        missing = await owner.dispatch({'id': 1, 'method': 'session.resume',
+                                        'params': {'request_id': 'plain'}})
+        assert missing['error']['message'] == 'not_found', missing
+        await _create(authority, owner, tmp_path, None)
+        resumed = await owner.dispatch({'id': 2, 'method': 'session.resume',
+                                        'params': {'request_id': 'plain'}})
+        assert 'result' in resumed, resumed
+        from persistence.authority.bindings import local_session_id
+        expected = local_session_id(authority.profile_id, owner.actor.subject, 'plain')
+        assert resumed['result']['stored_session_id'] == expected
+        from dataclasses import replace
+        original = owner.actor
+        owner.actor = replace(original, subject='another-principal')
+        foreign = await owner.dispatch({'id': 4, 'method': 'session.resume',
+                                        'params': {'request_id': 'plain'}})
+        assert foreign['error']['message'] == 'not_found', foreign
+        owner.actor = replace(original, capabilities=frozenset())
+        denied = await owner.dispatch({'id': 5, 'method': 'session.resume',
+                                       'params': {'request_id': 'plain'}})
+        assert denied['error']['message'] == 'permission_denied', denied
+        owner.actor = original
+        conflict = await owner.dispatch({'id': 3, 'method': 'session.resume',
+                                         'params': {'request_id': 'plain', 'session_id': expected}})
+        assert conflict['error']['message'] == 'invalid_params', conflict
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_api_settings_write_never_runs_on_the_owner_loop_thread(api, owner, monkeypatch, tmp_path):
     owner.runner._handle_message = _handle
     threads = _record(monkeypatch, 'gateway.api.settings.v1.')

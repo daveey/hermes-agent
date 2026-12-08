@@ -60,6 +60,8 @@ class CanonicalCreateParams(ProfileParams):
 
 class CanonicalResumeParams(ProfileParams):
     session_id: str = ''
+    # Reconcile a lost create reply under this authenticated principal; never creates a row.
+    request_id: str | None = None
     title: str | None = None
     # Bare `-c` / `--resume latest`: the owner resolves the most recent session of this surface
     # family (``workspace`` = the caller's git root / cwd, tried first).

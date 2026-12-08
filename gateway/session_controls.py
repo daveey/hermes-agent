@@ -681,6 +681,17 @@ class AuthorityConnection:
 
     async def resume(self, ref, params):
         from gateway.session_local_inventory import snapshot_info
+        if 'request_id' in params:
+            request_id = params['request_id']
+            if (not isinstance(request_id, str) or not request_id or len(request_id) > 256
+                    or any(key in params for key in ('session_id', 'title', 'latest'))):
+                raise AuthorityRefusal('invalid_params', field='request_id')
+            if 'session:read' not in self.actor.capabilities:
+                raise AuthorityRefusal('permission_denied')
+            from persistence.authority.bindings import local_session_id
+            # Derive on the owner: the client cannot choose another principal's request namespace.
+            ref = SessionRef(self.actor.profile_id, local_session_id(
+                self.authority.profile_id, self.actor.subject, request_id))
         replay_from = self.replay_cursors.pop(ref.session_id, None)
         reconnect = ref.session_id in self.reconnects
         self.reconnects.discard(ref.session_id)

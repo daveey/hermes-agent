@@ -7,10 +7,11 @@ import contextlib
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 import uuid
 
-from hermes_cli.gateway_client import RESUME_KEY_MISMATCH, GatewayClientError, connect_gateway
+from hermes_cli.gateway_client import RESUME_KEY_MISMATCH, GatewayClientError, GatewayRPCTimeoutError, connect_gateway
 from hermes_cli.gateway_connection import RESUME_REFUSALS
 
 logger = logging.getLogger(__name__)
@@ -243,7 +244,7 @@ async def run_gateway_chat(args, emitter=None):
             missing = sorted(set(policy) - set(parameters))
             if missing:
                 raise GatewayClientError("Gateway does not support creation options: " + ", ".join(missing))
-            snapshot = await client.rpc("session.create", request_id=uuid.uuid4().hex, source=source, **policy)
+            snapshot = await create_or_reconcile(client, source=source, **policy)
             if (warning := (snapshot.get("info") or {}).get("config_warning")) and not isinstance(oneshot_prompt, str):
                 print(f"Warning: {warning}", file=sys.stderr)
         if not isinstance(oneshot_prompt, str):  # main's -z writes nothing to stderr on success
@@ -270,6 +271,32 @@ async def run_gateway_chat(args, emitter=None):
                 if row.get("role") in {"user", "assistant"} and isinstance(row.get("content"), str) and not merged:
                     print(f"{row['role']}: {row['content']}")
         return await view.run(query, oneshot=oneshot)
+
+
+async def create_or_reconcile(client, **policy):
+    """A create timeout never resubmits work: attach by its exact creation identity first.
+
+    The worker daemon already supplies a per-attempt run ID. Keep it in the request identity
+    and in a terminal refusal so an operator can reconcile the same request after process exit.
+    Only the create deadline is recovered here, never a prompt submission's unknown outcome.
+    """
+    run_id = os.environ.get('HERMES_CONTROL_PLANE_RUN_ID', '')
+    # Vetter/native attempts also supply bounded non-UUID run tokens. A lease can launch
+    # multiple processes (quota failover or nested chat), each with its own frozen policy.
+    if run_id and not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', run_id):
+        raise GatewayClientError('Invalid control-plane run ID; session creation was not sent')
+    nonce = uuid.uuid4().hex
+    request_id = f'kanban:{run_id}:{nonce}' if run_id else nonce
+    try:
+        return await client.rpc('session.create', request_id=request_id, **policy)
+    except GatewayRPCTimeoutError:
+        logger.warning('session.create reply missed; reconciling request_id=%s', request_id)
+        try:
+            return await client.rpc('session.resume', request_id=request_id)
+        except GatewayClientError as reconcile_error:
+            raise GatewayClientError(
+                f'unreconciled_session_create request_id={request_id}; outcome is unknown. '
+                'Do not retry this work until the creation request has been reconciled.') from reconcile_error
 
 
 _RESUME_POLICY_MISMATCH = "Resume retains gateway session policy; creation overrides are unsupported on resume."
