@@ -32,6 +32,8 @@ def test_refused_input_reports_a_failed_terminal_outcome():
         "_record_turn_marker": lambda *args, **kwargs: "marker",
         "_prepare_turn_input": lambda *args: None,
         "_release_turn_scopes": noop, "_post_turn_housekeeping": noop,
+        # Persistence is covered by the turn-failure tests; this fixture isolates terminal delivery.
+        "_persist_turn_failure_detail": noop,
         # Real settlement helpers: this fixture has no canonical steer admissions.
         "_submission_correction_lock": prompt_submissions._submission_correction_lock,
         "_submission_requeue_steers": prompt_submissions._submission_requeue_steers,
