@@ -16,7 +16,7 @@ from agent.conversation_compression_scaffolding import (
 from agent.message_metadata import is_compaction_scaffolding, typed_ask_text
 from agent.redact import redact_sensitive_text
 from agent.think_scrubber import THINK_TAG_NAMES
-from session_rules.turns import user_originated_turn_view
+from session_rules.turns import is_ephemeral_scaffolding, user_originated_turn_view
 
 # Share the runtime vocabulary so newly supported model reasoning stays private.
 _PRIVATE_TAG_NAMES = (*THINK_TAG_NAMES, "analysis", "system", "system-reminder",
@@ -77,7 +77,9 @@ def extract_public_turns(messages: Iterable[Any], max_chars: int = 10000) -> lis
         message = dict(message)
         if message.get("channel") not in _PUBLIC_CHANNELS:
             continue
-        if is_compaction_scaffolding(message):
+        # Live final-admission holds and recovery pairs are private for BOTH roles,
+        # even before end_turn removes them from the primary history.
+        if is_ephemeral_scaffolding(message) or is_compaction_scaffolding(message):
             continue
         if message["role"] == "user":
             if is_user_role_scaffolding(message):

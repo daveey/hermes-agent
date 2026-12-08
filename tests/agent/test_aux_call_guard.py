@@ -259,6 +259,43 @@ def test_compactor_marked_restatement_is_not_public():
     ]
 
 
+def test_live_final_admission_private_retries_are_not_public():
+    from types import SimpleNamespace
+
+    from agent.final_admission.runtime import Admission, evaluate_candidate
+
+    class HoldingManager:
+        def _run_hook_callbacks(self, hook, callbacks, payload):
+            return [{"hold": True, "nudge": "private validation instruction"}]
+
+    messages = [{"role": "user", "content": "public human ask"}]
+    agent = SimpleNamespace(_final_admission=Admission(HoldingManager(), (lambda: None,)))
+    _, retry = evaluate_candidate(agent, "withheld private draft", messages)
+    assert retry
+    assert [row["role"] for row in messages] == ["user", "assistant", "user"]
+    assert messages[1]["display_kind"] == "hidden"
+    original = copy.deepcopy(messages)
+    # Inspect live history BEFORE end_turn removes the private retry pair.
+    assert extract_public_turns(messages) == [{"role": "user", "content": "public human ask"}]
+    assert messages == original
+    # Identical unmarked public prose is not excluded by content heuristics.
+    quoted = [{"role": row["role"], "content": row["content"]} for row in messages]
+    assert extract_public_turns(quoted) == quoted
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("flag", [
+    "_empty_recovery_synthetic", "_empty_terminal_sentinel", "_thinking_prefill",
+    "_verification_stop_synthetic", "_pre_verify_synthetic", "_final_admission_synthetic",
+    "_kanban_stop_synthetic", "_dropped_toolcall_nudge",
+])
+def test_ephemeral_runtime_rows_are_never_public(role, flag):
+    message = {"role": role, "content": "private runtime text", flag: True}
+    assert extract_public_turns([message]) == []
+    message[flag] = False
+    assert extract_public_turns([message]) == [{"role": role, "content": "private runtime text"}]
+
+
 def test_real_process_death_retains_reservation_and_cancels_on_restart(tmp_path):
     path, bills = tmp_path / "aux.json", tmp_path / "bills"
     script = """
