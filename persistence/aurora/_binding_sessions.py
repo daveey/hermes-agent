@@ -13,6 +13,7 @@ from ..core.errors import AuthorityRefusal, PermanentStoreError
 from ..sqlite.authority._local import _row_cwd
 from ._base import Context
 from ._transport import quote
+from .coordination_cp.materialization import put_session
 
 
 class BindingSessions:
@@ -96,12 +97,13 @@ class BindingSessions:
             # The read above is not a write fence: PUT independently checks the
             # original authority and row owner in its own session transaction.
             body['physical_owner'] = {**owner.wire(), 'epoch': epoch}
-        response = self._ctx.transport.request(
-            "PUT",
-            f"/v1/sessions/{quote(session_id)}",
-            body={k: v for k, v in body.items() if v is not None},
-            entity_id=session_id,
-        )
+        body = {k: v for k, v in body.items() if v is not None}
+        if owner is not None:
+            response = put_session(self._ctx, session_id, body)
+        else:
+            response = self._ctx.transport.request(
+                "PUT", f"/v1/sessions/{quote(session_id)}", body=body, entity_id=session_id,
+            )
         if owner is not None and (
             not isinstance(response, dict) or not isinstance(response.get('session'), dict)
             or response['session'].get('id') != session_id

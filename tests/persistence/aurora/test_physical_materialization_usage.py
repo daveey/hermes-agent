@@ -91,6 +91,25 @@ def test_public_create_uses_owned_put_without_unowned_get(opened):
     assert body['profile_name'] == 'default'
 
 
+def test_public_create_retries_response_read_timeout_without_new_epoch(opened, monkeypatch):
+    store, wire = opened
+    original = wire.request
+    puts = []
+
+    def request(method, path, **kwargs):
+        if method == 'PUT':
+            puts.append((path, copy.deepcopy(kwargs)))
+            if len(puts) == 1:
+                raise TimeoutError('committed, response read timed out')
+        return original(method, path, **kwargs)
+
+    monkeypatch.setattr(wire, 'request', request)
+    sid = SessionId('canonical-session')
+    assert store.sessions.create(NewSession(session_id=sid, source='cli')) == sid
+    assert len(puts) == 2 and puts[0] == puts[1]
+    assert len([c for c in wire.calls if c[1].endswith('/latest')]) == 1
+
+
 @pytest.mark.parametrize('operation', ['create', 'usage'])
 def test_absent_epoch_never_allocates(opened, operation):
     store, wire = opened

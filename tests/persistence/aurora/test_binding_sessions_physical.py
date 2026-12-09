@@ -1,6 +1,9 @@
 """Real public reserve adapter: owner-aware observation, epoch materialization, no SQLite."""
 import copy
+import json
 import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -72,6 +75,69 @@ def test_explicit_missing_read_is_false(tmp_path):
     assert len(wire.calls) == 1
 
 
+@pytest.mark.parametrize('committed', [False, True])
+def test_public_reserve_retries_lost_put_reply_with_frozen_identity(cp, committed):
+    class CreateKeepWire:
+        def __init__(self):
+            self.calls, self.row, self.publications = [], None, 0
+
+        def request(self, method, path, **kw):
+            self.calls.append((method, path, copy.deepcopy(kw)))
+            if method == 'POST':
+                return {'session': self.row}
+            assert (method, path) == ('PUT', '/v1/sessions/' + binding.session_id)
+            puts = [c for c in self.calls if c[0] == 'PUT']
+            if self.row is None and (committed or len(puts) > 1):
+                self.row = {'id': binding.session_id, 'profile_name': 'label'}
+                self.publications += 1
+            if len(puts) == 1:
+                raise ControlPlaneError('PUT timed out') from TimeoutError('lost reply')
+            return {'session': self.row}
+
+    binding = contracts.spec()  # request-derived identity, not an RPC/draft UUID
+    wire = CreateKeepWire()
+    owner = Owner('a'*32, '/fixture')
+    ctx = Context(AuroraTransport(wire), ProfileScope(Path('/fixture'), 'label'), False,
+                  coordination_owner=owner)
+    result = CPBindings(cp.transaction, ctx).reserve(epoch=1, binding=binding, owner=None)
+    assert result.created and result.binding.session_id == binding.session_id
+    assert result.binding.request_id == binding.request_id
+    puts = [c for c in wire.calls if c[0] == 'PUT']
+    assert len(puts) == 2 and puts[0] == puts[1]
+    assert puts[0][2]['body']['physical_owner'] == {**owner.wire(), 'epoch': 1}
+    assert wire.publications == cp.replaces == 1
+
+
+@pytest.mark.parametrize('failure', [
+    ControlPlaneError('timeout'),
+    ControlPlaneError('stale', status=409, detail={'detail': {'reason': 'stale_epoch'}}),
+    ControlPlaneError('foreign', status=409, detail={'detail': {'reason': 'owner_mismatch'}}),
+    ControlPlaneError('PUT /v1/sessions/s: non-JSON response'),
+])
+def test_create_retry_is_bounded_and_does_not_retry_authority_or_bad_json(tmp_path, failure):
+    timeout = ControlPlaneError('timeout')
+    # Only the first timeout may authorize a second PUT; its failure must escape.
+    obj, wire = adapter(tmp_path, [{'session': None}, timeout, failure])
+    binding = contracts.spec('s')
+    with pytest.raises(PersistenceError):
+        obj._ensure_aurora_session(session_id='s', receipt={'policy': binding.policy}, entry=binding.entry, epoch=1)
+    assert [c[0] for c in wire.calls] == ['POST', 'PUT', 'PUT']
+
+
+@pytest.mark.parametrize('failure', [
+    ControlPlaneError('stale', status=409, detail={'detail': {'reason': 'stale_epoch'}}),
+    ControlPlaneError('foreign', status=409, detail={'detail': {'reason': 'owner_mismatch'}}),
+    ControlPlaneError('PUT /v1/sessions/s: non-JSON response'),
+    ControlPlaneError('unavailable', status=503),
+])
+def test_non_transport_create_failure_never_retries(tmp_path, failure):
+    obj, wire = adapter(tmp_path, [{'session': None}, failure])
+    binding = contracts.spec('s')
+    with pytest.raises(PersistenceError):
+        obj._ensure_aurora_session(session_id='s', receipt={'policy': binding.policy}, entry=binding.entry, epoch=1)
+    assert [c[0] for c in wire.calls] == ['POST', 'PUT']
+
+
 def test_new_materialization_carries_original_physical_epoch(tmp_path):
     obj, wire = adapter(tmp_path, [{'session': None}, {'session': {'id': 's'}}])
     binding = contracts.spec('s')
@@ -81,6 +147,63 @@ def test_new_materialization_carries_original_physical_epoch(tmp_path):
     assert (method, path) == ('PUT', '/v1/sessions/s')
     assert kwargs['body']['physical_owner'] == {'install_id': 'a'*32, 'profile_home': str(tmp_path), 'epoch': 7}
     assert kwargs['body']['profile_name'] == 'profile-label'
+
+
+def test_committed_put_body_timeout_retries_through_real_http(tmp_path, monkeypatch):
+    release = threading.Event()
+    puts = []
+    binding = contracts.spec()
+    row = {'id': binding.session_id, 'profile_name': 'profile-label'}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def reply(self, value):
+            raw = json.dumps(value).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.reply({'session': None})
+
+        def do_PUT(self):
+            raw = self.rfile.read(int(self.headers['Content-Length']))
+            puts.append((self.path, raw))
+            assert self.path == '/v1/sessions/' + binding.session_id
+            if len(puts) == 1:
+                # Commit happened; headers arrived, but the response body was lost.
+                # The second PUT releases this handler; no sleep/race timing.
+                self.send_response(200)
+                self.send_header('Content-Length', '100')
+                self.end_headers()
+                release.wait(5)
+            else:
+                release.set()
+                self.reply({'session': row})
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv('HERMES_AURORA_CP_TOKEN', 'isolated-loopback-token')
+    transport = AuroraTransport(base_url=f'http://127.0.0.1:{server.server_port}', timeout=0.2)
+    obj = BindingSessions()
+    obj._ctx = Context(transport, ProfileScope(tmp_path, 'profile-label'), False,
+                       coordination_owner=Owner('a'*32, str(tmp_path)))
+    try:
+        assert obj._ensure_aurora_session(session_id=binding.session_id, receipt={'policy': binding.policy},
+                                          entry=binding.entry, epoch=7)
+        assert len(puts) == 2 and puts[0] == puts[1]
+        assert json.loads(puts[0][1])['physical_owner']['epoch'] == 7
+    finally:
+        release.set()
+        transport.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
 
 
 def test_physical_materialization_without_epoch_refuses_before_any_write(tmp_path):
