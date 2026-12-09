@@ -379,6 +379,8 @@ _SPECS = [
     _cmd("claim", [
         _TASK_ID,
         _arg("--ttl", type=int, default=kb.DEFAULT_CLAIM_TTL_SECONDS, help="Claim TTL in seconds (default: 900)"),
+        _arg("--reset-to-run-start", metavar="PREVIOUS_RUN_ID",
+             help="Opt-in retry reset of a linked worktree to a recorded clean run start; refuses pushed commits and dirty tracked work"),
     ], help="Atomically claim a ready task (prints resolved workspace path)"),
     _cmd("comment", [
         _TASK_ID,

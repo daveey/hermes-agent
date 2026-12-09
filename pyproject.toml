@@ -162,6 +162,8 @@ dependencies = [
   # without an explicit dependency here (and in the `web` extra below).
   "python-multipart>=0.0.9,<1; python_version >= '3.14'",
   "ptyprocess>=0.7.0,<1; sys_platform != 'win32' and python_version >= '3.14'",
+  # Render interactive background logs as a bounded terminal screen.
+  "pyte==0.8.2; python_version >= '3.14'",
   # Python 3.14 requires pywinpty 3.x. 3.1.2 (winpty-rs 1.0.8) no longer hands
   # the kernel freed memory for a pending ConPTY write or cancels I/O on a reused
   # handle after close; on 3.1.0 a new terminal could open with its output dead.

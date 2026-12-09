@@ -43,6 +43,7 @@ from terminal_backends.process_registry_results import load_completed_results, o
 from terminal_backends.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
 from terminal_backends.process_registry_wait import max_wait_timeout
+from terminal_backends.pty_screen import PtyScreen
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +198,7 @@ class ProcessSession:
     _reader_finish_requested: threading.Event = field(default_factory=threading.Event, repr=False)
     _reader_selectable: bool = field(default=False, repr=False)
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
+    _screen: Any = field(default=None, repr=False)  # incremental, scrubbed PTY display
     _owned_pgid: Optional[int] = field(default=None, repr=False)  # see ProcessOwnershipMixin
 
     def __post_init__(self):
@@ -222,6 +224,8 @@ class ProcessSession:
 
     def _append_locked(self, text: str, *, final: bool = False) -> None:
         text = self._scrubber.feed(text) + (self._scrubber.flush() if final else "")  # final: stream ended
+        if self._screen is not None:
+            self._screen.feed(text)
         self.output_buffer += text
         self.total_output_chars += len(text)
         if len(self.output_buffer) > self.max_output_chars:
@@ -760,11 +764,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # hang waiting for `q` — default them to cat, honoring any pager the user set.
         pty_env.setdefault("GIT_PAGER", "cat")
         pty_env.setdefault("PAGER", "cat")
+        screen = PtyScreen()
         pty_proc = _PtyProcessCls.spawn(pty_argv, cwd=session.cwd, env=pty_env, dimensions=(30, 120))
         self._own_pty_job(session, pty_proc)
         session.pid = pty_proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
         session._pty = pty_proc
+        session._screen = screen
         self._track_started(session, self._pty_reader_loop, f"proc-pty-reader-{session.id}")
         return session
 
@@ -785,6 +791,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         pty_scope_attempted = False
         # A worker's pipe or PTY dies with the worker (the child's next write is SIGPIPE): write to a log.
         log = worker_output_log(session.id)
+        if use_pty and log is not None:
+            session.pty_fallback = "worker durability requires a file-backed pipe; interactive stdin and terminal rendering are unavailable"
         if use_pty and log is None:
             try:
                 return self._spawn_local_pty(session, safe_command, env_vars)
@@ -1573,7 +1581,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     @staticmethod
     def _status_head(session: ProcessSession) -> dict:
-        return {"session_id": session.id, "command": session.command, "status": "exited" if session.exited else "running"}
+        result = {"session_id": session.id, "command": session.command, "status": "exited" if session.exited else "running"}
+        if session.pty_fallback:
+            result["pty_note"] = f"pty=true fell back to pipe mode: {session.pty_fallback}"
+        return result
 
     def poll(self, session_id: str, acknowledge: bool = False) -> dict:
         """Check status and get new output for a background process."""
@@ -1602,35 +1613,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             result.update(detached=True, note="Process recovered after restart -- output history unavailable")
         return result
 
-    def read_log(self, session_id: str, offset: int | None = None, limit: int = 200) -> dict:
-        """Read the full output log with optional pagination by lines."""
-        from utils.text import strip_ansi
-
-        session = self.get(session_id)
-        if session is None:
-            return _not_found(session_id)
-        with session._lock:
-            full_output = strip_ansi(session.output_buffer)
-            exited, finalizing = session.exited, self._reader_finalizing(session)
-        lines = full_output.splitlines()
-        total_lines = len(lines)
-        # An explicit offset=0 means "start from the first line" — previously it was conflated with the
-        # default and silently returned the TAIL instead of the head (same falsy-coercion class as the
-        # wait() timeout guard; salvaged from PR #60004, credit @isheng-eqi).
-        if offset is None and limit > 0:
-            selected = lines[-limit:]
-            observed_completion_output = bool(selected) or total_lines == 0
-        else:
-            offset = offset or 0
-            selected = lines[offset:offset + limit]
-            stop = slice(offset, offset + limit).indices(total_lines)[1]
-            observed_completion_output = total_lines == 0 or (bool(selected) and stop == total_lines)
-        result = {
-            **self._status_head(session), "output": "\n".join(selected),
-            "total_lines": total_lines, "showing": f"{len(selected)} lines"}
-        if exited and observed_completion_output and not finalizing:
-            self._completion_consumed.add(session.id)
-        return result
 
     def wait(self, session_id: str, timeout: int | None = None) -> dict:
         """Block until the process exits, the timeout elapses, the user interrupts, or a

@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import os
+import hashlib
 import shutil
 import sqlite3
 import subprocess
@@ -705,7 +706,7 @@ def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple
     return target, branch_name
 
 
-def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
+def _resolve_worktree_target(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
     """Resolve + materialize a linked git worktree for ``task``. With no
     ``task.workspace_path`` the anchor is the board's ``default_workdir`` so
     every worktree lands under a board-owned repo (``<repo>/.worktrees/<id>``)
@@ -777,7 +778,72 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
     return requested, branch_name
 
 
-def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
+def _run_start_ref(task_id: str, run_id: str) -> str:
+    identity = hashlib.sha256(f"{task_id}\0{run_id}".encode()).hexdigest()
+    return f"refs/hermes/run-start/{identity}"
+
+
+def _checked_workspace_git(path: Path, *args: str) -> str:
+    result = _git(path, *args, timeout=60)
+    if result.returncode:
+        raise RuntimeError(f"workspace git {args[0]} failed: {(result.stderr or result.stdout).strip()}")
+    return result.stdout.strip()
+
+
+def record_workspace_run_start(path: Path, task_id: str, run_id: str) -> None:
+    """Record a clean run's immutable local checkpoint; dirty starts cannot be reset."""
+    ref = _run_start_ref(task_id, run_id)
+    if _git(path, "rev-parse", "--verify", ref, timeout=30).returncode == 0:
+        return
+    if _checked_workspace_git(path, "status", "--porcelain", "--untracked-files=all"):
+        return
+    head = _checked_workspace_git(path, "rev-parse", "HEAD")
+    _checked_workspace_git(path, "update-ref", ref, head, "0" * len(head))
+
+
+def reset_workspace_to_run_start(path: Path, task_id: str, run_id: str, *, opt_in: bool = False) -> None:
+    """Reset tracked work only, retaining a backup ref and refusing published history.
+
+    The caller must have stopped the prior writer. No fetch/ref/read failure
+    grants permission, and untracked files are never cleaned.
+    """
+    if not opt_in:
+        raise ValueError("reset-to-run-start requires explicit opt-in")
+    if not _is_linked_worktree_checkout(path):
+        raise ValueError("retry reset requires a linked task worktree")
+    ref = _run_start_ref(task_id, run_id)
+    start = _checked_workspace_git(path, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    head = _checked_workspace_git(path, "rev-parse", "HEAD")
+    _checked_workspace_git(path, "merge-base", "--is-ancestor", start, head)
+    # Refresh every configured remote before deciding whether any discarded
+    # commit is published. A private backup ref preserves even unpublished work.
+    _checked_workspace_git(path, "fetch", "--all", "--prune")
+    commits = _checked_workspace_git(path, "rev-list", f"{start}..{head}").splitlines()
+    for commit in commits:
+        if _checked_workspace_git(path, "for-each-ref", "--format=%(refname)", f"--contains={commit}", "refs/remotes/", "refs/tags/"):
+            raise ValueError("refusing reset-to-run-start: a commit is pushed; use a new revert commit")
+    _checked_workspace_git(path, "update-ref", f"refs/hermes/retry-backup/{head}", head)
+    # --keep also refuses overwriting dirty tracked files, so an explicit reset
+    # is never an implicit authorization to discard uncommitted user work.
+    _checked_workspace_git(path, "reset", "--keep", start)
+
+
+def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None,
+                                reset_to_run_start: Optional[str] = None) -> tuple[Path, str]:
+    path, branch = _resolve_worktree_target(task, board=board)
+    expected = (task.branch_name or "").strip() or f"wt/{task.id}"
+    if reset_to_run_start is not None:
+        if branch != expected:
+            raise ValueError("cannot reset another task's worktree branch")
+        reset_workspace_to_run_start(path, task.id, reset_to_run_start, opt_in=True)
+    run_id = getattr(task, "current_run_id", None)
+    if run_id is not None and branch == expected:
+        record_workspace_run_start(path, task.id, str(run_id))
+    return path, branch
+
+
+def resolve_workspace(task: Task, *, board: Optional[str] = None,
+                      reset_to_run_start: Optional[str] = None) -> Path:
     """Resolve (and create if needed) the workspace for a task.
 
     ``scratch``: ``<board-root>/workspaces/<id>/`` — path-stable across the
@@ -790,7 +856,9 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     """
     kind = task.workspace_kind or "scratch"
     if kind == "worktree":
-        return _resolve_worktree_workspace(task, board=board)[0]
+        return _resolve_worktree_workspace(task, board=board, reset_to_run_start=reset_to_run_start)[0]
+    if reset_to_run_start is not None:
+        raise ValueError("reset-to-run-start is supported only for worktree retries")
     if kind == "scratch" and not task.workspace_path:
         p = _kb.workspaces_root(board=board) / task.id
     elif kind == "scratch":

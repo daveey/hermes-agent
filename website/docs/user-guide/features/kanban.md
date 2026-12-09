@@ -12,6 +12,21 @@ Hermes Kanban is a durable task board, shared across all your Hermes profiles, t
 
 ### Read-only Aurora actionability census
 
+### Opt-in local worktree retry checkpoint
+
+Local worktree claims record the starting commit under a run-specific Git ref
+only when the workspace is clean. Retries preserve existing work by default.
+After stopping the previous writer, an operator may explicitly select
+`hermes kanban claim TASK --reset-to-run-start PREVIOUS_RUN_ID` to return a linked
+task worktree to that checkpoint. This is a local workspace facility, not an
+Aurora remote-worker reset operation. Missing checkpoints, unrelated branches,
+failed fetches, published commits and conflicting dirty tracked work refuse the
+reset. Remote refs are refreshed before checking publication, the old HEAD is
+retained under `refs/hermes/retry-backup/`, and untracked files are never cleaned.
+Undo published changes with a new revert commit instead of rewriting history.
+
+### Aurora census command
+
 With `control_plane.url` configured, run:
 
 ```bash

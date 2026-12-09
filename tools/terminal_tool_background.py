@@ -201,6 +201,8 @@ def spawn_background_process(
             result_data["approval"] = approval_note
         if pty_disabled_reason:
             result_data["pty_note"] = pty_disabled_reason
+        elif getattr(proc_session, "pty_fallback", ""):
+            result_data["pty_note"] = f"pty=true fell back to pipe mode: {proc_session.pty_fallback}"
         if auto_backgrounded:
             result_data["auto_backgrounded"] = _AUTO_BACKGROUND_NOTE
         elif not notify_on_complete and not watch_patterns:

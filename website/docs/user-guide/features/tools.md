@@ -250,6 +250,13 @@ process(action="write", session_id="proc_abc123", data="y")  # Send input
 
 PTY mode (`pty=true`) enables interactive CLI tools like Codex and Claude Code.
 
+For a real background PTY, `process_manage(action="log")` returns a bounded
+120×30 rendered screen (`output_format: "screen"`) and its terminal title,
+instead of accumulated cursor-motion/repaint bytes. Pipe-mode logs retain line
+pagination. Managed workers use file-backed pipes for durability; requesting a
+PTY there returns an explicit `pty_note` explaining that interactive stdin and
+screen rendering are unavailable. Use a noninteractive CLI mode on those workers.
+
 A foreground command whose only backgrounding is a trailing `&` (for example
 `python3 -m http.server 8765 &` or `cd app && npm start > app.log 2>&1 &`) runs
 as `background=true` with the `&` removed, and the result carries an

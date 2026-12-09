@@ -17,6 +17,7 @@ from typing import Optional
 from hermes_dir_acl import make_user_dir
 
 from hermes_constants import get_hermes_home
+from utils.text import strip_ansi
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -80,6 +81,36 @@ def recorded_exit_code(log) -> Optional[int]:
 class ProcessOutputLogMixin:
     """The subclass supplies ``_ingest_output``, ``_clean_shell_noise``, ``_finish_reader``,
     ``_finish_exited`` and ``_detached_host_fate``. See ProcessRegistry."""
+
+    def read_log(self, session_id: str, offset: int | None = None, limit: int = 200) -> dict:
+        """Read a PTY's rendered screen or a pipe's paginated output log."""
+        session = self.get(session_id)
+        if session is None:
+            return {"status": "not_found", "error": f"No process with ID {session_id}"}
+        with session._lock:
+            screen = session._screen
+            full_output = screen.snapshot() if screen is not None else strip_ansi(session.output_buffer)
+            screen_title = screen.screen.title if screen is not None else None
+            exited, finalizing = session.exited, self._reader_finalizing(session)
+        lines = full_output.splitlines()
+        total_lines = len(lines)
+        # Explicit offset=0 means the head; only None requests the default tail.
+        if offset is None and limit > 0:
+            selected = lines[-limit:]
+            observed_completion_output = bool(selected) or total_lines == 0
+        else:
+            offset = offset or 0
+            selected = lines[offset:offset + limit]
+            stop = slice(offset, offset + limit).indices(total_lines)[1]
+            observed_completion_output = total_lines == 0 or (bool(selected) and stop == total_lines)
+        result = {
+            **self._status_head(session), "output": "\n".join(selected),
+            "total_lines": total_lines, "showing": f"{len(selected)} lines"}
+        if screen is not None:
+            result.update(output_format="screen", screen_size=[120, 30], title=screen_title)
+        if exited and observed_completion_output and not finalizing:
+            self._completion_consumed.add(session.id)
+        return result
 
     def _log_reader_loop(self, session) -> None:
         """Tail ``session.output_log`` until its process ends. The spawner decides the exit from
