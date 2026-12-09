@@ -64,10 +64,10 @@ def test_compression_child_uses_supplied_record_and_original_parent(cp, parent_e
 
 
 @pytest.mark.parametrize('verb', READS)
-@pytest.mark.parametrize('query', ['s-0', 's-119', 'missing', ''])
+@pytest.mark.parametrize('query', ['s-0', 's-1019', 'missing', ''])
 def test_cycles_dangling_parent_and_distinct_walk_bounds(cp, verb, query):
-    cp.sessions = [row(f's-{i}', parent_session_id=f's-{i-1}', end_reason='compression') for i in range(120)]
-    cp.sessions[0]['parent_session_id'] = 's-119'
+    cp.sessions = [row(f's-{i}', parent_session_id=f's-{i-1}', end_reason='compression') for i in range(1020)]
+    cp.sessions[0]['parent_session_id'] = 's-1019'
     with identity.oracle(cp) as holder:
         expected = READS[verb](holder, query)
     assert getattr(public(cp), verb)(query) == (tuple(expected) if isinstance(expected, list) else expected)

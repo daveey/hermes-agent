@@ -161,11 +161,11 @@ def test_resume_and_kanban_ownership_use_verified_original_ancestors_not_forward
     assert cp.reads == 2 and cp.replaces == 0
 
 
-@pytest.mark.parametrize('query', ['missing', '', 's-119'])
+@pytest.mark.parametrize('query', ['missing', '', 's-1019'])
 def test_resume_cycle_bound_missing_and_empty_match_actual_oracle(cp, query):
-    cp.sessions = [original.row(f's-{i}', parent_session_id=f's-{i-1}', end_reason='compression') for i in range(120)]
-    cp.sessions[0]['parent_session_id'] = 's-119'
-    cp.sessions += [original.row('', parent_session_id='s-119')]
+    cp.sessions = [original.row(f's-{i}', parent_session_id=f's-{i-1}', end_reason='compression') for i in range(1020)]
+    cp.sessions[0]['parent_session_id'] = 's-1019'
+    cp.sessions += [original.row('', parent_session_id='s-1019')]
     with oracle(cp) as holder:
         expected = tuple(messages._resume_lineage_ids(holder, query))
     assert public(cp)[1].resume_lineage_ids(query) == expected
@@ -255,7 +255,7 @@ def test_forward_bound_and_cycle_match_original_not_resume_bound(cp):
         expected = tuple(compression.get_compression_chain(holder, 's-0'))
     assert len(expected) == 1001
     assert public(cp)[1].chain('s-0') == expected
-    assert cp.reads == 11 and cp.replaces == 0
+    assert cp.reads == 2 and cp.replaces == 0
 
 
 @pytest.mark.parametrize('boundary', [dict(source='tool'),

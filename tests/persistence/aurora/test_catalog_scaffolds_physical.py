@@ -58,7 +58,7 @@ def test_whole_public_scaffolds_match_original(cp,kind,limit):
     assert AuroraSessions(replace(cp.ctx,read_only=True)).list_skill_scaffolded_sessions(limit=limit)==expected
     from tests.persistence.aurora.listing_wire import METADATA_PATH
     assert cp.requests[0] == (METADATA_PATH,dict(install_id='b'*32,
-        profile_home=str(cp.ctx.scope.profile_dir), limit=100, after=None))
+        profile_home=str(cp.ctx.scope.profile_dir), limit=1000, after=None))
     assert all(path.endswith('/messages/page') and body['session_id'] in {'old', 'new', 'other'}
                for path, body in cp.requests[1:])
     assert cp.value==before and not cp.ctx.scope.profile_dir.exists()
