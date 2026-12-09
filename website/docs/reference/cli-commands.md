@@ -1987,6 +1987,25 @@ hermes serve [options]
 Start the Hermes **backend server** — the JSON-RPC/WebSocket gateway the [desktop app](../user-guide/desktop.md) and remote clients connect to. It is the same server `hermes dashboard` runs, but **headless**: it never opens a browser UI. The desktop app launches its own `hermes serve` backend; use this command directly when you want a headless backend on a remote host. Accepts the same `--host` / `--port` / `--insecure` / `--skip-build` / `--stop` / `--status` options as `hermes dashboard` below (a non-loopback bind engages the same auth gate). Requires the `[web]` extra; the embedded Chat socket additionally needs `[pty]` on a POSIX host.
 
 **Port conflicts:** if the requested port (default `9119`) is already held by another process (e.g. a second `hermes serve` or the gateway), the command prints a machine-readable sentinel line `BACKEND_PORT_IN_USE port=<port>` to stdout, a human hint naming the likely holder, and exits with code **75** (`EX_TEMPFAIL`) instead of a generic error — so scripts and the desktop app can tell "port occupied" apart from "backend broken". Pass `--port 0` to bind a free ephemeral port (the successful boot announces the chosen port via `HERMES_BACKEND_READY port=<port>`). When the holder is this profile's own gateway (a host whose Webapp the gateway now serves on that address), the hint says so, that the address serves the Webapp and not the Web Dashboard's pages, and that the old command cannot start on that port (`--port <other>` runs it beside the gateway), and the exit code is **78** (`EX_CONFIG`) instead: no retry can free the port. After a backend migration has retired the old backend (`backend_migration.json` in the home), the old command gets the same exit 78 even where the operating system would allow the second bind (macOS lets `127.0.0.1:<port>` bind beside the gateway's `*:<port>`), so it never runs beside the gateway on its port (only then is the gateway asked before the bind). The sentinel line stays first. The gateway is asked only after the port is found held, so a free port starts exactly as before. A supervisor still restarts the old command on 78 unless it is told not to: a systemd unit needs `RestartPreventExitStatus=78` (`Restart=always` otherwise retries 78 as it retries 75), and a launchd job with `KeepAlive` relaunches on any exit, so unload and disable it (`launchctl bootout` and `launchctl disable`). On Windows, disable the Task Scheduler task or remove the Startup-folder entry that starts it.
+### Local HTTP latency metrics
+
+`GET /api/metrics` returns Prometheus text for
+`hermes_backend_http_request_duration_seconds` (`_bucket`, `_sum`, `_count`).
+Use the backend's existing credentials: its session token in
+`X-Hermes-Session-Token` (or legacy `Authorization: Bearer`), or the existing
+sign-in cookie on a gated listener. This is not a public unauthenticated endpoint
+and does not introduce a second token or remote collector. Never put credentials
+in query strings or shell history.
+
+Histograms cover `/api/sessions` and its bounded detail/messages/timeline
+families, plus `/api/plugins/*`. Labels are fixed route/method/status classes;
+no session/profile/plugin IDs, query strings or response content are exported.
+Duration runs from backend ingress to final response-body delivery, excluding
+SSH/proxy transit; incomplete transfers are `status_class="error"`. Counts are
+process-local, reset on restart, and require reset-aware rates across blue/green
+rollovers. This operator pull endpoint is independent of shared-metrics consent
+and makes no outbound requests.
+
 ## `hermes dashboard`
 
 ```bash
