@@ -11,10 +11,16 @@ import re
 import sys
 import uuid
 
-from hermes_cli.gateway_client import RESUME_KEY_MISMATCH, GatewayClientError, GatewayRPCTimeoutError, connect_gateway
+from hermes_cli.gateway_client import (RESUME_KEY_MISMATCH, GatewayClientError, GatewayRequestUnknownError,
+                                       GatewayRPCTimeoutError, connect_gateway)
 from hermes_cli.gateway_connection import RESUME_REFUSALS
 
 logger = logging.getLogger(__name__)
+
+# Creation returns a fully restored snapshot, not just a lightweight admission ACK.
+# Remote physical-store restoration can exceed the ordinary 30s control RPC budget.
+# Keep both startup attempts bounded, without changing prompt/control deadlines or replaying work.
+CREATE_RPC_TIMEOUT = 120
 
 # These options change execution or require frontend facilities not yet exposed by
 # the authority. Reject them, rather than mutate process-wide gateway settings.
@@ -288,15 +294,23 @@ async def create_or_reconcile(client, **policy):
     nonce = uuid.uuid4().hex
     request_id = f'kanban:{run_id}:{nonce}' if run_id else nonce
     try:
-        return await client.rpc('session.create', request_id=request_id, **policy)
-    except GatewayRPCTimeoutError:
-        logger.warning('session.create reply missed; reconciling request_id=%s', request_id)
-        try:
-            return await client.rpc('session.resume', request_id=request_id)
-        except GatewayClientError as reconcile_error:
-            raise GatewayClientError(
-                f'unreconciled_session_create request_id={request_id}; outcome is unknown. '
-                'Do not retry this work until the creation request has been reconciled.') from reconcile_error
+        return await client.rpc('session.create', _timeout=CREATE_RPC_TIMEOUT, _creation_handshake=True,
+                                request_id=request_id, **policy)
+    except GatewayRequestUnknownError as create_error:
+        if isinstance(create_error, GatewayRPCTimeoutError):
+            logger.warning('session.create reply missed; reconciling request_id=%s', request_id)
+            try:
+                return await client.rpc('session.resume', _timeout=CREATE_RPC_TIMEOUT, _creation_handshake=True,
+                                        request_id=request_id)
+            except GatewayClientError as reconcile_error:
+                create_error = reconcile_error
+        # A disconnected socket cannot reconcile. Preserve the request, not a nonexistent printed ID.
+        raise GatewayClientError(
+            f'unreconciled_session_create request_id={request_id}; outcome is unknown. '
+            'Do not retry this work until the creation request has been reconciled.') from create_error
+    except asyncio.CancelledError:
+        logger.warning('session.create cancelled; reconcile request_id=%s before retrying', request_id)
+        raise
 
 
 _RESUME_POLICY_MISMATCH = "Resume retains gateway session policy; creation overrides are unsupported on resume."

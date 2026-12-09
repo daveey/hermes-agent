@@ -56,7 +56,11 @@ class GatewayClientError(ValueError):
     pass
 
 
-class GatewayRPCTimeoutError(GatewayClientError, TimeoutError):
+class GatewayRequestUnknownError(GatewayClientError):
+    """A frame may have reached the owner, but no definitive reply was received."""
+
+
+class GatewayRPCTimeoutError(GatewayRequestUnknownError, TimeoutError):
     """A sent request missed its reply deadline; preserve callers' timeout classification."""
 
 
@@ -224,7 +228,7 @@ class GatewayClient:
         except (ConnectionClosed, OSError, ValueError, TimeoutError):
             pass
         finally:
-            error = GatewayClientError(DISCONNECTED)
+            error = GatewayRequestUnknownError(DISCONNECTED)
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(error)
@@ -234,7 +238,48 @@ class GatewayClient:
                 self.events.get_nowait()
             self.events.hold(error)
 
-    async def rpc(self, method, *, _timeout=None, **params):
+    @contextmanager
+    def _creation_keepalive(self, budget):
+        """Re-arm pong deadlines for one startup snapshot; always restore ordinary detection.
+
+        Merely setting ping_timeout cannot change a keepalive already awaiting its pong.
+        Startup runs before prompt submission; overlapping snapshot scopes are refused.
+        """
+        from websockets.protocol import State
+        ws = self.websocket
+        if self.pending:
+            raise GatewayClientError('Creation handshake requires an idle client; nothing was sent.')
+        previous = ws.ping_timeout
+
+        def rearm(timeout):
+            if ws.keepalive_task is not None:
+                ws.keepalive_task.cancel()
+            ws.ping_timeout = timeout
+            if ws.state is State.OPEN:
+                ws.start_keepalive()
+
+        rearm(None if previous is None else max(previous, budget))
+        try:
+            yield
+        finally:
+            # Synchronous: caller cancellation cannot interrupt policy restoration.
+            rearm(previous)
+
+    async def rpc(self, method, *, _timeout=None, _creation_handshake=False, **params):
+        if _creation_handshake:
+            if (method not in {'session.create', 'session.resume'} or not params.get('request_id')
+                    or _timeout is None or not 0 < _timeout < float('inf')):
+                raise GatewayClientError('Invalid creation handshake; nothing was sent.')
+            with self._creation_keepalive(_timeout):
+                # Include send/backpressure in the startup bound, not just the reply wait.
+                try:
+                    async with asyncio.timeout(_timeout):
+                        return await self._rpc(method, _timeout=_timeout, **params)
+                except TimeoutError as exc:
+                    raise GatewayRPCTimeoutError('Creation handshake timed out; outcome is unknown.') from exc
+        return await self._rpc(method, _timeout=_timeout, **params)
+
+    async def _rpc(self, method, *, _timeout=None, **params):
         """Send one request and await its answer; ``_timeout`` (seconds, never sent on the wire)
         overrides ``DEFAULT_RPC_TIMEOUT`` for a verb that legitimately takes longer (``math.inf``: no
         deadline; the answer, a hang-up or the caller's cancel ends the wait)."""
@@ -255,7 +300,7 @@ class GatewayClient:
                 await self.websocket.send(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}))
             except (ConnectionClosed, OSError) as exc:
                 # The frame may have left before the socket died: the same unknown outcome as a lost answer.
-                raise GatewayClientError(DISCONNECTED) from exc
+                raise GatewayRequestUnknownError(DISCONNECTED) from exc
             budget = DEFAULT_RPC_TIMEOUT if _timeout is None else _timeout
             try:
                 return await asyncio.wait_for(future, None if budget == float("inf") else budget)
