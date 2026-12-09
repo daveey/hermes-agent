@@ -1510,9 +1510,9 @@ host.logs(...)                             // tail an app log file
 host.status()                              // one-shot system status snapshot
 host.restartGateway()                      // restart the backend gateway
 host.profileRoutes()                       // [{ profile, targetProfile, connectionId, mode }]
-host.requestProfile<T>(route, method, params?, timeoutMs?, { spawnPriority? })   // registry-routed RPC; no foreground swap
+host.requestProfile<T>(route, method, params?, timeoutMs?, { spawnPriority?, waitForReconnect?, retryBudgetMs?, signal? })   // registry-routed RPC; no foreground swap
 host.requestProfile<T>(profile, method, params?) // legacy v1/local overload
-host.request<T>(method, params?)           // active-gateway JSON-RPC — the real power
+host.request<T>(method, params?, timeoutMs?, { waitForReconnect?, retryBudgetMs?, signal? }) // active-gateway RPC
 host.sessions.pin(storedSessionId, pinned?, index?)  // pin/unpin (default pinned=true); index = slot in Pinned;
                                            //   same store the row's ⇧-click / drop writes
 host.sessions.reorder(ids)                 // replace the manual Recents order (what a drag persists); [] resets
@@ -1544,7 +1544,7 @@ reconnect backoff runs (`Backend for "<profile>" is reconnecting; retry after it
 instead of redialing on every tick. When the call IS a user action (a save,
 a button press, a dialog opening), pass
 `host.requestProfile(route, method, params, undefined, { spawnPriority: 'foreground' })`
-so it dials at once. Keep the background default for polling and roster warming.
+so it dials at once. Keep the background default for polling and roster warming. For bounded restart recovery, see [plugin gateway reconnect](./desktop-plugin-reconnect.md).
 
 `host.openWorkspace(id, { render, title?, minWidth?, onClose? })` docks a
 plugin-rendered view into the **main workspace zone** — the same center area

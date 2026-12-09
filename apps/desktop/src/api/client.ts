@@ -464,6 +464,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
       // The transport's own rejection names a dial that never opened (#41566); readiness only
       // speaks for a socket that did.
       await super.connect(wsUrl)
+      this.readiness.transportConnected(ready)
       await ready
     } catch (error) {
       this.readiness.failDial(ready, error instanceof Error ? error : new Error(GATEWAY_NOT_CONNECTED_MESSAGE))
@@ -534,7 +535,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
     const generation = this.connectionGeneration
     const deadline = requestDeadline(timeoutMs)
 
-    // Once readiness has settled (always, on a native dial) a request sends at once, as on main.
+    // Once readiness has settled, a request sends at once without another async turn.
     if (!this.readiness.ready) {
       // The channel's own timeout text, which callers match (`plugins.manage`'s timedOut).
       const seconds = Math.round((timeoutMs ?? DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS) / 1000)

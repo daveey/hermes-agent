@@ -109,6 +109,7 @@ import type { SessionMutationSnapshot } from '../../../shared/src/session-http-m
 import { logBotWake } from './bot-wake-log'
 import { pluginDecisions, profiles, skills, toolsets } from './bridge'
 import { composerHost } from './composer'
+import { requestPluginGateway } from './gateway-request'
 import {
   $gateways,
   listPluginAgents,
@@ -136,6 +137,7 @@ import { $viewport, type ViewportRect } from './viewport'
 
 /** Pane, status bar and titlebar slots; see `./areas` for the mount rules. */
 export * from './areas'
+export type { PluginGatewayRequestOptions } from './gateway-reconnect'
 export { resolveGateway, resolveHubConnectionId, resolveHubId } from './gateways'
 export type { HubGatewayCandidate, PluginGateway, ResolvableGateway, ResolveHubIdOptions } from './gateways'
 /** The plugin authoring contract (`HermesPlugin`, `PluginContext`, `ctx.*` door types). */
@@ -1491,16 +1493,9 @@ export const host = {
   /** Gateway JSON-RPC — sessions, config, skills, cron, kanban, everything
    *  the app itself uses. Lazy: resolves the LIVE socket per call. `timeoutMs`
    *  overrides the socket's 30 s default for RPCs that legitimately run longer
-   *  (session.compress); unset keeps the default. */
-  request: async <T>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<T> => {
-    const gateway = $gateway.get()
-
-    if (!gateway) {
-      throw new Error('Hermes gateway unavailable')
-    }
-
-    return timeoutMs === undefined ? gateway.request<T>(method, params) : gateway.request<T>(method, params, timeoutMs)
-  },
+   *  (session.compress); unset keeps the default. Fourth-argument options enable
+   *  bounded reconnect replay; see gateway-reconnect.ts. Requires explicit profile. */
+  request: requestPluginGateway,
 
   /** The LIVE gateway instance for the active profile (null before the first
    *  socket opens). Most plugins want `host.request`; this exists for SDK

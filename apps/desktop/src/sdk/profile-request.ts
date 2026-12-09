@@ -2,6 +2,8 @@ import { shellCopy } from '@/lib/shell-copy'
 import { requestGatewayForAgent, requestGatewayForProfile, type SpawnPriority } from '@/store/gateway'
 import { $profiles } from '@/store/profile'
 
+import { type PluginGatewayRequestOptions, requestWithGatewayReconnect } from './gateway-reconnect'
+
 /** Plugin-facing profile routing for `host.requestProfile` and friends. */
 
 export interface PluginProfileRoute {
@@ -16,7 +18,7 @@ export interface PluginProfileRoute {
 }
 
 /** Options a plugin may attach to one `host.requestProfile` call. */
-export interface PluginProfileRequestOptions {
+export interface PluginProfileRequestOptions extends PluginGatewayRequestOptions {
   /** Tag the dial that may cold-spawn this route's backend. Default
    *  'background'; an explicit user action passes 'foreground' so its spawn
    *  takes the pool's reserved interactive slot (#102281 primitive). */
@@ -30,14 +32,47 @@ export async function requestPluginProfile<T>(
   timeoutMs?: number,
   options?: PluginProfileRequestOptions
 ): Promise<T> {
-  const spawnPriority = options?.spawnPriority
+  // Snapshot the caller's descriptor so mutation during a reconnect cannot redirect a replay.
+  const target = typeof route === 'string' ? route : { ...route }
+
+  const owner = typeof target === 'string' ? target.trim() || 'default' : target.targetProfile
+
+  if (options?.waitForReconnect && params.profile !== undefined && params.profile !== owner) {
+    throw new Error('Reconnect request profile must match its route targetProfile')
+  }
+
+  const payload = options?.waitForReconnect ? { ...params, profile: owner } : params
+
+  let attempted = false
+
+  return requestWithGatewayReconnect(method, payload, timeoutMs, options, async (body, timeout, signal) => {
+    if (attempted && typeof target !== 'string' && !(await pluginRouteStillRegistered(target))) {
+      throw new Error(pluginRouteGoneMessage(target.profile))
+    }
+
+    signal?.throwIfAborted()
+    attempted = true
+
+    return requestPluginProfileOnce<T>(target, method, body, timeout, options?.spawnPriority, signal)
+  })
+}
+
+async function requestPluginProfileOnce<T>(
+  route: PluginProfileRoute | string,
+  method: string,
+  params: Record<string, unknown>,
+  timeoutMs?: number,
+  spawnPriority?: SpawnPriority,
+  signal?: AbortSignal
+): Promise<T> {
+  signal?.throwIfAborted()
 
   // Preserve the exact call arity the pool tests pin: pass the deadline and the
   // dial options only when the caller set them, so a plain routed RPC keeps its
   // four-argument shape and a timeout-only caller its five-argument shape.
   const dialProfile = (profile: string): Promise<T> =>
-    spawnPriority
-      ? requestGatewayForProfile<T>(profile, method, params, timeoutMs, undefined, { spawnPriority })
+    signal || spawnPriority
+      ? requestGatewayForProfile<T>(profile, method, params, timeoutMs, signal, { spawnPriority })
       : timeoutMs === undefined
         ? requestGatewayForProfile<T>(profile, method, params)
         : requestGatewayForProfile<T>(profile, method, params, timeoutMs)
@@ -47,8 +82,8 @@ export async function requestPluginProfile<T>(
       throw new Error('Profile route must include connectionId, profile, and targetProfile')
     }
 
-    if (spawnPriority) {
-      return requestGatewayForAgent<T>(route.connectionId, route.profile, method, params, timeoutMs, undefined, {
+    if (signal || spawnPriority) {
+      return requestGatewayForAgent<T>(route.connectionId, route.profile, method, params, timeoutMs, signal, {
         spawnPriority
       })
     }
@@ -65,6 +100,7 @@ export async function requestPluginProfile<T>(
   }
 
   const roster = await getAgentRoster()
+  signal?.throwIfAborted()
   const profile = route.trim() || 'default'
   const soleLocalSource = roster.sources.length === 1 && roster.sources[0]?.kind === 'local'
 

@@ -1,8 +1,8 @@
 // Session-wire readiness for HermesGateway's dials. A native dial is canonical by provenance and
-// ready at once; a public dial is ready at the first `gateway.ready` its own socket delivers. The
-// gate owns each dial's settle, its timeout, the `open` it holds back from state subscribers, and
+// ready when the transport opens; a public dial waits for its first `gateway.ready`. The gate
+// owns each dial's settle, its timeout, the `open` it holds back from state subscribers, and
 // a request's cancellable wait; HermesGateway connects it to its transport events.
-import type { ConnectionState } from '@hermes/shared'
+import { type ConnectionState, GatewayConnectError } from '@hermes/shared'
 
 import { TimeoutError } from '@/lib/with-timeout'
 
@@ -16,6 +16,7 @@ type StateHandler = (state: ConnectionState) => void
 
 interface Dial {
   generation: number
+  native: boolean
   opened: boolean
   promise: Promise<void>
   ready: boolean
@@ -25,7 +26,7 @@ interface Dial {
   timer?: ReturnType<typeof setTimeout>
 }
 
-function createDial(generation: number, ready: boolean): Dial {
+function createDial(generation: number, ready: boolean, native = false): Dial {
   let resolve = () => {}
 
   let reject: (error: Error) => void = () => {}
@@ -37,7 +38,7 @@ function createDial(generation: number, ready: boolean): Dial {
 
   // connect() awaits it after the transport; a failure first seen there must not be unhandled.
   promise.catch(() => {})
-  const dial = { generation, opened: false, promise, ready: false, reject, resolve, settled: false }
+  const dial = { generation, native, opened: false, promise, ready: false, reject, resolve, settled: false }
 
   if (ready) {
     dial.ready = dial.settled = true
@@ -60,6 +61,7 @@ export function remainingRequestBudget(deadline: number, signal?: AbortSignal): 
 
 export class DialReadiness {
   private dial = createDial(0, true)
+  private readonly dials = new WeakMap<Promise<void>, Dial>()
   // State listeners told `open` before readiness are held until the wire is known: an open
   // socket that never becomes ready is not a healthy connection to reconnect ladders.
   private readonly held = new Set<StateHandler>()
@@ -77,10 +79,11 @@ export class DialReadiness {
 
   /** Start a dial's readiness; a public one fails after the readiness timeout. */
   begin(generation: number, native: boolean): Promise<void> {
-    const dial = createDial(generation, native)
+    const dial = createDial(generation, false, native)
     this.dial = dial
+    this.dials.set(dial.promise, dial)
 
-    if (!dial.settled) {
+    if (!native) {
       dial.timer = setTimeout(() => this.settle(dial, new TimeoutError('Hermes gateway protocol readiness timed out')), GATEWAY_READINESS_TIMEOUT_MS)
     }
 
@@ -97,12 +100,18 @@ export class DialReadiness {
     this.settle(dial)
   }
 
-  /** Every transport transition, seen before any subscriber, so a subscriber's redial from its
-   *  `closed` handler starts after the old dial has failed. */
+  /** Observe transport transitions before subscribers. Pre-open failures settle from
+   *  connect()'s classified rejection, even if a state subscriber has already redialed. */
   trackTransport(state: ConnectionState): void {
-    if (state === 'open') { this.dial.opened = true }
+    if (state === 'open') {
+      this.dial.opened = true
 
-    if (state === 'closed' || state === 'error') { this.fail() }
+      if (this.dial.native) { this.settle(this.dial) }
+    }
+
+    // Before open, connect() owns the classified handshake failure. Its state event
+    // arrives before its rejection; settling here would erase a terminal auth verdict.
+    if (this.dial.opened && (state === 'closed' || state === 'error')) { this.fail() }
   }
 
   /** Fail the current dial with one text whoever closed the socket; it names the closed
@@ -113,9 +122,18 @@ export class DialReadiness {
     this.settle(dial, new Error(dial.opened ? 'Hermes gateway connection closed before protocol readiness' : GATEWAY_NOT_CONNECTED_MESSAGE))
   }
 
+  /** connect() completion is also authoritative when the transport emits no state event. */
+  transportConnected(promise: Promise<void>): void {
+    const dial = this.dials.get(promise)
+
+    if (dial?.native) { this.settle(dial) }
+  }
+
   /** Fail the dial `promise` belongs to (a connect() whose transport rejected). */
   failDial(promise: Promise<void>, error: Error): void {
-    if (this.dial.promise === promise) { this.settle(this.dial, error) }
+    const dial = this.dials.get(promise)
+
+    if (dial) { this.settle(dial, error) }
   }
 
   /** Wrap a state subscriber so it hears `open` only once the current dial is ready. */
@@ -135,9 +153,8 @@ export class DialReadiness {
     }
   }
 
-  /** A request made before readiness waits for it inside its own deadline and abort signal. A
-   *  failed dial answers as the transport would: not connected, which the request layer's
-   *  reconnect and the connectors' retry key on. */
+  /** Wait inside the request's deadline and abort signal. Transient failures retain the
+   *  reconnect-compatible answer; classified terminal dial refusals remain terminal. */
   async wait(deadline: number, signal: AbortSignal | undefined, timedOut: () => Error): Promise<void> {
     remainingRequestBudget(deadline, signal)
     const stops: Array<() => void> = []
@@ -155,7 +172,13 @@ export class DialReadiness {
       }
     })
 
-    const ready = this.dial.promise.catch(() => { throw new Error(GATEWAY_NOT_CONNECTED_MESSAGE) })
+    const ready = this.dial.promise.catch(error => {
+      // Keep existing transient normalization, but never grant replay authority to
+      // an observable authentication/4xx refusal by replacing it with not-connected.
+      if (error instanceof GatewayConnectError && !error.retryable) { throw error }
+
+      throw new Error(GATEWAY_NOT_CONNECTED_MESSAGE)
+    })
 
     try { await Promise.race([ready, exits]) } finally { for (const stop of stops) { stop() } }
   }
@@ -166,7 +189,7 @@ export class DialReadiness {
     clearTimeout(dial.timer)
 
     if (error) {
-      this.held.clear()
+      if (this.dial === dial) { this.held.clear() }
       dial.reject(error)
 
       return

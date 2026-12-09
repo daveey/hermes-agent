@@ -1,3 +1,4 @@
+import { GatewayConnectError, retryableSocketError } from './gateway-connect-error.js'
 import type { CanonicalClientIdentity } from './gateway-contract.generated.js'
 import type { GatewayEvent, GatewayEventName } from './gateway-events.js'
 import {
@@ -324,7 +325,7 @@ export class JsonRpcGatewayClient {
       // Every rejection below names its failure class. The boot overlay renders this message verbatim, and
       // a bare connectErrorMessage collapses "server refused the token", "TLS/DNS/refused before open" and
       // "nothing answered" into one sentence nobody can act on (#41566).
-      const onError = () => {
+      const onError = (event: Event) => {
         if (settled || this.socket !== socket) {
           return
         }
@@ -332,8 +333,8 @@ export class JsonRpcGatewayClient {
         settled = true
         cleanup()
         this.setState('error')
-        // A browser/renderer 'error' event carries no detail; the class is the message.
-        reject(this.connectFailure('WebSocket error before open'))
+        // Keep the overlay text stable, but carry retry authority separately.
+        reject(this.connectFailure('WebSocket error before open', retryableSocketError(event)))
       }
 
       // A server that closes during the handshake (auth gate, 4401/4403)
@@ -358,7 +359,8 @@ export class JsonRpcGatewayClient {
 
         reject(
           this.connectFailure(
-            `WebSocket closed during handshake: code ${event.code}${event.reason ? ` ${event.reason}` : ''}`
+            `WebSocket closed during handshake: code ${event.code}${event.reason ? ` ${event.reason}` : ''}`,
+            [1001, 1006, 1012, 1013].includes(event.code)
           )
         )
       }
@@ -389,14 +391,14 @@ export class JsonRpcGatewayClient {
             this.setState('error')
           }
 
-          reject(this.connectFailure(`no WebSocket open within ${this.options.connectTimeoutMs} ms`))
+          reject(this.connectFailure(`no WebSocket open within ${this.options.connectTimeoutMs} ms`, true))
         }, this.options.connectTimeoutMs)
       }
     })
   }
 
-  private connectFailure(detail: string): Error {
-    return new Error(`${this.options.connectErrorMessage} (${detail})`)
+  private connectFailure(detail: string, retryable: boolean): GatewayConnectError {
+    return new GatewayConnectError(`${this.options.connectErrorMessage} (${detail})`, retryable)
   }
 
   close(): void {

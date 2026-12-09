@@ -116,6 +116,7 @@ vi.mock('@/store/gateway', async () => {
     $gateway: atom(null),
     activeGateway: vi.fn(() => null),
     activeGatewayConnectionId: vi.fn(() => 'local'),
+    activeGatewayProfileKey: vi.fn(() => 'default'),
     ensureGatewayForAgent: vi.fn(),
     openGatewayForAgent: vi.fn(),
     openGatewayForProfile: vi.fn(),
@@ -1477,6 +1478,135 @@ describe('shared-remote hydration gate (#89843)', () => {
       expect($hydrationSyncProfile.get()).toBeNull()
     } finally {
       vi.useRealTimers()
+    }
+  })
+})
+
+describe('plugin host reconnect requests', () => {
+  const route = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker', targetProfile: 'backend-worker' }
+  const policy = { waitForReconnect: true, retryBudgetMs: 1_000 }
+
+  it('recovers requestProfile on the same route and backend owner with one submission ID', async () => {
+    vi.useFakeTimers()
+
+    const getProfileRoutes = vi.fn(async () => [route])
+
+    ;(window as unknown as { hermesDesktop: unknown }).hermesDesktop = { getProfileRoutes }
+    vi.mocked(requestGatewayForAgent)
+      .mockRejectedValueOnce(new Error('Hermes gateway connection closed'))
+      .mockRejectedValueOnce(new Error('Backend for "worker" is reconnecting; retry after it settles.'))
+      .mockResolvedValueOnce('accepted' as never)
+
+    try {
+      const result = host.requestProfile(route, 'prompt.submit', { session_id: 'chat', text: 'hello' }, undefined, {
+        ...policy, spawnPriority: 'foreground'
+      })
+
+      await vi.advanceTimersByTimeAsync(500)
+      await expect(result).resolves.toBe('accepted')
+      const calls = vi.mocked(requestGatewayForAgent).mock.calls
+      expect(calls).toHaveLength(3)
+      const body = calls[0]![3]
+      expect(body).toMatchObject({ profile: 'backend-worker', submission_id: expect.any(String) })
+      expect(calls.map(call => call.slice(0, 4))).toEqual(Array(3).fill(['source-a', 'worker', 'prompt.submit', body]))
+      expect(calls.every(call => call[6]?.spawnPriority === 'foreground')).toBe(true)
+      expect($activeGatewayProfile.get()).toBe('remote-worker')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not follow a removed or retargeted registry route after a disconnect', async () => {
+    vi.useFakeTimers()
+    ;(window as unknown as { hermesDesktop: unknown }).hermesDesktop = {
+      getProfileRoutes: vi.fn(async () => [{ ...route, targetProfile: 'replacement' }])
+    }
+    vi.mocked(requestGatewayForAgent).mockRejectedValueOnce(new Error('Hermes gateway connection closed'))
+
+    try {
+      const result = host.requestProfile(route, 'prompt.submit', {}, undefined, policy)
+      const assertion = expect(result).rejects.toThrow('no longer available')
+      await vi.advanceTimersByTimeAsync(250)
+      await assertion
+      expect(requestGatewayForAgent).toHaveBeenCalledOnce()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('bounds and cancels an unresolved profile dial', async () => {
+    vi.useFakeTimers()
+    vi.mocked(requestGatewayForAgent).mockImplementationOnce(() => new Promise(() => {}))
+
+    try {
+      const result = host.requestProfile(route, 'session.resume', {}, undefined, policy)
+      const assertion = expect(result).rejects.toThrow('reconnect timed out')
+      await vi.advanceTimersByTimeAsync(1_000)
+      await assertion
+      expect(vi.mocked(requestGatewayForAgent).mock.calls[0]![5]?.aborted).toBe(true)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels roster discovery without retry opt-in and never dials after late discovery', async () => {
+    let resolveRoster!: (value: unknown) => void
+
+    ;(window as unknown as { hermesDesktop: unknown }).hermesDesktop = {
+      getAgentRoster: vi.fn(() => new Promise(resolve => { resolveRoster = resolve }))
+    }
+    const controller = new AbortController()
+    const result = host.requestProfile('worker', 'session.resume', {}, undefined, { signal: controller.signal })
+    const assertion = expect(result).rejects.toBe('cancelled')
+    controller.abort('cancelled')
+    await assertion
+    resolveRoster({ sources: [{ kind: 'local' }] })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(requestGatewayForProfile).not.toHaveBeenCalled()
+  })
+
+  it('recovers host.request without replaying to another foreground route', async () => {
+    const { $gateway } = await import('@/store/gateway')
+    const request = vi.fn().mockRejectedValueOnce(new Error('Hermes gateway connection closed')).mockResolvedValue('ok')
+    setMockAtom($gateway, { request })
+    vi.useFakeTimers()
+
+    try {
+      const result = host.request('prompt.submit', { profile: 'worker', text: 'hello' }, undefined, policy)
+      await vi.advanceTimersByTimeAsync(250)
+      await expect(result).resolves.toBe('ok')
+      expect(request).toHaveBeenCalledTimes(2)
+      expect(request.mock.calls[1]![1]).toEqual(request.mock.calls[0]![1])
+
+      request.mockClear().mockRejectedValueOnce(new Error('Hermes gateway connection closed'))
+      const switched = host.request('prompt.submit', { profile: 'worker' }, undefined, policy)
+      const assertion = expect(switched).rejects.toThrow('connection changed')
+      vi.mocked(activeGatewayConnectionId).mockReturnValue('different-source')
+      await vi.advanceTimersByTimeAsync(250)
+      await assertion
+      expect(request).toHaveBeenCalledOnce()
+    } finally {
+      setMockAtom($gateway, null)
+      vi.useRealTimers()
+    }
+  })
+
+  it('requires an explicit backend owner for ambient retries but keeps old calls unchanged', async () => {
+    const { $gateway } = await import('@/store/gateway')
+    const request = vi.fn().mockResolvedValue('ok')
+    setMockAtom($gateway, { request })
+
+    try {
+      await expect(host.request('prompt.submit', {}, undefined, policy)).rejects.toThrow('explicit backend profile')
+      expect(request).not.toHaveBeenCalled()
+      await host.request('prompt.submit', { text: 'hello' })
+      expect(request).toHaveBeenCalledExactlyOnceWith('prompt.submit', { text: 'hello' })
+    } finally {
+      setMockAtom($gateway, null)
     }
   })
 })
