@@ -11,6 +11,10 @@ import urllib.request
 from cron.storage.config import PrimaryConfig
 
 
+class _BridgeRouteNotFound(sqlite3.OperationalError):
+    """An older control plane may not yet expose an observation route."""
+
+
 class Row:
     def __init__(self, columns, values):
         self._columns = tuple(columns)
@@ -93,7 +97,8 @@ class Connection:
             with opener.open(req, timeout=timeout) as response:
                 result = json.loads(response.read())
         except urllib.error.HTTPError as exc:
-            error = sqlite3.IntegrityError if exc.code == 409 else sqlite3.OperationalError
+            error = (sqlite3.IntegrityError if exc.code == 409 else
+                     _BridgeRouteNotFound if exc.code == 404 else sqlite3.OperationalError)
             if include_error_detail:
                 try:
                     detail = exc.read().decode(errors="replace")
@@ -127,10 +132,14 @@ class Connection:
         The server owns the whole transaction so a timed-out observation leaks no tx handle.
         """
         self._check_open()
-        result = self._post("/exec", {"read_only": True, "statements": [{
-            "sql": "SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id",
-            "params": [],
-        }]}, timeout=0.5)
+        try:
+            result = self._post("/observe", {}, timeout=0.5)
+        except _BridgeRouteNotFound:
+            # Old control planes during rollout retain the existing fresh probe.
+            result = self._post("/exec", {"read_only": True, "statements": [{
+                "sql": "SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id",
+                "params": [],
+            }]}, timeout=0.5)
         try:
             return tuple(row[0] for row in Cursor(result["results"][0]).fetchall())
         except (KeyError, IndexError, TypeError):

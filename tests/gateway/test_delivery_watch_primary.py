@@ -40,6 +40,10 @@ def remote_queue(tmp_path, monkeypatch):
             delivery_queue._initialize_schema(db)
             databases[scope] = db
         db = databases[scope]
+        if path == "/observe":
+            path = "/exec"
+            payload = {"read_only": True, "statements": [{"sql":
+                "SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id"}]}
         if path == "/exec":
             results = []
             read_only = bool(payload.get("read_only", False))
@@ -109,7 +113,7 @@ def test_remote_pending_rows_wake_once_and_settle_after_drain(remote_queue):
     before = len(requests)
     assert watch.changed() is False
     assert len(requests) == before + 1, "one read-only request per idle poll, no lock/tx churn"
-    assert requests[-1][1] == "/exec"
+    assert requests[-1][1] == "/observe"
     assert not (home / "cron").exists()
 
 
@@ -214,8 +218,9 @@ def test_queue_observation_is_one_short_read_only_http_request(monkeypatch):
     conn.close()
     assert len(observed) == 1
     request, timeout = observed[0]
-    assert request.full_url.endswith("/hermes_cron/exec")
-    assert json.loads(request.data)["read_only"] is True
+    assert request.full_url.endswith("/hermes_cron/observe")
+    assert json.loads(request.data) == {}
+    assert request.headers['X-hermes-store-scope'] == 'test-scope'
     assert timeout == 0.5
 
 

@@ -43,10 +43,8 @@ def project_watch(tmp_path, monkeypatch):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert self.path == "/v1/stores/pg-schema/projects/exec"
-            assert body["read_only"] is True
-            assert body["statements"] == [{
-                "sql": "SELECT COALESCE(MAX(revision),0) FROM change_revisions", "params": []}]
+            assert self.path == "/v1/stores/pg-schema/projects/observe"
+            assert set(body) == {"profile"}
             profile = body["profile"]
             assert self.headers["Authorization"] == f"Bearer {profile}-fixture"
             state["requests"].append(profile)
