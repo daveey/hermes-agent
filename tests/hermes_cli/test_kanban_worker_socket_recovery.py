@@ -64,6 +64,9 @@ class _Owner:
 
                 async def rpc(self, method, **params):
                     owner.calls.append(method)
+                    if method == 'client.capabilities':
+                        assert params == {'projection_changes': False}
+                        return {}
                     if method == "kanban.run":
                         owner._step(owner.submits)
                         return {"session_id": "s1", "receipt": {"status": "pending", "admission_id": "a1"}}
@@ -126,6 +129,26 @@ async def test_a_socket_lost_mid_turn_resumes_the_same_attempt(monkeypatch, _wor
     # The claim is submitted once: every later connection re-reads the receipt.
     assert owner.calls.count("kanban.run") == 1
     assert owner.dials == (2 if redial is None else 3)
+    assert owner.calls.count('client.capabilities') == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code,reason,allowed', [
+    (-32601, 'unknown_method', True), (4000, 'unknown_parameter', True),
+    (4001, 'invalid_params', False), (403, 'permission_denied', False),
+])
+async def test_projection_opt_out_compatibility_does_not_hide_refusals(code, reason, allowed):
+    class Client:
+        async def rpc(self, method, **params):
+            assert method == 'client.capabilities'
+            assert params == {'projection_changes': False}
+            raise gateway_client.GatewayRPCError(reason, code=code)
+
+    if allowed:
+        await kanban_worker_client._withdraw_projection_demand(Client())
+    else:
+        with pytest.raises(gateway_client.GatewayRPCError):
+            await kanban_worker_client._withdraw_projection_demand(Client())
 
 
 @pytest.mark.asyncio

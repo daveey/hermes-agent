@@ -64,6 +64,27 @@ async def test_a_hello_is_kept_on_the_connection_without_an_unknown_kind(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_control_peer_can_withdraw_only_its_projection_demand(tmp_path, monkeypatch):
+    conn, connection, peer = await _hello_connection(tmp_path, monkeypatch)
+    try:
+        assert peer.projection_changes is True
+        reply = await _request(connection, peer, 1, {'projection_changes': False})
+        assert 'result' in reply, reply
+        assert peer.projection_changes is False
+        refused = await _request(connection, peer, 4, {'client': None, 'projection_changes': True})
+        assert 'error' in refused, refused
+        assert peer.projection_changes is False
+        await _request(connection, peer, 2, {'server_requests': True})
+        assert peer.projection_changes is False
+        reply = await _request(connection, peer, 3, {'projection_changes': True})
+        assert 'result' in reply, reply
+        assert peer.projection_changes is True
+    finally:
+        await connection.close()
+        await conn.connection.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('bad', [{'name': 'Hermes'}, {'name': 'x', 'kind': 7}, {'name': 'x', 'version': 'v 1'}, None])
 async def test_a_malformed_hello_is_refused_and_the_earlier_one_kept(tmp_path, monkeypatch, bad):
     conn, connection, peer = await _hello_connection(tmp_path, monkeypatch)

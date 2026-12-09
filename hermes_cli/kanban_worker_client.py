@@ -67,6 +67,7 @@ async def run(params, board_db):
             # turn it waits on alive, holding `hermes update` until restart_after_turn_timeout.
             with outside_restart_wait():
                 async with connect_gateway() as client:
+                    await _withdraw_projection_demand(client)
                     # kanban.run subscribes this socket to the card's session, but only receipts
                     # matter here: discard the turn's events, or they fill the client's bounded
                     # queue and its reader stops, with the next receipt behind it.
@@ -97,6 +98,20 @@ async def run(params, board_db):
 async def _discard(events):
     while True:
         await events.get()
+
+
+async def _withdraw_projection_demand(client):
+    """This receipt-only socket discards events; do not poll UI projections for it.
+
+    Older owners reject the additive field, leaving their existing watch behavior.
+    Transport failures still enter the ordinary reconnect/unknown-outcome path.
+    """
+    from hermes_cli.gateway_client import GatewayRPCError
+    try:
+        await client.rpc('client.capabilities', projection_changes=False)
+    except GatewayRPCError as exc:
+        if not (exc.unknown_method or exc.code == 4000):
+            raise
 
 
 async def _await_receipt(client, params, board_db, claim):

@@ -41,6 +41,10 @@ class ClientCapabilitiesParams(Params):
     #: private control socket; it is what makes the welcome trial and first-run onboarding available
     #: in a gateway that also serves the CLI, the TUI and bots.
     desktop_local: bool = False
+    #: Whether this peer consumes session/project/platform projection change notifications.
+    #: Receipt-only machine clients may opt out; omission preserves older UI behavior.
+    #: This is demand only, never permission or authority to act.
+    projection_changes: bool = True
     #: Which client this connection is (``{name, version?, kind?}``), kept for the connection's life. A
     #: self-declared label for attribution only: it grants nothing. Sent as its own call, so a backend
     #: older than the field refuses only that call. A malformed one keeps the identity the connection

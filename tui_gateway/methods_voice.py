@@ -542,6 +542,8 @@ def _(rid, params: dict) -> dict:
         transport.client_identity = normalized_client(params["client"])
     if "server_requests" in params:
         server_requests.advertise(transport, bool(params.get("server_requests")))
+    if "projection_changes" in params and hasattr(transport, "projection_changes"):
+        transport.projection_changes = params["projection_changes"]
     if "desktop_local" in params and hasattr(transport, "auth_identity"):
         transport.desktop_local = local_desktop_client(transport.auth_identity, params.get("desktop_local"))
         if transport.desktop_local:

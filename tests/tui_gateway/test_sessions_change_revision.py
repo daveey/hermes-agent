@@ -144,7 +144,11 @@ def test_disconnected_projection_preserves_internal_room_observation(monkeypatch
     assert reads == ["groups.changed"]
 
 
-@pytest.mark.parametrize("stdio,peers,expected", [(False, set(), 0), (True, set(), 1), (False, {object()}, 1)])
+@pytest.mark.parametrize("stdio,peers,expected", [
+    (False, set(), 0), (True, set(), 1), (False, {object()}, 1),
+    (False, (type('Control', (), {'projection_changes': False})(),), 0),
+    (False, (type('Control', (), {'projection_changes': False})(), object()), 1),
+])
 def test_watcher_loop_uses_live_recipients(monkeypatch, stdio, peers, expected):
     from types import SimpleNamespace
 

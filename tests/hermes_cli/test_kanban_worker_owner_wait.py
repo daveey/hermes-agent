@@ -29,6 +29,9 @@ def _owner(states, submitted):
             events = asyncio.Queue()
 
             async def rpc(self, method, **params):
+                if method == 'client.capabilities':
+                    assert params == {'projection_changes': False}
+                    return {}
                 submitted.append(method)
                 return {"session_id": "s1", "receipt": {"status": "terminal", "admission_id": "a1"}}
 

@@ -632,7 +632,8 @@ def _ensure_skin_watcher() -> None:
             time.sleep(0.5)
             _broadcast_skin_if_changed()
             with _live_transports_lock:
-                client_connected = _stdio_is_rpc_channel or bool(_live_transports)
+                client_connected = _stdio_is_rpc_channel or any(
+                    getattr(peer, "projection_changes", True) for peer in _live_transports)
             _broadcast_watched_changes(client_connected=client_connected)
             # A failed wake must never end this thread: every push (skin, sessions, groups...) runs on it.
             with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs

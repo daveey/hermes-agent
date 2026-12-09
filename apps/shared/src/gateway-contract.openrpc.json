@@ -12917,6 +12917,11 @@
             "title": "Desktop Local",
             "type": "boolean"
           },
+          "projection_changes": {
+            "default": true,
+            "title": "Projection Changes",
+            "type": "boolean"
+          },
           "client": {
             "anyOf": [
               {

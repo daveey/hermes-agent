@@ -76,6 +76,9 @@ class _RestartingOwner:
                 events = asyncio.Queue()
 
                 async def rpc(self, method, **params):
+                    if method == 'client.capabilities':
+                        assert params == {'projection_changes': False}
+                        return {}
                     if method == "kanban.run":
                         return {"session_id": "s1", "receipt": {"status": "pending", "admission_id": "a1"}}
                     if not in_wait:
