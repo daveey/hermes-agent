@@ -25,6 +25,8 @@ from .metadata import CPMetadata
 from .profile_graph import ProfileTransaction
 from .profile_identity import CPProfileIdentity
 from .routing import CPRouting
+from .receipt_storage import ReceiptStorage
+from .snapshots import Snapshots
 from .transaction import CoordinationClient, GraphTransaction, Owner
 from .transport import PhysicalTransport
 from .workers import CPWorkerExecutions
@@ -41,7 +43,7 @@ class PhysicalRepositories:
         transport = PhysicalTransport(transport, self.owner)
         self.context = Context(transport, scope, read_only, turn_leases=turn_leases,
                                coordination_owner=self.owner, usage_order=UsageOrder())
-        client = CoordinationClient(transport, self.owner)
+        client = CoordinationClient(transport, self.owner, receipts=ReceiptStorage(Snapshots(transport)))
         graph = GraphTransaction(client, read_only=read_only, preserve_epoch=True, paginated=True)
         profile = ProfileTransaction(client, read_only=read_only, preserve_epoch=True, paginated=True)
         self._graph, self._profile = graph, profile

@@ -98,6 +98,13 @@ class AuroraAdmissions(UnsupportedRepository):
     _name = "admissions"
     _protocol = AdmissionRepository
 
+    def __init__(self, ctx: Context) -> None:
+        super().__init__(ctx)
+        from .coordination_cp.receipt_storage import ResultStorage
+        from .coordination_cp.snapshots import Snapshots
+
+        self._results = ResultStorage(Snapshots(ctx.transport))
+
     # ── internal helpers ──
 
     def _get_raw(self, admission_id: str, *, label_only: bool = False) -> Optional[dict[str, Any]]:
@@ -383,7 +390,7 @@ class AuroraAdmissions(UnsupportedRepository):
             "expected_status": "started",
             "expected_generation": generation,
         }
-        encoded_result = _encode_result(result)
+        encoded_result = self._results.store(_encode_result(result))
         if encoded_result is not None:
             body["result"] = encoded_result
         if transfers:
@@ -726,7 +733,7 @@ class AuroraAdmissions(UnsupportedRepository):
             "expected_generation": generation,
         }
         if use_captured and captured is not None:
-            body["result"] = _encode_result(captured.result)
+            body["result"] = self._results.store(_encode_result(captured.result))
         out = ctx.transport.request(
             "PATCH",
             f"/v1/admissions/{quote(admission_id)}",
@@ -885,7 +892,8 @@ class AuroraAdmissions(UnsupportedRepository):
         if raw is None:
             raise _not_found("admission", admission_id)
         record = admission_record(raw)
-        parsed = _parse_result(raw.get("result"))
+        stored_result = raw.get("result")
+        parsed = _parse_result(self._results.load(stored_result) if isinstance(stored_result, str) else stored_result)
         if epoch is None:
             if record.status is AdmissionStatus.TERMINAL and parsed is not None:
                 return AdmissionResult(record=record, result=parsed)

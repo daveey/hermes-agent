@@ -127,18 +127,21 @@ def detached(value: Any) -> None:
 class CoordinationClient:
     """One immutable physical owner; transport supplies authentication/errors."""
 
-    def __init__(self, transport: AuroraTransport, owner: Owner) -> None:
+    def __init__(self, transport: AuroraTransport, owner: Owner, *, receipts=None) -> None:
         self.transport = transport
         self.owner = owner
+        self.receipts = receipts
 
     def call(self, path: str, **body: Any) -> dict[str, Any]:
+        if self.receipts is not None:
+            body = self.receipts.request(path, body)
         response = self.transport.request(
             'POST', '/v1/coordination/' + path, body={**body, **self.owner.wire()},
             missing=lambda: StoreUnavailable('Aurora coordination API is not provisioned'),
         )
         if not isinstance(response, dict):
             raise bad()
-        return response
+        return response if self.receipts is None else self.receipts.response(path, response)
 
 
 S = TypeVar('S', bound=GraphSnapshot)

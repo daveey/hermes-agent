@@ -274,6 +274,10 @@ class CPBindings(BindingSessions):
             return {owner: tuple(pair) for owner, pair in handed.items()}
         def reduce(state):
             check_epoch(state, epoch, write=True)
+            if self._transaction.client.receipts is not None:
+                from .receipt_retirement import retire_deleted
+
+                retire_deleted(state)
             handed = {}
             for row in sorted(raw_rows(state), key=lambda row: row['key']):
                 key, raw = row['key'], row['value']

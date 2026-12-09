@@ -6,6 +6,7 @@ passing Context.coordination_owner cannot authorize an adapter which ignores it.
 from __future__ import annotations
 
 from ...core.errors import CapabilityUnsupported, StoreUnavailable
+from .snapshots import HASH, PATH
 from .transaction import Owner
 
 
@@ -38,6 +39,10 @@ class PhysicalTransport:
         if self._closed or getattr(self._transport, '_closed', False):
             raise StoreUnavailable('aurora backend is closed')
         fields = body if body is not None else query
+        # Immutable content-addressed objects are global, authenticated by the
+        # same bearer transport. They carry no profile/session mutation grant.
+        if path.startswith(PATH) and HASH.fullmatch(path[len(PATH):]) is not None and method in ('GET', 'PUT'):
+            return self._transport.request(method, path, body=body, query=query, **kwargs)
         if path.startswith('/v1/coordination/'):
             if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, body=body, query=query, **kwargs)

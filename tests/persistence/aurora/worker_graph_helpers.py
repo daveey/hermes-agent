@@ -100,11 +100,40 @@ def owned_graph(monkeypatch):
     for key in ('HERMES_CONTROL_PLANE_URL', 'HERMES_AURORA_CP_URL', 'AURORA_CP_URL', 'HERMES_CP_URL'):
         monkeypatch.setenv(key, 'http://127.0.0.1:4')
     state = SimpleNamespace(snapshot=empty(), reads=0, replaces=0, lock=threading.RLock(),
-                            before_replace=None, read_reply=None, replace_reply=None, requests=[])
+                            before_replace=None, read_reply=None, replace_reply=None, requests=[], snapshots={}, snapshot_calls=[])
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             return None
+
+        def _snapshot(self, *, write):
+            from persistence.aurora.coordination_cp.snapshots import PATH, canonical, digest
+
+            assert self.path.startswith(PATH)
+            key = self.path[len(PATH):]
+            state.snapshot_calls.append((self.command, key))
+            if write:
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                assert body.keys() == {'payload'} and digest(body['payload']) == key
+                state.snapshots.setdefault(key, copy.deepcopy(body['payload']))
+            if key not in state.snapshots:
+                status, payload = 404, {'detail': {'reason': 'config_snapshot_not_found'}}
+            else:
+                payload = dict(config_hash=key, payload=state.snapshots[key],
+                    byte_size=len(canonical(state.snapshots[key])), created_at='2026-01-01T00:00:00Z')
+                status = 200
+            encoded = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_PUT(self):
+            self._snapshot(write=True)
+
+        def do_GET(self):
+            self._snapshot(write=False)
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
