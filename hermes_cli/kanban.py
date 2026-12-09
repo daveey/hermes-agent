@@ -1158,6 +1158,8 @@ def _cmd_archive(args: argparse.Namespace) -> int:
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
+    if getattr(args, "quality", False):
+        return _err("kanban stats --quality requires an Aurora control plane")
     with kbc.connect_closing() as conn:
         stats = kb.board_stats(conn)
     if _json_out(args, stats):

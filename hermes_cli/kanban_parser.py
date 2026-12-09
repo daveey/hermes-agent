@@ -522,7 +522,17 @@ _SPECS = [
              help="Comma-separated event kinds to include (e.g. 'completed,blocked,gave_up,crashed,timed_out')"),
         _arg("--interval", type=float, default=0.5, help="Poll interval in seconds (default: 0.5)"),
     ], help="Live-stream task_events to the terminal (Ctrl+C to exit)"),
-    _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
+    _cmd("stats", [
+        _arg("--quality", action="store_true", help="Aurora delivery quality by lane and project inbox"),
+        _arg("--since", default="30d", help="Quality completion window, e.g. 30d or 24h (max 366d)"),
+        _json_flag(),
+    ], help="Board counts or --quality delivery/rework metrics"),
+    _cmd("verdict", [
+        _TASK_ID,
+        _arg("verdict", choices=("accepted", "changed", "dropped")),
+        _arg("--note", required=True, help="The user's stated reaction; never solicit one"),
+        _json_flag(),
+    ], help="Record an explicitly stated user verdict without changing card status"),
     _cmd("governors", [_arg("--board", default=argparse.SUPPRESS, metavar="<slug>", help="One board (default: current)"),
                        _arg("--all-boards", action="store_true", help="Every board on this home"), _json_flag()],
          help="Show Aurora governor/lane status and fleet worker slots"),
