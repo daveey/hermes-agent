@@ -73,6 +73,28 @@ class Remote:
                                       body={'install_id': 'a'*32, 'profile_home': '/fixture', **body})
 
 
+def _finished_close_reply(state, body):
+    from persistence.aurora.coordination_cp.session_observation import ObservedGraph, forget_finished
+    from persistence.core.errors import PersistenceError
+
+    state.reads += 1
+    if state.read_reply is not None:
+        return state.read_reply
+    state.replaces += 1
+    if state.before_replace is not None:
+        state.before_replace(state, body)
+    try:
+        cut = ObservedGraph.decode({k: v for k, v in state.snapshot.items() if k != 'revisions'})
+        deleted = forget_finished(cut, body['epoch'])
+        state.snapshot.update(cut.wire())
+        revisions = {d: old+1 for d, old in state.snapshot['revisions'].items()}
+        state.snapshot['revisions'] = revisions
+        response = (200, dict(deleted=deleted, scanned=1, next_cursor=None, revisions=revisions))
+    except PersistenceError:
+        response = (409, {'detail': {'reason': 'stale_epoch'}})
+    return response if state.replace_reply is None else state.replace_reply
+
+
 @pytest.fixture
 def owned_graph(monkeypatch):
     for key in ('HERMES_CONTROL_PLANE_URL', 'HERMES_AURORA_CP_URL', 'AURORA_CP_URL', 'HERMES_CP_URL'):
@@ -91,7 +113,9 @@ def owned_graph(monkeypatch):
                 state.requests.append((self.path, copy.deepcopy(body)))
                 if '/pick-observation/' in self.path:
                     assert body.pop('session_id') == state.snapshot['observation']['session_id']
-                if self.path == '/v1/coordination/runtime/bindings/receipt/read':
+                if self.path.endswith('/session-observation/forget-finished'):
+                    response = _finished_close_reply(state, body)
+                elif self.path == '/v1/coordination/runtime/bindings/receipt/read':
                     sid = body.pop('session_id')
                     assert not body
                     state.reads += 1

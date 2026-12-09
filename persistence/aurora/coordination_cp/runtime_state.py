@@ -130,14 +130,11 @@ class RuntimeState:
     def forget_finished_viewer_closes(self, epoch: int) -> int:
         if self._ctx.coordination_owner is None:
             return super().forget_finished_viewer_closes(epoch)
-        from .session_observation import SessionObservationTransaction, forget_finished
+        from .finished_closes import forget_finished
 
         ctx = self._ctx
         ctx.require_writable()
-        transaction = SessionObservationTransaction(
-            CoordinationClient(ctx.transport, ctx.coordination_owner), read_only=ctx.read_only, paginated=True,
-        )
-        return transaction.run(lambda state: forget_finished(state, epoch), write=True)
+        return forget_finished(CoordinationClient(ctx.transport, ctx.coordination_owner), epoch)
 
     def viewer_close(self, session_id: str) -> str | None:
         if self._ctx.coordination_owner is None:

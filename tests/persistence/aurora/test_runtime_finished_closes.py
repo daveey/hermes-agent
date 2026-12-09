@@ -1,4 +1,8 @@
-"""Real public runtime prune: SQL-free reduction, literal receipts, one graph CAS."""
+"""Public typed runtime prune against a test-owned reducer HTTP oracle.
+
+Server PostgreSQL locking/pagination is covered in CP; these retain the original
+SQLite predicate comparisons and the public transport/no-replay boundary.
+"""
 import copy
 import sqlite3
 from pathlib import Path
@@ -88,9 +92,8 @@ def compare(cp):
     assert cp.runtime.forget_finished_viewer_closes(1) == expected
     assert raw(cp) == rows
     assert cp.reads == cp.replaces == 1
-    assert [path for path, _ in cp.requests] == (
-        ['/v1/coordination/worker-graph/page'] * len(helpers.TABLES) +
-        ['/v1/coordination/worker-graph/session-facts', '/v1/coordination/worker-graph/patch'])
+    assert [path for path, _ in cp.requests] == [
+        '/v1/coordination/worker-graph/session-observation/forget-finished']
     assert cp.snapshot['revisions'] == dict.fromkeys(helpers.DOMAINS, 1)
 
 
@@ -143,14 +146,14 @@ def test_original_like_and_substr_semantics_do_not_rewrite_raw_keys(cp, key):
     compare(cp)
 
 
-def test_proven_conflict_reduces_fresh_cut_after_remote_wait(cp):
+def test_server_observes_fresh_cut_under_its_own_locks_without_client_replay(cp):
     def competing(state, body):
         if state.replaces == 1:
             state.snapshot['revisions']['workers'] += 1
             state.snapshot['observation']['sessions'][0]['ended'] = False
     cp.before_replace = competing
     assert cp.runtime.forget_finished_viewer_closes(1) == 0
-    assert cp.reads == cp.replaces == 2
+    assert cp.reads == cp.replaces == 1
     assert raw(cp)[0]['key'] == VIEWER_CLOSE_PREFIX+'logical'
 
 
@@ -175,7 +178,7 @@ def test_refused_read_never_prunes_or_falls_back(cp, status, reason):
 def test_stale_epoch_readonly_closed_and_dead_cp(cp, tmp_path, monkeypatch):
     with pytest.raises(PersistenceError):
         cp.runtime.forget_finished_viewer_closes(2)
-    assert cp.replaces == 0
+    assert cp.replaces == 1  # typed command reached the server and refused
     readonly = AuroraRuntime(Context(cp.ctx.transport, cp.ctx.scope, True, coordination_owner=cp.ctx.coordination_owner))
     before = len(cp.requests)
     with pytest.raises(PersistenceError):
@@ -202,6 +205,8 @@ def test_stale_epoch_readonly_closed_and_dead_cp(cp, tmp_path, monkeypatch):
                                 'pending_admissions': [], 'pending_workers': []}])
 def test_malformed_observation_is_not_treated_as_empty(cp, bad):
     cp.snapshot['observation'] = bad
+    before = raw(cp)
     with pytest.raises(PersistenceError):
         cp.runtime.forget_finished_viewer_closes(1)
-    assert cp.reads == 1 and cp.replaces == 0
+    assert cp.reads == cp.replaces == 1
+    assert raw(cp) == before and set(cp.snapshot['revisions'].values()) == {0}

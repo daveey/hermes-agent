@@ -56,7 +56,7 @@ async def test_startup_never_replays_cleanup_after_committed_but_lost_ack(cp, mo
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reply', [(0, None), (503, {'detail': {'reason': 'unavailable'}}),
                                  (409, {'detail': {'reason': 'storage_unavailable'}})])
-async def test_startup_retries_proven_read_failures_through_actual_cp_cleanup(cp, monkeypatch, reply):
+async def test_startup_does_not_replay_typed_command_refusals(cp, monkeypatch, reply):
     owner, published = _owner(monkeypatch, cp)
     cp.read_reply = reply
     waits = []
@@ -68,8 +68,8 @@ async def test_startup_retries_proven_read_failures_through_actual_cp_cleanup(cp
 
     _clock(monkeypatch, sleep)
     await startup.recover_local_sessions_async(owner, initial=True)
-    assert cp.reads == 2 and cp.replaces == 1
-    assert published == [True] and waits == [.5]
+    assert cp.reads == 1 and cp.replaces == 0
+    assert published == [] and waits == []
 
 
 @pytest.mark.parametrize('error', [StoreUnavailable, TransientStoreError, TimeoutError])
