@@ -404,3 +404,51 @@ def test_aurora_events_websocket_never_opens_sqlite(aurora_client_env, monkeypat
     with client.websocket_connect("/api/plugins/kanban/events?board=default"):
         pass
     assert not (home / "kanban.db").exists()
+
+
+def test_aurora_board_bounds_done_payload_and_cp_queries(aurora_client_env, monkeypatch):
+    """Guard against regressions (e.g. f8023ac51f63) that dump all terminal cards on GET /board."""
+    client, fake, _home = aurora_client_env
+    body_blob = "x" * 2048
+    for i in range(2500):
+        cid = f"t_done_bulk_{i:04d}"
+        fake.cards[cid] = {
+            "id": cid,
+            "title": f"Completed card {i}",
+            "body": body_blob,
+            "lane": "hermes",
+            "tenant": "hermes",
+            "status": "done",
+            "priority": 0,
+            "assignee": "default",
+            "completed_at": f"2026-12-07T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}Z",
+            "created_at": "2026-12-07T00:00:00Z",
+            "updated_at": "2026-12-07T00:00:00Z",
+            "metadata": {},
+        }
+
+    calls: list[dict[str, Any]] = []
+    orig_list_cards = fake.list_cards
+
+    def _spy_list_cards(**kwargs: Any) -> list[dict[str, Any]]:
+        calls.append(dict(kwargs))
+        return orig_list_cards(**kwargs)
+
+    monkeypatch.setattr(fake, "list_cards", _spy_list_cards)
+
+    resp = client.get("/api/plugins/kanban/board")
+    assert resp.status_code == 200
+    assert len(resp.content) < 2 * 1024 * 1024, (
+        f"GET /api/plugins/kanban/board payload {len(resp.content)} bytes exceeded 2 MiB budget"
+    )
+    payload = resp.json()
+    assert payload["source"] == "aurora"
+    done_col = next(c for c in payload["columns"] if c["name"] == "done")
+    assert len(done_col["tasks"]) <= 80
+
+    # Must use bounded open + done queries, never an unfiltered include_terminal=True scan.
+    assert 1 <= len(calls) <= 3
+    for kw in calls:
+        if kw.get("include_terminal"):
+            assert kw.get("status") in ("done", "archived"), f"unfiltered terminal scan: {kw}"
+            assert 1 <= int(kw.get("limit") or 0) <= 200, f"unbounded terminal limit: {kw}"
