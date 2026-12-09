@@ -80,7 +80,7 @@ class TestSidebarFailedLoad:
         self, client, profiles_on_disk, monkeypatch
     ):
         _seed_session(profiles_on_disk["worker"], "worker-chat")
-        from persistence.sqlite.conversation import sessions as sqlite_sessions
+        from tests._fixtures.persistence_sqlite.conversation import sessions as sqlite_sessions
 
         def boom(holder, *args, **kwargs):
             raise sqlite3.OperationalError(
@@ -101,13 +101,13 @@ class TestSidebarFailedLoad:
     ):
         home = profiles_on_disk["worker"]
         _seed_session(home, "worker-chat")
-        from persistence.sqlite.conversation import sessions as sqlite_sessions
+        from tests._fixtures.persistence_sqlite.conversation import sessions as sqlite_sessions
 
         from tests.fixtures.storage_holder import drift_probe_seam
 
         monkeypatch.setattr(*drift_probe_seam(), lambda _conn, _home: "no such column: not_a_real_column")
         import persistence_assembly
-        from persistence.sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
 
         writable_opens = []
         real_init = StoreHolder.__init__
@@ -151,7 +151,7 @@ class TestSidebarFailedLoad:
     ):
         _seed_session(profiles_on_disk["default"], "default-chat")
         _seed_session(profiles_on_disk["worker"], "worker-chat")
-        from persistence.sqlite.conversation import sessions as sqlite_sessions
+        from tests._fixtures.persistence_sqlite.conversation import sessions as sqlite_sessions
 
         real_list = sqlite_sessions.list_sessions_rich
         worker_db = (profiles_on_disk["worker"] / "state.db").resolve()

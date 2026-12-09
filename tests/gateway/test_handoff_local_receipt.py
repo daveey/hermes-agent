@@ -53,7 +53,7 @@ async def _handoff(runner, authority, sid, source):
 
 def _as_an_older_build(monkeypatch):
     """An older build's repoint: the row's routing identity moves, its local receipt stays."""
-    monkeypatch.setattr('persistence.sqlite.gateway.routing.hand_off_conversations', lambda *_args: None, raising=False)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.gateway.routing.hand_off_conversations', lambda *_args: None, raising=False)
 
 
 def _receipt_held(authority, sid):
@@ -629,7 +629,7 @@ async def test_a_named_profiles_handed_off_bot_chat_opens_on_its_lane_after_a_re
     from gateway.session_local import create_local_session
     from gateway.session_local_recovery import transcript_target
     from gateway.session_local_title import resolve_titled_session
-    from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
+    from persistence.authority.metadata_keys import LEGACY_PREFIX
     from tests.fixtures.storage_holder import policy_key, raw_holder
 
     root, bot = _serve(tmp_path, monkeypatch)

@@ -3,10 +3,10 @@ import pytest
 
 from agent.runtime_session_store import WorkerPersistenceError
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     get_session, get_session_model_config_value, reopen_session, session_lifecycle_statuses,
 )
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 from tests.persistence_sqlite.workers._runtime_worker import setup_store
 
 

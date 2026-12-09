@@ -11,11 +11,11 @@ from argparse import Namespace
 import pytest
 
 from hermes_cli.sessions_cmd import _cmd_optimize_storage, _optimize_progress_line
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL, SCHEMA_SQL
-from persistence.sqlite.admin import _maintenance
-from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
-from persistence.sqlite.conversation._store.search import fts_rebuild_status, search_messages
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema_ddl import LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL, SCHEMA_SQL
+from tests._fixtures.persistence_sqlite.admin import _maintenance
+from tests._fixtures.persistence_sqlite.admin._maintenance import _FtsStorageOptimizer
+from tests._fixtures.persistence_sqlite.conversation._store.search import fts_rebuild_status, search_messages
 
 GAP_AFTER, GAP_IDS = 600, 100_000  # a pruned store: ids jump after the first 600 messages
 
@@ -133,7 +133,7 @@ def test_chunk_that_keeps_failing_ends_the_run_and_a_rerun_resumes(legacy_db, mo
         optimizer.optimize_fts_storage(vacuum=False)
     # The CLI reports the failure and exits non-zero (main() reads None as success).
     from persistence import DiskFull
-    from persistence.sqlite.admin import SQLiteStoreAdmin
+    from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
     from persistence_assembly import open_persistence, profile_scope
 
     def disk_full(self, **_kw):

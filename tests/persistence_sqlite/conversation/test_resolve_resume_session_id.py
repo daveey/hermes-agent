@@ -14,8 +14,8 @@ import time
 
 import pytest
 
-from persistence.sqlite.conversation._store.messages import append_message, resolve_resume_session_id
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, resolve_resume_session_id
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 
 
 @pytest.fixture

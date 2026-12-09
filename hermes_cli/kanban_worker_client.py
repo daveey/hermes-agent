@@ -27,12 +27,11 @@ ADMISSION_ANSWER_MARGIN_S = 60.0
 
 
 def admission_answer_budget():
-    """Seconds to wait for ``kanban.run``'s answer: the longest the owner's admission write can
-    wait on the board lock (``write_txn`` retries ``BEGIN IMMEDIATE`` ``_BUSY_MAX_RETRIES`` times,
-    each under the busy timeout) plus ``ADMISSION_ANSWER_MARGIN_S``."""
-    from hermes_cli import kanban_db_connect
-    lock_wait = (kanban_db_connect._BUSY_MAX_RETRIES + 1) * kanban_db_connect._resolve_busy_timeout_ms() / 1000
-    return lock_wait + ADMISSION_ANSWER_MARGIN_S
+    """Conservative owner-admission RPC deadline, independent of a retired local engine.
+
+    Preserve the former default deadline while Aurora owns admission/claim serialization.
+    """
+    return 780.0
 
 
 @dataclass

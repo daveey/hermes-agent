@@ -15,6 +15,11 @@ import time
 
 import pytest
 
+from tests.fixtures import cron_sqlite as _cron_oracle
+
+cron_sqlite = _cron_oracle.cron_sqlite
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
+
 SLOW_S = 2.0  # one slow storage call; the report measured 5-58 s stalls on NFS
 MAX_LAG_S = 0.2
 

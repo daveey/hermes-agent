@@ -1,9 +1,12 @@
 """The local missed-run policy preserves grace and manual triggers."""
+
 from datetime import timedelta
 
 import pytest
 
 from cron import jobs
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.mark.parametrize("catch_up", [True, False])

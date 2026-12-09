@@ -42,4 +42,4 @@ def boundary(self, ref):
 
 
 SessionAuthority._schedule = boundary
-runpy.run_module('gateway.run', run_name='__main__')
+runpy.run_module('tests.fixtures.pytest_gateway', run_name='__main__')

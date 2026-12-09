@@ -1,3 +1,5 @@
+
+import pytest
 import asyncio
 import json
 import sys
@@ -10,6 +12,8 @@ sys.modules.setdefault("fal_client", types.SimpleNamespace())
 
 import run_agent
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _run_owned_job(job, tmp_path):

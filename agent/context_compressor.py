@@ -6,7 +6,6 @@ import contextvars
 import hashlib
 import json
 import logging
-import sqlite3
 import re
 import time
 from dataclasses import dataclass
@@ -2447,7 +2446,7 @@ class ContextCompressor(
         except Exception as exc:
             if refresh:
                 self._last_cooldown_refresh_was_authoritative = False
-            if isinstance(exc, (sqlite3.Error, PersistenceError)):
+            if isinstance(exc, PersistenceError):
                 logger.debug("compression failure cooldown lookup failed: %s", exc)
             return local_state
         if refresh:

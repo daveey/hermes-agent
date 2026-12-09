@@ -13,6 +13,7 @@ early (#97905; single-profile sibling report #88220).
 The invariant pinned here: ``next_run_at`` written during a foreign-process
 tick carries the JOB-OWNING profile's configured UTC offset.
 """
+
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -20,6 +21,8 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import hermes_time
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

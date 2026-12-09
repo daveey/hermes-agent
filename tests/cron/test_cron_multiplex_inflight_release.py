@@ -10,10 +10,15 @@ shutdown drain plus ``hermes.cron.jobs.running`` saw phantom work.
 
 from __future__ import annotations
 
+import pytest
+
+
 import concurrent.futures
 
 import cron.scheduler as sched
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class _Scope:

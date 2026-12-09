@@ -5,6 +5,7 @@ Each test drives the two public functions against a real cron store in the test'
 
 from __future__ import annotations
 
+
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -19,6 +20,8 @@ from cron.plugin_api import AmbiguousJobReference, delivery_platforms, ensure_na
 from cron.scheduler import CronSchedulerRegistrationError
 from hermes_cli.plugin_validate import validate_plugin_dir
 from hermes_constants import get_hermes_home
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 TELEGRAM_CHAT = "-100111222"
 DISCORD_CHAT = "987654321"

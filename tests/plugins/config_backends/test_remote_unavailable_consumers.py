@@ -14,6 +14,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from tests.fixtures.cron_sqlite import local_cron_oracle
 
 from hermes_cli.config_backend import ConfigBackendUnavailable
 

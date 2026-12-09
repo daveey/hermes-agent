@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from hermes_cli.cli_session_mixin import CLISessionMixin
 from hermes_cli.gateway_session_store import GatewaySessionStore, SurfaceLabelReader
 from persistence_assembly import open_persistence, profile_scope
-from persistence.sqlite._state.keys import local_identity
+from persistence.authority.identity_keys import local_identity
 from tests.fixtures.storage_seed import seed_session
 
 

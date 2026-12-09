@@ -26,16 +26,10 @@ import threading
 
 import pytest
 
-from hermes_cli.sqlite_safe_read import (
-    file_length_matches_header,
-    has_live_connection,
-    page_count_bytes,
-    read_header_bytes_preopen,
-    track_connection,
-    untrack_connection,
-)
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.migrations.sqlite_connections import file_length_matches_header, page_count_bytes
+from hermes_cli.sqlite_safe_read import has_live_connection, read_header_bytes_preopen, track_connection, untrack_connection
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 _INTRUDER = textwrap.dedent(
@@ -123,7 +117,7 @@ def test_tracking_registry_does_not_leak_across_close_paths(tmp_path, clean_regi
     """
     import contextlib
 
-    from hermes_cli.sqlite_safe_read import connect_tracked
+    from persistence.migrations.sqlite_connections import connect_tracked
 
     db = tmp_path / "state.db"
     boot = connect_tracked(db, isolation_level=None)
@@ -175,7 +169,7 @@ def test_failed_close_keeps_connection_tracked(tmp_path, clean_registry):
     ``has_live_connection`` reports false, so the byte-probe guard permits
     ``open``/``close`` on a live database: cancelling POSIX advisory locks.
     """
-    from hermes_cli.sqlite_safe_read import connect_tracked
+    from persistence.migrations.sqlite_connections import connect_tracked
 
     class ControllableConnection(sqlite3.Connection):
         def close(self):
@@ -220,7 +214,7 @@ def test_probe_and_connect_do_not_race(tmp_path, clean_registry, monkeypatch):
     thread slips in and the probe's ``close()`` cancels its POSIX locks.
     """
     import hermes_cli.sqlite_safe_read as ssr
-
+    import persistence.migrations.sqlite_connections as offline_sqlite
     db = tmp_path / "state.db"
     _make_db(db, "DELETE")
 
@@ -242,7 +236,7 @@ def test_probe_and_connect_do_not_race(tmp_path, clean_registry, monkeypatch):
         inside_read.wait(10)
         # If the guard is correct this blocks until the probe releases the
         # lock; if not, it opens and locks inside the probe's window.
-        conn = ssr.connect_tracked(db, isolation_level=None, timeout=0.5)
+        conn = offline_sqlite.connect_tracked(db, isolation_level=None, timeout=0.5)
         try:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("INSERT INTO t(v) VALUES ('holder')")
@@ -304,7 +298,7 @@ def test_repair_connections_are_tracked_for_byte_probe_safety(tmp_path, clean_re
     the repair still believed it owned.
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from persistence.sqlite._state.repair import _connect_repair_durable, _repair_conn
+    from tests._fixtures.persistence_sqlite._state.repair import _connect_repair_durable, _repair_conn
 
     db_path = tmp_path / "state.db"
     seed = StoreHolder(db_path)
@@ -335,7 +329,7 @@ def test_byte_probe_never_cancels_the_repair_exclusion(tmp_path, clean_registry)
     the exclusion keeps holding; if the probe were allowed through, its ``close()``
     would cancel the lock and the intruder would commit into the file mid-repair.
     """
-    from persistence.sqlite._state import repair
+    from tests._fixtures.persistence_sqlite._state import repair
 
     db_path = tmp_path / "state.db"
     _make_db(db_path, "DELETE")

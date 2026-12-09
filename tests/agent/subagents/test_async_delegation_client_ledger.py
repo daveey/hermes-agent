@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 
 _WITNESS = r'''
 import json, queue, sqlite3, sys
@@ -39,7 +39,7 @@ def test_startup_restore_with_an_empty_ledger_neither_writes_nor_opens_a_writer(
     StoreHolder(home / "state.db").close()
     root = Path(__file__).resolve().parents[3]
     env = dict(os.environ, PYTHONPATH=str(root))
-    result = subprocess.run([sys.executable, "-c", _WITNESS], cwd=root, env=env, capture_output=True, text=True,
+    result = subprocess.run([sys.executable, "-m", "tests.fixtures.pytest_script", "-c", _WITNESS], cwd=root, env=env, capture_output=True, text=True,
                             timeout=60, check=False)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout.strip().splitlines()[-1]) == {"replayed": 0, "writes": [], "writers": []}

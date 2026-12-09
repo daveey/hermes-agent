@@ -16,8 +16,13 @@ leaking config/credentials/skills across profiles, the security boundary #4707
 was filed for. These tests pin per-profile isolation so a stale-branch merge or
 a re-anchor "fix" can't silently flip it back.
 """
+
+import pytest
+
 import importlib
 from pathlib import Path
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _set_profile_env(monkeypatch, root: Path, profile_home: Path) -> None:

@@ -4,6 +4,10 @@ from pathlib import Path
 
 import pytest
 
+# Explicit historical local-board consumer; production uses Aurora only.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle
+
 
 @pytest.fixture(autouse=True)
 def reset_multiplex(monkeypatch):
@@ -38,7 +42,7 @@ async def test_slash_create_respects_profile_auto_subscribe_policy(tmp_path, mon
     from agent import secret_scope
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner, _profile_runtime_scope
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+    from tests._fixtures.kanban_sqlite import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "disabled"))
@@ -79,7 +83,7 @@ async def test_slash_create_respects_profile_auto_subscribe_policy(tmp_path, mon
 async def test_idempotent_create_preserves_explicit_delivery_mode(tmp_path, monkeypatch):
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner, _profile_runtime_scope
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+    from tests._fixtures.kanban_sqlite import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     home = tmp_path / "home"
@@ -118,7 +122,7 @@ async def test_idempotent_create_preserves_explicit_delivery_mode(tmp_path, monk
 async def test_unavailable_config_backend_does_not_stop_gateway(tmp_path, monkeypatch, phase):
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner, _profile_runtime_scope
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+    from tests._fixtures.kanban_sqlite import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     home = tmp_path / "home"
@@ -161,7 +165,7 @@ async def test_unavailable_config_backend_does_not_stop_gateway(tmp_path, monkey
 async def test_slash_auto_subscribe_skips_sqlite_when_aurora_owns_kanban(tmp_path, monkeypatch):
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner, _profile_runtime_scope
-    from hermes_cli import kanban_db_connect as kbc
+    from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     home = tmp_path / "home"

@@ -19,6 +19,10 @@ class _OneTickStopEvent:
         self.waited = True
         return True
 
+from tests.fixtures.cron_primary import activate_cron
+import tests.fixtures.cron_primary as _remote_queue_fixtures
+remote_queue = _remote_queue_fixtures.remote_queue
+
 
 def test_gateway_housekeeping_drains_cron_delivery_with_live_adapters(monkeypatch):
     adapters = {"discord": object()}
@@ -158,7 +162,7 @@ def test_multiplex_housekeeping_uses_primary_routes_for_credentialless_satellite
 
 
 def test_primary_drain_delivers_credentialless_satellite_queue_row_through_primary_adapter(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, remote_queue,
 ):
     """Regression for #115656 (the chain #101113's tests skipped): an external restart-safe worker
     durably queues a routed satellite's result; the PRIMARY gateway PID claims the row under the
@@ -186,6 +190,8 @@ def test_primary_drain_delivers_credentialless_satellite_queue_row_through_prima
     # The satellite names its home channel but holds no token: block present, ``enabled`` False.
     (satellite_home / "config.yaml").write_text(
         yaml.safe_dump({"platforms": {"discord": {"home_channel": "C1"}}}), encoding="utf-8")
+    activate_cron(root)
+    activate_cron(satellite_home)
     monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
     monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
 
@@ -227,7 +233,7 @@ def test_primary_drain_delivers_credentialless_satellite_queue_row_through_prima
     assert sent == ["C1"] and standalone == []
 
 
-def test_a_queued_worker_delivery_is_drained_before_the_next_housekeeping_tick(tmp_path, monkeypatch):
+def test_a_queued_worker_delivery_is_drained_before_the_next_housekeeping_tick(tmp_path, monkeypatch, remote_queue):
     """Regression for #117307: the worker's send waited for the 60 s tick. With the queue
     file watched between ticks it is drained within seconds of the enqueue."""
     import threading
@@ -235,7 +241,6 @@ def test_a_queued_worker_delivery_is_drained_before_the_next_housekeeping_tick(t
 
     from cron import delivery_queue
 
-    monkeypatch.setattr(delivery_queue, "DELIVERY_DB", tmp_path / "deliveries.db")
     drained = threading.Event()
     drains = []
 
@@ -263,18 +268,17 @@ def test_a_queued_worker_delivery_is_drained_before_the_next_housekeeping_tick(t
     assert not thread.is_alive()
 
 
-def test_the_watch_settles_after_the_drain_wrote_its_outcome(tmp_path, monkeypatch):
+def test_the_watch_settles_after_the_drain_wrote_its_outcome(tmp_path, monkeypatch, remote_queue):
     """The drain's own status write wakes exactly one more (empty) pass; a stable queue
     never wakes it again, so the housekeeping thread does not spin on its own writes."""
     from cron import delivery_queue
     from gateway.run_delivery_queue_watch import DeliveryQueueWatch
 
-    monkeypatch.setattr(delivery_queue, "DELIVERY_DB", tmp_path / "deliveries.db")
     passes = []
     watch = DeliveryQueueWatch(
         lambda: [None],
         lambda: passes.append(delivery_queue.drain(lambda job, content, for_failure: None)))
-    assert watch.changed() is False, "no queue file, nothing to wake on"
+    assert watch.changed() is False, "no pending rows, nothing to wake on"
 
     delivery_queue.enqueue("exec-1", {"id": "job"}, "hello")
     assert watch.changed() is True
@@ -289,6 +293,6 @@ def test_the_watch_settles_after_the_drain_wrote_its_outcome(tmp_path, monkeypat
     assert watch.changed() is False, "an empty pass writes nothing"
     assert watch.changed() is False
 
-    # Hosts whose SQLite runs the queue in WAL mode write to the -wal file first.
+    # A retained local sidecar cannot wake the Aurora-only watcher.
     (tmp_path / "deliveries.db-wal").write_bytes(b"frame")
-    assert watch.changed() is True
+    assert watch.changed() is False

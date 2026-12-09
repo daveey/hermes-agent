@@ -164,16 +164,16 @@ async def _first_read_adoption(authority, owner, tmp_path, db):
 # (case, module holding the write's name, name, driver): the writer lock is taken just before
 # the named call runs.
 CASES = [
-    ('model-prepare', 'persistence.sqlite.authority._mutation', 'mutate_runtime_session', _model_prepare),
+    ('model-prepare', 'tests._fixtures.persistence_sqlite.authority._mutation', 'mutate_runtime_session', _model_prepare),
     ('claim-reopen', 'gateway.session_local_recovery', 'reopen_local_session', _claim_reopen),
-    ('acp-idle-after-turn', 'persistence.sqlite.authority._local', 'end_idle_local_session', _acp_idle_after_turn),
-    ('acp-detach', 'persistence.sqlite.authority._local', 'end_idle_local_session', _acp_detach),
+    ('acp-idle-after-turn', 'tests._fixtures.persistence_sqlite.authority._local', 'end_idle_local_session', _acp_idle_after_turn),
+    ('acp-detach', 'tests._fixtures.persistence_sqlite.authority._local', 'end_idle_local_session', _acp_detach),
     ('create-title-hidden', 'gateway.session_local_title', 'title_new_session', _create_titled_hidden),
     ('native-register', 'gateway.session.SessionStore', 'get_or_create_session', _native_register),
-    ('initialize-epoch', 'persistence.sqlite.authority._runtime_ends', 'begin_runtime_epoch', _initialize),
-    ('initialize-compression-adoption', 'persistence.sqlite.authority._local', 'adopt_untracked_compression',
+    ('initialize-epoch', 'tests._fixtures.persistence_sqlite.authority._runtime_ends', 'begin_runtime_epoch', _initialize),
+    ('initialize-compression-adoption', 'tests._fixtures.persistence_sqlite.authority._local', 'adopt_untracked_compression',
      _initialize_adoption),
-    ('first-read-compression-adoption', 'persistence.sqlite.authority._local', 'adopt_untracked_compression',
+    ('first-read-compression-adoption', 'tests._fixtures.persistence_sqlite.authority._local', 'adopt_untracked_compression',
      _first_read_adoption),
 ]
 

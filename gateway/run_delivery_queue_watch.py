@@ -3,16 +3,14 @@
 A restart-safe worker runs its job outside the gateway, queues the final send in
 ``cron/deliveries.db`` and polls that row once a second; the gateway drained the
 queue only on its housekeeping tick, so a turn that ended in 8 s reached the user
-a minute later. Between ticks the housekeeping thread stats SQLite queue files
-(and their WALs), or observes pending delivery keys through the read-only primary
-bridge. It drains on change; the tick's own drain remains the fallback.
+a minute later. Between ticks the housekeeping thread observes pending delivery
+keys through the read-only Aurora bridge. It drains on change; the tick's own drain remains the fallback.
 """
 
 from __future__ import annotations
 
 import logging
-import os
-import sqlite3
+from persistence.core.errors import PersistenceError
 import time
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -26,7 +24,7 @@ DRAIN_LABEL = "Cron durable delivery queue drain"
 
 
 class DeliveryQueueWatch:
-    """Stamp-compare every served profile's queue file; ``drain`` when a stamp moved.
+    """Compare every served profile's pending delivery keys; drain when they change.
 
     The watch never resets itself after draining: the drain's own status writes
     move the stamp once more and cost one empty pass, after which the stamp is
@@ -57,37 +55,29 @@ class DeliveryQueueWatch:
             path = queue_path(home)
             try:
                 primary = connect_primary(path, home=home)
-            except sqlite3.Error:
+            except PersistenceError:
                 # A malformed or unreadable activation receipt closes only this
                 # home.  Do not let one profile suppress healthy homes below it.
                 logging.getLogger(__name__).debug(
                     "Cron primary queue selection unavailable for home", exc_info=True)
                 stamps.append(self._home_stamps.get(str(path), ("unavailable", str(path))))
                 continue
-            if primary is not None:
-                scope = primary.config.scope
-                try:
-                    # Remote writers never touch SQLite stamps. Pending keys, not terminal
-                    # history or a process-local data_version, identify work across CP replicas.
-                    keys = primary.pending_delivery_keys()
-                except sqlite3.Error:
-                    # A failed observation is not an empty queue. Keep the prior stamp and
-                    # continue watching healthy homes; the ordinary tick reports drain errors.
-                    keys = self._remote_stamps.get(scope, ())
-                    logging.getLogger(__name__).debug("Cron primary queue watch unavailable", exc_info=True)
-                finally:
-                    primary.close()
-                remote[scope] = keys
-                stamp = (scope, keys)
-                self._home_stamps[str(path)] = stamp
-                stamps.append(stamp)
-                continue
-            for candidate in (path, path.with_name(path.name + "-wal")):
-                try:
-                    info = os.stat(candidate)
-                except OSError:
-                    continue
-                stamps.append((str(candidate), info.st_mtime_ns, info.st_size))
+            scope = primary.config.scope
+            try:
+                # Remote writers never touch SQLite stamps. Pending keys, not terminal
+                # history or a process-local data_version, identify work across CP replicas.
+                keys = primary.pending_delivery_keys()
+            except PersistenceError:
+                # A failed observation is not an empty queue. Keep the prior stamp and
+                # continue watching healthy homes; the ordinary tick reports drain errors.
+                keys = self._remote_stamps.get(scope, ())
+                logging.getLogger(__name__).debug("Cron primary queue watch unavailable", exc_info=True)
+            finally:
+                primary.close()
+            remote[scope] = keys
+            stamp = (scope, keys)
+            self._home_stamps[str(path)] = stamp
+            stamps.append(stamp)
         self._remote_stamps = remote
         return tuple(stamps)
 
@@ -98,7 +88,7 @@ class DeliveryQueueWatch:
     def changed(self) -> bool:
         try:
             current = self._stamp()
-        except sqlite3.Error:
+        except PersistenceError:
             # Invalid activation is a closed store, not permission to reopen SQLite or
             # terminate unrelated gateway housekeeping. Keep the last observation.
             logging.getLogger(__name__).debug("Cron queue selection unavailable", exc_info=True)

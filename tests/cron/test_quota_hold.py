@@ -8,6 +8,7 @@ model clears the marker. The hint is read only from the AuthError in the cause c
 arbitrary failure text.
 """
 
+
 from datetime import datetime, timedelta, timezone, UTC
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +20,8 @@ from cron.jobs import (
     _job_is_stale_error_recurring, create_job, get_due_jobs, get_job, mark_job_run, update_job,
 )
 from hermes_cli.auth import CODEX_RATE_LIMITED_CODE, AuthError
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 QUOTA_MSG = "Codex provider quota exhausted (429); retry after 123518s. Credentials are still valid."
 

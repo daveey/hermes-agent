@@ -9,7 +9,7 @@ from gateway.hosted_room_attachments import HostedRoomAttachmentStore
 from tui_gateway.hosted_room_service import HostedRoomService
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 import pytest
-from persistence.sqlite.gateway import hosted_room_policy as backend_policy
+from tests._fixtures.persistence_sqlite.gateway import hosted_room_policy as backend_policy
 from persistence_assembly import open_persistence, profile_scope
 
 

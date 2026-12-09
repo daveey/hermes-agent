@@ -1,6 +1,7 @@
 """Per-job wrap_response: strict storage normaliser, explicit tool reset, CLI reset flag."""
 from __future__ import annotations
 
+
 import argparse
 import json
 
@@ -9,6 +10,8 @@ import pytest
 from cron.jobs import get_job
 from cron.jobs_tristate import normalize_wrap_response
 from tools.cronjob_tools import cronjob
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

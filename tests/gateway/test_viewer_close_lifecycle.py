@@ -229,7 +229,7 @@ def _gate_stamp(monkeypatch):
         release.wait(timeout=30)
         return stamp(*args, **kwargs)
 
-    monkeypatch.setattr('persistence.sqlite.authority._local.end_idle_local_session', gated)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._local.end_idle_local_session', gated)
     return entered, release
 
 

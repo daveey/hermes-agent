@@ -78,3 +78,8 @@ async def test_keyboard_interrupt_in_end_session_does_not_skip_close(tmp_path, m
             assert saved is not None and saved["title"].startswith(job["name"])
     finally:
         assert raw_holder(store) is holder
+
+
+# Explicit historical cron consumer; production constructors remain Aurora-only.
+from tests.fixtures import cron_sqlite as _cron_oracles
+local_cron_oracle = _cron_oracles.local_cron_oracle

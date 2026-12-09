@@ -5,9 +5,9 @@ from __future__ import annotations
 import sqlite3
 import threading
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import SCHEMA_VERSION
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_VERSION
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session, get_session, list_sessions_rich, publish_session_git_metadata, update_session_cwd,
 )
 

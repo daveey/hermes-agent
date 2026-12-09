@@ -392,3 +392,8 @@ def test_fire_claimed_no_rearm_when_job_gone(chronos, monkeypatch):
 
     assert prov.fire_claimed({"id": "j1"}) is True
     assert fake.provisions == []
+
+
+# Explicit historical cron consumer; production constructors remain Aurora-only.
+from tests.fixtures import cron_sqlite as _cron_oracles
+local_cron_oracle = _cron_oracles.local_cron_oracle

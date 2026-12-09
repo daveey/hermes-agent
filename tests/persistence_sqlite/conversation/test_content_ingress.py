@@ -9,7 +9,7 @@ from contextlib import closing
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence.core.identity import SessionId
-from persistence.sqlite.conversation._store.content_ingress import sanitize_content_for_sql
+from persistence.conversation.transcript.ingress import sanitize_content_for_sql
 
 from tests.persistence_sqlite.conftest import store_for
 

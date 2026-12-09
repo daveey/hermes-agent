@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from hermes_cli.observability import shared_metrics_contract as contract
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_snapshot import collect_install_snapshot
 
 SCHEMA_PATH = (
@@ -87,3 +86,12 @@ def test_snapshots_with_and_without_hosting_package_against_the_v4_schema(root_h
     dimensions = schema["$defs"]["install_snapshot_counter"]["properties"]["dimensions"]
     assert "hosting" not in dimensions["required"]
     assert set(dimensions["properties"]["hosting"]["enum"]) == contract.HOSTINGS == {"nous_cloud", "self_hosted"}
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

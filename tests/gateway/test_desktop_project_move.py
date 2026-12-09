@@ -78,3 +78,10 @@ def test_a_task_no_turn_of_ours_owns_goes_to_the_wrapped_callback(monkeypatch):
     local_desktop_ui._install_workspace_hook()  # idempotent: never wraps itself
     assert project_tools.get_project_workspace_callback()('tui-sid', '/p', 'P') is True
     assert seen == [('tui-sid', '/p', 'P')]
+
+import tests._fixtures.local_stores as _local_projects_fixtures
+local_projects = _local_projects_fixtures.local_projects
+
+@pytest.fixture(autouse=True)
+def _local_projects_oracle(local_projects):
+    pass

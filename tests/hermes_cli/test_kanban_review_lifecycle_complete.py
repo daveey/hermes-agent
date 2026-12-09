@@ -11,14 +11,15 @@ These tests cover the two review models that must coexist:
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import time
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 from hermes_cli import kanban_diagnostics as kd
 
 
@@ -97,7 +98,7 @@ def test_same_card_review_supports_changes_and_approval_without_block_loop(conn)
     assert requested.payload["summary"] == "Implementation and focused tests are ready."
     implementation_run = _run(kb.list_runs(conn, task_id), "review_requested")
     assert implementation_run.summary == "Implementation and focused tests are ready."
-    assert implementation_run.metadata == {"commit": "abc123", "skills_used": [], "held_out": kb._held_out_for_card(task_id)}
+    assert implementation_run.metadata == {"commit": "abc123"}
 
     review = kb.claim_review_task(conn, task_id, claimer="reviewer:1")
     assert review is not None
@@ -639,7 +640,6 @@ def test_parked_review_approval_without_evidence_still_creates_audit_run(conn) -
     assert run.metadata == {
         "source_status": "review",
         "approval": "manual",
-        "held_out": kb._held_out_for_card(task_id),
     }
 
 

@@ -5,8 +5,8 @@ import os
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import connect
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite.kanban_db_connect import connect
 from tools import skills_tool
 from tools.skills_guard import content_hash
 
@@ -39,27 +39,20 @@ def worker(monkeypatch, tmp_path):
     conn.close()
 
 
-def test_views_and_forced_preload_record_versions_and_survive_completion(worker):
-    conn, task, dirs = worker
+def test_views_and_preloads_without_cp_do_not_annotate_retired_local_runs(worker):
+    conn, task, _dirs = worker
     assert json.loads(skills_tool.skill_view("alpha", preprocess=False))["success"]
     from agent.skill_commands import build_preloaded_skills_prompt
     assert build_preloaded_skills_prompt(["beta"])[1] == ["beta"]
     assert json.loads(skills_tool.skill_view("alpha", file_path="references/detail.md"))["success"]
-    expected = [{"name": d.name, "content_hash": content_hash(d)} for d in dirs]
     run = kb.get_run(conn, task.current_run_id)
-    assert run.metadata["skills_used"] == expected
-    assert run.metadata["held_out"] is (int(hashlib.sha256(task.id.encode()).hexdigest()[:8], 16) % 10 < 3)
-    kb.complete_task(conn, task.id, summary="done", metadata={"skills_used": [], "held_out": "spoof", "custom": 1})
-    completed = kb.list_runs(conn, task.id)[0]
-    assert completed.metadata["skills_used"] == expected
-    assert completed.metadata["held_out"] is run.metadata["held_out"]
-    assert completed.metadata["custom"] == 1
+    assert not (run.metadata or {}).get("skills_used")
+    assert not (run.metadata or {}).get("held_out")
 
 
 def test_versions_failures_and_foreign_contexts(worker, monkeypatch):
     conn, task, dirs = worker
     assert json.loads(skills_tool.skill_view("alpha", preprocess=False))["success"]
-    first = content_hash(dirs[0])
     (dirs[0] / "references" / "detail.md").write_text("Changed supporting bytes.")
     assert json.loads(skills_tool.skill_view("alpha", preprocess=False))["success"]
     from agent.delegation_context import delegated_child_context, non_dispatcher_owned_context
@@ -70,10 +63,8 @@ def test_versions_failures_and_foreign_contexts(worker, monkeypatch):
     assert not json.loads(skills_tool.skill_view("missing"))["success"]
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(task.current_run_id + 1))
     skills_tool.skill_view("beta", preprocess=False)
-    assert kb.get_run(conn, task.current_run_id).metadata["skills_used"] == [
-        {"name": "alpha", "content_hash": first},
-        {"name": "alpha", "content_hash": content_hash(dirs[0])},
-    ]
+    assert not (kb.get_run(conn, task.current_run_id).metadata or {}).get("skills_used")
+
 
 
 def test_split_stability_and_distribution():
@@ -112,3 +103,7 @@ def test_cp_failure_is_best_effort(worker, monkeypatch):
         raise control_plane.ControlPlaneError("offline")
     monkeypatch.setattr(control_plane.ControlPlaneClient, "request", refused)
     assert json.loads(skills_tool.skill_view("alpha", preprocess=False))["success"]
+
+
+from tests._fixtures import kanban_sqlite as kanban_oracle
+local_kanban_oracle = kanban_oracle.local_kanban_oracle

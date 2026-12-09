@@ -13,8 +13,8 @@ import pytest
 from persistence.authority.subagents import (
     AUTO_RESUME_MAX_ATTEMPTS, AutoRefusal, GaveUpCompletion, GiveUpOutcome, SubagentLimits, SubagentState, SubagentWrite,
 )
-from persistence.aurora import _worker_graph as graph
-from persistence.aurora._coordination import AuroraCoordination
+from tests.persistence.aurora.legacy import _worker_graph as graph
+from tests.persistence.aurora.legacy._coordination import AuroraCoordination
 from persistence.aurora.coordination_cp import subagent_rows
 from persistence.aurora.coordination_cp.subagents import CPSubagents
 from persistence.core.errors import PersistenceError

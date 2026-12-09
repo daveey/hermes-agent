@@ -3,8 +3,8 @@
 import sqlite3
 from contextlib import closing
 
-from persistence.sqlite import _schema
-from persistence.sqlite._schema import reconcile_state_schema
+from tests._fixtures.persistence_sqlite import _schema
+from tests._fixtures.persistence_sqlite._schema import reconcile_state_schema
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import omit_session_list_revision
 from tests.fixtures.storage_seed import seed_messages, seed_session

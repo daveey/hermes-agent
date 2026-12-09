@@ -9,8 +9,8 @@ from persistence.aurora._base import Context
 from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
-from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import LEGACY_PREFIX
 from tests.persistence.aurora import test_runtime_pending_ledger as pending
 
 _oracle_connect = sqlite3.connect
@@ -104,7 +104,7 @@ def test_closed_graph_handle_refuses_before_http(cp):
 
 def test_original_sqlite_complete_selection_oracle(cp):
     # The original callback is used ONLY as a test oracle, never a production evaluator.
-    from persistence.sqlite.authority._local import legacy_adoption_scan
+    from tests._fixtures.persistence_sqlite.authority._local import legacy_adoption_scan
     from contextlib import contextmanager
     conn = _oracle_connect(':memory:')
     conn.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY,source TEXT,session_key TEXT,chat_id TEXT,origin_json TEXT,started_at REAL)')

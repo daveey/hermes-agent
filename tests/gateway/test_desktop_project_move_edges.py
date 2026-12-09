@@ -381,3 +381,10 @@ async def test_a_busy_boundary_keeps_the_move_for_the_next_one(tmp_path, monkeyp
         assert chat.authority.sessions[chat.sid].pending_workspace is None
     finally:
         await _closed(chat)
+
+import tests._fixtures.local_stores as _local_projects_fixtures
+local_projects = _local_projects_fixtures.local_projects
+
+@pytest.fixture(autouse=True)
+def _local_projects_oracle(local_projects):
+    pass

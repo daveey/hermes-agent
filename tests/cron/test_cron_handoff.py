@@ -1,8 +1,11 @@
 """Online handoff fences old SQLite handles, not just fresh selectors."""
 from __future__ import annotations
 
+from tests.fixtures import cron_sqlite as cron_sqlite_oracle
+
 import json
 import sqlite3
+from persistence.core.errors import StoreUnavailable
 
 import pytest
 
@@ -17,9 +20,9 @@ def sources(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
     monkeypatch.setenv("HERMES_AURORA_CRON", "1")
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
-    initializers = {"executions.db": (executions._initialize_schema, incidents._initialize_schema),
-                    "notepad.db": (notepad._initialize_schema,),
-                    "deliveries.db": (delivery_queue._initialize_schema,)}
+    initializers = {"executions.db": (cron_sqlite_oracle.executions_schema, cron_sqlite_oracle.incidents_schema),
+                    "notepad.db": (cron_sqlite_oracle.notepad_schema,),
+                    "deliveries.db": (cron_sqlite_oracle.delivery_queue_schema,)}
     remote = tmp_path / "remote.db"
     for filename, group in initializers.items():
         for path in (home / "cron" / filename, remote):
@@ -88,7 +91,7 @@ def test_catchup_required_before_live_receipt(sources, monkeypatch):
     def instrument(*args, **kwargs):
         calls.append(kwargs.get("catch_up", False))
         if kwargs.get("catch_up"):
-            with pytest.raises(sqlite3.OperationalError, match="catch-up"):
+            with pytest.raises(StoreUnavailable, match="catch-up"):
                 config.live_primary_config(home)
         return real_migrate(*args, **kwargs)
 
@@ -117,7 +120,7 @@ def test_cp_failure_keeps_fence_and_receipt_closed(sources, monkeypatch):
     monkeypatch.setattr(migrate_cron, "migrate", fail_catchup)
     with pytest.raises(sqlite3.OperationalError, match="CP unavailable"):
         activate(home, connection_factory=lambda _: sqlite3.connect(remote))
-    with pytest.raises(sqlite3.OperationalError, match="catch-up"):
+    with pytest.raises(StoreUnavailable, match="catch-up"):
         config.live_primary_config(home)
     monkeypatch.setattr(migrate_cron, "migrate", real)
     assert activate(home, connection_factory=lambda _: sqlite3.connect(remote))["phase"] == "ready"
@@ -164,7 +167,7 @@ def test_optional_constructor_cannot_recreate_absent_source(sources, monkeypatch
     (home / "cron" / "notepad.db").unlink()
     prepare(home)
     monkeypatch.setenv("HERMES_AURORA_CRON", "0")
-    with pytest.raises(sqlite3.OperationalError, match="fenced"):
+    with pytest.raises(StoreUnavailable, match="Aurora activation"):
         connect_primary(home / "cron" / "notepad.db", home=home)
     assert not (home / "cron" / "notepad.db").exists()
 

@@ -4,9 +4,9 @@ import pytest
 from agent.title_generator import _persist_session_title
 from persistence.conversation.sessions import MAX_TITLE_LENGTH
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.conversation._store.sessions import get_session
-from persistence.sqlite.conversation._store.titles import set_session_title
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import get_session
+from tests._fixtures.persistence_sqlite.conversation._store.titles import set_session_title
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 from tests.persistence_sqlite.workers._runtime_worker import setup_store
 
 

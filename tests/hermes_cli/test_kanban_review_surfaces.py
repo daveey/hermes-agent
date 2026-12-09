@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import json
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban as kc
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban as kc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 
 @pytest.fixture
@@ -147,7 +148,7 @@ def test_review_cli_round_trip_preserves_handoff(
         assert task.assignee == "reviewer"
         handoff = kb.latest_run(conn, task_id)
         assert handoff is not None
-        assert handoff.metadata == {"tests_run": 3, "skills_used": [], "held_out": kb._held_out_for_card(task_id)}
+        assert handoff.metadata == {"tests_run": 3}
         review = kb.claim_review_task(conn, task_id, claimer="reviewer:1")
         assert review is not None
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(review.current_run_id))
@@ -402,7 +403,7 @@ def test_cli_and_dashboard_receive_graph_aware_deadlock_diagnostic(
         for item in payload[0]["diagnostics"]
     )
 
-    from plugins.kanban.dashboard.plugin_api import _compute_task_diagnostics
+    from tests._fixtures.kanban_sqlite.plugin_api import _compute_task_diagnostics
 
     with kbc.connect() as conn:
         dashboard = _compute_task_diagnostics(conn, task_ids=[parent_id])

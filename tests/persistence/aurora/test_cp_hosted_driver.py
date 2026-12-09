@@ -13,7 +13,7 @@ from persistence.aurora.coordination_cp.hosted_graph import HostedPlacementTrans
 from persistence.aurora.coordination_cp import hosted_work
 from persistence.core.errors import PersistenceError
 from persistence.gateway.hosted_rooms import HostedRoomDriverRepository, TaskConflictError, AuthorityHistoryError
-from persistence.sqlite.gateway.hosted_room_driver import SQLiteHostedRoomDriverRepository
+from tests._fixtures.persistence_sqlite.gateway.hosted_room_driver import SQLiteHostedRoomDriverRepository
 from tests.contracts.gateway import test_hosted_room_driver_contract as contracts
 from tests.contracts.gateway import test_hosted_room_driver_recovery_contract as recovery
 from tests.persistence.aurora import test_cp_hosted_graph as graph

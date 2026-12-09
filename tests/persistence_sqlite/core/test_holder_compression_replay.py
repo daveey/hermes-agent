@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._state.errors import SessionCompressionInProgressError
+from tests._fixtures.persistence_sqlite._state.errors import SessionCompressionInProgressError
 from persistence.core.errors import CompressionInProgress
-from persistence.sqlite import _registry as registry
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite import _registry as registry
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 
 BUSY = {
     "legacy": lambda: SessionCompressionInProgressError("compression in progress"),

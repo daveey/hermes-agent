@@ -9,9 +9,9 @@ from contextlib import closing
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
-from persistence.sqlite import _registry
-from persistence.sqlite._schema import apply_declared_schema, schema_read_probe_statements
-from persistence.sqlite._schema_ddl import SCHEMA_SQL
+from tests._fixtures.persistence_sqlite import _registry
+from tests._fixtures.persistence_sqlite._schema import apply_declared_schema, schema_read_probe_statements
+from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_SQL
 from tests.persistence_sqlite.conftest import store_for
 
 _SCHEMA_HASH = hashlib.sha256(SCHEMA_SQL.encode("utf-8")).hexdigest()

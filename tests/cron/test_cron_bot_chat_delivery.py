@@ -6,6 +6,7 @@ preflight exemption, create-time validation, the canonical admission lane,
 and the delivery-targets listing used by UI pickers.
 """
 
+
 from unittest import mock
 
 import pytest
@@ -19,6 +20,8 @@ from cron.scheduler_delivery import (
     parse_bot_chat_deliver_token,
 )
 from cron.scheduler_preflight import _preflight_check_delivery
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 # ── token parsing ────────────────────────────────────────────────────────────

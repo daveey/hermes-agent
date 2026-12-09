@@ -1,6 +1,8 @@
 """Cross-process lifetime exclusion and fail-closed logical recovery controls."""
 from __future__ import annotations
 
+from tests.fixtures import cron_sqlite as cron_sqlite_oracle
+
 import json
 import select
 import sqlite3
@@ -41,7 +43,7 @@ def test_checkpoint_recovery_rejects_logical_changes(sources, monkeypatch, chang
         handoff.activate(home, connection_factory=lambda _: sqlite3.connect(remote))
     if change in ("absent-file", "absent-table"):
         with sqlite3.connect(optional) as conn:
-            notepad._initialize_schema(conn)
+            cron_sqlite_oracle.notepad_schema(conn)
         # Even restoring exact fence SQL must not hide the original absence.
         for operation in ("INSERT", "UPDATE", "DELETE"):
             with sqlite3.connect(optional) as conn:

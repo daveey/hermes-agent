@@ -78,3 +78,10 @@ def test_resolve_chat_cwd_fails_closed_and_reaches_the_tui_env(monkeypatch, tmp_
 
     _argv, _cwd, env = web_server_chat._resolve_chat_argv()
     assert "HERMES_TUI_CWD" not in env
+
+import tests._fixtures.local_stores as _local_projects_fixtures
+local_projects = _local_projects_fixtures.local_projects
+
+@pytest.fixture(autouse=True)
+def _local_projects_oracle(local_projects):
+    pass

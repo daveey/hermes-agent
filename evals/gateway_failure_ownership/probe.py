@@ -7,7 +7,7 @@ ROOT = Path(sys.argv[1]).resolve()
 RECEIPT = Path(sys.argv[2]).resolve()
 HOME = Path(tempfile.mkdtemp(prefix="hermes-104653-state-"))
 # Discard inherited credentials/config, preserve only interpreter essentials.
-keep = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL", "TZ")}
+keep = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL", "TZ", "PYTEST_CURRENT_TEST")}
 os.environ.clear()
 os.environ.update(keep)
 os.environ.update(
@@ -159,8 +159,10 @@ class ControlledAgent(AIAgent):
     def __init__(self, *args, **kwargs):
         if fault == "foreign-writer":
             result = subprocess.run(
-                [sys.executable, str(Path(__file__).with_name("foreign_writer.py")),
+                [sys.executable, '-m', 'tests.fixtures.pytest_script',
+                 str(Path(__file__).with_name("foreign_writer.py")),
                  str(ROOT), str(HOME / "state.db"), sid],
+                cwd=ROOT,
                 capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20,
                 check=False,
             )

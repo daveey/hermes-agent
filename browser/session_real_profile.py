@@ -13,7 +13,6 @@ import contextlib
 import json
 import logging
 import os
-import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -111,19 +110,8 @@ def _consent_revoked() -> tuple[None, None]:
 
 
 def _snapshot_cookie_rows(copy_dir: str) -> int:
-    """Unexpired persistent cookies in the snapshot the copy-browser will open (0 when none/unreadable).
-    Session cookies (expiry 0) are left out: a fresh start does not load them, whatever the key."""
-    default = Path(copy_dir) / "Default"
-    db = next((p for p in (default / "Network" / "Cookies", default / "Cookies") if p.is_file()), None)
-    if db is None:
-        return 0
-    now = int((time.time() + _CHROME_EPOCH_OFFSET_S) * 1_000_000)
-    try:
-        with contextlib.closing(sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)) as con:
-            return int(con.execute("SELECT count(*) FROM cookies WHERE expires_utc > ?", (now,)).fetchone()[0])
-    except sqlite3.Error as exc:
-        logger.debug("real-profile: could not count the snapshot's cookies in %s: %s", db, exc)
-        return 0
+    """No raw browser database inspection in the production runtime."""
+    raise RuntimeError('SQLite browser-profile inspection is retired; use an existing CDP browser')
 
 
 def _live_cookie_count(cdp_url: str) -> Optional[int]:

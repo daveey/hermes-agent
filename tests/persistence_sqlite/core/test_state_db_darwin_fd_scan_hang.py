@@ -21,8 +21,8 @@ import struct
 import threading
 import time
 
-from persistence.sqlite._state import dbfile
-from persistence.sqlite._state.dbfile import (
+from tests._fixtures.persistence_sqlite._state import dbfile
+from tests._fixtures.persistence_sqlite._state.dbfile import (
     _DARWIN_FD_INO_OFFSET,
     _DARWIN_FD_PATH_OFFSET,
     _DARWIN_FD_DEV_OFFSET,

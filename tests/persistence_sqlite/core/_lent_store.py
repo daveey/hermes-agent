@@ -1,7 +1,7 @@
 """A store handle served through a store holder the test already holds."""
 
 from persistence import ProfileScope
-from persistence.sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite import SQLiteBackend
 
 
 def lent_store(holder):

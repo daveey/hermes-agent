@@ -5,7 +5,6 @@ import re
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
-import sqlite3
 import uuid
 
 from gateway.config import Platform
@@ -93,8 +92,8 @@ def _seen_storage_refusal(key) -> bool:
 _STORAGE_TRACEBACKS = set()
 
 
-def _log_storage_failure(profile, method, session_id, exc: sqlite3.Error | PersistenceError) -> None:
-    """Keep SQLite's diagnostic at the gateway while its wire error stays retryable.
+def _log_storage_failure(profile, method, session_id, exc: PersistenceError) -> None:
+    """Keep the store's diagnostic at the gateway while its wire error stays retryable.
 
     Clients retry on ``storage_unavailable``, so, like ``_log_refusal``, a retrying client must not
     flood the log: every failure keeps one line with its cause, the traceback comes once per method
@@ -427,7 +426,7 @@ class AuthorityConnection:
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
                 'code': getattr(exc, 'wire_code', 4001), 'message': getattr(exc, 'wire_message', exc.reason),
                 'data': _refusal_data(exc)}}
-        except (sqlite3.Error, *STORE_FAILURES) as exc:
+        except STORE_FAILURES as exc:
             _log_storage_failure(getattr(self.actor, 'profile_id', None), method,
                                  params.get('session_id'), exc)
             return {'jsonrpc': '2.0', 'id': rid, 'error': {

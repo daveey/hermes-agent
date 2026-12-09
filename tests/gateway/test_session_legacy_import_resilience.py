@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
-from persistence.sqlite.gateway.routing import SQLiteRoutingRepository
+from tests._fixtures.persistence_sqlite.gateway.routing import SQLiteRoutingRepository
 
 
 def _valid_entry(session_key: str, session_id: str) -> dict:

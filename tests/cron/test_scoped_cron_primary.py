@@ -1,6 +1,8 @@
 """Cron opt-in is independent of other Aurora stores and home-scoped."""
 from __future__ import annotations
 
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
+
 import json
 import os
 import sqlite3
@@ -60,10 +62,10 @@ def test_scoped_selection_still_requires_matching_receipt(home, monkeypatch):
     config = primary_config(home)
     assert config is not None
     receipt = home / "cron-aurora-primary.json"
-    with pytest.raises(sqlite3.OperationalError, match="receipt"):
+    with pytest.raises(StoreUnavailable, match="receipt"):
         live_primary_config(home)
     receipt.write_text(json.dumps({"version": 1, "scope": "foreign"}))
-    with pytest.raises(sqlite3.OperationalError, match="receipt"):
+    with pytest.raises(StoreUnavailable, match="receipt"):
         live_primary_config(home)
     receipt.write_text(json.dumps({"version": 1, "scope": config.scope}))
     assert live_primary_config(home) == config
@@ -74,7 +76,7 @@ def test_scoped_selection_still_requires_matching_receipt(home, monkeypatch):
 def test_invalid_cron_declaration_refuses_not_global_fallback(home, monkeypatch):
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     monkeypatch.setenv("HERMES_AURORA_CRON", "typo")
-    with pytest.raises(sqlite3.OperationalError, match="HERMES_AURORA_CRON"):
+    with pytest.raises(StoreUnavailable, match="HERMES_AURORA_CRON"):
         primary_config(home)
 
 
@@ -84,7 +86,7 @@ def test_pending_or_malformed_phase_refuses(home, monkeypatch, phase):
     selected = primary_config(home)
     (home / "cron-aurora-primary.json").write_text(json.dumps(
         {"version": 1, "scope": selected.scope, "phase": phase}))
-    with pytest.raises(sqlite3.OperationalError, match="catch-up"):
+    with pytest.raises(StoreUnavailable, match="catch-up"):
         live_primary_config(home)
 
 
@@ -93,7 +95,7 @@ def test_duplicate_receipt_keys_refuse(home, monkeypatch):
     selected = primary_config(home)
     (home / "cron-aurora-primary.json").write_text(
         '{"version":1,"scope":"foreign","scope":' + json.dumps(selected.scope) + '}')
-    with pytest.raises(sqlite3.OperationalError, match="receipt"):
+    with pytest.raises(StoreUnavailable, match="receipt"):
         live_primary_config(home)
 
 

@@ -21,6 +21,18 @@ _TURN_WORKER_PREFIXES = ("prompt-submit-", "prompt-turn-")
 
 
 @pytest.fixture(autouse=True)
+def _api_auxiliary_documents(monkeypatch):
+    """Peer API protocol tests own offline documents, like gateway adapter tests.
+
+    Their session/room stores remain independent; CP document CAS and durability
+    are exercised by the dedicated Aurora API store tests.
+    """
+    from tests.gateway.aurora_api_fixture import install
+
+    install(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
 def _join_leaked_turn_workers(monkeypatch):
     """Join the turn workers a test's prompt.submit started, before its patches undo.
 

@@ -9,9 +9,11 @@ Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached late-
 from __future__ import annotations
 
 import json
+
 import os
-import sqlite3
+
 import time
+
 from typing import TYPE_CHECKING, Any, Optional
 
 import hermes_cli.kanban_db as _kb
@@ -19,13 +21,13 @@ import hermes_cli.kanban_db as _kb
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Attachment, Comment, Task
 
-# build_worker_context() caps, sized for a ~100k-char prompt with headroom.
-_CTX_MAX_PRIOR_ATTEMPTS = 10      # most recent N prior runs shown in full
 _CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
-_CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
-_CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
-_CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
 
+_CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
+
+_CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
+
+_CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
     """``just now`` / ``18h ago`` / ``3d ago``; "" for a missing/invalid ts. An LLM
@@ -46,7 +48,6 @@ def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
         return f"{delta // 3600}h ago"
     return f"{delta // 86400}d ago"
 
-
 def _ctx_cap(s: Optional[str], limit: int = _CTX_MAX_FIELD_BYTES) -> str:
     """Truncate to ``limit`` chars with a visible ellipsis."""
     if not s:
@@ -56,13 +57,11 @@ def _ctx_cap(s: Optional[str], limit: int = _CTX_MAX_FIELD_BYTES) -> str:
         return s
     return s[:limit] + f"… [truncated, {len(s) - limit} chars omitted]"
 
-
 def _ctx_stamp(ts: int, now: int) -> str:
     """``YYYY-MM-DD HH:MM`` plus a relative age when one is available."""
     disp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
     age = _relative_age(ts, now)
     return f"{disp}, {age}" if age else disp
-
 
 def _ctx_metadata_line(metadata: Any) -> Optional[str]:
     if not metadata:
@@ -71,7 +70,6 @@ def _ctx_metadata_line(metadata: Any) -> Optional[str]:
         return f"_metadata_: `{_ctx_cap(json.dumps(metadata, ensure_ascii=False, sort_keys=True))}`"
     except Exception:
         return None
-
 
 def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
     """Keep the newest ``cap`` items; describe the omitted head, if any."""
@@ -82,7 +80,6 @@ def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
         f"_({omitted} earlier {noun}{'s' if omitted != 1 else ''} "
         f"omitted; showing most recent {cap})_"
     )
-
 
 def _ctx_header(lines: list[str], task: Task) -> None:
     lines.append(f"# Kanban task {task.id}: {task.title}")
@@ -108,7 +105,6 @@ def _ctx_header(lines: list[str], task: Task) -> None:
         lines.append(_ctx_cap(task.body, _CTX_MAX_BODY_BYTES))
         lines.append("")
 
-
 def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
     """Absolute on-disk paths so the worker's file tools read them directly
     (remote terminal backends need the attachments dir mounted)."""
@@ -126,96 +122,14 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
         lines.append(f"- `{att.filename}`{ctype}{size_str} → `{att.stored_path}`")
     lines.append("")
 
+def _ctx_prior_attempts(lines: list[str], conn: Any, task_id: str, now: int) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
-def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int) -> None:
-    """Closed runs on this task (the active run is this worker), newest
-    ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
-    all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
-    shown, omitted_note = _ctx_tail(all_prior, _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
-    if not shown:
-        return
-    first_shown_idx = len(all_prior) - len(shown) + 1
-    lines.append("## Prior attempts on this task")
-    if omitted_note:
-        lines.append(omitted_note)
-    for offset, run in enumerate(shown):
-        profile = run.profile or "(unknown)"
-        outcome = run.outcome or run.status
-        lines.append(
-            f"### Attempt {first_shown_idx + offset} — {outcome} ({profile}, {_ctx_stamp(run.started_at, now)})"
-        )
-        if run.summary and run.summary.strip():
-            lines.append(_ctx_cap(run.summary))
-        if run.error and run.error.strip():
-            lines.append(f"_error_: {_ctx_cap(run.error)}")
-        meta_line = _ctx_metadata_line(run.metadata)
-        if meta_line:
-            lines.append(meta_line)
-        lines.append("")
+def _ctx_parent_results(lines: list[str], conn: Any, task_id: str, now: int) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
-
-def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int) -> None:
-    """Done-parent handoffs: newest ``completed`` run's summary+metadata,
-    falling back to ``task.result`` for pre-runs-table data. Stamped with a
-    relative age so the worker re-verifies stale upstream results."""
-    parent_rows = conn.execute(
-        "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task_id,),
-    ).fetchall()
-    wrote_header = False
-    for pid in (r["parent_id"] for r in parent_rows):
-        pt = _kb.get_task(conn, pid)
-        if not pt or pt.status != "done":
-            continue
-        runs = [r for r in _kb.list_runs(conn, pid) if r.outcome == "completed"]
-        runs.sort(key=lambda r: r.started_at, reverse=True)
-        run = runs[0] if runs else None
-        if not wrote_header:
-            lines.append("## Parent task results")
-            lines.append(
-                "_Handoffs from upstream tasks, captured when each parent "
-                "completed (see age below). These are point-in-time "
-                "snapshots, not live state — if a result drives your "
-                "current work and it's not recent, re-verify against the "
-                "source before acting on it as current._"
-            )
-            wrote_header = True
-        done_ts = run.ended_at if run is not None and run.ended_at else (pt.completed_at or None)
-        age = _relative_age(done_ts, now)
-        lines.append(f"### {pid}" + (f" (completed {age})" if age else ""))
-        if run is not None and run.summary and run.summary.strip():
-            lines.append(_ctx_cap(run.summary))
-        elif pt.result:
-            lines.append(_ctx_cap(pt.result))
-        else:
-            lines.append("(no result recorded)")
-        meta_line = _ctx_metadata_line(run.metadata) if run is not None else None
-        if meta_line:
-            lines.append(meta_line)
-        lines.append("")
-
-
-def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, now: int) -> None:
-    """The assignee's 5 most recent completed runs on OTHER tasks — implicit
-    role continuity without wiring anything into SOUL.md / MEMORY.md."""
-    if not task.assignee:
-        return
-    role_rows = conn.execute(
-        "SELECT t.id, t.title, r.summary, r.ended_at "
-        "FROM task_runs r JOIN tasks t ON r.task_id = t.id "
-        "WHERE r.profile = ? AND r.task_id != ? "
-        "  AND r.outcome = 'completed' "
-        "ORDER BY r.ended_at DESC LIMIT 5", (task.assignee, task.id),
-    ).fetchall()
-    if not role_rows:
-        return
-    lines.append(f"## Recent work by @{task.assignee}")
-    for row in role_rows:
-        first = _kb._first_line(row["summary"], 200) or "(no summary)"
-        lines.append(
-            f"- {row['id']} — {row['title']} ({_ctx_stamp(_kb._to_epoch(row['ended_at']) or 0, now)}): {first}"
-        )
-    lines.append("")
-
+def _ctx_role_history(lines: list[str], conn: Any, task: Task, now: int) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
 def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
     """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from

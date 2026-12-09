@@ -11,16 +11,16 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.errors import CompressionSessionClosedError
-from persistence.sqlite.conversation._store import messages as messages_store
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.errors import CompressionSessionClosedError
+from tests._fixtures.persistence_sqlite.conversation._store import messages as messages_store
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     append_messages_batch,
     get_messages,
     message_count,
 )
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 

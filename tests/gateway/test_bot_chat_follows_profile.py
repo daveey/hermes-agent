@@ -526,7 +526,7 @@ async def test_a_busy_first_open_leaves_adoption_to_the_next_open_on_that_connec
             refused.append(ids)
             raise AuthorityRefusal('session_busy')
         return real(holder, conn, ids)
-    monkeypatch.setattr('persistence.sqlite.authority._runtime_guards.require_idle', busy_once)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._runtime_guards.require_idle', busy_once)
     desktop = AuthorityConnection(authority, object(), {'user_id': 'human'})
     try:
         ref, _params = _frozen_bot_chat(authority, owner.actor, home)
@@ -648,7 +648,7 @@ async def test_an_mcp_reload_keeps_a_busy_first_opens_adoption_pending(home, mon
             refused.append(ids)
             raise AuthorityRefusal('session_busy')
         return real(holder, conn, ids)
-    monkeypatch.setattr('persistence.sqlite.authority._runtime_guards.require_idle', busy_once)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._runtime_guards.require_idle', busy_once)
     desktop = AuthorityConnection(authority, object(), {'user_id': 'human'})
     try:
         ref, _params = _frozen_bot_chat(authority, owner.actor, home)

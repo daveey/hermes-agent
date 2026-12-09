@@ -488,14 +488,13 @@ def _kb_stray_delegate_keys(session: dict, session_key: str) -> tuple:
     subscribed the card under the child's id, so its completions went to the subagent (#150198)."""
     if (cached := session.get("_kanban_stray_keys")) is not None:
         return cached
-    import sqlite3
     from persistence.core.errors import PermanentStoreError, StoreUnavailable, TransientStoreError
     try:
         with _session_db(session) as db, _persistence_for(db) as persistence:
             if persistence is None:
                 return ()  # store unavailable: not cached, so a later poll retries
             keys = persistence.lineage.delegate_descendant_ids(session_key)
-    except (sqlite3.Error, TransientStoreError, PermanentStoreError, StoreUnavailable) as exc:
+    except (TransientStoreError, PermanentStoreError, StoreUnavailable) as exc:
         # busy/locked store: not cached, so a later poll retries
         _notif_log_failure("kanban stray-subscription lookup failed", exc)
         return ()
@@ -506,15 +505,15 @@ def _kb_stray_delegate_keys(session: dict, session_key: str) -> tuple:
 def _kb_reclaim_stray_subs(_kbn, slug: str, session_key: str, stray: tuple) -> bool:
     """Re-key ``tui`` subscriptions bound to this session's own subagents back onto it. True when the board is
     clean afterwards (nothing to move, or moved); False on a DB error so the caller retries next poll."""
-    import sqlite3
     from hermes_cli import kanban_db_connect as _kbc
+    from persistence.core.errors import PersistenceError
     try:
         if not any(_kbn.count_notify_subs(board=slug, platform="tui", chat_id=k) for k in stray):
             return True
         with contextlib.closing(_kbc.connect(board=slug)) as conn:
             _kbn.retarget_notify_subs(conn, platform="tui", from_chat_ids=stray, to_chat_id=session_key)
         return True
-    except sqlite3.Error as exc:  # busy/locked board: the caller retries next poll
+    except PersistenceError as exc:  # busy/locked board: the caller retries next poll
         _notif_log_failure(f"kanban stray-subscription reclaim failed on {slug}", exc)
         return False
 

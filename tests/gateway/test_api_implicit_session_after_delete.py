@@ -131,10 +131,10 @@ async def test_an_idempotency_key_retry_keeps_its_deleted_session(api, owner, se
 async def test_a_store_that_cannot_answer_the_lookup_returns_an_openai_error(api, owner, served, monkeypatch, stream):
     """A busy or unreadable store is retryable: 503 ``storage_unavailable`` with Retry-After, the
     same verdict ``store_error_response`` gives every other admission door, never the raw error."""
-    import sqlite3
+    from persistence.core.errors import StoreUnavailable
 
     def unreadable(*_a, **_k):
-        raise sqlite3.OperationalError('disk I/O error')
+        raise StoreUnavailable('disk I/O error')
 
     monkeypatch.setattr('gateway.session_api.implicit_api_session', unreadable)
     async with TestClient(TestServer(_app(api))) as client:

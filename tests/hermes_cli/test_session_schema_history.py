@@ -1,4 +1,4 @@
-"""The admin's column history (``persistence.sqlite.admin._schema_history``) must track SCHEMA_SQL.
+"""The admin's column history (``tests._fixtures.persistence_sqlite.admin._schema_history``) must track SCHEMA_SQL.
 
 The page-level salvage lane infers a salvaged store's physical column order
 from this history. If a column is added to SCHEMA_SQL without an event here,
@@ -12,7 +12,7 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite.admin import _schema_history as history
+from tests._fixtures.persistence_sqlite.admin import _schema_history as history
 from tests.fixtures.storage_holder import schema_sql
 
 

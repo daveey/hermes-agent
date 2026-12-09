@@ -2,7 +2,7 @@
 
 Regression for #118026: the module gated only on ``ImportError``, so a Windows install whose
 venv has some other module importable as ``fcntl`` (stock CPython for Windows ships none) hit an
-unguarded ``fcntl.F_RDLCK`` read at import time. ``persistence.sqlite._holder`` imports this module at
+unguarded ``fcntl.F_RDLCK`` read at import time. ``tests._fixtures.persistence_sqlite._holder`` imports this module at
 module level, so the ``AttributeError`` killed every importer — ``hermes serve`` (Desktop backend
 "exited before port announcement (1)"), ``hermes doctor``, the gateway, cron — before
 ``supported()`` existed to report the guard as unavailable.
@@ -20,14 +20,14 @@ import pytest
 
 def _reimport_with_fcntl(monkeypatch, stub: types.ModuleType | None):
     """Import the guard fresh with ``fcntl`` replaced (or absent), leaving sys.modules clean."""
-    monkeypatch.delitem(sys.modules, "persistence.sqlite._state.lockguard", raising=False)
+    monkeypatch.delitem(sys.modules, "tests._fixtures.persistence_sqlite._state.lockguard", raising=False)
 
     if stub is None:
         monkeypatch.setitem(sys.modules, "fcntl", None)  # import fcntl -> ImportError
     else:
         monkeypatch.setitem(sys.modules, "fcntl", stub)
 
-    return importlib.import_module("persistence.sqlite._state.lockguard")
+    return importlib.import_module("tests._fixtures.persistence_sqlite._state.lockguard")
 
 
 def _windows_fcntl_lookalike() -> types.ModuleType:

@@ -15,8 +15,8 @@ import pytest
 from gateway.config import GatewayConfig
 from gateway.session import SessionEntry, SessionStore
 from gateway.session_selected_routing import SelectedRoute, SelectedRouting
-from persistence.aurora._local import LocalCoordination
-from persistence.aurora._routing import AuroraRouting
+from tests.persistence.aurora.legacy._local import LocalCoordination
+from tests.persistence.aurora.legacy._routing import AuroraRouting
 from persistence.core.errors import AuthorityRefusal, PersistenceError, StoreUnavailable
 from persistence_assembly import Persistence, profile_scope
 from tests.persistence.aurora import test_origin_source as helpers
@@ -75,6 +75,30 @@ def mixed(retained):
     pin.close()
     source.close()
     r.local.close()
+
+
+def test_installed_valid_selection_opens_retained_source_and_closes_handles(mixed, monkeypatch):
+    from gateway.session_selected_routing import open_selected_routing
+    from persistence.aurora.coordination_cp.transaction import Owner
+    from persistence.migrations.retained_coordination import RetainedCoordinationSource
+    m = mixed
+    m.physical.runtime = SimpleNamespace(current_epoch=lambda: 605)
+    m.physical.close = Mock()
+    monkeypatch.setattr('persistence_assembly.open_persistence', Mock(return_value=m.physical))
+    monkeypatch.setattr('persistence_assembly.profile_scope', lambda: profile_scope(home=m.r.local.home))
+    monkeypatch.setattr(Owner, 'existing', classmethod(lambda cls, root, scope: m.r.owner))
+    config = GatewayConfig(sessions_dir=m.r.local.home / 'sessions', selected_routing=[
+        dict(session_id=m.r.sid, session_key=m.r.route, source_epoch=7)])
+    with open_selected_routing(config) as selected:
+        assert selected is not None
+        assert isinstance(selected.source, RetainedCoordinationSource)
+        assert selected.source.read_only
+        assert selected.epoch == 605
+        assert set(selected.load()) == {m.r.route}
+        m.physical.close.assert_not_called()
+    m.physical.close.assert_called_once_with()
+    with pytest.raises(StoreUnavailable, match='closed'):
+        selected.source.read(lambda conn: None, default=None)
 
 
 def source_rows(m):

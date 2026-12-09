@@ -125,8 +125,8 @@ def test_a_kanban_custom_provider_override_stays_on_the_profiles_endpoint(tmp_pa
     from types import SimpleNamespace
     from gateway.session_contract import SessionActor
     from gateway.session_kanban import build_kanban_policy
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
+    from tests._fixtures.kanban_sqlite.kanban_db_connect import connect
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
@@ -196,3 +196,8 @@ async def test_adopting_a_legacy_custom_row_recovers_the_entry_serving_its_model
     finally:
         await owner.close()
         store.close_all_db_handles()
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

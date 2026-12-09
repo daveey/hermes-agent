@@ -238,7 +238,7 @@ def test_legacy_transport_clients_need_no_headers_keyword():
 
 @pytest.mark.parametrize("kind", ["sqlite", "in_memory"])
 def test_local_completion_repository_is_explicitly_unsupported(tmp_path, kind):
-    from persistence.sqlite import SQLiteBackend
+    from tests._fixtures.persistence_sqlite import SQLiteBackend
     from tests.contracts._reference import InMemoryBackend
     backend = (SQLiteBackend({str(tmp_path): tmp_path / "state.db"})
                if kind == "sqlite" else InMemoryBackend())

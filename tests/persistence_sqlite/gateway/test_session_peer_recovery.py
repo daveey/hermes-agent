@@ -5,10 +5,10 @@ import sqlite3
 import pytest
 
 from persistence import ProfileScope
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite._schema import _heal_gateway_routing_pk
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite._schema import _heal_gateway_routing_pk
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session, get_session
 from tests.persistence_sqlite.conftest import store_for
 
 

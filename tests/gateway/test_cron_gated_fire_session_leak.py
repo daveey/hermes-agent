@@ -12,6 +12,11 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.fixtures import cron_sqlite as _cron_oracle
+
+cron_sqlite = _cron_oracle.cron_sqlite
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
+
 from tests.fixtures.storage_holder import policy_key, raw_holder
 from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, write_hermes_home

@@ -5,11 +5,11 @@ import json
 import pytest
 
 from agent.session_activity import ActivityProvenance, build_activity_snapshot
-from persistence.sqlite.conversation._store.compression import get_compression_chain
-from persistence.sqlite.conversation._store.gateway import list_gateway_sessions
-from persistence.sqlite.conversation._store.messages import append_message, resolve_resume_session_id
-from persistence.sqlite.conversation._store.portability import _get_session_rich_rows_batch, list_cron_job_runs
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.compression import get_compression_chain
+from tests._fixtures.persistence_sqlite.conversation._store.gateway import list_gateway_sessions
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, resolve_resume_session_id
+from tests._fixtures.persistence_sqlite.conversation._store.portability import _get_session_rich_rows_batch, list_cron_job_runs
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     clear_session_activity_labels,
     create_session,
     delete_session,
@@ -24,7 +24,7 @@ from persistence.sqlite.conversation._store.sessions import (
     update_session_cwd,
     update_system_prompt,
 )
-from persistence.sqlite.conversation._store.titles import set_session_title
+from tests._fixtures.persistence_sqlite.conversation._store.titles import set_session_title
 
 
 def _activity_snapshot(db, session_id):
@@ -318,7 +318,7 @@ class TestListSessionsRich:
         ],
     )
     def test_rich_list_keeps_legacy_reset_children_visible(self, db, end_reason):
-        from persistence.sqlite._schema_ddl import _ephemeral_child_sql
+        from tests._fixtures.persistence_sqlite._schema_ddl import _ephemeral_child_sql
 
         lane_key = "agent:main:telegram:dm:lane"
         parent_id = f"parent_{end_reason}"

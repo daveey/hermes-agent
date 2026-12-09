@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -43,9 +42,9 @@ def test_delegated_child_kanban_cli_refusal_returns_nonzero_exit_status(tmp_path
     home = tmp_path / "hermes"
     home.mkdir()
 
-    created = _run_hermes(home, "kanban", "create", "exit status probe", "--json")
-    assert created.returncode == 0, created.stderr
-    task_id = json.loads(created.stdout)["id"]
+    # The child guard runs before task lookup; no local board may be created
+    # merely to test a refusal now that Aurora owns storage.
+    task_id = "t_deadbeef"
 
     refused = _run_hermes(
         home,
@@ -58,3 +57,4 @@ def test_delegated_child_kanban_cli_refusal_returns_nonzero_exit_status(tmp_path
 
     assert refused.returncode == 1
     assert "delegate_task" in refused.stderr
+    assert not (home / "kanban.db").exists()

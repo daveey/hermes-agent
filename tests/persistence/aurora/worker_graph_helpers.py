@@ -12,9 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli.control_plane import ControlPlaneClient
-from persistence.aurora._local import LocalCoordination
+from tests.persistence.aurora.legacy._local import LocalCoordination
 from persistence.aurora._transport import AuroraTransport
-from persistence.aurora import _worker_graph as graph
+from tests.persistence.aurora.legacy import _worker_graph as graph
 from persistence.aurora._worker_graph_rows import DOMAINS, TABLES
 
 

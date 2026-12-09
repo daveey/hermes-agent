@@ -1,12 +1,13 @@
 """Graph identity is completion history, not prerequisite edges."""
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import json
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_graph import decompose_triage_task
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite.kanban_db_graph import decompose_triage_task
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 
 def test_completed_decomposition_survives_retriage(tmp_path, monkeypatch):

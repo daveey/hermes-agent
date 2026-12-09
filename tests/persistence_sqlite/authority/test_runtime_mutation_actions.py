@@ -2,10 +2,10 @@
 import sqlite3
 import pytest
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.authority._mutation import mutate_runtime_session
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 def test_sidebar_edit_is_atomic_and_revision_fenced(store):

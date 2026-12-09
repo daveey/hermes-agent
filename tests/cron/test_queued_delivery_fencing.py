@@ -1,6 +1,11 @@
 """The canonical delivery queue row is the cron run's send: it obeys the same fire-claim fence,
 receipt and settlement rules as a direct send."""
+
+import pytest
+
 from cron import delivery_queue, executions, jobs, scheduler
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_claim_stolen_after_the_ownership_sample_queues_no_ghost_send(tmp_path, monkeypatch):

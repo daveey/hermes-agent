@@ -15,6 +15,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.fixtures import cron_sqlite as cron_oracles
+
+cron_sqlite = cron_oracles.cron_sqlite
 
 import hermes_cli.uninstall as un
 from hermes_cli.steward import (
@@ -137,7 +140,7 @@ def _make_home(tmp_path: Path) -> Path:
     return home
 
 
-def test_run_data_uninstall_removes_electron_userdata(monkeypatch, tmp_path):
+def test_run_data_uninstall_removes_electron_userdata(monkeypatch, tmp_path, cron_sqlite):
     home = _make_home(tmp_path)
     userdata = tmp_path / "electron-userdata"
     userdata.mkdir()
@@ -152,7 +155,7 @@ def test_run_data_uninstall_removes_electron_userdata(monkeypatch, tmp_path):
     assert not userdata.exists()
 
 
-def test_run_data_uninstall_works_on_sealed_trees(monkeypatch, tmp_path):
+def test_run_data_uninstall_works_on_sealed_trees(monkeypatch, tmp_path, cron_sqlite):
     # The whole point of the data mode: no code-removal gate applies.
     home = _make_home(tmp_path)
     (home / "hermes-agent" / "install-stamp.json").write_text(

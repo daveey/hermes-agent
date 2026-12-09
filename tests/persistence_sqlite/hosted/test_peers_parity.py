@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from persistence.sqlite.gateway.hosted_room_peers import SQLiteHostedRoomPeerRepository
+from tests._fixtures.persistence_sqlite.gateway.hosted_room_peers import SQLiteHostedRoomPeerRepository
 from tests.persistence_sqlite.hosted.conftest import NOW
 
 

@@ -37,7 +37,7 @@ def _seed(backend, scope, first_ask: Any = "u1"):
 def _interpose_plan_reads(backend_name: str, repo, monkeypatch, edit: Callable[[list, bool], list]) -> None:
     """Route the rewind plan's two durable reads through ``edit(rows, repaired)``."""
     if backend_name == "sqlite":
-        from persistence.sqlite.conversation._store import rewind as module
+        from tests._fixtures.persistence_sqlite.conversation._store import rewind as module
 
         real = module.get_messages_as_conversation
 
@@ -129,7 +129,7 @@ def test_a_carrier_rewind_without_its_handoff_carries_the_handoff_text(backend_n
     repo.append(S, NewMessage(role="user", content=composite_carrier("old task", "REAL ASK"), timestamp=ts(2)))
     repo.append(S, NewMessage(role="assistant", content="failed", timestamp=ts(3)))
     if backend_name == "sqlite":
-        from persistence.sqlite.conversation._store import rewind as module
+        from tests._fixtures.persistence_sqlite.conversation._store import rewind as module
 
         real = module.rewind_to_message
         monkeypatch.setattr(module, "rewind_to_message", lambda *a, **kw: {**real(*a, **kw), "replacement_message_id": None})

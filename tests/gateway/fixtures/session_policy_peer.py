@@ -184,9 +184,10 @@ def main():
 
 
 if __name__ == '__main__':
+    from tests.fixtures.pytest_process import call_fixture
     status = 0
     try:
-        main()
+        call_fixture(main)
     except BaseException:
         traceback.print_exc()
         status = 1

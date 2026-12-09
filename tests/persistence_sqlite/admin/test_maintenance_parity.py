@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from persistence.sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
 
 
 # ── page statistics ────────────────────────────────────────────────────────

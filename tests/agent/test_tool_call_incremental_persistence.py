@@ -974,7 +974,7 @@ def test_flush_atomic_mixed_repair_and_append_rollback_on_failure(tmp_path, monk
     failure during the batch insert must roll back the assistant update and stamp
     no in-memory markers.
     """
-    from persistence.sqlite.conversation._store import messages as store_messages
+    from tests._fixtures.persistence_sqlite.conversation._store import messages as store_messages
 
     agent = _make_agent()
     db_path = tmp_path / "state.db"

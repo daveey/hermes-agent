@@ -17,8 +17,8 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import session_recovery
-from persistence.sqlite.admin import _schema_history as session_schema_history
-from persistence.sqlite.admin._lost_and_found import (
+from tests._fixtures.persistence_sqlite.admin import _schema_history as session_schema_history
+from tests._fixtures.persistence_sqlite.admin._lost_and_found import (
     STUB_TITLE_PREFIX,
     _cli_recover_attempts,
     classify_lost_and_found_row,
@@ -31,8 +31,8 @@ from hermes_cli.session_recovery import (
     SessionRecoverySourceError,
     recover_session_database,
 )
-from persistence.sqlite.admin import _recovery
-from persistence.sqlite.admin._recovery import _probe_populated_edge
+from tests._fixtures.persistence_sqlite.admin import _recovery
+from tests._fixtures.persistence_sqlite.admin._recovery import _probe_populated_edge
 from persistence.conversation.sessions import SessionQuery, SessionWindow
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -43,7 +43,7 @@ from tests.hermes_cli.test_session_recovery import (
 )
 
 
-from persistence.sqlite.admin._lost_and_found import find_sqlite3_cli
+from tests._fixtures.persistence_sqlite.admin._lost_and_found import find_sqlite3_cli
 
 # .recover needs a sqlite3 shell built with sqlite_dbpage — PATH presence
 # alone is not enough (Ubuntu CI ships a build without it).
@@ -238,7 +238,7 @@ def test_unreadable_schema_without_cli_names_the_sqlite3_requirement(
     output = tmp_path / "schemaless-recovered.db"
     _make_schema_unreadable_source(source)
 
-    from persistence.sqlite.admin import _lost_and_found as laf
+    from tests._fixtures.persistence_sqlite.admin import _lost_and_found as laf
 
     monkeypatch.setattr(laf, "find_sqlite3_cli", lambda: None)
     with pytest.raises(SessionRecoverySourceError) as excinfo:
@@ -1183,7 +1183,7 @@ def test_recovery_lane_refuses_to_verify_when_rows_matched_no_layout(
     """Wiring: ``unrecognized_layout_rows`` from the mapper must reach the
     verifier — once the recognised rows map correctly, the all-rows
     timestamp gate cannot see a few positionally guessed ones."""
-    from persistence.sqlite.admin import _lost_and_found as lf_module
+    from tests._fixtures.persistence_sqlite.admin import _lost_and_found as lf_module
 
     real = lf_module.map_lost_and_found_rows
 

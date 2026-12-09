@@ -4,9 +4,9 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite import _holder, _schema
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite import _holder, _schema
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 from persistence_assembly import profile_scope
 from tests.fixtures.storage_holder import omit_session_list_revision
 
@@ -23,7 +23,7 @@ def db(tmp_path):
 class TestSchemaInit:
     def test_wal_mode(self, db):
         """Prefer WAL on fixed SQLite; DELETE on WAL-reset-vulnerable builds (#69784)."""
-        from sqlite_support import is_sqlite_wal_reset_vulnerable
+        from tests._fixtures.sqlite_support import is_sqlite_wal_reset_vulnerable
 
         cursor = db._conn.execute("PRAGMA journal_mode")
         mode = cursor.fetchone()[0].lower()
@@ -66,7 +66,7 @@ class TestSchemaInit:
         This is the architectural invariant: SCHEMA_SQL declares the
         desired schema, _reconcile_columns ensures it matches reality.
         """
-        from persistence.sqlite._schema_ddl import SCHEMA_SQL
+        from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_SQL
 
         expected = _schema._parse_schema_columns(SCHEMA_SQL, db.db_path.parent)
         for table_name, declared_cols in expected.items():
@@ -106,7 +106,7 @@ class TestAsyncDelegationsSchemaAgreement:
     def _canonical_shape(self):
         ref = __import__("sqlite3").connect(":memory:")
         try:
-            from persistence.sqlite._schema_ddl import SCHEMA_SQL
+            from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_SQL
 
             ref.executescript(SCHEMA_SQL)
             return self._table_info(ref), {
@@ -130,7 +130,7 @@ class TestAsyncDelegationsSchemaAgreement:
         pre-existing delegation row that must survive every opening order."""
         import sqlite3
 
-        from persistence.sqlite._schema_ddl import SCHEMA_SQL
+        from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_SQL
 
         legacy_sql = SCHEMA_SQL.replace(
             "    origin_session_id TEXT NOT NULL DEFAULT ''\n", ""

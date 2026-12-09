@@ -8,9 +8,12 @@ through `agent.secret_scope.get_secret`, which resolves the job-owning
 profile's scope installed by run_one_job for the whole execute→deliver span.
 """
 
+
 import pytest
 
 from agent import secret_scope
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

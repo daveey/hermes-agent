@@ -9,13 +9,13 @@ from types import SimpleNamespace
 import pytest
 
 from persistence.authority.coordination import HandoffStatus, TURN_LEASE_SWEEP_GRACE_SECONDS
-from persistence.aurora import _worker_graph as sql_oracle
-from persistence.aurora._coordination import AuroraCoordination, _ensure_hygiene_table
+from tests.persistence.aurora.legacy import _worker_graph as sql_oracle
+from tests.persistence.aurora.legacy._coordination import AuroraCoordination, _ensure_hygiene_table
 from persistence.aurora.coordination_cp.hygiene import CPHygiene
 from persistence.aurora.coordination_cp.profile_graph import EXTRA_TABLES, PROFILE_DOMAINS, ProfileTransaction
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, Owner
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
 from tests.persistence.aurora import test_cp_profile_identity as profile
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
@@ -41,7 +41,7 @@ def cp(owned_graph, monkeypatch):
     owned_graph.dead = set()
     monkeypatch.setattr('persistence.aurora.coordination_cp.hygiene.time.time', lambda: 42.0)
     monkeypatch.setattr('persistence.aurora.coordination_cp.hygiene.holder_process_is_dead', lambda h: h in owned_graph.dead)
-    monkeypatch.setattr('persistence.aurora._coordination.holder_process_is_dead', lambda h: h in owned_graph.dead)
+    monkeypatch.setattr('tests.persistence.aurora.legacy._coordination.holder_process_is_dead', lambda h: h in owned_graph.dead)
     return owned_graph
 
 

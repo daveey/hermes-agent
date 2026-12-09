@@ -7,25 +7,15 @@ and recorded working directory instead.
 from __future__ import annotations
 
 import os
-import sqlite3
 from pathlib import Path
+from typing import NoReturn
+
+from persistence import CapabilityUnsupported
 
 
-def connect_tracked_readonly(path: Path | str, *, timeout: float = 5.0) -> sqlite3.Connection:
-    """Open an existing filesystem database read-only, tracked until its descriptors close.
-
-    Delegates to core's SQLite lifecycle tracker so byte probes cannot cancel this process's
-    SQLite locks. Accepts a path, not a SQLite URI; missing databases are never created.
-    ``timeout`` is SQLite's busy timeout in seconds. The caller must close the connection
-    (``contextlib.closing`` also works); SQLite's transaction context manager does not close it.
-    Opening runs no schema reads, writes or generation repair, including for a deleted WAL.
-    This is a low-level connection, not session-store authorization or generation validation.
-    """
-    from hermes_cli.sqlite_safe_read import connect_tracked
-
-    resolved = Path(path).resolve()
-    return connect_tracked(resolved.as_uri() + "?mode=ro", tracking_path=resolved,
-                           uri=True, timeout=timeout)
+def connect_tracked_readonly(path: Path | str, *, timeout: float = 5.0) -> NoReturn:
+    """Refuse the legacy SQL reader API. Session data requires a typed repository."""
+    raise CapabilityUnsupported("connect_tracked_readonly (legacy SQLite extension)")
 
 
 def _active_policy():

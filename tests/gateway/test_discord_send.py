@@ -9,6 +9,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from gateway.config import PlatformConfig
+import tests.gateway.test_api_aurora_stores as _api_store_fixtures
+
+documents = _api_store_fixtures.documents
 
 
 def _ensure_discord_mock():
@@ -50,7 +53,7 @@ from plugins.platforms.discord.adapter import DiscordAdapter
 
 @pytest.mark.asyncio
 async def test_send_rejects_whitespace_and_records_failed_final_reply(
-    caplog, monkeypatch, tmp_path
+    caplog, monkeypatch, tmp_path, documents
 ):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("DISCORD_MISSED_MESSAGE_BACKFILL", "true")
@@ -73,13 +76,11 @@ async def test_send_rejects_whitespace_and_records_failed_final_reply(
     assert result.error == "Refusing to send empty message"
     get_channel.assert_not_called()
     channel.send.assert_not_awaited()
-    row = adapter._with_discord_recovery_db(
-        lambda conn: conn.execute(
-            "SELECT status, replied, outage_response, response_message_id "
-            "FROM discord_messages WHERE message_id='123'"
-        ).fetchone()
+    state = json.loads(documents[0].entries["discord.recovery.v1"])["data"]
+    row = state["messages"]["123"]
+    assert (row["status"], row["replied"], row["outage_response"], row.get("response_message_id")) == (
+        "failed", 0, 0, None,
     )
-    assert tuple(row) == ("failed", 0, 0, None)
     assert "Dropped empty message to chat=555" in caplog.text
 
 

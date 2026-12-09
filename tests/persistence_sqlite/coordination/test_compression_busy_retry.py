@@ -21,10 +21,10 @@ import time
 
 import pytest
 
-from persistence.sqlite._state.errors import CompressionSessionBusyError
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.messages import append_message, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._state.errors import CompressionSessionBusyError
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture

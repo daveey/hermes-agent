@@ -4,8 +4,8 @@ import pytest
 
 import session_retention
 from persistence.housekeeping.maintenance import PruneCriteria
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session, get_session, list_sessions_rich, set_session_archived, set_session_hidden,
 )
 

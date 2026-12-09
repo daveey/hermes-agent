@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.turn_facade_lease import DurableTurnLease
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 

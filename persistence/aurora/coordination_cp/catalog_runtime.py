@@ -11,7 +11,7 @@ from ...authority.bindings import cron_run_from_request, legacy_cron_run_job
 from ...authority.vocabulary import CRON_PRINCIPAL_ID
 from ...conversation.sessions import (CronRunEntry, CronRunIdentity, LiveListingFacts,
     LiveListingRow, PendingAdmissionRef)
-from ...sqlite.conversation.sessions import _list_entry, _recency_entry
+from persistence.conversation.session_records import _list_entry, _recency_entry
 from .._worker_graph_rows import bad
 from .catalog_counts import _cwd
 from .catalog_listing import CatalogListing

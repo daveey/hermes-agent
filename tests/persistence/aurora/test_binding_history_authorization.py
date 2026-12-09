@@ -49,7 +49,7 @@ def test_unbound_history_is_authorized_without_claim_or_write(cp):
 @pytest.mark.parametrize('native', [None, False, True])
 def test_original_complete_authorization_oracle(cp, source, user, native):
     from persistence.authority.runtime import HistoryActor
-    from persistence.sqlite.authority._binding_history import authorize_history_read
+    from tests._fixtures.persistence_sqlite.authority._binding_history import authorize_history_read
     value = row(source=source, user_id=user, profile_name=None)
     conn = _connect(':memory:')
     conn.row_factory = sqlite3.Row

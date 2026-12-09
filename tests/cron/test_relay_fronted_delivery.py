@@ -14,6 +14,7 @@ Bug report: a deployment where Discord is fronted by the relay connector
    deliberately NOT natively enabled (its credential lives in the connector).
 """
 
+
 import asyncio
 from concurrent.futures import Future
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,6 +25,8 @@ from cron import scheduler as sched
 from cron.scheduler import _deliver_result, _resolve_delivery_targets
 from cron.scheduler_delivery import _get_home_target_chat_id, _get_home_target_thread_id
 from gateway.config import HomeChannel, Platform
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _gateway_config_with_home(platform=Platform.DISCORD, chat_id="1517373704248758474",

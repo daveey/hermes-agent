@@ -1,6 +1,6 @@
 """The SQLite backend's get_recent_session_model_route picks the newest route deterministically on equal last_seen."""
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session, get_recent_session_model_route
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_recent_session_model_route
 
 
 def test_recent_route_tie_on_last_seen_prefers_later_row(tmp_path):

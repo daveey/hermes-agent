@@ -59,3 +59,10 @@ def test_rename_and_archive(tmp_path):
 
 
 
+
+import tests._fixtures.local_stores as _local_projects_fixtures
+local_projects = _local_projects_fixtures.local_projects
+
+@pytest.fixture(autouse=True)
+def _local_projects_oracle(local_projects):
+    pass

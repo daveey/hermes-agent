@@ -52,7 +52,7 @@ def _legacy_inline_fts_store(db_path):
 
 
 def _vacuum_fails(monkeypatch):
-    from persistence.sqlite.admin import SQLiteStoreAdmin
+    from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
 
     def vacuum(self):
         raise sqlite3.OperationalError("database is locked")
@@ -138,8 +138,16 @@ def test_redirected_null_stdin_is_unattended_on_every_os(tmp_path):
     _old_ended_session(home / "state.db")
     root = str(Path(__file__).resolve().parents[2])
     env = {**os.environ, "HERMES_HOME": str(home), "PYTHONPATH": root}
-    proc = subprocess.run([sys.executable, "-m", "hermes_cli.main", "sessions", "delete", "s-old"], cwd=root,
+    # The child's pytest item owns the SQLite parity fixture and asserts the real
+    # CLI exit status. An ordinary production CLI must instead select Aurora.
+    peer = str(Path(root) / "tests/hermes_cli/fixtures/sessions_stdin_peer.py")
+    proc = subprocess.run([sys.executable, peer], cwd=root,
                           env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=120, check=False)
-    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Pass --yes" in proc.stdout
+    raw = sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True)
+    try:
+        assert raw.execute("SELECT id FROM sessions").fetchall() == [("s-old",)]
+    finally:
+        raw.close()

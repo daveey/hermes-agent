@@ -5,7 +5,7 @@ import pytest
 
 from persistence.authority.coordination import CoordinationRepository
 from persistence.authority.subagents import SubagentLedger, SubagentState, SubagentWrite
-from persistence.aurora._coordination import AuroraCoordination
+from tests.persistence.aurora.legacy._coordination import AuroraCoordination
 from persistence.aurora.coordination_cp.coordination import CPCoordination
 from persistence.core.errors import PersistenceError
 from tests.persistence.aurora import test_cp_hygiene as hygiene

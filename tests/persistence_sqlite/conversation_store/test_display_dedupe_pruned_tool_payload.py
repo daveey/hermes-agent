@@ -15,13 +15,13 @@ import json
 import pytest
 
 from hermes_cli.session_export import to_legacy_export_dict
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_messages_batch,
     archive_and_compact,
     get_messages,
     get_messages_as_conversation,
 )
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture()

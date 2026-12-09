@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from ...authority.runtime import GenerationPick, GenerationRow, PinnedIdentity
 from ...core.errors import AuthorityRefusal
-from ...sqlite.conversation._store.retirement import RETIRED_PREFIX
-from ...sqlite.conversation._store.terminal import identity_key
+from persistence.authority.metadata_keys import RETIRED_PREFIX
+from persistence.authority.terminal import identity_key
 from .._worker_graph_rows import DOMAINS, bad, clocks
 from .binding_rows import raw_has
 from .transaction import CoordinationClient, GraphSnapshot, proven_conflict

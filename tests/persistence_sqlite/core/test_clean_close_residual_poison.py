@@ -10,13 +10,13 @@ healthy handle. ``normal`` is the control.
 import sqlite3
 import threading
 import pytest
-from persistence.sqlite import _registry
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.admin import SQLiteStoreAdmin
-from persistence.sqlite.admin._maintenance import _optimize_fts
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import rebuild_fts
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite import _registry
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite.admin._maintenance import _optimize_fts
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import rebuild_fts
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.mark.requires_wal  # the sticky flag exists only for a recorded WAL/SHM generation; DELETE mode has none

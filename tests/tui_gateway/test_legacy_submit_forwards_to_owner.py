@@ -349,7 +349,7 @@ def test_a_prompt_the_owner_cannot_queue_is_refused_with_why_and_when(monkeypatc
             monkeypatch.setattr(owner_forward, "connect_owner", refused)
         elif case == "owner_queue_full":
             # Sent, and refused by the owner's ledger inside its write: nothing was queued.
-            from persistence.sqlite.authority import _admission_store
+            from tests._fixtures.persistence_sqlite.authority import _admission_store
             monkeypatch.setattr(_admission_store, "ADMISSION_QUEUE_MAX", 0)
         else:
             params.update(truncate_before_user_ordinal=0, confirm_truncate=True)

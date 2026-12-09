@@ -15,7 +15,7 @@ import time
 import pytest
 
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
-from persistence.sqlite import _holder
+from tests._fixtures.persistence_sqlite import _holder
 from persistence_assembly import open_persistence, profile_scope
 from agent.subagents import background as ad
 

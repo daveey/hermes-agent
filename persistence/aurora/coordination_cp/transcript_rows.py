@@ -11,20 +11,23 @@ import json
 from ...conversation.messages import ReplaceMode, ReplaceResult, RowStamp
 from ...core.errors import CompressionClosed, CompressionInProgress, TurnLeaseLost
 from ...core.identity import MessageId
-from ...sqlite.conversation.messages import _message_dict
-from ...sqlite.conversation._store import messages as original
-from ...sqlite.conversation._store.messages_sql import _MESSAGE_WRITE_COLUMNS, _coerce_timestamp, _parse_tool_calls, _tool_calls_count, _tool_calls_len
-from ...sqlite.conversation._store.rules import stamp_message_uid
-from ...sqlite.conversation._store.transcript_repair import transcript_row_snapshot
+from persistence.conversation.transcript.records import _message_dict
+
+from persistence.conversation.transcript.codec import _MESSAGE_WRITE_COLUMNS, _coerce_timestamp, _parse_tool_calls, _tool_calls_count, _tool_calls_len
+from persistence.conversation.message_rules import stamp_message_uid
+from persistence.conversation.transcript.repair import transcript_row_snapshot
 from .session_records import SessionRecords
 from .transcript_edit import run
+from persistence.conversation import continuation as continuation_rules
+from persistence.conversation.transcript import rows as row_rules
+from persistence.conversation import message_rules
 
 
 def turn_key(state, sid):
     current=state.sessions[sid]; seen={sid}
     while current:
         parent_id=current['parent_session_id']
-        if not parent_id or parent_id in seen or original._is_explicit_fork_child_row(None,current,include_reset=True):break
+        if not parent_id or parent_id in seen or continuation_rules._is_explicit_fork_child_row(None,current,include_reset=True):break
         parent=state.sessions.get(parent_id)
         if parent is None or parent['end_reason']!='compression':break
         seen.add(parent_id);current=parent
@@ -32,7 +35,7 @@ def turn_key(state, sid):
 
 
 def guards(state,sid,*,reject=False,holder=None,ttl=300.,reject_compression=True):
-    from ...sqlite._state.common import _ended_by_compression
+    from persistence.conversation.continuation import _ended_by_compression
     if reject and reject_compression:
         for lease in list(state.workers['compression_locks']):
             if lease['session_id']!=sid:continue
@@ -127,8 +130,8 @@ def insert(state,sid,items,*,keep_reasoning=False,prune_checkpoints=True):
         # Random identity is prepared by the public wrapper, outside the pure
         # reducer. Kept prefix rows never acquire a newly minted identity.
         msg.update(msg.get('_prepared_identity', {}))
-        original._stamp_tool_call_uids(msg,calls,index)
-        values=original._message_row_params(None,sid,msg.get('role','unknown'),msg,calls,timestamp,
+        row_rules._stamp_tool_call_uids(msg,calls,index)
+        values=row_rules._message_row_params(None,sid,msg.get('role','unknown'),msg,calls,timestamp,
                                            keep_reasoning=keep_reasoning or msg.get('role')=='assistant')
         state.sequence+=1
         row=affinity(dict(zip(_MESSAGE_WRITE_COLUMNS,values,strict=True)) | dict(id=state.sequence,compacted=0,display_order=None))
@@ -139,7 +142,7 @@ def insert(state,sid,items,*,keep_reasoning=False,prune_checkpoints=True):
         msg.update(_row_id=row['id'],timestamp=timestamp)
         tool_count+=_tool_calls_count(calls)
         now=max(now,timestamp)+1e-6
-    carrier=original._newest_checkpoint_carrier(items,'codex_reasoning_items') if prune_checkpoints else -1
+    carrier=message_rules._newest_checkpoint_carrier(items,'codex_reasoning_items') if prune_checkpoints else -1
     if carrier>=0:
         carrier_id=items[carrier]['_row_id']
         for row in state.messages:
@@ -147,10 +150,10 @@ def insert(state,sid,items,*,keep_reasoning=False,prune_checkpoints=True):
             if row['session_id']!=sid or row['active']!=1 or row['role']!='assistant' or row['id']>=carrier_id or not isinstance(raw,str):continue
             try:parsed=json.loads(raw)
             except (ValueError,TypeError):continue
-            if isinstance(parsed,list) and any(original._is_checkpoint_item(item) for item in parsed):
-                row['codex_reasoning_items']=original._reasoning_json_text([item for item in parsed if not original._is_checkpoint_item(item)])
+            if isinstance(parsed,list) and any(message_rules._is_checkpoint_item(item) for item in parsed):
+                row['codex_reasoning_items']=row_rules._reasoning_json_text([item for item in parsed if not message_rules._is_checkpoint_item(item)])
                 state.sessions[sid]['transcript_revision']=increment(state.sessions[sid]['transcript_revision'],1)
-    for msg,row in zip(items,added,strict=True):msg[original.DB_ROW_SNAPSHOT]=transcript_row_snapshot(row)
+    for msg,row in zip(items,added,strict=True):msg[message_rules.DB_ROW_SNAPSHOT]=transcript_row_snapshot(row)
     return len(added),tool_count
 
 
@@ -162,8 +165,8 @@ def replace_rows(state,sid,messages,mode,*,reject=False):
         live=[r for r in target if r['active']==1]
         for row,msg in zip(live,items):
             role=msg.get('role','unknown')
-            identity=original._row_identity(role,msg.get('content'),msg.get('tool_call_id'),_parse_tool_calls(msg.get('tool_calls')))
-            if identity!=original._row_identity(row['role'],original._decode_content(row['content']),row['tool_call_id'],_parse_tool_calls(row['tool_calls'])):break
+            identity=row_rules._row_identity(role,msg.get('content'),msg.get('tool_call_id'),_parse_tool_calls(msg.get('tool_calls')))
+            if identity!=row_rules._row_identity(row['role'],row_rules._decode_content(row['content']),row['tool_call_id'],_parse_tool_calls(row['tool_calls'])):break
             msg['_row_id']=row['id']
             if row['message_uid']:msg['message_uid']=row['message_uid']
             kept+=1;tools+=_tool_calls_len(row['tool_calls'],scalar=1)
@@ -178,7 +181,7 @@ def replace_rows(state,sid,messages,mode,*,reject=False):
     for msg in items:
         row=by_id[msg['_row_id']]
         stamps.append(RowStamp(id=MessageId(row['id']),timestamp=float(msg.get('timestamp',row['timestamp'])),
-            db_row_snapshot=msg.get(original.DB_ROW_SNAPSHOT),message_uid=msg.get('message_uid') or row['message_uid'] or '',
+            db_row_snapshot=msg.get(message_rules.DB_ROW_SNAPSHOT),message_uid=msg.get('message_uid') or row['message_uid'] or '',
             tool_call_uids=msg.get('_tool_call_uids'),tool_call_uid=msg.get('_tool_call_uid')))
     return ReplaceResult(rows=tuple(stamps))
 
@@ -186,15 +189,15 @@ def replace_rows(state,sid,messages,mode,*,reject=False):
 def staged_identity(msg):
     staged=copy.deepcopy(msg)
     stamp_message_uid(staged)
-    original._stamp_tool_call_uids(staged,_parse_tool_calls(staged.get('tool_calls')),{})
+    row_rules._stamp_tool_call_uids(staged,_parse_tool_calls(staged.get('tool_calls')),{})
     return {key:staged[key] for key in ('message_uid','_tool_call_uids','_tool_call_uid') if key in staged}
 
 
 def append(ctx,sid,message,*,turn_lease_holder=None,turn_lease_ttl_seconds=300.):
     from .json_extract import extract
-    from ...sqlite.conversation._store.content_ingress import submission_id_of
+    from persistence.conversation.transcript.ingress import submission_id_of
     msg=_message_dict(message)
-    for key in ('_row_id',original.DB_ROW_SNAPSHOT,'_absorbed_message_uids','_tool_call_uids','_tool_call_uid','data_use'):
+    for key in ('_row_id',message_rules.DB_ROW_SNAPSHOT,'_absorbed_message_uids','_tool_call_uids','_tool_call_uid','data_use'):
         msg.pop(key,None)
     msg['_prepared_identity']=staged_identity(msg)
     submission=submission_id_of(message.role,message.display_metadata)
@@ -218,6 +221,6 @@ def append(ctx,sid,message,*,turn_lease_holder=None,turn_lease_ttl_seconds=300.)
 def replace(ctx,sid,messages,mode,*,reject_active_turn_lease=False):
     items=[_message_dict(m) for m in messages]
     for msg in items:
-        msg.pop(original.DB_ROW_SNAPSHOT,None)
+        msg.pop(message_rules.DB_ROW_SNAPSHOT,None)
         msg['_prepared_identity']=staged_identity(msg)
     return run(ctx,sid,lambda state:replace_rows(state,sid,items,mode,reject=reject_active_turn_lease))

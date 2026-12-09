@@ -1,7 +1,7 @@
+from tests._fixtures import hosted_rooms as room_path_oracle
 """A slow admission replay preserves observation and the exact attempt's fences."""
 
 import asyncio
-import sqlite3
 import time
 
 import pytest
@@ -41,7 +41,7 @@ async def test_slow_retry_rechecks_ownership_and_watches_the_same_run(
                 authority_epoch=binding.authority_epoch, process_generation='other-owner', ttl_seconds=30,
                 clock=runtime.clock)
         elif fence == 'authority':
-            hosted_rooms.claim_authority(
+            room_path_oracle.claim_authority(
                 store_location(db.scope), room_id='linked', expected_gateway_id=binding.gateway_id,
                 expected_epoch=binding.authority_epoch, new_gateway_id='new-authority',
                 event_id='takeover', now=now[0])
@@ -76,5 +76,5 @@ async def test_slow_retry_rechecks_ownership_and_watches_the_same_run(
         assert settled['result']['text'] == 'Recovered reply'
     assert keys == [f'room:{identity.task_id}:1'] * 2
     assert driver.get_task(db, identity, placement='profile')['execution_generation'] == 1
-    with sqlite3.connect(tmp_path / 'runs.db') as conn:
-        assert conn.execute('SELECT idempotency_key FROM run_idempotency').fetchall() == [(keys[0],)]
+    document = gateway.adapter._run_idempotency_store._document
+    assert document.run(lambda state: [row['key'] for row in state['rows']], write=False) == [keys[0]]

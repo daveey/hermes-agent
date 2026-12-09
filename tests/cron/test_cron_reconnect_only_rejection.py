@@ -8,6 +8,7 @@ the delivery ledger for that adapter's post-reconnect sweep. Any other failure s
 to standalone exactly as before and queues nothing.
 """
 
+
 import asyncio
 import threading
 
@@ -18,6 +19,8 @@ from gateway import delivery_ledger as dl
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.base import SendResult
 from persistence_assembly import profile_scope
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

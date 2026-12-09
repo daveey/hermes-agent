@@ -5,6 +5,7 @@ The external-scheduler mode (system crontab calling ``hermes cron tick``) used t
 unmanaged daemon when nothing owns the profile. Headless surfaces refuse rather than spawn:
 the agent job is skipped (not failed), keeps its due instant, and one warning names the fix.
 """
+
 from datetime import timedelta
 import os
 
@@ -13,6 +14,8 @@ import pytest
 import cron.jobs as J
 import cron.scheduler as S
 from cron import scheduler_authority
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

@@ -33,7 +33,7 @@ from agent.conversation_compression import (
 )
 from agent.message_metadata import DB_ROW_SNAPSHOT
 from persistence.conversation.messages import ConversationRequest, TranscriptView
-from persistence.sqlite.conversation._store.compression import find_live_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.compression import find_live_compression_child
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, session_row, transcript_rows

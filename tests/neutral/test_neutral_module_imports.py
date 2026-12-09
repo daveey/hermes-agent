@@ -1,6 +1,6 @@
 """The neutral helper modules import no application package at load.
 
-Each module may import the standard library, ``psutil``, the persistence contracts, ``session_rules``, the other neutral modules and the few non-application modules in ``ALLOWED_AT_LOAD`` (directly or through another neutral module); a ``session_rules`` module may not import a database driver (``sqlite3``, ``_sqlite3``) or the SQLite backend (``persistence.sqlite``), which the top-level SQLite helpers here do by design. Each is imported in a fresh interpreter whose import system refuses every other top-level name and records the attempt, so a module that reaches an application package at load fails, and a refused import its own ``try`` swallows still fails the case. The services a module reads at run time (configuration, the plugin hook dispatcher, the gateway's media release) are imported inside the function that uses them.
+Each module may import the standard library, ``psutil``, the persistence contracts, ``session_rules``, the other neutral modules and the few non-application modules in ``ALLOWED_AT_LOAD`` (directly or through another neutral module); none may import a database driver (``sqlite3``, ``_sqlite3``) or a test fixture. Each is imported in a fresh interpreter whose import system refuses every other top-level name and records the attempt, so a module that reaches an application package at load fails, and a refused import its own ``try`` swallows still fails the case. The services a module reads at run time (configuration, the plugin hook dispatcher, the gateway's media release) are imported inside the function that uses them.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ TOP_LEVEL_NEUTRAL = (
     "session_keys",
     "session_rescue",
     "session_retention",
-    "sqlite_support",
     "storage_errors",
     "storage_limits",
     "storage_user_copy",
@@ -58,7 +57,7 @@ def _importer_is_stdlib():
 
 
 class RefuseApplicationPackages:
-    drivers = ("sqlite3", "_sqlite3", "persistence.sqlite") if sys.argv[1].partition(".")[0] == "session_rules" else ()
+    drivers = ("sqlite3", "_sqlite3", "persistence.sqlite", "tests")
 
     def find_spec(self, name, path=None, target=None):
         if name.partition(".")[0] not in ALLOWED or any(name == d or name.startswith(d + ".") for d in self.drivers):

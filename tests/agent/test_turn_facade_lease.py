@@ -243,7 +243,7 @@ def test_lock_tolerance_never_outlives_the_committed_row_expiry(tmp_path, monkey
     gives up and stops the turn BEFORE the row becomes reclaimable, never after a successor could
     take it. Control: the lock clearing lets the delayed renewal succeed with no interrupt."""
     from agent import turn_facade_lease
-    from persistence.sqlite.authority import coordination as sqlite_coordination
+    from tests._fixtures.persistence_sqlite.authority import coordination as sqlite_coordination
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_seed import seed_session
 

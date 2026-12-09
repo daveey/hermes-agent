@@ -8,8 +8,8 @@ import pytest
 
 from persistence.aurora._messages import AuroraMessages
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation._store import messages as original
-from persistence.sqlite.conversation._store import api_content
+from tests._fixtures.persistence_sqlite.conversation._store import messages as original
+from tests._fixtures.persistence_sqlite.conversation._store import api_content
 from tests.persistence.aurora import test_transcript_replace_physical as helpers
 
 base_cp=helpers.cp

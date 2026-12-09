@@ -159,7 +159,7 @@ def test_retry_fails_closed_when_transcript_changes_after_snapshot(
     )
     sibling = open_persistence(db.scope)
     # The store's rewind writes through this step after it planned against its snapshot.
-    from persistence.sqlite.conversation._store import rewind as store_rewind
+    from tests._fixtures.persistence_sqlite.conversation._store import rewind as store_rewind
     original_rewind = store_rewind.rewind_to_message
 
     def _append_then_rewind(*args, **kwargs):

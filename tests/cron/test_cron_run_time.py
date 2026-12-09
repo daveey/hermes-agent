@@ -1,9 +1,14 @@
 """A cron fire's prompt carries its own wall-clock run time (the system prompt is date-only)."""
 
+import pytest
+
+
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from cron.scheduler import _build_job_prompt
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 _FIRE = datetime(2026, 10, 31, 19, 5, tzinfo=timezone(timedelta(hours=-7), "PDT"))
 

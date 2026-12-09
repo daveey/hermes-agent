@@ -94,14 +94,14 @@ finally:
         raise AssertionError((text, output, log_path.read_text()))
 
     def launch(*args):
-        command = shlex.join([sys.executable, str(wrapper), *args])
+        command = shlex.join([sys.executable, "-m", "tests.fixtures.pytest_script", str(wrapper), *args])
         result = tmux("new-session", "-d", "-s", "chat", "-x", "160", "-y", "45", "-c", str(cwd),
                       command + '; rc=$?; printf "\\nCLI_RC=%s\\n" "$rc"; sleep 120')
         assert result.returncode == 0, result.stderr
 
     log_path = tmp_path / "gateway.log"
     with log_path.open("w") as log:
-        daemon = subprocess.Popen([sys.executable, "-m", "gateway.run"], cwd=gateway_root,
+        daemon = subprocess.Popen([sys.executable, "-m", "tests.fixtures.pytest_gateway"], cwd=gateway_root,
                                   env={**env, "PYTHONPATH": str(gateway_root)},
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:

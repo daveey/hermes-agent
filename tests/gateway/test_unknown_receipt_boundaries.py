@@ -47,7 +47,7 @@ async def test_discard_closure_failure_keeps_unknown_fence_and_retry_is_exact(ow
     def fail_after_close(*args, **kwargs):
         close(*args, **kwargs)
         raise OSError('closure failed')
-    monkeypatch.setattr('persistence.sqlite.authority._admission_store.close_discarded_turn', fail_after_close)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_store.close_discarded_turn', fail_after_close)
     with pytest.raises(OSError, match='closure failed'):
         await owner.resolve_unknown(actor, ref, first.admission_id, claim.generation)
     assert owner.persistence.admissions.get(admission_id=first.admission_id).status == 'unknown'
@@ -55,7 +55,7 @@ async def test_discard_closure_failure_keeps_unknown_fence_and_retry_is_exact(ow
     assert Path(references[0]['path']).exists()
     with pytest.raises(AuthorityRefusal, match='unknown_execution'):
         owner.persistence.admissions.claim(epoch=owner.epoch, session_id='s')
-    monkeypatch.setattr('persistence.sqlite.authority._admission_store.close_discarded_turn', close)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_store.close_discarded_turn', close)
     settled = await owner.resolve_unknown(actor, ref, first.admission_id, claim.generation)
     from gateway.session_runtime_workers import mutation_tasks
     from tests.waiting import async_wait_until

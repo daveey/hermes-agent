@@ -23,15 +23,7 @@ def _dispatch_boards(args: argparse.Namespace) -> int:
 
 
 def _board_task_counts(slug: str) -> dict[str, int]:
-    """``{status: count}`` for a board. Safe to call on an empty DB."""
-    try:
-        if not kb.kanban_db_path(board=slug).exists():
-            return {}
-        with kbc.connect_closing(board=slug) as conn:
-            rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
-        return {r["status"]: int(r["n"]) for r in rows}
-    except Exception:
-        return {}
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
 
 def _board_slug_arg(args: argparse.Namespace, cmd: str, *, must_exist: bool) -> tuple[Optional[str], int]:

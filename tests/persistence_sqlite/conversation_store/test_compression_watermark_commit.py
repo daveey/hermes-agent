@@ -17,10 +17,10 @@ import time
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.errors import SessionCompressionInProgressError
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.errors import SessionCompressionInProgressError
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     archive_and_compact,
     get_active_message_watermark,
@@ -29,7 +29,7 @@ from persistence.sqlite.conversation._store.messages import (
     get_messages_as_conversation,
     get_resume_conversations,
 )
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 @pytest.fixture

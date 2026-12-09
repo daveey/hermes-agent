@@ -9,6 +9,9 @@ same before-end_session ordering as the title write (#50536).
 
 from __future__ import annotations
 
+import pytest
+
+
 import contextlib
 import sqlite3
 from unittest.mock import patch
@@ -16,6 +19,8 @@ from unittest.mock import patch
 from cron.scheduler import run_job
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 _RUNTIME = {
     "api_key": "test-key",

@@ -9,11 +9,12 @@ import pytest
 from persistence.aurora._messages import AuroraMessages
 from persistence.conversation.messages import HeldMessage, NewMessage, PrunedRowChange
 from persistence.core.errors import PersistenceError, PruneRowStale, PruneRowUnresolved, TurnLeaseLost
-from persistence.sqlite.conversation import messages as public
-from persistence.sqlite.conversation._store import prune_rewrite as original
-from persistence.sqlite.conversation._store.messages import _ensure_display_order
-from persistence.sqlite.conversation._store.transcript_repair import transcript_row_snapshot
+
+from tests._fixtures.persistence_sqlite.conversation._store import prune_rewrite as original
+from tests._fixtures.persistence_sqlite.conversation._store.messages import _ensure_display_order
+from persistence.conversation.transcript.repair import transcript_row_snapshot
 from tests.persistence.aurora import test_transcript_replace_physical as helpers
+from persistence.conversation.transcript import records as public
 
 cp=helpers.cp
 database=helpers.database

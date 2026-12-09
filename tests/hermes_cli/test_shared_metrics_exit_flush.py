@@ -294,7 +294,6 @@ def test_graceful_exit_drains_the_root_profiles_deferred_host_count(tmp_path, mo
     frees, instead of losing it to ``os._exit``."""
     import gateway.run as gateway_run
     from hermes_cli.observability import shared_metrics_engagement as engagement
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     root = (tmp_path / "root").resolve()
     profile = root / "profiles" / "work"
@@ -321,3 +320,11 @@ def test_graceful_exit_drains_the_root_profiles_deferred_host_count(tmp_path, mo
     root_state = wait_until(lambda: _engagement_state(root), what="the root's deferred host count")
     assert root_state["owner"] is True and len(root_state["profiles"]) == 1
     assert _engagement_state(profile) == profile_state  # the profile's own store never got the root's row
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

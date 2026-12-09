@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from ...core.errors import AuthorityRefusal
-from ...sqlite.conversation._store import messages as original
-from ...sqlite.conversation._store.content_ingress import sanitize_content_for_sql
+
+from persistence.conversation.transcript.ingress import sanitize_content_for_sql
 from .._runtime_physical import observation
 from .json_patch import merge
 from .transaction import CoordinationClient
 from .transcript_edit import PATH, prepare, run
 from .transcript_rows import affinity, increment, remove, visible
+from persistence.conversation.transcript import codec as row_codec, rows as row_rules
 
 
 def valid_address(sid,rid):
@@ -37,12 +38,12 @@ def edit(ctx,sid,verb,*,rid=None,content=None,api=None,metadata=None,role=None,k
     if verb in ('content','api','deactivate') and not valid_address(sid,rid):return False
     if verb=='kind' and (not sid or not content or not kind):return False
     if verb=='deactivate_kind' and (not sid or not kind):return 0
-    encoded=affinity(dict(content=original._encode_content(sanitize_content_for_sql(content) if verb=='content' else content)))['content']
-    meta=None if metadata is None else original._encode_display_metadata(dict(metadata))
+    encoded=affinity(dict(content=row_rules._encode_content(sanitize_content_for_sql(content) if verb=='content' else content)))['content']
+    meta=None if metadata is None else row_rules._encode_display_metadata(dict(metadata))
     def reduce(state):
         target=[r for r in state.messages if r['session_id']==sid]
         if verb=='deactivate_kind':
-            selected=[r for r in target if r['active']==1 and r['display_kind']==original._scrub_surrogates(kind)]
+            selected=[r for r in target if r['active']==1 and r['display_kind']==row_codec._scrub_surrogates(kind)]
         elif verb=='kind':
             selected=[r for r in target if r['active']==1 and r['role']==role and r['content']==encoded]
             selected=sorted(selected,key=lambda r:r['id'])[-1:]
@@ -54,8 +55,8 @@ def edit(ctx,sid,verb,*,rid=None,content=None,api=None,metadata=None,role=None,k
             if verb=='api':selected=[r for r in selected if r['content']==encoded]
         for row in selected:
             if verb in ('deactivate','deactivate_kind'):remove(state,row,archive=True)
-            elif verb in ('api','latest_api'):update(state,sid,row,api_content=original._scrub_surrogates(api))
-            elif verb=='kind':update(state,sid,row,display_kind=original._scrub_surrogates(kind),display_metadata=meta)
+            elif verb in ('api','latest_api'):update(state,sid,row,api_content=row_codec._scrub_surrogates(api))
+            elif verb=='kind':update(state,sid,row,display_kind=row_codec._scrub_surrogates(kind),display_metadata=meta)
             else:
                 values=dict(content=encoded)
                 if metadata is not None:

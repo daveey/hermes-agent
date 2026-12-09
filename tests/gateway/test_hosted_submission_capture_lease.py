@@ -34,7 +34,7 @@ def test_hosted_document_captured_for_a_new_turn_survives_a_concurrent_release(h
         path = kwargs['payload']['text'].split('file: ')[1].split('\n')[0]
         release_unheld_media(authority.persistence, [{'path': path, 'sha256': Path(path).parent.name}], retain_history=False)
         return real(holder, **kwargs)
-    monkeypatch.setattr('persistence.sqlite.authority._admission_store.admit_session_input', admit_after_a_release)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_store.admit_session_input', admit_after_a_release)
 
     rpc.submit(**coords, session_id=sid, prompt='read', task=HostedTaskIdentity('room', 'task', 'thread', 'turn'),
                execution_generation=1, on_terminal=lambda receipt: None,

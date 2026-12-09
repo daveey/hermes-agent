@@ -1,4 +1,7 @@
 """Plugins can tell which cron execution they run inside (#130722)."""
+
+import pytest
+
 import json
 import os
 import subprocess
@@ -8,6 +11,8 @@ from pathlib import Path
 
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall, write_hermes_home
 from tests.fixtures.child_env import hermes_child_env
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 _PLUGIN = '''
 import dataclasses, json, os
@@ -29,6 +34,7 @@ def register(ctx):
 
 _TICK = '''
 import json, sys
+from tests.fixtures.cron_sqlite import install_cron_sqlite; install_cron_sqlite();
 from cron import scheduler, scheduler_authority
 from cron.executions import list_executions
 from tests.cron.conftest import owner_execution_runner
@@ -64,7 +70,7 @@ def test_tool_hook_in_a_ticked_job_sees_its_execution_and_none_outside(tmp_path)
             "repeat": {"times": None, "completed": 0}}]}))
         env = hermes_child_env(lambda k: not k.startswith(("HERMES_", "_HERMES_")) and not k.endswith(("_API_KEY", "_TOKEN")))
         env.update(HERMES_HOME=str(home), PYTHONPATH=str(Path(__file__).resolve().parents[2]))
-        result = subprocess.run([sys.executable, "-c", _TICK], env=env, stdin=subprocess.DEVNULL,
+        result = subprocess.run([sys.executable, "-m", "tests.fixtures.pytest_script", "-c", _TICK], env=env, stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=180, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     report = json.loads(result.stdout.strip().splitlines()[-1])

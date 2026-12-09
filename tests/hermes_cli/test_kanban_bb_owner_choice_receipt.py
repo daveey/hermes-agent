@@ -1,4 +1,5 @@
 """Synthetic read-only recovery: exact authenticated query -> persisted receipt only."""
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import copy
 import importlib
 import json

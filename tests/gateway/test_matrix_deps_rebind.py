@@ -103,7 +103,8 @@ def test_setup_enabling_e2ee_prepares_the_e2ee_extra(tmp_path, monkeypatch):
                     "@owner:example.test", "!home:example.test"])
     monkeypatch.setattr(cli_output, "prompt", lambda *args, **kwargs: next(answers))
     monkeypatch.setattr(cli_output, "prompt_yes_no", lambda *args, **kwargs: True)
-    monkeypatch.setattr(config, "get_env_value", lambda key: None)
+    monkeypatch.setattr(config, "get_env_value", lambda key: (
+        "postgresql://matrix@db.example.test/crypto" if key == "MATRIX_CRYPTO_DATABASE_URL" else None))
     monkeypatch.setattr(config, "save_env_value", lambda *args: None)
     calls = []
     monkeypatch.setattr(pm, "sync_venv", lambda extras, **kwargs: calls.append((extras, kwargs)))
@@ -149,6 +150,7 @@ def test_yaml_only_e2ee_mode_installs_the_e2ee_extra_at_connect(monkeypatch, mod
 
     from gateway.config import PlatformConfig
 
+    monkeypatch.setenv("MATRIX_CRYPTO_DATABASE_URL", "postgresql://matrix-db.invalid/hermes_crypto")
     monkeypatch.delenv("MATRIX_E2EE_MODE", raising=False)
     monkeypatch.delenv("MATRIX_ENCRYPTION", raising=False)
     adapter = matrix_adapter.MatrixAdapter(PlatformConfig(enabled=True, token="syt_test", extra={

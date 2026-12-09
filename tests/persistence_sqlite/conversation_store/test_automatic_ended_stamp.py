@@ -24,11 +24,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.common import is_automatic_end_reason
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from persistence.conversation.continuation import is_automatic_end_reason
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session, get_session
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 

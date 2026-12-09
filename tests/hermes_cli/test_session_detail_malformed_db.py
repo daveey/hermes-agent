@@ -113,7 +113,7 @@ def _mutation_request(monkeypatch):
     monkeypatch.setattr(_web_server_sessions, "_session_mutation_context", lambda request, profile: (authority, principal))
 
     async def _mutate(*_args, **_kwargs):
-        raise sqlite3.DatabaseError("database disk image is malformed")
+        raise CorruptStoreError("database disk image is malformed")
 
     monkeypatch.setattr(_mutations, "mutate_session", _mutate)
     return SimpleNamespace()
@@ -189,7 +189,7 @@ async def test_non_corruption_database_error_is_not_swallowed(monkeypatch):
 def real_store_whose_lookup_raises(monkeypatch, tmp_path):
     """Make the id lookup of a real storage interface handle raise ``sqlite3.DatabaseError(message)``, so the
     backend's own error translation decides what the route sees."""
-    from persistence.sqlite.conversation import sessions as sqlite_sessions
+    from tests._fixtures.persistence_sqlite.conversation import sessions as sqlite_sessions
     from persistence_assembly import open_persistence, profile_scope
 
     def install(message):

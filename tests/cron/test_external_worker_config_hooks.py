@@ -11,9 +11,12 @@ allowlist / env — this process has no TTY).
 """
 from __future__ import annotations
 
+
 import json
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 HOOK_CMD = "echo cron-hook-fired"
 OUTBOUND_URL = "https://hooks.example.test/cron"

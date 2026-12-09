@@ -5,7 +5,6 @@ import threading
 import pytest
 
 from gateway.session_contract import Submission
-from tests.gateway.fixtures.storage_handles import close_storage_handles
 from tests.gateway.test_session_authority_cancel_settlement import _authority, ACTOR, REF
 from tests.waiting import async_wait_until
 
@@ -30,7 +29,7 @@ async def test_settlement_write_leaves_the_loop_free_and_publishes_in_order(tmp_
         writing.set()
         served_during_write.append(loop_ran.wait(2))
         return settle(*args, **kwargs)
-    monkeypatch.setattr('persistence.sqlite.authority._admission_store.settle_session_input', slow_settle)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_store.settle_session_input', slow_settle)
 
     async def other_session_work():
         # Runs on the owner loop only once the settlement write is in flight off it.
@@ -58,7 +57,7 @@ async def test_a_result_with_lone_surrogates_settles_and_the_fifo_moves_on(tmp_p
     """#144413: tool output decoded with ``surrogateescape`` (or a provider's split emoji) rides the
     captured result into the settlement write; SQLite refused it, the turn went ``unknown`` and
     paused every message queued behind it."""
-    from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX, load_result
+    from persistence.authority.terminal import RESULT_PREFIX, load_result
     from tests.fixtures.storage_holder import raw_holder
     db, authority = _authority(tmp_path, monkeypatch)
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)

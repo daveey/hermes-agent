@@ -241,11 +241,31 @@
  ],
  [
   "hermes_cli.update_cmd_maint",
+  "_post_update_sqlite_runtime_status"
+ ],
+ [
+  "hermes_cli.update_cmd_maint",
+  "_print_fts_optimize_available_notice"
+ ],
+ [
+  "hermes_cli.update_cmd_maint",
   "_print_update_summary"
  ],
  [
   "hermes_cli.update_cmd_maint",
   "_reload_updated_runtime_modules"
+ ],
+ [
+  "hermes_cli.update_cmd_maint",
+  "_restore_state_db_from_snapshot"
+ ],
+ [
+  "hermes_cli.update_cmd_maint",
+  "_verify_and_restore_one_state_db"
+ ],
+ [
+  "hermes_cli.update_cmd_maint",
+  "_verify_and_restore_state_dbs_post_update"
  ],
  [
   "tools.lazy_deps",

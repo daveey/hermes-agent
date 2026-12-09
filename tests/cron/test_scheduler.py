@@ -25,6 +25,7 @@ from cron.scheduler_delivery import _resolve_origin, _send_media_via_adapter
 from terminal_backends.env_passthrough import clear_env_passthrough
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 def _run_owned_job(job, tmp_path, db=None):
     """Run the production owner bridge, preserving each test's agent/DB probes (``db`` is the handle cron opens)."""
@@ -68,7 +69,6 @@ def _run_owned_job(job, tmp_path, db=None):
         return tuple(authority.pending_results[admission_id]["result"]["cron_result"])
 
     return asyncio.run(run())
-
 
 def test_cron_cleanup_worker_inherits_caller_contextvars():
     """Profile-scoped secrets must remain visible during threaded cleanup."""

@@ -8,14 +8,14 @@ import pytest
 
 from gateway.session_results import retain_result
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._admission_store import admit_session_input, claim_session_input
-from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
-from persistence.sqlite.conversation._store.sessions import create_session, get_session, list_sessions_rich
-from persistence.sqlite.conversation._store.terminal import ADMISSION_PREFIX, IDENTITY_PREFIX, RESULT_PREFIX
+from tests._fixtures.persistence_sqlite.authority._admission_store import admit_session_input, claim_session_input
+from tests._fixtures.persistence_sqlite.authority._mutation import mutate_runtime_session
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from persistence.authority.metadata_keys import RETIRED_PREFIX
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session, list_sessions_rich
+from persistence.authority.terminal import ADMISSION_PREFIX, IDENTITY_PREFIX, RESULT_PREFIX
 from tests.contracts._scopes import MEDIA_ROOT
 
 

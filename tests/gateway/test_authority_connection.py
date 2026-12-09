@@ -1,6 +1,6 @@
 """Connection membership against the real authority and temporary SQLite."""
 import asyncio
-import sqlite3
+from persistence.core.errors import StoreUnavailable
 from types import SimpleNamespace
 
 import pytest
@@ -186,7 +186,7 @@ async def test_a_sqlite_failure_keeps_the_wire_error_and_logs_its_cause(tmp_path
         class Connection(AuthorityConnection):
             def handlers(self):
                 async def probe(ref, params):
-                    raise sqlite3.OperationalError('database is locked')
+                    raise StoreUnavailable('database is locked')
                 return {'session.storage_probe': probe}
 
         connection = Connection(authority, object(), {'user_id': 'human'})
@@ -197,7 +197,7 @@ async def test_a_sqlite_failure_keeps_the_wire_error_and_logs_its_cause(tmp_path
             'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_unavailable'}}
         assert any('session.storage_probe storage failure for profile=test session_id=' in record.getMessage()
                    and 'database is locked' in record.getMessage() for record in caplog.records)
-        assert 'sqlite3.OperationalError: database is locked' in caplog.text
+        assert 'StoreUnavailable: database is locked' in caplog.text
     finally:
         db.close()
 
@@ -215,7 +215,7 @@ async def test_a_retrying_client_cannot_flood_the_log_with_storage_failures(tmp_
         class Connection(AuthorityConnection):
             def handlers(self):
                 async def probe(ref, params):
-                    raise sqlite3.OperationalError('database is locked')
+                    raise StoreUnavailable('database is locked')
                 return {'session.retry_probe': probe}
 
         connection = Connection(authority, object(), {'user_id': 'human'})

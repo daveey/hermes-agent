@@ -5,16 +5,17 @@ compare against the removed rows cost a warm 30k-row resume ~0.17 s (+12% end to
 can only share a removed row's key at one of the removed rows' timestamps. The guard counts hashes, not
 seconds. Real StoreHolder, real rewind.
 """
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store import messages as messages_store
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_messages_batch,
     get_messages,
     get_messages_as_conversation,
     get_resume_conversations,
     rewind_to_message,
 )
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+from persistence.conversation.transcript import rows as messages_store
 
 LIVE_TURNS = 200
 

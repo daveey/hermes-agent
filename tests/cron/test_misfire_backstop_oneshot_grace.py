@@ -13,10 +13,15 @@ Pins:
   - recurring job equally overdue          -> backstop still fires it
 """
 
+import pytest
+
+
 from datetime import timedelta
 
 from cron.jobs import ONESHOT_GRACE_SECONDS, _hermes_now
 from cron.scheduler_provider import fire_overdue_jobs
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class _RecordingProvider:

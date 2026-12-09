@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from persistence.sqlite._state.holders import foreign_state_db_holders, held_store_refusal
+from tests._fixtures.persistence_sqlite._state.holders import foreign_state_db_holders, held_store_refusal
 
 pytestmark = pytest.mark.platforms("windows")
 

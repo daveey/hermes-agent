@@ -166,7 +166,7 @@ def test_adopt_names_the_upgrade_for_a_store_no_newer_hermes_has_opened(tmp_path
 def test_adopt_says_to_close_the_holder_of_a_locked_store(tmp_path, monkeypatch, capsys, argv):
     """Another process's exclusive lock on a rollback-journal store blocks the read. Adopt says the
     store is locked and to retry once what holds it is closed, and changes nothing."""
-    from persistence.sqlite import _holder
+    from tests._fixtures.persistence_sqlite import _holder
 
     home = tmp_path / 'home'
     db = _rollback_journal_store(home)

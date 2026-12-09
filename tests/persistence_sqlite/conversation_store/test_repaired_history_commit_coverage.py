@@ -11,14 +11,14 @@ import pytest
 
 from session_rules.turns import repair_message_sequence
 from agent.conversation_compression_archive import coverage_for_commit
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     archive_and_compact,
     get_active_message_watermark,
     get_messages,
     get_messages_as_conversation,
 )
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 SUMMARY = "summary of the held rows"
 UNSEEN = [("user", "UNSEEN_USER", {}), ("assistant", "UNSEEN_REPLY", {})]

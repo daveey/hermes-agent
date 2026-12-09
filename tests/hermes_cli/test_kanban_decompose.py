@@ -7,15 +7,16 @@ and the assignee-fallback logic.
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import json as jsonlib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_decompose as decomp
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_decompose as decomp
 
 
 @pytest.fixture

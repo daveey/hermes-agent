@@ -13,7 +13,7 @@ from persistence.aurora.coordination_cp.hosted_rooms import CPHostedRooms
 from persistence.aurora.coordination_cp import hosted_policy_rows as policy
 from persistence.core.errors import PersistenceError
 from persistence.gateway.hosted_rooms import HostedRoomPolicyRepository, PolicyProjectionError
-from persistence.sqlite.gateway.hosted_room_policy import SQLiteHostedRoomPolicyRepository
+from tests._fixtures.persistence_sqlite.gateway.hosted_room_policy import SQLiteHostedRoomPolicyRepository
 from tests.contracts.gateway import test_hosted_room_policy_contract as contracts
 from tests.persistence.aurora import test_cp_hosted_graph as graph
 
@@ -170,8 +170,8 @@ def test_transcript_rebuild_retains_publications_log_and_other_tables(cp, monkey
 
 @pytest.mark.parametrize('scenario', ['settlement', 'continue', 'stop', 'late'])
 def test_real_sqlite_policy_oracle_entire_projection_rows(cp, tmp_path, scenario):
-    from persistence.sqlite.gateway import hosted_room_policy as original
-    from persistence.sqlite.gateway._hosted_rooms_schema import _SCHEMA_DDL
+    from tests._fixtures.persistence_sqlite.gateway import hosted_room_policy as original
+    from tests._fixtures.persistence_sqlite.gateway._hosted_rooms_schema import _SCHEMA_DDL
     from persistence.aurora.coordination_cp.hosted_events import event_view
     owned = store(cp)
     contracts._room(owned)

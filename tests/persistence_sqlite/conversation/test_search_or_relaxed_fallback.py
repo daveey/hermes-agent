@@ -15,10 +15,10 @@ reorders existing hits, and respects explicit boolean operators.
 
 import pytest
 
-from persistence.sqlite.conversation._store import search
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store import search
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture

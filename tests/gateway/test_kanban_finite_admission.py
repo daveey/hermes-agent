@@ -6,12 +6,16 @@ from types import SimpleNamespace
 import pytest
 from tests.fixtures.storage_read import transcript_rows
 
+# Explicit historical local-board consumer; production uses Aurora only.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle
+
 
 def test_kanban_submission_enters_single_query_approval_context(tmp_path, monkeypatch):
     from gateway.session_contract import AdmissionReceipt, SessionActor, SessionRef
     from gateway.session_finite import execute_finite_admission, finite_turn_required, unattended_turn
     from gateway.session_kanban import run_task
-    from hermes_cli import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
     from persistence_assembly import profile_scope
     from approval.context import _is_single_query_approval_context
@@ -73,7 +77,7 @@ def kanban_owner(tmp_path, monkeypatch):
     import json
     from gateway import run
     from gateway.session_controls import AuthorityConnection
-    from hermes_cli import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
     from tests.gateway.test_session_follow_profile_config import _owner
 

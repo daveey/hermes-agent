@@ -7,6 +7,7 @@ the user scheduled for that minute as ``missed`` without ever running it. A hold
 never came back, or a reminder due hours into an endless external drain, is still retired (#93526).
 """
 
+
 import threading
 import time
 from datetime import datetime, timedelta, UTC
@@ -16,6 +17,8 @@ import pytest
 from cron.dispatch_hold import note_held
 from cron.jobs import get_due_jobs, load_jobs, save_jobs
 from cron.scheduler_provider import InProcessCronScheduler
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

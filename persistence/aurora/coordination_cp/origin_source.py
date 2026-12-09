@@ -17,13 +17,13 @@ from ...authority.bindings import local_session_id
 from ...core.errors import AuthorityRefusal
 from ...core.keys import profile_from_session_key_namespace
 from ...gateway.routing import route_namespace
-from ...sqlite.authority._binding_history import BINDING_PREFIX
-from ...sqlite.authority._local import binding_record
-from ...sqlite.conversation._store.local import POLICY_PREFIX
-from ...sqlite.conversation._store.local_migration import LEGACY_PREFIX
-from ...sqlite.conversation._store.retirement import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
-from ...sqlite.gateway._routes import route_fence_key
-from .._local import table_exists
+from persistence.authority.metadata_keys import BINDING_PREFIX
+from persistence.authority.receipt_codec import binding_record
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import LEGACY_PREFIX
+from persistence.authority.metadata_keys import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
+from persistence.gateway.route_fences import route_fence_key
+from ...migrations.retained_coordination import table_exists
 from .transaction import Owner
 from .origin_routing import select as select_routes
 
@@ -124,7 +124,7 @@ def _capture(conn, sid):
         restore_policy(binding.policy)
         binding_identity(binding)
         if binding.legacy_session_id is not None:
-            from .._bindings import _legacy_record_matches
+            from .._coordination_payloads import _legacy_record_matches
             legacy = conn.execute('SELECT value FROM state_meta WHERE key=?', (LEGACY_PREFIX + sid,)).fetchone()
             if legacy is None or not _legacy_record_matches(legacy[0], session_id=sid,
                     profile_id=binding.profile_id, principal_id=binding.principal_id, legacy_session_id=sid):

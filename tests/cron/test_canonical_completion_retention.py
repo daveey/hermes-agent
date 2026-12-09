@@ -1,6 +1,11 @@
 """A recurring canonical cron job's completion tombstones stay bounded: an id is retired once its
 admission journal is gone (nothing can replay it), never while recovery could still replay it."""
+
+import pytest
+
 from cron import jobs, scheduler_authority
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _fire(job_id, eid, *, retire_journal=True):

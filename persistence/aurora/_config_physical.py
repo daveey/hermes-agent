@@ -9,7 +9,7 @@ from ._runtime_physical import observation
 from ._transport import quote
 from .coordination_cp.original_cells import observe
 from .coordination_cp.transaction import CoordinationClient
-from ..sqlite.conversation._store.sessions import _parse_model_config
+from persistence.conversation.model_config import _parse_model_config
 
 
 def config_value(ctx: Context, session_id: str, key: str, default: Any) -> Any:

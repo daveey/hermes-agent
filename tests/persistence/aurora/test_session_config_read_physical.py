@@ -8,7 +8,7 @@ from persistence import ProfileScope
 from persistence.aurora._base import Context
 from persistence.aurora._sessions import AuroraSessions
 from persistence.core.errors import PersistenceError, StoreUnavailable
-from persistence.sqlite.conversation._store import sessions as legacy
+from tests._fixtures.persistence_sqlite.conversation._store import sessions as legacy
 from tests.persistence.aurora import test_binding_original_cells as helpers
 
 cp = helpers.cp

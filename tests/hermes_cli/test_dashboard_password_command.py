@@ -428,7 +428,7 @@ def test_a_profile_password_never_claims_the_shared_gateway_that_serves_the_prof
                              stdin=PASSWORD + "\n")
         assert result.returncode == 0, result.stdout
         assert "restart it to use the new sign-in" not in result.stdout
-        assert f"serves this profile from {gateway.home}" in result.stdout
+        assert f"serves this profile from {gateway.home}" in result.stdout, result.stdout
         assert _verify_password(PASSWORD, _basic_auth(gateway.home / "profiles" / "work")["password_hash"])
         assert _basic_auth(gateway.home) == {}
 
@@ -448,7 +448,7 @@ def test_with_a_sticky_profile_every_printed_command_names_its_home(tmp_path):
         result = gateway.cli("dashboard", "password", "--username", USER, "--password-stdin", stdin=PASSWORD + "\n")
         assert result.returncode == 0, result.stdout
         assert _verify_password(PASSWORD, _basic_auth(gateway.home / "profiles" / "work")["password_hash"])
-        assert "change them with hermes -p default dashboard password." in result.stdout
+        assert "change them with hermes -p default dashboard password." in result.stdout, result.stdout
         assert "set those with hermes -p default dashboard password." in result.stdout
         bare = [line for line in result.stdout.splitlines() if " hermes dashboard password" in line]
         assert bare == [], bare

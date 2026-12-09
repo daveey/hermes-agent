@@ -11,8 +11,8 @@ import pytest
 
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
-from persistence.sqlite.conversation._store.messages import append_messages_batch
-from persistence.sqlite.conversation._store.rules import RESTORED_FROM_STORE
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_messages_batch
+from persistence.conversation.message_rules import RESTORED_FROM_STORE
 from tests.persistence_sqlite.conftest import store_for
 
 SID = "restored"

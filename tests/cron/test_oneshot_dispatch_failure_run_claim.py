@@ -14,6 +14,7 @@ tick these paths exist to protect.
 """
 from __future__ import annotations
 
+
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +25,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 import cron.jobs as jobs_mod
 from cron.jobs import clear_run_claim
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 @pytest.fixture
 def cron_store(tmp_path, monkeypatch):

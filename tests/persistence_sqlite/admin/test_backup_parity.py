@@ -22,8 +22,8 @@ import pytest
 from hermes_cli.backup import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import _safe_copy_db, preflight_state_db
 from persistence import PermanentStoreError, ProfileScope
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.hermes_cli.test_session_recovery import _corrupt_middle_table_leaf, _make_page_spanning_source
 from tests.waiting import wait_until

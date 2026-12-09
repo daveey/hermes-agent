@@ -5,7 +5,6 @@ from __future__ import annotations
 import atexit
 import json
 import logging
-import sqlite3
 import threading
 import time
 import uuid
@@ -15,7 +14,9 @@ from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from typing import Any
 
-from hermes_cli.sqlite_util import add_column_if_missing, write_txn
+from hermes_cli.project_store.transactions import write_txn
+from cron.storage.connection import Row
+from persistence.core.errors import StoreUnavailable, PersistenceError
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
@@ -190,7 +191,7 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def _row_resource(row: sqlite3.Row) -> dict[str, str]:
+def _row_resource(row: Row) -> dict[str, str]:
     return {column: row[column] for column in _RESOURCE_COLUMNS}
 
 
@@ -220,7 +221,7 @@ class SharedMetricsStore:
         self._live = self.database_path.expanduser().resolve() == root / "metrics.sqlite3"
         self._primary = None
         self._ensure_schema()
-        self._deferred: list[Callable[[sqlite3.Connection], None]] = []
+        self._deferred: list[Callable[[AuroraConnection], None]] = []
         self._deferred_lock = threading.Lock()
         self._drain_at_exit = False
 
@@ -310,7 +311,7 @@ class SharedMetricsStore:
         self._write_or_defer(lambda connection: self._update_rollup_state(connection, state_key, update))
 
     def _update_rollup_state(
-        self, connection: sqlite3.Connection, state_key: str,
+        self, connection: AuroraConnection, state_key: str,
         update: Callable[[dict[str, Any] | None], tuple[dict[str, Any], list[tuple[str, dict, dict, str] | tuple[str, dict, dict, str, int]]]],
     ) -> None:
         row = connection.execute(
@@ -412,7 +413,7 @@ class SharedMetricsStore:
 
     @staticmethod
     def _record_counter_in_transaction(
-        connection: sqlite3.Connection,
+        connection: AuroraConnection,
         metric_name: str,
         dimensions: dict[str, str],
         resource: dict[str, str],
@@ -436,7 +437,7 @@ class SharedMetricsStore:
                 break
         return self._export_and_prune()
 
-    def _write_or_defer(self, write: Callable[[sqlite3.Connection], None]) -> None:
+    def _write_or_defer(self, write: Callable[[AuroraConnection], None]) -> None:
         """Run ``write`` (after any deferred ones) in one write transaction. A store another writer
         holds past the short busy timeout keeps them in memory for the next write or process exit
         instead of losing them or stalling the caller."""
@@ -446,7 +447,7 @@ class SharedMetricsStore:
             with self._write() as connection:
                 for item in pending:
                     item(connection)
-        except sqlite3.OperationalError as exc:
+        except StoreUnavailable as exc:
             busy = "locked" in str(exc) or "busy" in str(exc)
             with self._deferred_lock:
                 # A failure that is not contention drops only this write: the earlier ones stay queued.
@@ -470,7 +471,7 @@ class SharedMetricsStore:
                 for item in pending:
                     item(connection)
         except Exception as exc:
-            if isinstance(exc, sqlite3.OperationalError) and ("locked" in str(exc) or "busy" in str(exc)):
+            if isinstance(exc, StoreUnavailable) and ("locked" in str(exc) or "busy" in str(exc)):
                 with self._deferred_lock:  # still contended: keep them for the next write or exit drain
                     self._deferred = [*pending, *self._deferred][-_DEFERRED_WRITES_MAX:]
                 return
@@ -514,26 +515,23 @@ class SharedMetricsStore:
     @contextmanager
     def _connection(
         self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS
-    ) -> Iterator[sqlite3.Connection | AuroraConnection]:
+    ) -> Iterator[AuroraConnection]:
         with admission(self._home) if self._live else nullcontext():
             # Retained objects must reselect before every acquisition. Once selected,
             # a removed receipt cannot return this object to SQLite.
             if self._live:
                 self._primary = live_config(self.database_path, home=self._home) or self._primary
             if self._primary is None:
-                _ensure_private(self.database_path, 0o600)
-            connection = (AuroraConnection(self._primary) if self._primary is not None
-                          else sqlite3.connect(self.database_path, timeout=busy_timeout_ms / 1000))
+                raise StoreUnavailable("Local shared metrics storage is retired; activate Aurora primary for this profile")
+            connection = AuroraConnection(self._primary)
             try:
-                connection.row_factory = sqlite3.Row
-                connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
                 with connection:
                     yield connection
             finally:
                 connection.close()
 
     @contextmanager
-    def _write(self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS) -> Iterator[sqlite3.Connection]:
+    def _write(self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS) -> Iterator[AuroraConnection]:
         """A connection inside one write transaction."""
         with self._connection(busy_timeout_ms=busy_timeout_ms) as connection:
             with write_txn(connection):
@@ -561,13 +559,6 @@ class SharedMetricsStore:
             # deliberately NOT bumped because the check above raises on unknown versions,
             # so a bump would hard-fail an older Hermes (second profile, rollback) sharing
             # the database. Old readers select named columns, never ``SELECT *``.
-            existing = {
-                str(row["name"])
-                for row in connection.execute("PRAGMA table_info(package_outbox)")
-            }
-            for column, declaration in _SEND_COLUMNS:
-                if column not in existing:
-                    add_column_if_missing(connection, "package_outbox", column, f"{column} {declaration}")
             for statement in _CREATE_CONSENT_TABLES_SQL:
                 connection.execute(statement)
             connection.execute(
@@ -576,7 +567,7 @@ class SharedMetricsStore:
                 (_STORE_SCHEMA_VERSION,),
             )
 
-    def _install_id(self, connection: sqlite3.Connection) -> str:
+    def _install_id(self, connection: AuroraConnection) -> str:
         query = "SELECT value FROM telemetry_state WHERE key = 'install_id'"
         row = connection.execute(query).fetchone()
         if row is None:
@@ -615,7 +606,7 @@ class SharedMetricsStore:
             return self._create_package_in_transaction(connection, _utc_now())
 
     def _create_package_in_transaction(
-        self, connection: sqlite3.Connection, now: datetime
+        self, connection: AuroraConnection, now: datetime
     ) -> dict[str, Any] | None:
         period_row = connection.execute(
             """
@@ -678,7 +669,7 @@ class SharedMetricsStore:
 
     @staticmethod
     def _mark_packaged(
-        connection: sqlite3.Connection, rows: list[sqlite3.Row], period_value: str, resource_values: tuple,
+        connection: AuroraConnection, rows: list[Row], period_value: str, resource_values: tuple,
     ) -> None:
         for row in rows:
             connection.execute(
@@ -692,7 +683,7 @@ class SharedMetricsStore:
             )
 
     @classmethod
-    def _package_metrics(cls, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    def _package_metrics(cls, rows: list[Row]) -> list[dict[str, Any]]:
         """Package rows, merging rows a re-bucket folded onto the same dimensions into one metric."""
         merged: dict[tuple[str, str], dict[str, Any]] = {}
         for row in rows:
@@ -707,7 +698,7 @@ class SharedMetricsStore:
         return list(merged.values())
 
     @staticmethod
-    def _package_metric(row: sqlite3.Row) -> dict[str, Any] | None:
+    def _package_metric(row: Row) -> dict[str, Any] | None:
         metric_name = str(row["metric_name"])
         dimensions = json.loads(row["dimensions_json"])
         # An unknown field set is tamper evidence and fails closed (must-not-be-exported). A known

@@ -2,7 +2,7 @@
 member's gateway: the home asks which run the turn's admission key started (closing the key when
 it started none) instead of replaying the admission, which would start the turn there."""
 import asyncio
-import sqlite3
+
 import time
 
 import pytest
@@ -52,9 +52,9 @@ async def _never_admitted_deferred_turn(gateway, monkeypatch, linked_peer):
     return service, db, identity
 
 
-def _member_runs(tmp_path):
-    with sqlite3.connect(tmp_path / 'runs.db') as runs:
-        return runs.execute('SELECT idempotency_key, status_json FROM run_idempotency').fetchall()
+def _member_runs(gateway):
+    return gateway.adapter._run_idempotency_store._document.run(
+        lambda state: [(row['key'], row['status']) for row in state['rows']], write=False)
 
 
 @pytest.mark.asyncio
@@ -80,7 +80,8 @@ async def test_discard_of_a_turn_the_member_never_admitted_settles_it_without_st
         await asyncio.to_thread(client.dispatch, grant=route.grant, dispatch=late.as_mapping())
     assert refused.value.error_code == 'idempotency_key_conflict'
     assert gateway.adapter._run_statuses == {}
-    assert [key for key, _ in _member_runs(tmp_path)] == [f'room:{identity.task_id}:1']
+    assert [key for key, _ in _member_runs(gateway)] == [f'room:{identity.task_id}:1']
+    assert not (tmp_path / 'runs.db').exists()
     assert 'tombstone' in await call(gateway.owner, 'groups.disband', room_id='linked')
 
 

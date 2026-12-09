@@ -127,3 +127,8 @@ class TestServeGuard:
 
         assert exc_info.value.code == 2
         assert "Hermes stopped because your settings file" in capsys.readouterr().err
+
+
+# Explicit historical cron consumer; production constructors remain Aurora-only.
+from tests.fixtures import cron_sqlite as _cron_oracles
+local_cron_oracle = _cron_oracles.local_cron_oracle

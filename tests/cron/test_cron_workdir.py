@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+
 import asyncio
 import json
 import sys
@@ -19,6 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _run_owned_job(job, tmp_path):

@@ -7,7 +7,7 @@ under any process that still holds it. A scan that could not finish (no psutil, 
 
 import sqlite3
 
-from persistence.sqlite.admin import _backup
+from tests._fixtures.persistence_sqlite.admin import _backup
 
 
 def _make_db(path, marker):

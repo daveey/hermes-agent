@@ -1,8 +1,9 @@
 from hermes_cli.session_export import to_legacy_export_dict
 from persistence.housekeeping.maintenance import SessionExport
-from persistence.sqlite.conversation._store.messages import append_messages_batch, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, search_sessions
-from persistence.sqlite.housekeeping._portability import _export_row, _transcript_row
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_messages_batch, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, search_sessions
+from tests._fixtures.persistence_sqlite.housekeeping._portability import _export_row
+from persistence.conversation.transcript.records import _transcript_row
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 

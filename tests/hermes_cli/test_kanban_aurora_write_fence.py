@@ -1,11 +1,13 @@
 """Direct SQLite writers must not strand cards on an Aurora default board."""
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import os
 import sqlite3
 from unittest.mock import patch
 
 import pytest
 
-from hermes_cli import aurora_kanban, kanban_db as kb, kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb, kanban_db_connect as kbc
+from hermes_cli import aurora_kanban
 
 
 @pytest.mark.parametrize("nested", [False, True])

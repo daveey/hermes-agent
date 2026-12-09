@@ -15,7 +15,7 @@ from process_identity import holder_process_is_dead
 from ...authority.coordination import TURN_LEASE_SWEEP_GRACE_SECONDS, HandoffState, HandoffStatus, PendingHandoff
 from ...core.errors import HandoffUnsettled
 from ...core.identity import SessionId
-from ...sqlite.conversation._store.local import POLICY_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
 from .._base import Context
 from .._transport import quote
 from .binding_rows import raw_rows, target
@@ -50,7 +50,7 @@ def _lease(state: ProfileSnapshot, table: str, key: str, value: str) -> dict[str
 def _physical_session_key(ctx: Context | None, sid: str) -> str | None:
     if ctx is None:
         return None
-    from ...sqlite.conversation._store.messages import _is_explicit_fork_child_row
+    from persistence.conversation.continuation import _is_explicit_fork_child_row
     from .session_records import SessionRecords
 
     sessions = SessionRecords(ctx, str(sid)).rows

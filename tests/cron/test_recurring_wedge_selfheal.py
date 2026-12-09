@@ -27,6 +27,7 @@ This file drives the REAL `tick()` and asserts the fix's contract:
 """
 from __future__ import annotations
 
+
 import sys
 import time
 from datetime import datetime, timedelta, timezone, UTC
@@ -34,6 +35,8 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 

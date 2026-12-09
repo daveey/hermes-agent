@@ -11,7 +11,7 @@ import pytest
 
 from hermes_constants import get_hermes_home
 from persistence import ProfileScope
-from persistence.sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite import SQLiteBackend
 
 NOW = 1_800_000_000.0
 

@@ -21,7 +21,7 @@ def test_gateway_failure_writer_preserves_accepted_turn_identity(tmp_path):
     receipt = tmp_path / "receipt.json"
     result = subprocess.run(
         [
-            sys.executable,
+            sys.executable, "-m", "tests.fixtures.pytest_script",
             str(root / "evals/gateway_failure_ownership/probe.py"),
             str(root),
             str(receipt),
@@ -34,7 +34,8 @@ def test_gateway_failure_writer_preserves_accepted_turn_identity(tmp_path):
     )
     assert receipt.exists(), result.stdout + result.stderr
     data = json.loads(receipt.read_text())
-    assert all(row["reached"] for row in data["observations"]), data
+    assert all(row["reached"] for row in data["observations"]), [
+        row for row in data['observations'] if not row['reached']]
     # A startup lazy install would download over the real network on a
     # background thread and pollute the archive case's process-wide tracemalloc window.
     assert data["blocked_external_attempts"] == [], data["blocked_external_attempts"]

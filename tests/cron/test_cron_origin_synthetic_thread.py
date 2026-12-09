@@ -21,12 +21,17 @@ per-message key — the thread is kept for near one-shots and still dropped for
 recurring jobs and one-shots beyond the horizon window.
 """
 
+import pytest
+
+
 import json
 from datetime import timedelta
 from unittest.mock import patch
 
 import hermes_time
 from tools.cronjob_tools import _origin_from_env
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _session_env(env: dict):

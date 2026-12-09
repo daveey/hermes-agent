@@ -7,12 +7,13 @@ the fix lands. No real DB is touched: a fake connection records and replays
 scripted boundary outcomes.
 """
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import sqlite3
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 
 class _FakeConn:

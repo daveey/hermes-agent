@@ -5,11 +5,12 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-COMPACT = ('response_keys', 'response_admissions', 'response_output_order')
-
-
 def _compact_rows(store):
-    return [store._conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for table in COMPACT]
+    def counts(state):
+        rows = state['keys'].values()
+        return [len(state['keys']), sum(bool(r.get('admission')) for r in rows),
+                sum(len(r['output_order']) for r in rows)]
+    return store._document.run(counts, write=False)
 
 
 def _app(api, owner, calls, gate=None):
@@ -77,7 +78,8 @@ async def test_pending_identity_survives_identity_pressure(api, owner):
                                              headers={'Idempotency-Key': f'fast-{index}'})
                 assert response.status == 200
             # Settled identities aged out around it; the running admission's identity did not.
-            keys = sorted(row[0].rsplit(':', 1)[1] for row in store._conn.execute('SELECT request_key FROM response_keys'))
+            keys = store._document.run(lambda state: sorted(k.rsplit(':', 1)[1]
+                for k in state['keys']), write=False)
             assert keys == ['fast-2', 'pending-slow']
         finally:
             gate[1].set()

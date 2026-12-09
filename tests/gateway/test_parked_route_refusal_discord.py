@@ -14,6 +14,7 @@ import pytest
 from gateway.parked_route_refusal import drop_rejected_route
 from tests.gateway import test_discord_missed_message_backfill as discord_tests
 
+documents = discord_tests.documents
 adapter = discord_tests.adapter
 
 

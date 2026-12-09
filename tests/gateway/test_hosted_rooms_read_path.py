@@ -22,9 +22,9 @@ def test_list_rooms_does_not_enter_a_write_transaction_or_prune(tmp_path, monkey
         raise AssertionError("list_rooms must not prune retention state")
 
     monkeypatch.setattr(
-        "persistence.sqlite.gateway._hosted_store.HostedFiles._hosted_write", reject_write_transaction)
+        "tests._fixtures.persistence_sqlite.gateway._hosted_store.HostedFiles._hosted_write", reject_write_transaction)
     monkeypatch.setattr(
-        "persistence.sqlite.gateway.hosted_rooms._prune_disbanded_rooms_locked",
+        "tests._fixtures.persistence_sqlite.gateway.hosted_rooms._prune_disbanded_rooms_locked",
         reject_prune,
     )
 

@@ -1,5 +1,5 @@
 """With verify-on-stop off (the default) the evidence ledger must be fully inert: no
-recording, no staleness tracking, and no ``verification_evidence.db`` ever created.
+recording, no staleness tracking, and no ``verification_evidence.json`` ever created.
 The ledger's only consumer is the stop guard; an unconsumed ledger is disk churn."""
 
 from pathlib import Path
@@ -25,7 +25,7 @@ def project(tmp_path, monkeypatch):
 
 
 def test_disabled_guard_never_touches_the_ledger(project, tmp_path):
-    db = tmp_path / ".hermes" / "verification_evidence.db"
+    db = tmp_path / ".hermes" / "verification_evidence.json"
 
     assert record_terminal_result(command="npm test", cwd=project, session_id="s1", exit_code=0) is None
     assert mark_workspace_edited(session_id="s1", cwd=project, paths=[str(project / "app.ts")]) is None
@@ -39,4 +39,4 @@ def test_enabled_guard_records_into_the_ledger(project, tmp_path, monkeypatch):
 
     assert record_terminal_result(command="npm test", cwd=project, session_id="s1", exit_code=0)
     assert verification_status(session_id="s1", cwd=project)["status"] == "passed"
-    assert Path(tmp_path / ".hermes" / "verification_evidence.db").exists()
+    assert Path(tmp_path / ".hermes" / "verification_evidence.json").exists()

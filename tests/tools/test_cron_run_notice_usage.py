@@ -88,3 +88,8 @@ def test_refused_fire_of_a_pinned_job_prints_no_model(owner):
     evt = _completion(job, run_one_job)
     assert not evt.get("model")
     assert "pinned-model" not in format_process_notification(evt)
+
+
+# Explicit historical cron consumer; production constructors remain Aurora-only.
+from tests.fixtures import cron_sqlite as _cron_oracles
+local_cron_oracle = _cron_oracles.local_cron_oracle

@@ -13,6 +13,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+
+from tests._fixtures import external_sqlite as _external_oracles
+external_sqlite_oracles = _external_oracles.external_sqlite_oracles
+
+# Explicit legacy contract only; production engine refusal has separate coverage.
+pytestmark = pytest.mark.usefixtures("external_sqlite_oracles")
 from bots.desktop import placement
 from browser import launcher
 from browser import lightpanda as browser_lightpanda
@@ -1135,7 +1141,7 @@ class TestWindowsLockedProfileCopy:
         try:
             result = subprocess.run(
                 [sys.executable, "-c",
-                 "from hermes_cli.browser_connect import _copy_auth_file; "
+                 "from tests._fixtures.external_sqlite import _copy_auth_file; "
                  "import sys; print(_copy_auth_file(sys.argv[1], sys.argv[2]))",
                  str(src), str(dst)],
                 capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL, check=False)

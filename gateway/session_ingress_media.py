@@ -14,7 +14,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import sqlite3
 import stat
 import tempfile
 import threading
@@ -547,7 +546,7 @@ def collect_unheld_api_images(store):
         return release_unheld_media(store, [
             {'path': str(path), 'sha256': path.parent.name} for path in (root.glob('*/api_*') if root.is_dir() else ())
             if _API_IMAGE_NAME.fullmatch(path.name) and path.name[4:36] == path.parent.name[:32]])
-    except (sqlite3.DatabaseError, *STORE_FAILURES):
+    except STORE_FAILURES:
         # Callers run after a committed delete or during startup recovery: neither may fail on it.
         # ``DatabaseError`` also covers a corrupt store, not only ``OperationalError`` (locked, limits).
         logger.exception('API image collection failed; files stay for the next sweep')

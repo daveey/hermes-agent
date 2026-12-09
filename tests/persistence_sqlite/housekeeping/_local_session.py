@@ -8,7 +8,7 @@ def _local_session(db, epoch, cwd):
     from gateway.session_lifecycle import _now
     from gateway.session_policy import build_policy, created_surface
     from persistence.authority.bindings import local_session_id
-    from persistence.sqlite.authority._local import commit_local_session
+    from tests._fixtures.persistence_sqlite.authority._local import commit_local_session
     sid = local_session_id('profile', 'human', 'r')
     source = SessionSource(platform=Platform.LOCAL, chat_id=sid, user_id='human', chat_type='dm')
     now = _now()
@@ -23,8 +23,8 @@ def _local_session(db, epoch, cwd):
 
 
 def _mutate(db, epoch, sid, operation, **extra):
-    from persistence.sqlite.authority._mutation import mutate_runtime_session
-    from persistence.sqlite.conversation._store.sessions import get_session
+    from tests._fixtures.persistence_sqlite.authority._mutation import mutate_runtime_session
+    from tests._fixtures.persistence_sqlite.conversation._store.sessions import get_session
     session = get_session(db, sid)
     return mutate_runtime_session(db, epoch=epoch, principal_id='human', session_id=sid,
         request_id=operation + '-' + str(session['runtime_revision']), operation=operation,

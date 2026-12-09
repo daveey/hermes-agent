@@ -9,9 +9,12 @@ These drive the real store (``jobs.json`` under a temp HERMES_HOME) so the asser
 actual on-disk ``last_status`` the health watchdog reads, not a mock's call list.
 """
 
+
 import threading
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

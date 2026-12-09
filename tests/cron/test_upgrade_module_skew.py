@@ -8,15 +8,18 @@ an ``ImportError`` there fails every job tick until restart).
 
 from __future__ import annotations
 
+
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
+
 _SKEW_SCRIPT = """
 import sys, types
-import hermes_cli.sqlite_util as sqlite_util
+import tests._fixtures.sqlite_util as sqlite_util
 import cron.jobs as jobs
 
 # The pre-upgrade sqlite_util only had add_column_if_missing / write_txn.

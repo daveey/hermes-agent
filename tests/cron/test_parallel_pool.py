@@ -4,9 +4,14 @@ These verify the fix for the tick-blocking issue where as_completed(timeout=600)
 prevented the ticker thread from firing, causing all other jobs to be fast-forwarded.
 """
 
+import pytest
+
+
 import concurrent.futures
 import threading
 import time
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 class TestRunningJobGuard:
     """_running_job_ids prevents double-dispatch of active jobs."""

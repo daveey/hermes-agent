@@ -34,8 +34,8 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._state.repair import repair_state_db_schema
-from persistence.sqlite._state.repair import _connect_repair_durable
+from tests._fixtures.persistence_sqlite._state.repair import repair_state_db_schema
+from tests._fixtures.persistence_sqlite._state.repair import _connect_repair_durable
 
 
 def _make_db(tmp_path: Path) -> Path:

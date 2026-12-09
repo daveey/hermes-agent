@@ -80,7 +80,6 @@ def test_a_declared_cause_outranks_the_text():
     (sqlite3.OperationalError("database is locked"), "locked"),
     ("database is busy", "locked"),
     (sqlite3.DatabaseError("database disk image is malformed"), "corrupt"),
-    ("fts5: corruption found reading messages_fts_data", "fts_index"),
     ("FOREIGN KEY constraint failed", "session_row_missing"),
     ("session is being compressed", "compression"),
     ("Session 's1' is closed by compression", "compression_closed"),
@@ -104,8 +103,8 @@ def test_lock_and_disk_full_predicates_on_raw_errors():
 
 
 def test_the_malformed_store_predicate():
-    assert is_malformed_db_error(sqlite3.DatabaseError("database disk image is malformed")) is True
-    assert is_malformed_db_error(sqlite3.OperationalError("malformed database schema (x)")) is True
+    assert is_malformed_db_error(CorruptStoreError("damaged")) is True
+    assert is_malformed_db_error(SearchIndexCorrupt("index damaged")) is True
     assert is_malformed_db_error(sqlite3.OperationalError("database is locked")) is False
     assert is_malformed_db_error(ValueError("database disk image is malformed")) is False
 

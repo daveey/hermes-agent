@@ -20,15 +20,15 @@ also pinned below.
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_messages_batch,
     archive_and_compact,
     get_messages,
     get_messages_as_conversation,
     replace_messages,
 )
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture

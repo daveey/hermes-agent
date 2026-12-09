@@ -2,8 +2,8 @@
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     archive_and_compact,
     get_messages,
@@ -12,7 +12,7 @@ from persistence.sqlite.conversation._store.messages import (
     set_message_reaction,
     take_unseen_reactions,
 )
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.mark.parametrize("react_before_compaction", [False, True])

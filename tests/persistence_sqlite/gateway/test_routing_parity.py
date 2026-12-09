@@ -14,8 +14,8 @@ from typing import Any
 import pytest
 
 from persistence.conversation.sessions import SessionLineageKind
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 NOW = 1_800_000_000.0

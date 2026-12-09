@@ -60,7 +60,7 @@ def _apply_sqlite_version_pin() -> None:
     pin = os.environ.get("HERMES_E2E_SQLITE_VERSION_PIN")
     if not pin:
         return
-    import sqlite_support
+    from tests._fixtures import sqlite_support
 
     pinned = tuple(int(p) for p in pin.split("."))
     probe = sqlite_support.is_sqlite_wal_reset_vulnerable
@@ -314,7 +314,7 @@ def role_fts(a: dict, out: Out) -> int:
 
 def role_repair(a: dict, out: Out) -> int:
     """`repair_state_db_schema` as the CLI/doctor/startup recovery calls it."""
-    from persistence.sqlite._state.repair import repair_state_db_schema
+    from tests._fixtures.persistence_sqlite._state.repair import repair_state_db_schema
 
     db_path = Path(a["db"])
     try:

@@ -23,7 +23,6 @@ class DataRemovalPlan:
 # Left by ``remove_data`` in the (already vetted) home it emptied: the markers are gone then,
 # and the follow-up code uninstall must still recognise the directory Hermes itself cleaned.
 _DATA_REMOVED_RECORD = ".hermes-data-removed"
-_STATE_DB_TABLES = frozenset({"schema_version", "sessions", "messages"})
 
 
 def _is_hermes_config(path: Path) -> bool:
@@ -54,24 +53,9 @@ def _is_hermes_auth_store(path: Path) -> bool:
     return isinstance(doc, dict) and isinstance(doc.get("providers"), dict)
 
 
-def _is_hermes_state_db(path: Path) -> bool:
-    """A SQLite file holding the tables Hermes's session store has created since its first
-    version; any app may keep its own SQLite file under this name."""
-    import sqlite3
-    from contextlib import closing
-
-    try:
-        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=1)) as db:
-            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    except sqlite3.Error:
-        return False
-    return _STATE_DB_TABLES <= tables
-
-
 _MARKER_CHECKS = {
     "config.yaml": _is_hermes_config,
     "auth.json": _is_hermes_auth_store,
-    "state.db": _is_hermes_state_db,
     # The installer's checkout lives in the home it created (``plan_data_removal`` keeps it).
     "hermes-agent/hermes_cli/__init__.py": lambda path: True,
     _DATA_REMOVED_RECORD: lambda path: True,
@@ -113,8 +97,7 @@ def guard_data_removal_home(home: Path, project: Path) -> Path:
         raise ValueError(f"refusing to remove {resolved_home}: it is a file, not a Hermes home directory")
     if resolved_home.is_dir() and _hermes_marker(resolved_home) is None:
         raise ValueError(
-            f"refusing to remove {resolved_home}: it has no Hermes config.yaml, state.db or auth.json, "
-            "so it is not a Hermes home"
+            f"refusing to remove {resolved_home}: it has no recognized local Hermes ownership marker"
         )
     return resolved_home
 

@@ -133,3 +133,8 @@ def test_selection_is_scoped_and_preserves_worker_and_deny_boundaries(legacy, tm
     with delegated_child_context():
         assert not _names(["kanban"])
     assert "kanban_complete" in _names(["file"])
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

@@ -4,7 +4,7 @@ import json
 import sqlite3
 
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite._backend import translated
+from tests._fixtures.persistence_sqlite._backend import translated
 from tools.registry import ToolRegistry
 
 

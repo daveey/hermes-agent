@@ -1,9 +1,14 @@
 """Agent cron must enter the owner before importing any agent-side storage."""
+
+import pytest
+
 import asyncio
 from contextlib import asynccontextmanager
 
 from cron import scheduler
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_agent_cron_is_transport_only_and_refuses_without_owner(monkeypatch):

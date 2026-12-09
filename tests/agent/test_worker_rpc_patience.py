@@ -15,7 +15,7 @@ import types
 
 from agent import runtime_session_store
 from agent.runtime_session_store import WorkerRPC
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 from persistence_assembly import transcript_write_patience_s
 
 

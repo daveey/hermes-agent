@@ -194,3 +194,8 @@ def test_draining_owner_still_answers_status_and_cancel_of_admitted_cron_work(tm
         asyncio.run(probe())
     finally:
         db.close()
+
+
+# Explicit historical cron consumer; production constructors remain Aurora-only.
+from tests.fixtures import cron_sqlite as _cron_oracles
+local_cron_oracle = _cron_oracles.local_cron_oracle

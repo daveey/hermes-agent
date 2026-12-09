@@ -428,7 +428,7 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
         "tests/e2e/",
         # The state.db torture chamber and the compaction/exactly-once
         # suites are the only tests that run real concurrent writers.
-        "persistence/sqlite/",
+        "tests/_fixtures/persistence_sqlite/",
         # journal mode, WAL fallback and durability barriers; MOVES folds hermes_state_wal into it, so the
         # guards see it under that oldest name
         original_path("sqlite_support.py"),
@@ -457,10 +457,10 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
         # (hermes_cli/update_cmd_maint.py) read state.db through the store admin: its contract, the
         # ledger probes and read-only URI, and the stored FTS layout read.
         "persistence/core/admin.py",
-        "persistence/sqlite/admin/_backup.py",
-        "persistence/sqlite/_state/holders.py",
-        "persistence/sqlite/admin/_maintenance.py",
-        "persistence/sqlite/_schema_ddl.py",
+        "tests/_fixtures/persistence_sqlite/admin/_backup.py",
+        "tests/_fixtures/persistence_sqlite/_state/holders.py",
+        "tests/_fixtures/persistence_sqlite/admin/_maintenance.py",
+        "tests/_fixtures/persistence_sqlite/_schema_ddl.py",
         "hermes_cli/_old_updater",
         "hermes_cli/post_update",
         "hermes_cli/config_migrations",

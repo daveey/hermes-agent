@@ -11,11 +11,14 @@ Non-cron sessions keep the literal 'origin' (live chat sessions have a real
 origin to resolve at fire time).
 """
 
+
 import json
 
 import pytest
 
 from gateway.session_context import _VAR_MAP, clear_session_vars, set_session_vars
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 @pytest.fixture
 def temp_cron_home(tmp_path, monkeypatch):

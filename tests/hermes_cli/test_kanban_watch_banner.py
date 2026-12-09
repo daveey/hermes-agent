@@ -1,12 +1,13 @@
 """Watch identifies the board selected by the production command parser."""
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import argparse
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_ops
-from hermes_cli.kanban import kanban_command
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_ops
+from tests._fixtures.kanban_sqlite.kanban import kanban_command
 from hermes_cli.kanban_parser import build_parser
 
 

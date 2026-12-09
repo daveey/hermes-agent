@@ -1,8 +1,13 @@
 """A delivery must stay terminal when retention races a repeated enqueue."""
 
+import pytest
+
+
 import sqlite3
 import subprocess
 import sys
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_enqueue_during_retention_never_recreates_delivered_request(tmp_path, monkeypatch):
@@ -46,7 +51,7 @@ check=False,
 
     with monkeypatch.context() as patch:
         patch.setattr(
-            queue.sqlite3, "connect",
+            sqlite3, "connect",
             lambda *args, **kwargs: connect(*args, **kwargs, factory=InterleavedConnection),
         )
         replay = queue.enqueue("execution", {"id": "job"}, "duplicate")

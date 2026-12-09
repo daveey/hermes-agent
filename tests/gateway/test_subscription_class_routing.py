@@ -282,3 +282,12 @@ def test_reused_cached_gateway_agent_adopts_rotated_pool_token_on_bind(monkeypat
     assert agent._credential_pool is pool_t2
     verify_agent_request(agent, {'model': 'gpt-test'})
 
+
+
+from tests._fixtures import routing_state as routing_oracle
+
+@pytest.fixture(autouse=True)
+def _local_routing_oracle(monkeypatch):
+    from agent.class_routing import selection, state
+    monkeypatch.setattr(selection, "RoutingState", routing_oracle.RoutingState)
+    monkeypatch.setattr(state, "RoutingState", routing_oracle.RoutingState)

@@ -12,9 +12,9 @@ import sys
 import pytest
 import hermes_yaml as yaml
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, list_sessions_rich, session_count
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, list_sessions_rich, session_count
 
 _HOLD_S = 2.0  # longer than the old 1 s read budget, well inside the new one
 

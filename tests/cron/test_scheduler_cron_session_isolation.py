@@ -7,6 +7,7 @@ turn handled by the same Python process.
 
 from __future__ import annotations
 
+
 import os
 
 import pytest
@@ -20,6 +21,8 @@ from gateway.session_context import (
 )
 from approval import gate as approval_module
 from approval import context as approval_context
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class _FakeCronAgent:

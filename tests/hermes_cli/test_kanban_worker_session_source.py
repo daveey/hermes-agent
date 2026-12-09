@@ -5,6 +5,7 @@ state.db as an untitled `cli` row — the desktop sidebar then rendered one entr
 per attempt, labeled with the worker's own prompt.
 """
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import os
 
 import pytest
@@ -24,8 +25,8 @@ def db(tmp_path, monkeypatch):
 
 def test_worker_spawn_tags_session_source_kanban(monkeypatch, tmp_path):
     """The dispatcher tags the worker's env so its session is a `kanban` row."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_dispatch as kbd
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 
     captured = {}
 

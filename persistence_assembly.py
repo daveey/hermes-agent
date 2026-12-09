@@ -10,12 +10,11 @@ every store the process holds open. ``open_store_admin``
 and ``open_profile_repair`` open the physical admin capability, or answer ``AdminUnsupported`` on a backend without it.
 Only this module names a backend package: callers branch on ``capabilities``, never on a provider name.
 
-``persistence.provider: aurora`` selects Aurora for that configured home. ``HERMES_AURORA_PRIMARY=1`` or
-``HERMES_AURORA_SESSIONS=1`` retains the legacy override for every profile: a thin typed
-adapter over the control plane's HTTP routes that serves session and transcript basics and refuses every other verb
-with ``CapabilityUnsupported``. It never opens, creates or falls back to a local ``state.db``; only an explicit database
-*file* target (a reader on a ``state.db`` path, ``open_store_admin`` on a file) still names SQLite, because the caller
-named the file.
+Production homes select Aurora by default. Explicit SQLite selectors, including database-file readers/admin
+handles, are refused outside active unit tests. The retained SQLite implementation is a parity-test backend,
+not an availability fallback. Aurora repositories use owner-scoped control-plane routes and refuse unsupported
+capabilities rather than creating a local store. Legacy process flags may select Aurora for every profile;
+missing configuration never silently selects SQLite in production.
 """
 
 from __future__ import annotations
@@ -24,6 +23,7 @@ import inspect
 import logging
 import os
 import re
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,6 +39,7 @@ __all__ = [
     "close_all_stores",
     "close_stores_under",
     "live_stores",
+    "open_coordination_document",
     "open_persistence",
     "open_persistence_reader",
     "open_profile_repair",
@@ -54,6 +55,11 @@ __all__ = [
 _KNOWN_PROVIDERS = ("sqlite", "aurora")
 _AURORA = "aurora"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def _unit_tests() -> bool:
+    """The legacy backend is a unit-test fixture, never a production selector."""
+    return "pytest" in sys.modules and os.environ.get("PYTEST_CURRENT_TEST", "") != ""
 
 
 def _aurora_selected() -> bool:
@@ -73,8 +79,8 @@ def transcript_write_patience_s() -> float:
     deadline can silently fall below the store's own budget and book a successful commit
     as failed (the #145022 worker-persist signature; see
     ``agent.runtime_session_store._worker_rpc_patience_s``)."""
-    from persistence.sqlite._holder import StoreHolder
-    return StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S
+    from persistence.core.budgets import TRANSCRIPT_WRITE_PATIENCE_S
+    return TRANSCRIPT_WRITE_PATIENCE_S
 
 # The names a handle forwards to its bound store: the storage interface's attributes and the eager open.
 _FORWARDED = frozenset(inspect.get_annotations(PersistenceStore)) | {"ready"}
@@ -130,6 +136,17 @@ class Persistence:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def open_coordination_document(home: Path, namespace: str, initial: dict, *, legacy_source: Path | None = None):
+    """Open a home-owned Aurora metadata document, never a local fallback.
+
+    Coordination metadata has its own CP ownership/readiness contract; it does
+    not allocate a session runtime epoch or create legacy sources. Reducers must
+    be pure because only an acknowledged CAS conflict permits recomputation.
+    """
+    from persistence.aurora.coordination_cp.document import CPDocument
+    return CPDocument(home, namespace, initial, legacy_source=legacy_source)
 
 
 def profile_scope(profile: Optional[str] = None, *, home: Optional[Path] = None) -> ProfileScope:
@@ -190,13 +207,15 @@ def _provider_for_home(home: Path) -> str:
     section = loaded.get("persistence") if isinstance(loaded, dict) else None
     if section is not None and not isinstance(section, dict):
         raise ValueError(f"persistence configuration must be a mapping for {home}")
-    provider = "sqlite"
+    provider = "sqlite" if _unit_tests() else _AURORA
     if isinstance(section, dict) and section.get("provider"):
         provider = str(section["provider"])
     if provider not in _KNOWN_PROVIDERS:
         raise ValueError(
             f"unknown persistence provider {provider!r} for {home} (known: {', '.join(_KNOWN_PROVIDERS)})"
         )
+    if provider == "sqlite" and not _unit_tests():
+        raise CapabilityUnsupported("sqlite_test_only")
     return provider
 
 
@@ -208,7 +227,9 @@ def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = Fa
 
         return AuroraBackend(stores, read_only=read_only)
     if provider == "sqlite":
-        from persistence.sqlite import SQLiteBackend
+        if not _unit_tests():
+            raise CapabilityUnsupported("sqlite_test_only")
+        SQLiteBackend = _sqlite_test_module().SQLiteBackend
 
         return SQLiteBackend(stores, read_only=read_only, read_patience_s=read_patience_s, check_drift=check_drift)
     raise ValueError(f"unknown persistence provider {provider!r}")
@@ -359,7 +380,7 @@ def storage_health(scope: ProfileScope) -> StorageHealth:
         from persistence.aurora import AuroraStorageHealth
 
         return AuroraStorageHealth(scope)
-    from persistence.sqlite.services import SQLiteStorageHealth
+    SQLiteStorageHealth = _sqlite_test_module(".services").SQLiteStorageHealth
 
     return SQLiteStorageHealth(_state_db(scope))
 
@@ -374,7 +395,11 @@ def live_stores() -> Iterator[list[Persistence]]:
     """A handle on every store this process holds open, for in-process maintenance such as the deferred search-index
     retry. Each store stays open for the block even when its last owner releases it meanwhile; a handle acts on the
     store as it is held and never opens it again. The handles close when the block exits."""
-    from persistence.sqlite import SQLiteBackend, _registry
+    if not _unit_tests():
+        yield []
+        return
+    SQLiteBackend = _sqlite_test_module().SQLiteBackend
+    _registry = _sqlite_test_module("._registry")
 
     with _registry.borrow_live_shared_session_dbs() as holders:
         handles = []
@@ -393,13 +418,38 @@ def live_stores() -> Iterator[list[Persistence]]:
 def close_stores_under(directory: str | Path) -> int:
     """Force-close every store this process holds under ``directory`` (profile delete); returns how many closed. A
     backend that held one acquires it again on its next touch."""
-    from persistence.sqlite import _registry
+    if not _unit_tests():
+        return _close_shared_under(Path(directory))
+    _registry = _sqlite_test_module("._registry")
 
     return _registry.close_all_under(directory)
 
 
 def close_all_stores() -> int:
     """Close every store this process holds, regardless of references (gateway shutdown); returns how many closed."""
-    from persistence.sqlite import _registry
+    if not _unit_tests():
+        return _close_shared_under(None)
+    _registry = _sqlite_test_module("._registry")
 
     return _registry.close_all()
+
+def _close_shared_under(directory: Path | None) -> int:
+    with _cache_lock:
+        keys = [key for key in _shared if directory is None or Path(key).is_relative_to(directory.resolve())]
+        entries = [_shared.pop(key) for key in keys]
+    for backend, _references in entries:
+        if backend is not None:
+            backend.close()
+    return len(entries)
+
+
+_test_backend_loader: Callable[[str], Any] | None = None
+
+
+def _sqlite_test_module(part: str = "") -> Any:
+    """Use a test runner's explicit provider; production has no fixture dependency."""
+    if not _unit_tests():
+        raise CapabilityUnsupported("sqlite_test_only")
+    if _test_backend_loader is None:
+        raise CapabilityUnsupported("sqlite_test_fixture_missing")
+    return _test_backend_loader(part)

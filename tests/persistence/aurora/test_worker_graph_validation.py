@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from persistence.aurora import _worker_graph as graph
+from tests.persistence.aurora.legacy import _worker_graph as graph
 from persistence.aurora._worker_graph_rows import DOMAINS, TABLES, valid_value
 from persistence.core.errors import PersistenceError
 from tests.persistence.aurora import worker_graph_helpers as helpers
@@ -149,7 +149,7 @@ def test_reused_cursor_bound_namespace_and_schema_reauthorized(owned_graph):
 
 def test_snapshot_envelope_and_script_guards():
     from persistence.aurora._worker_graph_rows import snapshots
-    from persistence.aurora._worker_graph_sql import Connection
+    from tests.persistence.aurora.legacy._worker_graph_sql import Connection
     cut = {d: helpers.empty()[d] for d in DOMAINS}
     with pytest.raises(PersistenceError):
         snapshots(cut | {'outside': {}})

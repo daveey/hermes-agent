@@ -9,8 +9,8 @@ from __future__ import annotations
 import json
 import math
 
-from ...sqlite.conversation._store.local import POLICY_PREFIX
-from ...sqlite.conversation._store.retirement import RETIRED_PREFIX
+from ...authority.metadata_keys import POLICY_PREFIX
+from ...authority.metadata_keys import RETIRED_PREFIX
 from ...core.canonical import canonical_json
 from .binding_rows import raw_delete, raw_get, raw_has, raw_put, raw_rows
 

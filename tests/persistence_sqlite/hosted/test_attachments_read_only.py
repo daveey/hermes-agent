@@ -13,7 +13,7 @@ import pytest
 
 from persistence import PermanentStoreError
 from persistence.gateway.hosted_rooms import AttachmentIntegrityError
-from persistence.sqlite.gateway import hosted_room_attachments as backend_module
+from tests._fixtures.persistence_sqlite.gateway import hosted_room_attachments as backend_module
 from persistence_assembly import open_persistence_reader
 from tests.persistence_sqlite.hosted._task_fixtures import (
     ATTACHMENT_DIR, ATTACHMENT_TABLES, GATEWAY, ROOM, dump, make_hosted, outcome, seed_room,

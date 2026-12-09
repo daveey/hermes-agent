@@ -14,8 +14,8 @@ import pytest
 
 import gateway.delivery_ledger as dl
 from persistence.authority.coordination import OwnerStamp, RecordedOwner, RetryDue
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.gateway import _delivery_ledger
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.gateway import _delivery_ledger
 from tests.contracts.authority.test_coordination import dead_pid
 from tests.persistence_sqlite.authority.conftest import NOW
 from tests.persistence_sqlite.authority.test_coordination_delegations import _forbid_probes_and_connections, dump

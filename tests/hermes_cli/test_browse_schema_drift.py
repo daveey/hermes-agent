@@ -367,6 +367,8 @@ try:
 except HTTPException as exc:
     print("RESULT", exc.status_code, exc.detail)
 '''
+_PROC_BROWSE = ("from tests.fixtures.pytest_process import call_fixture\n"
+    + "call_fixture(lambda: exec(" + repr(_PROC_BROWSE) + ", globals()))")
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -529,11 +531,12 @@ _SLOW_BROWSE = r'''
 import json, os, sqlite3, sys, time
 from pathlib import Path
 import hermes_cli.sqlite_safe_read as ssr
+import persistence.migrations.sqlite_connections as offline_sqlite
 from fastapi import HTTPException
 from hermes_cli.web_server_sessions import _open_session_db_at_path
 
 phase = sys.argv[2]
-original = ssr.connect_tracked
+original = offline_sqlite.connect_tracked
 
 class SlowConnection:
     """A real sqlite connection whose VM runs slowly (stand-in for a cold multi-GB disk). The
@@ -568,7 +571,7 @@ def slowed(path, *a, **kw):
         return SlowConnection(conn)
     return conn
 
-ssr.connect_tracked = slowed
+offline_sqlite.connect_tracked = slowed
 started = time.monotonic()
 print("started", flush=True)
 try:
@@ -577,6 +580,8 @@ try:
 except HTTPException as exc:
     print("RESULT", exc.status_code, time.monotonic() - started, exc.detail, flush=True)
 '''
+_SLOW_BROWSE = ("from tests.fixtures.pytest_process import call_fixture\n"
+    + "call_fixture(lambda: exec(" + repr(_SLOW_BROWSE) + ", globals()))")
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -698,7 +703,7 @@ def test_integrity_scan_runs_before_the_lock_is_taken(tmp_path, monkeypatch):
             other.close()
         return original(p, budget)
 
-    monkeypatch.setattr("persistence.sqlite.admin._reconcile._integrity_problem", spy)
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.admin._reconcile._integrity_problem", spy)
     _open_session_db_at_path(path, read_only=True).close()
     assert lock_free_during_scan == [True]
     assert "last_read_at" in _session_columns(path)
@@ -708,10 +713,11 @@ _SLOW_SCAN_BROWSE = r'''
 import sys, time
 from pathlib import Path
 import hermes_cli.sqlite_safe_read as ssr
+import persistence.migrations.sqlite_connections as offline_sqlite
 from fastapi import HTTPException
 from hermes_cli.web_server_sessions import _open_session_db_at_path
 
-original = ssr.connect_tracked
+original = offline_sqlite.connect_tracked
 
 class SlowScan:
     """A real read-only connection whose integrity scan runs slowly (a cold multi-GB store)."""
@@ -730,7 +736,7 @@ def slowed(path, *a, **kw):
     conn = original(path, *a, **kw)
     return SlowScan(conn) if "mode=ro" in str(path) else conn
 
-ssr.connect_tracked = slowed
+offline_sqlite.connect_tracked = slowed
 print("started", flush=True)
 try:
     _open_session_db_at_path(Path(sys.argv[1]), read_only=True).close()
@@ -738,6 +744,8 @@ try:
 except HTTPException as exc:
     print("RESULT", exc.status_code, exc.detail, flush=True)
 '''
+_SLOW_SCAN_BROWSE = ("from tests.fixtures.pytest_process import call_fixture\n"
+    + "call_fixture(lambda: exec(" + repr(_SLOW_SCAN_BROWSE) + ", globals()))")
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -799,16 +807,16 @@ def test_slow_integrity_scan_is_bounded_and_not_repeated_on_every_poll(tmp_path,
     """alt-glitch C1: the pre-lock scan still has a deadline (retryable 503, nothing written), and a
     sidebar polling the same unchanged store does not rescan the whole file on every request."""
     import hermes_cli.sqlite_safe_read as ssr
-
+    import persistence.migrations.sqlite_connections as offline_sqlite
     path = _lagging_store_with_history(_profile_home(tmp_path), rows=400)
     before = _file_state(path)
-    original = ssr.connect_tracked
-    monkeypatch.setattr(ssr, "connect_tracked", lambda p, *a, **kw: (
+    original = offline_sqlite.connect_tracked
+    monkeypatch.setattr(offline_sqlite, "connect_tracked", lambda p, *a, **kw: (
         _SlowProgress(original(p, *a, **kw)) if "mode=ro" in str(p) else original(p, *a, **kw)))
-    monkeypatch.setattr("persistence.sqlite.admin._reconcile.BROWSE_INTEGRITY_BUDGET_S", 0.3)
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.admin._reconcile.BROWSE_INTEGRITY_BUDGET_S", 0.3)
     scans = []
     real_scan = browse_integrity_scan()
-    monkeypatch.setattr("persistence.sqlite.admin._reconcile._integrity_problem",
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.admin._reconcile._integrity_problem",
                         lambda p, b: scans.append(1) or real_scan(p, b))
     for _ in range(3):
         with pytest.raises(HTTPException) as caught:
@@ -881,15 +889,15 @@ def test_budget_refusal_on_unowned_store_names_repair_not_a_gateway(tmp_path, mo
     the 503 must be actionable: name `hermes -p NAME sessions repair` (no time limit), say the
     history is untouched, and never tell a user with no gateway to restart one."""
     import hermes_cli.sqlite_safe_read as ssr
-
+    import persistence.migrations.sqlite_connections as offline_sqlite
     integrity_budget, reconcile_budget = browse_budgets()
     assert integrity_budget == reconcile_budget == 3.0
     path = _lagging_store_with_history(_profile_home(tmp_path), rows=400)
     before = _file_state(path)
-    original = ssr.connect_tracked
-    monkeypatch.setattr(ssr, "connect_tracked", lambda p, *a, **kw: (
+    original = offline_sqlite.connect_tracked
+    monkeypatch.setattr(offline_sqlite, "connect_tracked", lambda p, *a, **kw: (
         _SlowProgress(original(p, *a, **kw)) if "mode=ro" in str(p) else original(p, *a, **kw)))
-    monkeypatch.setattr("persistence.sqlite.admin._reconcile.BROWSE_INTEGRITY_BUDGET_S", 0.3)
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.admin._reconcile.BROWSE_INTEGRITY_BUDGET_S", 0.3)
     with pytest.raises(HTTPException) as caught:
         _open_session_db_at_path(path, read_only=True)
     assert caught.value.status_code == 503
@@ -901,8 +909,8 @@ def test_budget_refusal_on_unowned_store_names_repair_not_a_gateway(tmp_path, mo
     assert "last_read_at" not in _session_columns(path)
 
     # The named command really closes it: repair has no budget and catches the store up.
-    monkeypatch.setattr(ssr, "connect_tracked", original)
-    monkeypatch.setattr("persistence.sqlite._state.repair._live_writer_holds_db", lambda _p: False)
+    monkeypatch.setattr(offline_sqlite, "connect_tracked", original)
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite._state.repair._live_writer_holds_db", lambda _p: False)
     report = open_store_admin(path, read_only=False).repair_declarative_schema(backup=False)
     assert report["repaired"], report
     forget_slow_scans()

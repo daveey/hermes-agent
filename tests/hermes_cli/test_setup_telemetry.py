@@ -4,6 +4,15 @@ from __future__ import annotations
 
 import argparse
 
+import pytest
+import tests._fixtures.local_stores as _local_stores
+
+local_metrics = _local_stores.local_metrics
+
+@pytest.fixture(autouse=True)
+def metrics_oracle(local_metrics):
+    pass
+
 from hermes_cli.config import DEFAULT_CONFIG
 from hermes_cli.setup import setup_telemetry
 from hermes_cli.subcommands.setup import build_setup_parser
@@ -55,11 +64,11 @@ def test_disabling_collection_closes_the_send_consent_window(monkeypatch, tmp_pa
     consent window stayed open and re-enabling later would release every
     package collected in between.
     """
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
+    from tests._fixtures.shared_metrics_store import SharedMetricsStore
     from hermes_cli.observability.shared_metrics_sender import (
         reconcile_send_consent,
     )
-    from hermes_cli.sqlite_util import write_txn
+    from tests._fixtures.sqlite_util import write_txn
 
     store = SharedMetricsStore(
         database_path=tmp_path / "m.db", outbox_directory=tmp_path / "o"

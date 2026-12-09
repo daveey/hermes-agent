@@ -62,7 +62,7 @@ def store(backend, scope_a):
 def frozen(monkeypatch) -> Callable[[], None]:
     """The publishing commands stamp a fixed clock and mint sequential ids; the returned call restarts the id sequence."""
     import gateway.session_lifecycle as lifecycle
-    from persistence.sqlite.authority import _mutation_publish
+    from tests._fixtures.persistence_sqlite.authority import _mutation_publish
 
     monkeypatch.setattr(time, "time", lambda: 1_790_000_000.0)
     for module in (lifecycle, _mutation_publish):

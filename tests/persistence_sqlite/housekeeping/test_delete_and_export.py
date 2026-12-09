@@ -3,8 +3,8 @@
 import pytest
 
 from persistence.housekeeping.maintenance import IMPORT_MAX_MESSAGES_PER_SESSION, IMPORT_MAX_SESSION_BYTES
-from persistence.sqlite.conversation._store.messages import append_message, message_count
-from persistence.sqlite.conversation._store.sessions import create_session, delete_session, get_session, resolve_session_id
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, message_count
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, delete_session, get_session, resolve_session_id
 
 
 @pytest.fixture

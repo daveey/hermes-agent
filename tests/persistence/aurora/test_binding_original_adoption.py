@@ -5,8 +5,9 @@ import json
 import pytest
 
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.authority._local import adoptable_compression, receipt_of, with_adopted_compression
-from persistence.sqlite.conversation._store.local_lineage import validate_local_lineage
+from tests._fixtures.persistence_sqlite.authority._local import adoptable_compression
+from persistence.authority.receipt_codec import receipt_of, with_adopted_compression
+from tests._fixtures.persistence_sqlite.conversation._store.local_lineage import validate_local_lineage
 from tests.persistence.aurora import test_binding_original_cells as original
 
 owned_graph = original.owned_graph

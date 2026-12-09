@@ -172,3 +172,8 @@ def test_session_detail_stamps_the_same_answer_for_cron_runs_only(homes):
     assert _rt_cron.cron_run_scheduler_owned(row, None) is True
     assert _rt_cron.cron_run_scheduler_owned({**row, "ended_at": claimed + 5}, None) is False
     assert _rt_cron.cron_run_scheduler_owned({**row, "source": "desktop"}, None) is None
+
+
+# Explicit historical cron consumer; production constructors remain Aurora-only.
+from tests.fixtures import cron_sqlite as _cron_oracles
+local_cron_oracle = _cron_oracles.local_cron_oracle

@@ -355,7 +355,7 @@ async def test_claim_retries_every_operational_storage_error_in_place(tmp_path, 
     import sqlite3
     from gateway import session_authority, session_finite
     from persistence.core import errors
-    from persistence.sqlite._backend import translated
+    from tests._fixtures.persistence_sqlite._backend import translated
 
     caplog.set_level(logging.WARNING, logger='gateway.session_authority')
     db, authority = _authority(tmp_path, monkeypatch)

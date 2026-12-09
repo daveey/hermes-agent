@@ -22,16 +22,16 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._state import repair as repair_module
-import sqlite_support
-from persistence.sqlite import _holder, _schema
-from persistence.sqlite._holder import StoreHolder
-from storage_errors import is_malformed_db_error
-from persistence.sqlite._state.repair import repair_state_db_schema
-from persistence.sqlite.conversation._store.messages import append_message, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._state import repair as repair_module
+from tests._fixtures import sqlite_support
+from tests._fixtures.persistence_sqlite import _holder, _schema
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.sqlite_errors import is_malformed_db_error
+from tests._fixtures.persistence_sqlite._state.repair import repair_state_db_schema
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
-_REPO_ROOT = str(Path(repair_module.__file__).parents[3])
+_REPO_ROOT = str(Path(__file__).resolve().parents[3])
 
 
 def _build_healthy_db(db_path: Path) -> str:
@@ -191,7 +191,7 @@ def _corrupt_fts_shadow_segments(db_path: Path) -> None:
 
 def test_fts_read_corruption_repaired_in_place(tmp_path):
     """``repair_state_db_schema`` rebuilds the FTS index so reads resume."""
-    from persistence.sqlite._state.repair import _db_opens_cleanly
+    from tests._fixtures.persistence_sqlite._state.repair import _db_opens_cleanly
 
     db_path = tmp_path / "state.db"
     _build_healthy_db(db_path)
@@ -278,7 +278,7 @@ def _corrupt_fts_index_data(db_path: Path) -> None:
 
 def test_fts_write_corruption_detected_by_write_probe(tmp_path):
     """_db_opens_cleanly's rolled-back write probe flags FTS write corruption."""
-    from persistence.sqlite._state.repair import _db_opens_cleanly
+    from tests._fixtures.persistence_sqlite._state.repair import _db_opens_cleanly
 
     db_path = tmp_path / "state.db"
     _build_healthy_db(db_path)
@@ -299,7 +299,7 @@ def test_fts_write_corruption_detected_by_write_probe(tmp_path):
 
 def test_fts_write_corruption_repaired_in_place(tmp_path):
     """repair_state_db_schema rebuilds the FTS index; reads + writes resume."""
-    from persistence.sqlite._state.repair import _db_opens_cleanly
+    from tests._fixtures.persistence_sqlite._state.repair import _db_opens_cleanly
 
     db_path = tmp_path / "state.db"
     _build_healthy_db(db_path)
@@ -506,7 +506,7 @@ def test_repair_reports_success_when_the_holder_already_healed_the_db(
 _REPAIR_SCRIPT = """
 import sys, json
 sys.path.insert(0, {root!r})
-from persistence.sqlite._state.repair import repair_state_db_schema
+from tests._fixtures.persistence_sqlite._state.repair import repair_state_db_schema
 print(json.dumps(repair_state_db_schema({db!r})), flush=True)
 """
 
@@ -515,7 +515,7 @@ def _release_header_probe_fds() -> None:
     """Close this process's cached header-probe fds (no SQLite connection is live, so no lock is at risk)."""
     import os
 
-    from persistence.sqlite._state import dbfile as dbfile_module
+    from tests._fixtures.persistence_sqlite._state import dbfile as dbfile_module
     with dbfile_module._HEADER_PROBE_LOCK:
         for fd, _dev, _ino in dbfile_module._HEADER_PROBE_FDS.values():
             os.close(fd)

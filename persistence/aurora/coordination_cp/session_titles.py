@@ -9,8 +9,8 @@ import re
 
 from ...conversation.sessions import CANONICAL_BOT_CHAT_TITLE, TitleSource
 from ...core.identity import SessionId
-from ...sqlite.conversation._store.compression import _walk_compression_chain
-from ...sqlite.conversation._store.titles import bot_chat_title_released
+from persistence.conversation.continuation import _walk_compression_chain
+from persistence.conversation.continuation import bot_chat_title_released
 from .._worker_graph_rows import bad
 from .catalog_counts import _like_chars
 from .original_cells import scalar

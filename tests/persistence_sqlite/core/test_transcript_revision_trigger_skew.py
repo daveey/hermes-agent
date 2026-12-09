@@ -5,7 +5,7 @@ build's own. Every build since 1fc1999769 defines ``messages_transcript_revision
 columns only, so the display columns live in a trigger of their own name that an older build never touches.
 """
 from persistence_assembly import open_persistence, profile_scope
-from persistence.sqlite._schema import _execute_ddl_skipping_settled_triggers
+from tests._fixtures.persistence_sqlite._schema import _execute_ddl_skipping_settled_triggers
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 

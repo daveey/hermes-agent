@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from persistence import PermanentStoreError, ProfileScope
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 _ADDED_TABLES = ("runtime_epoch", "session_admissions", "worker_executions", "worker_receipts")
@@ -21,7 +21,7 @@ _ADDED_COLUMNS = (("sessions", "runtime_revision"), ("sessions", "runtime_genera
 @pytest.fixture(autouse=True)
 def _volume_headroom(monkeypatch):
     """The backup and snapshot guards reserve 2% of the volume, and the holder scan sees every process on the host."""
-    from persistence.sqlite._state import repair
+    from tests._fixtures.persistence_sqlite._state import repair
     monkeypatch.setattr(repair, "_REPAIR_BACKUP_FREE_FRACTION", 0.0)
     monkeypatch.setattr(repair, "_live_writer_holds_db", lambda _path: False)
 

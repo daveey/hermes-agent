@@ -25,7 +25,7 @@ import pytest
 from cron import jobs
 
 
-pytestmark = pytest.mark.platforms("posix")  # POSIX-only: uid/gid ownership semantics
+pytestmark = [pytest.mark.platforms("posix"), pytest.mark.usefixtures("cron_sqlite")]  # POSIX-only: uid/gid ownership semantics
 
 
 @pytest.fixture()

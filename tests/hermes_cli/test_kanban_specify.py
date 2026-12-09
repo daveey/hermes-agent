@@ -7,6 +7,7 @@ writes, and CLI flag surface.
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import argparse
 import json as jsonlib
 from pathlib import Path
@@ -14,10 +15,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hermes_cli import kanban as kanban_cli
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_specify as spec
+from tests._fixtures.kanban_sqlite import kanban as kanban_cli
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_specify as spec
 
 
 @pytest.fixture

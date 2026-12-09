@@ -5,8 +5,10 @@ import json
 from typing import Any
 
 import pytest
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle
 
-from hermes_cli import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db as kb
 from hermes_cli.aurora_kanban import AuroraKanbanClient, AuroraKanbanError
 from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError, build_lease_complete_body
 from hermes_cli import kanban_aurora_tools

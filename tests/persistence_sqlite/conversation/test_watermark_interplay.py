@@ -20,11 +20,11 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message, archive_and_compact, get_active_message_watermark,
 )
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture

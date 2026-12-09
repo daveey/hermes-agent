@@ -2,7 +2,7 @@
 import pytest
 
 from persistence.housekeeping.maintenance import PruneCriteria
-from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session, get_session
 from session_retention import archive_sessions
 from tests.contracts._scopes import MEDIA_ROOT
 

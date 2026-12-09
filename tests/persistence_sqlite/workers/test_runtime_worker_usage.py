@@ -1,11 +1,11 @@
 import sqlite3
 import pytest
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
-from persistence.sqlite.conversation._store.usage import auxiliary_usage_by_task
-from persistence.sqlite.workers._executions import register_worker_execution
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.usage import auxiliary_usage_by_task
+from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 
 
 def test_usage_receipt_includes_route_rows_and_rolls_back_on_receipt_failure(backend, scope_a):

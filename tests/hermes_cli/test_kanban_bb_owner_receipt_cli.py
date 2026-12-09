@@ -1,4 +1,5 @@
 """Fresh receipt CLI with real Records decoder and CP TCP, synthetic only."""
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import json
 import os
 from pathlib import Path

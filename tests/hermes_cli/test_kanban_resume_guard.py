@@ -5,6 +5,7 @@ CLI resume surfaces it protects: startup `--resume` (`_preload_resumed_session`)
 `/resume`. The gateway surface is covered in `tests/tui_gateway/test_kanban_resume_guard.py`.
 """
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch

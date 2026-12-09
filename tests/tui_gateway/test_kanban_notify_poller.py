@@ -14,13 +14,17 @@ unsubscribe) and ``_format_kanban_event_text``.
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_notify as kbn
 from tui_gateway.server import (
     _collect_kanban_notifications,
     _format_kanban_event_text,
 )
+
+# Explicit historical local-board consumer; production uses Aurora only.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle
 
 SESSION_KEY = "tui-session-key-1"
 

@@ -10,17 +10,17 @@ from pathlib import Path
 import pytest
 
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._admission_store import (
+from tests._fixtures.persistence_sqlite.authority._admission_store import (
     admit_session_input, claim_session_input, get_session_admission, list_session_admissions, settle_session_input,
 )
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session, delete_empty_sessions, delete_session, delete_session_if_empty, delete_sessions,
     discard_unadmitted_session, get_session,
 )
-from persistence.sqlite.conversation._store.usage import update_token_counts
-from persistence.sqlite.workers._executions import adopt_worker_execution, register_worker_execution
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.conversation._store.usage import update_token_counts
+from tests._fixtures.persistence_sqlite.workers._executions import adopt_worker_execution, register_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 from tests.contracts._scopes import MEDIA_ROOT
 
 
@@ -97,7 +97,7 @@ def test_legacy_delete_publishes_the_full_retirement_fence(db, store, delete):
     """Same contract as the canonical mutate(delete): the exact retry of a settled request
     still returns its terminal receipt, and a late accounting backfill cannot recreate the
     row (which would let the same request be admitted a second time)."""
-    from persistence.sqlite.authority._runtime_retirement import retired_session
+    from tests._fixtures.persistence_sqlite.authority._runtime_retirement import retired_session
     epoch = begin_runtime_epoch(db, instance_id='owner')
     _old_ended(db, 's', source='tui')
     store.routing.upsert_routing_entry('route:s', '{"session_id": "s"}')
@@ -115,7 +115,7 @@ def test_legacy_delete_publishes_the_full_retirement_fence(db, store, delete):
 
 
 def test_legacy_delete_fences_cascaded_delegate_children(db):
-    from persistence.sqlite.authority._runtime_retirement import retired_session
+    from tests._fixtures.persistence_sqlite.authority._runtime_retirement import retired_session
     epoch = begin_runtime_epoch(db, instance_id='owner')
     create_session(db, 'parent', source='cli')
     create_session(db, 'child', source='cli', parent_session_id='parent',
@@ -164,7 +164,7 @@ def _local_session(db, epoch):
     from gateway.session_lifecycle import _now
     from gateway.session_policy import build_policy, created_surface
     from persistence.authority.bindings import local_session_id
-    from persistence.sqlite.authority._local import commit_local_session
+    from tests._fixtures.persistence_sqlite.authority._local import commit_local_session
     sid = local_session_id('profile', 'human', 'r')
     source = SessionSource(platform=Platform.LOCAL, chat_id=sid, user_id='human', chat_type='dm')
     now = _now()
@@ -181,7 +181,7 @@ def _local_session(db, epoch):
 
 
 def test_local_reset_refuses_over_started_admission_then_fences_generation(db):
-    from persistence.sqlite.authority._local import reset_local_target
+    from tests._fixtures.persistence_sqlite.authority._local import reset_local_target
     epoch = begin_runtime_epoch(db, instance_id='owner')
     sid, reset = _local_session(db, epoch)
     started = _started_admission(db, epoch, sid)
@@ -208,7 +208,7 @@ def test_local_reset_refuses_over_live_compute_worker_but_not_a_queued_follower(
     idle-registered worker has none; an adopted one may finish through execution.finish). Reset
     over it would bump the generation, strand the worker's persists as stale_generation and
     leave the queued follower unclaimable. A queued follower alone must still allow reset."""
-    from persistence.sqlite.authority._local import reset_local_target
+    from tests._fixtures.persistence_sqlite.authority._local import reset_local_target
     epoch = begin_runtime_epoch(db, instance_id='owner')
     sid, reset = _local_session(db, epoch)
     scope = dict(execution_id='worker', session_id=sid, generation=0)
@@ -236,7 +236,7 @@ def test_discarding_an_unadmitted_row_leaves_no_fence_but_an_admitted_row_is_fen
     """Seed-copy compensation removes a row nobody was admitted against WITHOUT the retirement
     marker (the lazy first-prompt path must be able to recreate the id); once any receipt
     exists the same call takes the fenced delete so the id cannot be resurrected."""
-    from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
+    from persistence.authority.metadata_keys import RETIRED_PREFIX
     create_session(db, 'fresh', source='desktop')
     assert 'fresh' in discard_unadmitted_session(db, 'fresh', media_root=MEDIA_ROOT)
     assert get_session(db, 'fresh') is None
@@ -255,7 +255,7 @@ def test_local_reset_stamps_ended_at_on_the_same_float_clock_as_started_at(db):
     """``ended_at`` uses the ``time.time()`` clock of ``started_at`` and every sibling end path:
     SQLite's integer-second clock truncates, so a reset in the same second as the creation
     recorded a session that ended before it started."""
-    from persistence.sqlite.authority._local import reset_local_target
+    from tests._fixtures.persistence_sqlite.authority._local import reset_local_target
     epoch = begin_runtime_epoch(db, instance_id='owner')
     sid, reset = _local_session(db, epoch)
     before = time.time()
@@ -268,9 +268,9 @@ def test_pending_and_idle_probes_do_not_scan_finished_history(db, monkeypatch):
     """pastels minor: ``status!='terminal'`` cannot bound the (session, status) indexes, so every
     pending/idle probe walked the session's whole finished ledger. Probes must stay O(live rows)."""
     from contextlib import nullcontext
-    from persistence.sqlite.authority._local import end_idle_local_session
-    from persistence.sqlite.authority._runtime_guards import require_idle
-    from persistence.sqlite.conversation._store.retirement import _LIVE_LEDGER_SQL
+    from tests._fixtures.persistence_sqlite.authority._local import end_idle_local_session
+    from tests._fixtures.persistence_sqlite.authority._runtime_guards import require_idle
+    from tests._fixtures.persistence_sqlite.conversation._store.retirement import _LIVE_LEDGER_SQL
     create_session(db, 's', source='api_server')
     epoch = begin_runtime_epoch(db, instance_id='owner')
     def history(conn):

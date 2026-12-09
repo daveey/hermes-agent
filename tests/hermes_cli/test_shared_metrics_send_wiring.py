@@ -33,7 +33,6 @@ class RealBackedStore:
     """
 
     def __init__(self, tmp_path):
-        from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
         self._real = SharedMetricsStore(
             database_path=tmp_path / "m.db", outbox_directory=tmp_path / "o"
@@ -297,11 +296,10 @@ class TestConsentWindows:
         regardless of handles_hook(). Drives the real observe_lifecycle gate
         path: handles_hook is False throughout.
         """
-        from hermes_cli.observability.shared_metrics import SharedMetricsStore
         from hermes_cli.observability.shared_metrics_sender import (
             reconcile_send_consent,
         )
-        from hermes_cli.sqlite_util import write_txn
+        from tests._fixtures.sqlite_util import write_txn
 
         # Lay the store out exactly as production does, under a redirected
         # HERMES_HOME: the boot reconciler probes the default path (without
@@ -432,3 +430,12 @@ class TestFailureIsolation:
         released.set()
         runtime._join_send_thread()
         assert finished == [True], "shutdown returned while a send was in flight"
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

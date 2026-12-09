@@ -6,7 +6,7 @@ from contextlib import closing
 
 import pytest
 
-from persistence.sqlite.admin import _backup
+from tests._fixtures.persistence_sqlite.admin import _backup
 from persistence_assembly import open_persistence, open_persistence_reader, open_store_admin, profile_scope
 from tests.fixtures.storage_holder import omit_session_list_revision
 from tui_gateway import server

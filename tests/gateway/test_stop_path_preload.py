@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -141,7 +142,13 @@ def test_a_stop_imports_no_repo_module_boot_did_not_load(tmp_path, stop):
     env.update(HERMES_HOME=str(home), HERMES_MANAGED_DIR=str(tmp_path / "managed"),
                HERMES_GATEWAY_LOCK_DIR=str(tmp_path / "locks"))
     child = tmp_path / "child.py"
-    child.write_text(_CHILD, encoding="utf-8")
+    # This historical lifecycle oracle needs an active child pytest item, not
+    # production Aurora activation or an inherited PYTEST_CURRENT_TEST marker.
+    child.write_text(
+        "import sys\nsys.path.insert(0, sys.argv[1])\n"
+        "from tests.fixtures.pytest_process import call_fixture\n"
+        "def lifecycle_oracle():\n" + textwrap.indent(_CHILD, "    ") +
+        "\ncall_fixture(lifecycle_oracle)\n", encoding="utf-8")
     proc = subprocess.run([sys.executable, str(child), str(REPO), stop], cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
                           capture_output=True, encoding="utf-8", errors="replace", timeout=180, check=False)
     assert proc.returncode == 0, proc.stderr[-3000:]

@@ -87,7 +87,7 @@ def test_bare_sessions_off_a_terminal_prints_the_list(home, capsys, monkeypatch)
 def test_deep_untitled_lineages_list_under_sqlite_variable_limit(home, capsys, monkeypatch):
     """Six 180-deep untitled chains put 1080 ancestors in the tip-title lookup; a build whose
     variable limit is the historical 999 must still list them (one IN per ``_id_chunks`` batch)."""
-    from persistence.sqlite import _holder
+    from tests._fixtures.persistence_sqlite import _holder
     from persistence_assembly import open_persistence_reader
     db = sqlite3.connect(home / "state.db")
     now = time.time()

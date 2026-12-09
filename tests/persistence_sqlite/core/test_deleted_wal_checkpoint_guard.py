@@ -18,14 +18,14 @@ from unittest.mock import ANY, patch
 import pytest
 
 from persistence import DeletedWalGeneration
-from persistence.sqlite import _registry
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import retry_deferred_fts_recovery
-import sqlite_support
-from persistence.sqlite._state.errors import DeletedWalGenerationError
-from persistence.sqlite.admin import SQLiteStoreAdmin
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite import _registry
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema import retry_deferred_fts_recovery
+from tests._fixtures import sqlite_support
+from tests._fixtures.persistence_sqlite._state.errors import DeletedWalGenerationError
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture

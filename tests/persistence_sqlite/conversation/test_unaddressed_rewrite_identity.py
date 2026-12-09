@@ -12,8 +12,8 @@ import pytest
 
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.message_metadata import DB_ROW_SNAPSHOT, MESSAGE_UID
-from persistence.sqlite.conversation._store.messages import append_messages_batch, get_messages_as_conversation
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_messages_batch, get_messages_as_conversation
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture

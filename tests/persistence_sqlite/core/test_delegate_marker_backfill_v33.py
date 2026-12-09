@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import json
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import SCHEMA_VERSION
-from persistence.sqlite.conversation._store.compression import get_compression_tip
-from persistence.sqlite.conversation._store.messages import append_message, resolve_resume_session_id
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_VERSION
+from tests._fixtures.persistence_sqlite.conversation._store.compression import get_compression_tip
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, resolve_resume_session_id
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 
 
 def _config(db: StoreHolder, session_id: str) -> dict:

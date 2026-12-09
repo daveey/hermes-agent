@@ -5,20 +5,20 @@ import time
 
 import pytest
 
-from persistence.sqlite import _schema
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import (
+from tests._fixtures.persistence_sqlite import _schema
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema import (
     _fts_external_index_empty_with_messages,
     _fts_table_exists,
     _has_fts_trash,
     _merge_fts_incrementally,
 )
-from persistence.sqlite._schema_ddl import FTS_SQL, FTS_STORAGE_VERSION, SCHEMA_SQL, SCHEMA_VERSION
-from persistence.sqlite.admin import _maintenance
-from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import fts_rebuild_status, search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._schema_ddl import FTS_SQL, FTS_STORAGE_VERSION, SCHEMA_SQL, SCHEMA_VERSION
+from tests._fixtures.persistence_sqlite.admin import _maintenance
+from tests._fixtures.persistence_sqlite.admin._maintenance import _FtsStorageOptimizer
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import fts_rebuild_status, search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 class _NoTrigramCursor(sqlite3.Cursor):
@@ -79,7 +79,7 @@ class TestFtsRebuildLoopWithoutTrigram:
             conn.set_trace_callback(statements.append)
             return conn
 
-        monkeypatch.setattr("persistence.sqlite._holder.sqlite3.connect", connect)
+        monkeypatch.setattr("tests._fixtures.persistence_sqlite._holder.sqlite3.connect", connect)
 
     @staticmethod
     def _rebuilds(statements):
@@ -168,8 +168,8 @@ class TestFtsRebuildLoopWithoutTrigram:
         that always works. Renaming a trigger without updating its DDL would
         otherwise silently reintroduce an unsatisfiable check.
         """
-        from persistence.sqlite._schema import _FTS_BASE_TRIGGERS, _FTS_TRIGRAM_TRIGGERS
-        from persistence.sqlite._schema_ddl import (
+        from tests._fixtures.persistence_sqlite._schema import _FTS_BASE_TRIGGERS, _FTS_TRIGRAM_TRIGGERS
+        from tests._fixtures.persistence_sqlite._schema_ddl import (
             FTS_SQL,
             FTS_TRIGRAM_SQL,
             LEGACY_FTS_SQL,
@@ -775,7 +775,7 @@ class TestFTSExternalContentMigration:
         Mirrors what happened when ``_ensure_fts_schema`` ran inside
         ``_execute_write`` and the process died before the marker writes.
         """
-        from persistence.sqlite._schema_ddl import FTS_TRIGRAM_SQL
+        from tests._fixtures.persistence_sqlite._schema_ddl import FTS_TRIGRAM_SQL
 
         conn = db._conn
         _schema._drop_fts_triggers(conn)
@@ -1258,7 +1258,7 @@ class TestFtsRebuildFinishWithoutTrigram:
             return real_connect(*args, **kwargs)
 
         monkeypatch.setattr(
-            "persistence.sqlite._holder.sqlite3.connect", connect_without_trigram
+            "tests._fixtures.persistence_sqlite._holder.sqlite3.connect", connect_without_trigram
         )
         db = StoreHolder(db_path=db_path)
         try:
@@ -1306,7 +1306,7 @@ class TestFtsRebuildFinishWithoutTrigram:
             return real_connect(*args, **kwargs)
 
         monkeypatch.setattr(
-            "persistence.sqlite._holder.sqlite3.connect", connect_without_trigram
+            "tests._fixtures.persistence_sqlite._holder.sqlite3.connect", connect_without_trigram
         )
         db = StoreHolder(db_path=db_path)
         try:

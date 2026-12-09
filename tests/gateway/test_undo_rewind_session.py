@@ -95,7 +95,7 @@ def test_rewind_fails_closed_when_transcript_changes_after_snapshot(
         seed_messages(sibling, sid, {"role": "assistant", "content": "concurrent tail"})
         return original_rewind(*args, **kwargs)
 
-    monkeypatch.setattr("persistence.sqlite.conversation._store.rewind.rewind_to_message", _append_then_rewind)
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.conversation._store.rewind.rewind_to_message", _append_then_rewind)
 
     assert store.rewind_session(sid) is None
 
@@ -132,7 +132,7 @@ def test_rewind_fails_closed_when_new_turn_lands_after_id_snapshot(
         calls.append(1)
         return snapshot
 
-    monkeypatch.setattr("persistence.sqlite.conversation._store.rewind.get_messages_as_conversation", _load_then_append)
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.conversation._store.rewind.get_messages_as_conversation", _load_then_append)
 
     assert store.rewind_session(sid) is None
 

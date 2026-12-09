@@ -208,6 +208,12 @@ def _make_fake_mautrix():
         async def open(self):
             pass
 
+        async def get_device_id(self):
+            return self._device_id
+
+        async def get_account(self):
+            return None
+
         async def put_device_id(self, device_id):
             self._device_id = device_id
 
@@ -243,6 +249,12 @@ def _make_fake_mautrix():
         "mautrix.util": mautrix_util,
         "mautrix.util.async_db": mautrix_util_async_db,
     }
+
+
+@pytest.fixture(autouse=True)
+def external_matrix_crypto_store(monkeypatch):
+    """Full connect tests simulate a configured external store with the fake mautrix SDK."""
+    monkeypatch.setenv("MATRIX_CRYPTO_DATABASE_URL", "postgresql://matrix-db.invalid/hermes_crypto")
 
 
 # ---------------------------------------------------------------------------
@@ -732,24 +744,6 @@ class TestMatrixRequirements:
         with patch.object(builtins, "__import__", _blocking_import):
             assert _check_e2ee_deps() is False
 
-    def test_check_e2ee_deps_requires_aiosqlite(self):
-        """E2EE deps check must reject when aiosqlite is missing.
-
-        Mautrix's ``Database.create("sqlite:///...")`` driver lookup imports
-        aiosqlite lazily — without it, connect fails at ``crypto_db.start()``.
-        """
-        from plugins.platforms.matrix.adapter import _check_e2ee_deps
-        import builtins
-        real_import = builtins.__import__
-
-        def _blocking_import(name, *args, **kwargs):
-            if name == "aiosqlite" or name.startswith("aiosqlite."):
-                raise ImportError("blocked for test")
-            return real_import(name, *args, **kwargs)
-
-        with patch.object(builtins, "__import__", _blocking_import):
-            assert _check_e2ee_deps() is False
-
     def test_check_requirements_runs_lazy_install_when_partial(self, monkeypatch):
         """When mautrix is installed but asyncpg/aiosqlite are missing,
         check_matrix_requirements must still run the lazy installer.
@@ -812,6 +806,9 @@ class TestMatrixAccessTokenAuth:
 
         fake_mautrix_mods = _make_fake_mautrix()
 
+        database = fake_mautrix_mods["mautrix.util.async_db"].Database
+        database.create = MagicMock(wraps=database.create)
+
         # Create a mock client that returns from the mautrix.client.Client constructor
         mock_client = MagicMock()
         mock_client.mxid = "@bot:example.org"
@@ -853,6 +850,7 @@ class TestMatrixAccessTokenAuth:
                     with patch.object(adapter, "_sync_loop", AsyncMock(return_value=None)):
                         assert await adapter.connect() is True
 
+        assert database.create.call_args.args == ("postgresql://matrix-db.invalid/hermes_crypto",)
         mock_client.whoami.assert_awaited_once()
         assert adapter._user_id == "@bot:example.org"
 
@@ -2842,67 +2840,15 @@ class TestMatrixDispatchSyncIsolation:
 
 
 # ---------------------------------------------------------------------------
-# E2EE crypto store reset on device change
+# E2EE crypto store custody on device change
 # ---------------------------------------------------------------------------
 
-class TestCryptoStoreResetOnDeviceChange:
+class TestCryptoStoreDeviceCustody:
     @pytest.mark.asyncio
-    async def test_reset_when_device_id_changed(self, caplog):
-        import logging
-        adapter = _make_adapter()
-        store = MagicMock()
-        store.get_device_id = AsyncMock(return_value="OLDDEVICE")
-        store.delete = AsyncMock()
-
-        with caplog.at_level(logging.WARNING):
-            reset = await adapter._reset_crypto_store_if_device_changed(store, "NEWDEVICE")
-
-        assert reset is True
-        store.delete.assert_awaited_once()
-        assert "OLDDEVICE" in caplog.text and "NEWDEVICE" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_no_reset_when_device_id_same(self):
-        adapter = _make_adapter()
-        store = MagicMock()
-        store.get_device_id = AsyncMock(return_value="SAMEDEVICE")
-        store.delete = AsyncMock()
-
-        assert await adapter._reset_crypto_store_if_device_changed(store, "SAMEDEVICE") is False
-        store.delete.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_no_reset_on_fresh_store(self):
-        adapter = _make_adapter()
-        store = MagicMock()
-        store.get_device_id = AsyncMock(return_value=None)
-        store.delete = AsyncMock()
-
-        assert await adapter._reset_crypto_store_if_device_changed(store, "NEWDEVICE") is False
-        store.delete.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_no_reset_without_device_id(self):
-        adapter = _make_adapter()
-        store = MagicMock()
-        store.get_device_id = AsyncMock(return_value="OLDDEVICE")
-        store.delete = AsyncMock()
-
-        assert await adapter._reset_crypto_store_if_device_changed(store, "") is False
-        store.delete.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_connect_resets_store_when_token_device_differs_from_config(
+    async def test_connect_preserves_store_when_token_device_differs_from_config(
         self, caplog
     ):
-        """Rotated token, stale MATRIX_DEVICE_ID.
-
-        Persisted store device is A, MATRIX_DEVICE_ID is still A, but the
-        access token now belongs to device B. The helper alone cannot catch
-        this: connect() used to resolve client.device_id to the configured A,
-        so persisted A == live A and no reset happened. The token's device
-        must win, and the store must be reset.
-        """
+        """The token's real device wins over stale config and cannot replace an existing account."""
         import logging
         from plugins.platforms.matrix.adapter import MatrixAdapter
 
@@ -2993,13 +2939,11 @@ class TestCryptoStoreResetOnDeviceChange:
         ), patch.object(
             adapter, "_verify_device_keys_on_server", AsyncMock(return_value=True)
         ):
-            assert await adapter.connect() is True
+            assert await adapter.connect() is False
 
-        # The token's device wins over the stale configured one.
         assert mock_client.device_id == "DEVICE_B"
-        # ...which is what lets the mismatch be seen and the store reset.
-        assert deleted["count"] == 1
-        assert "MATRIX_DEVICE_ID=DEVICE_A" in caplog.text
+        assert deleted["count"] == 0
+        assert "belongs to a different device" in caplog.text
 
         await adapter.disconnect()
 

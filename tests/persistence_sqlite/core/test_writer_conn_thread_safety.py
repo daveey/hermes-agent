@@ -27,10 +27,10 @@ import time
 
 import pytest
 
-from persistence.sqlite import _schema
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message, append_messages_batch, get_messages
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite import _schema
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, append_messages_batch, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     clear_session_activity_labels, create_session, get_session,
 )
 from tests.persistence_sqlite.core._lent_store import lent_store

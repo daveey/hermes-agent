@@ -14,18 +14,18 @@ import sqlite3
 import pytest
 
 from persistence import PersistenceError
-from persistence.sqlite import _registry as holders
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.errors import (
+from tests._fixtures.persistence_sqlite import _registry as holders
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.errors import (
     DeletedWalGenerationError,
     StateDbCorruptError,
     StateDbReplacedError,
 )
-from persistence.sqlite.admin import SQLiteStoreAdmin
-from persistence.sqlite.admin._maintenance import _optimize_fts
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import rebuild_fts
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite.admin._maintenance import _optimize_fts
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import rebuild_fts
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 class _MalformedConn:
@@ -139,7 +139,7 @@ class TestQuarantinedHandleStopsTouchingTheFile:
         db, _real_conn = _quarantined_db(tmp_path)
         db.close()
         reopen = MagicMock()
-        monkeypatch.setattr("persistence.sqlite._holder._connect_tracked_db", reopen)
+        monkeypatch.setattr("tests._fixtures.persistence_sqlite._holder._connect_tracked_db", reopen)
         with pytest.raises(StateDbCorruptError, match="structural corruption"):
             create_session(db, "s4", "cli", model="test")
         reopen.assert_not_called()
@@ -196,7 +196,7 @@ class TestQuarantineScope:
             db.close()
 
     def test_classify_persistence_error_maps_quarantine_to_corrupt(self):
-        from persistence.sqlite._state.errors import _STATE_DB_CORRUPT_MSG, classify_persistence_error
+        from tests._fixtures.persistence_sqlite._state.errors import _STATE_DB_CORRUPT_MSG, classify_persistence_error
 
         assert classify_persistence_error(StateDbCorruptError("x")) == "corrupt"
         # The stringified form (RPC boundaries) must classify the same way.

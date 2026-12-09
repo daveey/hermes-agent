@@ -4,7 +4,9 @@ import json
 import sqlite3
 import threading
 
+from tests._fixtures.projects_store import SCHEMA_SQL as PROJECT_SCHEMA_SQL
 import pytest
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
 
 from hermes_cli import projects_db
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -23,7 +25,7 @@ def home(tmp_path, monkeypatch):
 
 def test_primary_projects_fail_closed_without_touching_sqlite(home, monkeypatch):
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(StoreUnavailable):
         with projects_db.connect_closing() as conn:
             projects_db.list_projects(conn)
     assert not (home / "projects.db").exists()
@@ -37,34 +39,34 @@ def test_file_only_primary_and_profile_bound_home(home, monkeypatch):
     try:
         with projects_db.connect_closing() as conn:
             assert conn.profile == "reviewer"
-            with pytest.raises(sqlite3.OperationalError):
+            with pytest.raises(StoreUnavailable):
                 projects_db.list_projects(conn)
         assert not (profile / "projects.db").exists()
     finally:
         reset_hermes_home_override(token)
 
 
-def test_explicit_disposable_database_stays_sqlite(home, tmp_path, monkeypatch):
+def test_explicit_disposable_database_refuses_retired_storage(home, tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
-    with projects_db.connect_closing(tmp_path / "fixture.db") as conn:
-        assert isinstance(conn, sqlite3.Connection)
-        pid = projects_db.create_project(conn, name="fixture")
-        assert projects_db.get_project(conn, pid).name == "fixture"
-    assert not (home / "projects.db").exists()
+    path = tmp_path / "fixture.db"
+    with pytest.raises(StoreUnavailable, match="retired"):
+        projects_db.connect(path)
+    assert not path.exists()
 
 
-def test_explicit_primary_false_overrides_file(home, monkeypatch):
+def test_explicit_primary_false_refuses_retired_storage(home, monkeypatch):
     (home / "aurora-cp.env").write_text("HERMES_AURORA_PRIMARY=1\n")
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
-    with projects_db.connect_closing() as conn:
-        assert isinstance(conn, sqlite3.Connection)
+    with pytest.raises(StoreUnavailable, match="retired"):
+        projects_db.connect()
+    assert not (home / "projects.db").exists()
 
 
 def test_missing_primary_token_never_opens_sqlite(home, monkeypatch):
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     for key in ("HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"):
         monkeypatch.delenv(key, raising=False)
-    with pytest.raises(sqlite3.OperationalError, match="requires a control-plane token"):
+    with pytest.raises(StoreUnavailable, match="requires a control-plane token"):
         projects_db.connect()
     assert not (home / "projects.db").exists()
 
@@ -82,7 +84,7 @@ def test_process_alias_overrides_file_and_explicit_live_path(home, monkeypatch):
 
 def test_dotenv_primary_routes_to_cp(home):
     (home / ".env").write_text("HERMES_AURORA_PRIMARY=1\n")
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(StoreUnavailable):
         with projects_db.connect_closing() as conn:
             projects_db.list_projects(conn)
     assert not (home / "projects.db").exists()
@@ -104,7 +106,7 @@ def cp_server():
             profile = body["profile"]
             if profile not in stores:
                 stores[profile] = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
-                stores[profile].executescript(projects_db.SCHEMA_SQL)
+                stores[profile].executescript(PROJECT_SCHEMA_SQL)
                 stores[profile].execute("PRAGMA foreign_keys=ON")
             conn = stores[profile]
             status = 200
@@ -160,13 +162,13 @@ def test_http_projects_crud_transactions_and_close(home, monkeypatch, cp_server)
         conn.execute("UPDATE projects SET name=? WHERE id=?", ["rollback", pid])
         conn.rollback()
         assert projects_db.get_project(conn, pid).name == "HTTP"
-        with pytest.raises(sqlite3.IntegrityError):
+        with pytest.raises(PermanentStoreError):
             conn.execute("INSERT INTO projects (id,slug,name,created_at) VALUES (?,?,?,?)", [pid, "dup", "dup", 1])
         assert projects_db.archive_project(conn, pid)
         assert projects_db.list_projects(conn) == []
         assert projects_db.restore_project(conn, pid)
         assert projects_db.delete_project(conn, pid)
         assert conn.execute("SELECT * FROM project_folders").fetchall() == []
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(PermanentStoreError):
         conn.execute("SELECT * FROM projects")
     assert not (home / "projects.db").exists()

@@ -937,7 +937,7 @@ def test_goal_session_db_is_the_registry_shared_handle(hermes_home):
     opening its own: a second writer per profile carries its own token-writer thread and
     close-time checkpoint beside the gateway's handle (the #90837 corruption shape)."""
     from hermes_cli import goals
-    from persistence.sqlite import _registry as registry
+    from tests._fixtures.persistence_sqlite import _registry as registry
 
     db = goals._get_session_db()
     assert db is not None

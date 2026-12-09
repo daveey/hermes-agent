@@ -852,7 +852,7 @@ def test_a_release_with_the_state_store_inside_the_package_is_judged_by_its_pack
     """After the state store moves under ``hermes_agent/`` a root compat shell stays behind. The
     verdict must come from the package's modules, which a top-level tree listing does not show."""
     from hermes_cli import source_check
-    from persistence.sqlite._schema_ddl import SCHEMA_SQL
+    from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_SQL
 
     _root, _linked, home, _base, sha, responses, requests, _git = installation
     shell, store = "hermes_state.py", "hermes_agent/hermes_state/common.py"

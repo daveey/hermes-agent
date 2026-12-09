@@ -9,8 +9,8 @@ import time
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     get_ancestor_display_prefix,
     get_messages,
@@ -19,8 +19,8 @@ from persistence.sqlite.conversation._store.messages import (
     message_count,
     replace_messages,
 )
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session,
     end_session,
     get_session,
@@ -29,7 +29,7 @@ from persistence.sqlite.conversation._store.sessions import (
     update_session_cwd,
     update_session_model,
 )
-from persistence.sqlite.conversation._store.usage import update_session_billing_route, update_token_counts
+from tests._fixtures.persistence_sqlite.conversation._store.usage import update_session_billing_route, update_token_counts
 
 
 class _NoTrigramCursor(sqlite3.Cursor):
@@ -217,7 +217,7 @@ class TestSessionLifecycle:
             kwargs["factory"] = _NoTrigramConnection
             return real_connect(*args, **kwargs)
 
-        monkeypatch.setattr("persistence.sqlite._holder.sqlite3.connect", connect_without_trigram)
+        monkeypatch.setattr("tests._fixtures.persistence_sqlite._holder.sqlite3.connect", connect_without_trigram)
         db = StoreHolder(db_path=db_path)
         try:
             create_session(db, session_id="s1", source="cli")

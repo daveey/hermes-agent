@@ -5,11 +5,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state import common
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state import common
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 _HOLD_ADMISSION_SCRIPT = """
@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from persistence.sqlite._state.common import fts_rebuild_admission
+from tests._fixtures.persistence_sqlite._state.common import fts_rebuild_admission
 
 with fts_rebuild_admission(Path(sys.argv[1]), timeout_seconds=0) as acquired:
     assert acquired

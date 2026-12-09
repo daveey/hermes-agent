@@ -18,9 +18,12 @@ Contract under test:
   config resolution instead of killing the tick.
 """
 
+
 import pytest
 
 from cron.jobs import create_job, load_jobs, update_job
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._state.repair import _claim_repair_attempt, _repair_attempted_paths
-from persistence.sqlite import _holder
+from tests._fixtures.persistence_sqlite._state.repair import _claim_repair_attempt, _repair_attempted_paths
+from tests._fixtures.persistence_sqlite import _holder
 
 
 @pytest.fixture

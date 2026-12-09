@@ -2,12 +2,12 @@
 import sqlite3
 from contextlib import closing
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 
 
 def test_lineage_worker_probe_is_indexed_on_new_and_upgraded_stores(tmp_path):
-    from persistence.sqlite.workers._runtime_workers import worker_states
+    from tests._fixtures.persistence_sqlite.workers._runtime_workers import worker_states
     path = tmp_path / 'state.db'
     with closing(StoreHolder(path)) as holder:
         create_session(holder, 'root', 'cli')

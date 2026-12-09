@@ -3,8 +3,8 @@ is blocked by a concurrent opener, apply_wal_with_fallback reports "wal" as the 
 touched; the store holder must not turn that assumption into pooled readers on a file that is really DELETE."""
 import sqlite3
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def test_blocked_probe_on_delete_file_does_not_enable_read_pool(tmp_path):

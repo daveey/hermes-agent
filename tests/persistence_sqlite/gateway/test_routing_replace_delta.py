@@ -18,8 +18,9 @@ import time
 import pytest
 
 from persistence import ProfileScope
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite.gateway._routes import ROUTE_FENCE_PREFIX, ROUTE_RETIRED_SQL, route_retired_params
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from persistence.gateway.route_fences import ROUTE_FENCE_PREFIX
+from tests._fixtures.persistence_sqlite.gateway._routes import ROUTE_RETIRED_SQL, route_retired_params
 
 NOW = 1_800_000_000.0
 OLD = 1_700_000_000.0

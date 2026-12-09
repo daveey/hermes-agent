@@ -12,6 +12,7 @@ best-effort: a probe failure keeps the historical reason rather than
 mislabeling a healthy run.
 """
 
+
 import os
 from types import SimpleNamespace
 
@@ -22,6 +23,8 @@ import pytest
 import cron.scheduler as cron_scheduler
 from gateway.session_context import reset_session_vars
 from persistence.conversation.sessions import SessionLifecycleStatus
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class _FakeCronAgent:

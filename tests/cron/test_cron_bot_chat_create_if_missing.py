@@ -4,6 +4,7 @@ Main's lane was ``hermes chat -c "Bot Chat" --create-if-missing``; the canonical
 door must keep that semantics, or a fresh profile's very first ``deliver: bot-chat`` job is
 recorded as failed with nowhere to land.
 """
+
 from contextlib import closing
 from http.server import ThreadingHTTPServer
 import json
@@ -14,6 +15,8 @@ import threading
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.mark.platforms("linux")

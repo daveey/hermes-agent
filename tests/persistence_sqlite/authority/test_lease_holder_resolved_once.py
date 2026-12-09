@@ -12,7 +12,7 @@ import pytest
 
 from persistence import SessionId
 from persistence.conversation.sessions import NewSession
-from persistence.sqlite import _registry
+from tests._fixtures.persistence_sqlite import _registry
 
 DEADLINE = 20.0
 VERBS = {

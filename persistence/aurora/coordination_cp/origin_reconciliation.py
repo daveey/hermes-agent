@@ -11,8 +11,8 @@ import hashlib
 import json
 
 from ...core.errors import AuthorityRefusal
-from ...sqlite.authority._local import binding_record
-from .._local import table_exists
+from persistence.authority.receipt_codec import binding_record
+from ...migrations.retained_coordination import table_exists
 from . import origin_observation, origin_source
 from .origin_routing import select as select_routes
 from .binding_rows import raw_get, raw_has, raw_put

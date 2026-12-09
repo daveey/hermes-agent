@@ -7,6 +7,7 @@ default. The submitter then exited "Gateway connection failed" while the owner w
 the attempt. The later-bound worker's submitter-liveness watcher ended it, and the admission was
 left ``unknown``. Time is scaled 1000x: 30 s -> 30 ms.
 """
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import asyncio
 import json
 
@@ -73,10 +74,9 @@ async def test_an_owner_that_stalls_after_admitting_fails_the_wait_within_the_lo
     (``owner_reclaim_paused``), so nothing outside the submitter bounds it: the wait for the
     answer must end once the board's real lock wait (``write_txn``'s retried ``BEGIN IMMEDIATE``
     under the busy timeout) plus a margin has passed. Time is scaled 1000x."""
-    from hermes_cli import kanban_db_connect
     monkeypatch.setenv('HERMES_KANBAN_BUSY_TIMEOUT_MS', '1000')
     budget = kanban_worker_client.admission_answer_budget()
-    assert budget == (kanban_db_connect._BUSY_MAX_RETRIES + 1) * 1.0 + kanban_worker_client.ADMISSION_ANSWER_MARGIN_S
+    assert budget == 780.0  # Retired engine settings cannot alter owner RPC deadlines.
     real_wait_for, budgets = asyncio.wait_for, []
 
     def scaled(fut, timeout):

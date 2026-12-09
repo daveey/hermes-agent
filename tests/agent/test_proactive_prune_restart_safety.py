@@ -223,7 +223,7 @@ def test_archive_model_config_patch_rolls_back_with_transcript(store) -> None:
 
     # The backend's row insert inside the compaction transaction is the failure point.
     with patch(
-        "persistence.sqlite.conversation._store.messages._insert_message_rows",
+        "tests._fixtures.persistence_sqlite.conversation._store.messages._insert_message_rows",
         side_effect=RuntimeError("insert failed"),
     ):
         with pytest.raises(RuntimeError, match="insert failed"):

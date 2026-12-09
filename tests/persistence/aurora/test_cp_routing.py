@@ -8,17 +8,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from persistence.aurora._routing import AuroraRouting
+from tests.persistence.aurora.legacy._routing import AuroraRouting
 from persistence.aurora.coordination_cp.profile_graph import EXTRA_TABLES, PROFILE_DOMAINS, ProfileTransaction
 from persistence.aurora.coordination_cp.routing import CPRouting
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, Owner
 from persistence.authority.vocabulary import RETRY_HORIZON_S
 from persistence.core.errors import PermanentStoreError, PersistenceError, StoreUnavailable
 from persistence.gateway.routing import TOPIC_SCHEMA_META_KEY, NeverActivePrune, TopicAlreadyLinked
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
-from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
-from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
-from persistence.sqlite.gateway._routes import route_fence_key
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import LEGACY_PREFIX
+from persistence.authority.metadata_keys import RETIRED_PREFIX
+from persistence.gateway.route_fences import route_fence_key
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
 from tests.persistence.aurora.test_cp_profile_identity import row

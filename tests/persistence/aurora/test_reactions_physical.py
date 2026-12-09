@@ -18,7 +18,7 @@ from persistence.aurora._messages import AuroraMessages
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation.messages import SQLiteMessageRepository
+from tests._fixtures.persistence_sqlite.conversation.messages import SQLiteMessageRepository
 from tests.persistence.aurora import test_transcript_replace_physical as helpers
 
 loopback_only=helpers.loopback_only

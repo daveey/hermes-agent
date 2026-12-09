@@ -6,6 +6,7 @@ the docs generator. Uses an isolated HERMES_HOME for anything that touches the
 cron job store.
 """
 
+
 import importlib
 import json
 from pathlib import Path
@@ -21,6 +22,8 @@ from cron.blueprint_catalog import (
     blueprint_deeplink,
 )
 import itertools
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class TestCatalog:

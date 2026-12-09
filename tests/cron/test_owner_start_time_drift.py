@@ -10,9 +10,12 @@ reading is still fail-safe.
 
 from __future__ import annotations
 
+
 import pytest
 
 import cron.executions as executions_mod
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

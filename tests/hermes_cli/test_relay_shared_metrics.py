@@ -21,7 +21,6 @@ from typing import Any
 import pytest
 from agent import relay_runtime
 from hermes_cli.observability import shared_metrics as shared_metrics_module
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_contract import (
     CLIENT_ACTIVE_METRIC,
     CLIENT_ARCHITECTURES,
@@ -1746,3 +1745,11 @@ def test_store_and_export_are_owner_only(tmp_path):
     assert stat.S_IMODE(outbox_directory.stat().st_mode) == 0o700
     assert stat.S_IMODE(database_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(package_path.stat().st_mode) == 0o600
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

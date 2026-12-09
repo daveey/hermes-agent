@@ -8,8 +8,8 @@ the delete wiring the picker's 'd' key relies on.
 import pytest
 
 from persistence.conversation.sessions import SessionLifecycleStatus
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     SESSION_STATUS_COMPLETE,
     SESSION_STATUS_ERROR,
     SESSION_STATUS_INTERRUPTED,

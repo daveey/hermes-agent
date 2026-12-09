@@ -14,8 +14,8 @@ from typing import Any
 
 import pytest
 
-from persistence.sqlite.gateway import hosted_room_attachments as backend_module
-from persistence.sqlite.gateway.hosted_room_attachments import SQLiteHostedRoomAttachmentRepository
+from tests._fixtures.persistence_sqlite.gateway import hosted_room_attachments as backend_module
+from tests._fixtures.persistence_sqlite.gateway.hosted_room_attachments import SQLiteHostedRoomAttachmentRepository
 from tests.persistence_sqlite.hosted._task_fixtures import ATTACHMENT_DIR, ROOM, Hosted, make_hosted, seed_room
 
 TTL_S = 60 * 60

@@ -9,8 +9,8 @@ from typing import Any
 from ...authority.runtime import ChatPickParams, DeferredPick, SessionRuntimeState, parse_mutation
 from ...core.canonical import canonical_json
 from ...core.errors import AuthorityRefusal, PermanentStoreError
-from ...sqlite.authority._runtime import _sqlite_text
-from ...sqlite.authority._runtime_picks import DEFERRED_PICK_PREFIX
+from persistence.authority.payloads import _sqlite_text
+from persistence.authority.metadata_keys import DEFERRED_PICK_PREFIX
 from .._worker_graph_rows import DOMAINS, bad
 from .binding_rows import raw_get, raw_has, raw_put
 from .runtime_state import _epoch, _payload

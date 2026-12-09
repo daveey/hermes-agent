@@ -7,7 +7,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from tests.gateway.test_responses_identity_retention import COMPACT, _compact_rows
+from tests.gateway.test_responses_identity_retention import _compact_rows
 from tests.fixtures.storage_holder import raw_holder
 
 
@@ -77,7 +77,7 @@ async def test_disconnected_stream_identity_joins_the_bound_and_never_reruns(api
             response = await client.post('/v1/responses', json={'input': f'after {index}'},
                                          headers={'Idempotency-Key': f'after-{index}'})
             assert response.status == 200
-        keys = sorted(row[0].rsplit(':', 1)[1] for row in store._conn.execute('SELECT request_key FROM response_keys'))
+        keys = store._document.run(lambda state: sorted(k.rsplit(':', 1)[1] for k in state['keys']), write=False)
         # Finished-but-unobserved identities settle and age out; the bound holds.
         assert keys == ['after-1', 'after-2'], keys
         assert _compact_rows(store)[:2] == [2, 2]
@@ -101,15 +101,15 @@ async def test_delete_retires_a_disconnected_stream_identity_but_not_a_running_o
         busy = await _disconnect_mid_stream(client, store, 'held')
         # The client deletes the response it walked away from: its identity goes everywhere.
         assert (await client.delete('/v1/responses/' + done)).status == 200
-        assert not [row for row in store._conn.execute(
-            "SELECT request_key FROM response_keys WHERE request_key LIKE '%gone-done'")]
+        assert not store._document.run(lambda state: [k for k in state['keys']
+            if k.endswith('gone-done')], write=False)
         # A deleted key is still never permission to run again.
         retry = await client.post('/v1/responses', json={'input': 'gone-done', 'stream': True},
                                   headers={'Idempotency-Key': 'gone-done'})
         assert retry.status == 409
         # Running work keeps its identity: delete drops the snapshot, never the running key.
         assert (await client.delete('/v1/responses/' + busy)).status == 200
-        keys = [row[0].rsplit(':', 1)[1] for row in store._conn.execute('SELECT request_key FROM response_keys')]
+        keys = store._document.run(lambda state: [k.rsplit(':', 1)[1] for k in state['keys']], write=False)
         assert keys == ['held'], keys
         hold.set()
         await _await_terminal(owner, 2)

@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import sys
-import traceback
 from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_messages
 
@@ -334,12 +333,10 @@ MODES = {'react': _react, 'control': _control, 'control_refusals': _control_refu
 
 
 if __name__ == '__main__':
-    status = 0
-    try:
-        asyncio.run(probe(sys.argv[1]))
-    except BaseException:
-        traceback.print_exc()
-        status = 1
+    from tests.fixtures.pytest_process import run_fixture
+
+    mode = sys.argv[1]
+    status = run_fixture(lambda: asyncio.run(probe(mode)))
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(status)

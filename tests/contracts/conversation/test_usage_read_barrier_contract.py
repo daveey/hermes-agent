@@ -22,7 +22,7 @@ def _hold_usage_writer(backend_name: str, monkeypatch) -> tuple[threading.Event,
     if backend_name != "sqlite":
         entered.set()
         return entered, release
-    from persistence.sqlite import _holder
+    from tests._fixtures.persistence_sqlite import _holder
 
     apply = _holder._token_delta_applier
 

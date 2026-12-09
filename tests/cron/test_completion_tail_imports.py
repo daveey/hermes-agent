@@ -11,12 +11,15 @@ other tests imported). Once the job body returns, any import of a not-yet-loaded
 tree raises, the way a moved tree fails.
 """
 
+
 import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 _REPO = Path(__file__).resolve().parents[2]
 
@@ -27,6 +30,7 @@ os.environ["HERMES_HOME"] = home
 os.makedirs(os.path.join(home, "scripts"), exist_ok=True)
 with open(os.path.join(home, "scripts", "job.py"), "w") as f:
     f.write("print('report body')\n" + ("raise SystemExit(3)\n" if fail else ""))
+from tests.fixtures.cron_sqlite import install_cron_sqlite; install_cron_sqlite();
 import cron
 import cron.scheduler as sched
 # A platform target goes through the worker's queue to a gateway; none runs here, so don't wait 5 min.

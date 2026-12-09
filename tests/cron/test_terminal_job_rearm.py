@@ -1,5 +1,6 @@
 """Behavioral coverage for terminal cron jobs and explicit one-shot re-arm."""
 
+
 from datetime import datetime, timedelta, timezone, UTC
 import copy
 from unittest import mock
@@ -21,6 +22,8 @@ from cron.jobs import (
     trigger_job,
     update_job,
 )
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

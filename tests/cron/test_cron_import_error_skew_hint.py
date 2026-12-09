@@ -9,8 +9,13 @@ fingerprint — when boot SHA != disk HEAD, the delivered error must say so and
 name the command.
 """
 
+import pytest
+
+
 from cron import scheduler
 from cron.scheduler import _summarize_cron_failure_for_delivery
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 IMPORT_ERROR = (
     "ImportError: cannot import name 'user_originated_turn_view' "

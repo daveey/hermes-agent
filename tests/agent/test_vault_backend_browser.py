@@ -20,6 +20,12 @@ from unittest.mock import patch
 
 import pytest
 
+from tests._fixtures import external_sqlite as _external_oracles
+external_sqlite_oracles = _external_oracles.external_sqlite_oracles
+
+# Explicit legacy contract only; production engine refusal has separate coverage.
+pytestmark = pytest.mark.usefixtures("external_sqlite_oracles")
+
 from agent.vault_backends import backend_for_handle, enabled_backends
 
 _PASSWORD = "correct horse battery staple 42"

@@ -12,8 +12,8 @@ import pytest
 from persistence import PermanentStoreError
 from persistence.conversation.sessions import NewSession
 from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
-from persistence.sqlite import SQLiteBackend, _holder
-from persistence.sqlite.conversation import usage as sqlite_usage
+from tests._fixtures.persistence_sqlite import SQLiteBackend, _holder
+from tests._fixtures.persistence_sqlite.conversation import usage as sqlite_usage
 from tests.persistence_sqlite.conftest import store_for
 
 SESSION = "acct-1"

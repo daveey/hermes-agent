@@ -10,8 +10,8 @@ import re
 
 from ...core.canonical import canonical_json
 from ...core.errors import AuthorityRefusal
-from ...sqlite.authority._local import binding_record, with_adopted_compression
-from ...sqlite.conversation._store.local import POLICY_PREFIX
+from persistence.authority.receipt_codec import binding_record, with_adopted_compression
+from persistence.authority.metadata_keys import POLICY_PREFIX
 from .._worker_graph_rows import bad, clocks
 from .original_adoption import AdoptionObservation, _COLUMNS
 from .session_records import _rows

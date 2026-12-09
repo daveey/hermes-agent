@@ -13,8 +13,8 @@ HOLD_S = 3.0
 
 
 def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
+    from tests._fixtures.kanban_sqlite.kanban_db_connect import connect
     from gateway.session_contract import SessionActor
     from gateway.session_kanban import run_task
     from persistence_assembly import profile_scope
@@ -85,3 +85,8 @@ def test_run_task_kanban_write_never_blocks_the_loop(tmp_path, monkeypatch):
     with closing(connect(board='owned')) as conn:
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admitted'", (task_id,)).fetchone()[0] == 1
     assert gap < HOLD_S / 2, f'the owner loop stalled {gap:.2f}s behind a held Kanban writer'
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

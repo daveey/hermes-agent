@@ -141,12 +141,12 @@ async def test_deliver_completion_notification_retires_stale_epoch_and_defers_du
 
 
 def test_aurora_bindings_quarantine_receipt(tmp_path):
-    from persistence.aurora._bindings import AuroraBindings, ensure_binding_tables
-    from persistence.aurora._local import LocalCoordination
-    from persistence.sqlite.authority._local import QUARANTINED_POLICY_PREFIX
-    from persistence.sqlite.conversation._store.local import POLICY_PREFIX
-    from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
-    from persistence.sqlite.conversation._store.retirement import VIEWER_CLOSE_PREFIX
+    from tests.persistence.aurora.legacy._bindings import AuroraBindings, ensure_binding_tables
+    from tests.persistence.aurora.legacy._local import LocalCoordination
+    from tests._fixtures.persistence_sqlite.authority._local import QUARANTINED_POLICY_PREFIX
+    from persistence.authority.metadata_keys import POLICY_PREFIX
+    from persistence.authority.metadata_keys import LEGACY_PREFIX
+    from persistence.authority.metadata_keys import VIEWER_CLOSE_PREFIX
 
     local_db = LocalCoordination(tmp_path / "aurora-coordination.db", read_only=False)
     epoch = 2

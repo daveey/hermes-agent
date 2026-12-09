@@ -10,7 +10,6 @@ import pytest
 
 from hermes_cli.observability import relay_shared_metrics
 from hermes_cli.observability import shared_metrics_loop as loop
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from tests.hermes_cli.test_relay_shared_metrics_runtime import direct_runtime
 
@@ -392,3 +391,12 @@ def test_a_local_call_names_the_engine_that_served_it_not_the_one_configured_now
 
 def _raise():
     raise RuntimeError("boom")
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

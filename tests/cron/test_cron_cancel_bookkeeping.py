@@ -7,6 +7,7 @@ repeat, or hide behind the due scan's ``missed`` rows.
 
 from __future__ import annotations
 
+
 import json
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -14,6 +15,8 @@ from datetime import timedelta
 import pytest
 
 from cron import executions, jobs, scheduler, scheduler_authority
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

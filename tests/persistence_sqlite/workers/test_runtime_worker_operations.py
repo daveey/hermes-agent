@@ -2,15 +2,15 @@
 import pytest
 
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.messages import get_messages
-from persistence.sqlite.conversation._store.sessions import create_session
-from persistence.sqlite.workers._executions import register_worker_execution
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.messages import get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
 from agent.message_metadata import CANONICAL_ROW, DB_ROW_SNAPSHOT
 
 
 def test_structured_worker_receipts_are_atomic_and_scoped(backend, scope_a):
-    from persistence.sqlite.workers import _receipt as runtime
+    from tests._fixtures.persistence_sqlite.workers import _receipt as runtime
     assert callable(getattr(runtime, 'mutate_worker_execution', None))
     holder = backend.open(scope_a).holder()
     create_session(holder, 'assigned', 'cli')

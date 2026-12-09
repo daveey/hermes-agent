@@ -1,4 +1,5 @@
 """Canonical cron recovery settles attempts and never re-pauses an explicitly resumed job."""
+
 from contextlib import asynccontextmanager
 import json
 
@@ -6,6 +7,8 @@ import pytest
 
 from cron import jobs, executions, scheduler_authority
 from hermes_cli import gateway_client
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def peer(monkeypatch, call):

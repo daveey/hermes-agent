@@ -6,9 +6,12 @@ platform that left core, a disabled bundled one) was dropped without a word, so 
 fine while that chat got nothing.
 """
 
+
 import pytest
 
 from hermes_constants import get_hermes_home
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

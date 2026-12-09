@@ -6,11 +6,14 @@ and spliced job name), bot-chat turn — must apply ``redact_sensitive_text(forc
 ``security.redact_secrets`` preference governs the user's own logs, not egress, and a raising
 redactor must replace the payload rather than let it through.
 """
+
 import importlib
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 # Synthetic vendor-prefixed key, long enough to trip the redactor; never a real credential.
 FAKE_SECRET = "sk-" + "A" * 32

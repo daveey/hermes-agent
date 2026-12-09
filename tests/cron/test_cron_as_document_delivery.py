@@ -4,6 +4,7 @@
 live lane routed a ``.png`` to ``send_image_file`` and the standalone lane passed
 ``force_document=False``, so a requested original arrived as a recompressed photo.
 """
+
 import asyncio
 import os
 import threading
@@ -15,6 +16,8 @@ from cron.scheduler import _deliver_result
 from cron.scheduler_delivery_media import _send_media_via_adapter
 from gateway.config import Platform, PlatformConfig
 from hermes_constants import get_hermes_home
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class _Result:

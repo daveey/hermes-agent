@@ -324,28 +324,14 @@ class TestAPIServerDisconnectClosesResponseStore:
 
     @pytest.mark.asyncio
     async def test_disconnect_closes_response_store(self, tmp_path):
-        """Closing the adapter's ResponseStore releases its SQLite connection.
-
-        We point the ``ResponseStore`` at a tmp db so we can verify
-        its ``close()`` is called by ``APIServerAdapter.disconnect()``.
-        The real ``ResponseStore.__init__`` opens a SQLite connection
-        to ``~/.hermes/response_store.db`` (or :memory: as a fallback),
-        which is exactly the resource that was leaking pre-fix.
-        """
-        import sqlite3
+        """Disconnect closes the owned CP document transport, not a legacy file."""
+        from persistence.core.errors import StoreUnavailable
 
         store = ResponseStore(max_size=10, db_path=str(tmp_path / "rs.db"))
         adapter = self._build_adapter_with_store(store)
 
         await adapter.disconnect()
 
-        # Post-disconnect, the underlying sqlite3 conn should be closed.
-        # sqlite3 raises ``ProgrammingError: Cannot operate on a closed
-        # database`` for any further operation. We assert on the
-        # specific exception type (not bare ``Exception``) so the test
-        # only passes when the close actually took effect — a generic
-        # ``Exception`` catcher would mask unrelated failures (env
-        # issues, AttributeError, etc.).
-        with pytest.raises(sqlite3.ProgrammingError):
-            store._conn.execute("SELECT 1").fetchone()
+        with pytest.raises(StoreUnavailable, match='closed'):
+            store.get('after-close')
 

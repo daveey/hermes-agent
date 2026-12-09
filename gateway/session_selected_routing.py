@@ -40,14 +40,14 @@ def open_selected_routing(config):
             _refuse()
         routes.append(SelectedRoute(**row))
     from persistence_assembly import open_persistence, profile_scope
-    from persistence.aurora._local import LocalCoordination
+    from persistence.migrations.retained_coordination import RetainedCoordinationSource
     from hermes_constants import get_default_hermes_root
     scope = profile_scope()
     with ExitStack() as stack:
         physical = open_persistence(scope, physical=True)
         stack.callback(physical.close)
         owner = Owner.existing(get_default_hermes_root(home=scope.profile_dir), scope)
-        source = LocalCoordination(scope.profile_dir, read_only=True)
+        source = RetainedCoordinationSource(scope.profile_dir, read_only=True)
         stack.callback(source.close)
         selection = SelectedRouting(persistence=physical, epoch=physical.runtime.current_epoch(),
             source=source, owner=owner, routes=routes, routing_scope=str(config.sessions_dir.resolve()))
@@ -99,8 +99,8 @@ class SelectedRouting:
         self._shadows()
 
     def _shadows(self):
-        from persistence.aurora._local import LocalCoordination
-        if not isinstance(self.source, LocalCoordination) or not self.source.read_only:
+        from persistence.migrations.retained_coordination import RetainedCoordinationSource
+        if not isinstance(self.source, RetainedCoordinationSource) or not self.source.read_only:
             _refuse()
         shadows = {}
         for route in self.routes:

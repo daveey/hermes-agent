@@ -1,5 +1,10 @@
 """Teardown closes the run's storage interface handle."""
+
+import pytest
+
 from cron.scheduler import _finalize_cron_session
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class _Handle:

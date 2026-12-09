@@ -2,8 +2,8 @@
 
 import pytest
 
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     count_empty_sessions,
     create_session,
     delete_empty_sessions,

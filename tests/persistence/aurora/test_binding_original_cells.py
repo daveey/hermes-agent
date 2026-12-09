@@ -13,8 +13,8 @@ from persistence.aurora._base import Context
 from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.authority._local import binding_record, receipt_of
-from persistence.sqlite.conversation._store.local_lineage import validate_local_lineage
+from persistence.authority.receipt_codec import binding_record, receipt_of
+from tests._fixtures.persistence_sqlite.conversation._store.local_lineage import validate_local_lineage
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
 

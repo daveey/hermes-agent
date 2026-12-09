@@ -6,6 +6,9 @@ The multiplex ticker hands such a profile a ``SharedRouteAdapters`` view over
 the primary adapter map; ``_deliver_result`` resolves a transport from it per
 target using the same ``ProfileRoute.matches`` predicate as inbound routing.
 """
+
+import pytest
+
 import asyncio
 from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
@@ -17,6 +20,8 @@ from cron.scheduler_preflight import SharedRouteAdapters, _primary_profile_route
 from gateway.config import Platform, PlatformConfig
 from gateway.profile_routing import ProfileRoute
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 PRIMARY_YAML = {
     "gateway": {

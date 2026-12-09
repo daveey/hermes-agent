@@ -12,7 +12,7 @@ import threading
 
 import pytest
 
-import hermes_state_loop_guard as guard
+import tests._fixtures.sqlite_loop_guard as guard
 
 # Loop-side reads that stay on the loop on purpose (``(module, function)`` of the caller), each because
 # it is paired, in one loop step, with loop-only state:
@@ -56,14 +56,15 @@ def recording():
 
 
 def _site(record):
-    root = os.path.dirname(os.path.abspath(guard.__file__)) + os.sep
+    from hermes_cli._startup_fast import project_root_str
+    root = project_root_str() + os.sep
     path = record['site'].rsplit(':', 1)[0]
-    return path.removeprefix(root), record['function']
+    return path.removeprefix(root).replace('tests/_fixtures/persistence_sqlite/', 'persistence/sqlite/'), record['function']
 
 
 def test_guard_is_inert_until_installed(tmp_path):
     from hermes_state import SessionDB
-    from persistence.sqlite._holder import StoreHolder
+    from tests._fixtures.persistence_sqlite._holder import StoreHolder
     guard.uninstall()
     assert not getattr(StoreHolder, '_loop_guard_installed', False)
     db = SessionDB(tmp_path / 'state.db')
@@ -99,7 +100,7 @@ def test_raise_mode_refuses_on_the_loop_thread_and_allows_workers(tmp_path):
 
 def test_a_backend_repository_call_on_the_loop_is_flagged_at_its_caller(tmp_path, recording):
     from persistence import ProfileScope
-    from persistence.sqlite import SQLiteBackend
+    from tests._fixtures.persistence_sqlite import SQLiteBackend
     scope = ProfileScope(profile_dir=tmp_path, name='default')
     backend = SQLiteBackend({scope.hermes_home_key: tmp_path / 'state.db'})
     store = backend.open(scope)
@@ -120,7 +121,7 @@ def test_a_backend_repository_call_on_the_loop_is_flagged_at_its_caller(tmp_path
 
 
 def test_uninstall_leaves_the_session_db_members_forwarding_to_the_holder():
-    from persistence.sqlite._holder import StoreHolder
+    from tests._fixtures.persistence_sqlite._holder import StoreHolder
     guard.uninstall()
     before = StoreHolder.__dict__['_read_ctx'], StoreHolder.__dict__['_execute_write']
     guard.install('record')
@@ -141,7 +142,7 @@ def test_gateway_startup_installs_the_guard_from_config_yaml(tmp_path, monkeypat
     loop = asyncio.new_event_loop()
     try:
         start_loop_liveness_guards(owner, loop)
-        from persistence.sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
         assert StoreHolder._loop_guard_installed and guard._state['mode'] == 'warn'
         guard.uninstall()
         (tmp_path / 'config.yaml').write_text('gateway: {}\n', encoding='utf-8')
@@ -154,7 +155,7 @@ def test_gateway_startup_installs_the_guard_from_config_yaml(tmp_path, monkeypat
 
 @pytest.mark.asyncio
 async def test_cron_run_and_inbound_turn_touch_sessiondb_on_the_loop_only_where_named(
-        tmp_path, monkeypatch, recording):
+        tmp_path, monkeypatch, recording, cron_sqlite):
     from cron import jobs, scheduler
     from cron.scheduler_authority import run_canonical_job
     from gateway import run
@@ -225,3 +226,13 @@ async def test_cron_run_and_inbound_turn_touch_sessiondb_on_the_loop_only_where_
     assert not regressed, f'a cron poll or FIFO claim read SessionDB on the owner loop again from {regressed}'
     unexpected = sorted(sites - KEPT_ON_LOOP)
     assert not unexpected, f'new SessionDB call sites on the owner loop: {unexpected}'
+
+
+@pytest.fixture(autouse=True)
+def _historical_sqlite_loop_guard(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "hermes_state_loop_guard", guard)
+
+
+from tests.fixtures import cron_sqlite as cron_oracle
+cron_sqlite = cron_oracle.cron_sqlite

@@ -15,7 +15,7 @@ from tests.fixtures.storage_seed import seed_messages, seed_session
 @pytest.fixture(autouse=True)
 def _volume_headroom(monkeypatch):
     """The backup/snapshot guards reserve 2% of the volume: hermetic on a nearly full dev disk."""
-    from persistence.sqlite._state import repair
+    from tests._fixtures.persistence_sqlite._state import repair
     monkeypatch.setattr(repair, '_REPAIR_BACKUP_FREE_FRACTION', 0.0)
     # The holder scan sees every process on the host: a developer's running Hermes would hold a
     # real state.db and refuse these tmp_path repairs. Same stub as test_state_db_repair_non_destructive.
@@ -51,8 +51,8 @@ def test_check_only_reports_drift_without_mutation(tmp_path, monkeypatch):
 @pytest.mark.parametrize('blocker', ['owner', 'ddl', 'incomplete', 'backup'])
 def test_refused_reconciliation_preserves_original(tmp_path, monkeypatch, blocker):
     from gateway.runtime_ownership import ProfileOwnership
-    from persistence.sqlite._state import repair
-    from persistence.sqlite.admin import _reconcile as schema
+    from tests._fixtures.persistence_sqlite._state import repair
+    from tests._fixtures.persistence_sqlite.admin import _reconcile as schema
 
     path = _legacy_store(tmp_path, monkeypatch)
     before = path.read_bytes()
@@ -105,7 +105,7 @@ def test_missing_history_table_is_not_recreated_as_empty(tmp_path, monkeypatch, 
 
 
 def test_snapshot_history_loss_is_not_promoted(tmp_path, monkeypatch):
-    from persistence.sqlite._state import repair
+    from tests._fixtures.persistence_sqlite._state import repair
     path = _legacy_store(tmp_path, monkeypatch)
     before = path.read_bytes()
     copy = repair._copy_database_snapshot

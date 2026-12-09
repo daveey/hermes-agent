@@ -31,7 +31,7 @@ from tui_gateway.hosted_room_service import (
 from tui_gateway.hosted_room_peer_transport import PeerMemberRoute
 from tui_gateway.hosted_room_peer_http import PeerRunsHTTPError
 from persistence.gateway.hosted_rooms import HostedTaskIdentity
-from persistence.sqlite.gateway import hosted_rooms as backend_rooms
+from tests._fixtures.persistence_sqlite.gateway import hosted_rooms as backend_rooms
 from persistence_assembly import open_persistence, profile_scope
 
 

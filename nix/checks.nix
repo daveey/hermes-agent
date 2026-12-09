@@ -1128,7 +1128,7 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
         desktop-backend = pkgs.runCommand "hermes-desktop-backend" {
           nativeBuildInputs = [ hermes-agent.python pkgs.cage ];
         } ''
-          python3 ${./tests/desktop-backend.py} \
+          ${hermesVenv}/bin/python ${./tests}/desktop-backend.py \
             ${self'.packages.desktop}/bin/hermes-desktop ${hermes-agent}/bin/hermes
           mkdir -p $out
         '';

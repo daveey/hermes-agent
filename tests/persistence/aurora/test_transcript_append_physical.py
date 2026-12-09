@@ -7,7 +7,7 @@ import pytest
 
 from persistence.conversation.messages import NewMessage
 from persistence.core.errors import PersistenceError, TurnLeaseLost
-from persistence.sqlite.conversation._store import messages as original
+from tests._fixtures.persistence_sqlite.conversation._store import messages as original
 from tests.persistence.aurora import test_transcript_replace_physical as helpers
 
 cp=helpers.cp

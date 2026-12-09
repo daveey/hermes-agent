@@ -1,7 +1,7 @@
 """The managed worker's display history read paints a compacted tool result once, as the archived original, like the
 owner's display reads; its model history keeps the stub."""
 
-from persistence.sqlite.workers._compression import worker_history
+from tests._fixtures.persistence_sqlite.workers._compression import worker_history
 from tests.persistence_sqlite.conversation.test_compacted_tool_paints_once import FULL, SID, STUB, compact_with_stub, seed
 
 

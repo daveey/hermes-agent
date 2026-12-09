@@ -22,7 +22,7 @@ async def test_prompt_cancel_racing_the_claim_stops_the_claimed_turn(tmp_path, m
         # The drain's claim commits between the client's queued read and the cancel transaction.
         authority.persistence.admissions.claim(epoch=authority.epoch, session_id='s')
         return real_cancel(holder, **kwargs)
-    monkeypatch.setattr('persistence.sqlite.authority._admission_store.cancel_session_input', claimed_first)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_store.cancel_session_input', claimed_first)
     with db:
         receipt = await _submit(authority, 'withdrawn')
         conn = AuthorityConnection(authority, object(), {'user_id': 'human'})

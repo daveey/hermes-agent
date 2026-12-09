@@ -24,8 +24,6 @@ from ..core.context import ProfileScope
 from ..core.errors import CapabilityUnsupported, StoreUnavailable
 from ..core.health import StorageProbe, StorageState
 from ._base import Context, PendingTurnLeases, UnsupportedRepository
-from ._local import LocalCoordination
-from ._local_registry import LOCAL_SERVED
 from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
 from ._transport import AuroraTransport
@@ -210,11 +208,7 @@ class AuroraStore:
             for name, protocol in typing.get_type_hints(PersistenceStore).items():
                 if name in _FACTS:
                     continue
-                if name in ("coordination", "bindings"):
-                    repository = LOCAL_SERVED[name](backend.local(scope), ctx)
-                elif name in LOCAL_SERVED:
-                    repository = LOCAL_SERVED[name](backend.local(scope))
-                elif name in _SERVED:
+                if name in _SERVED:
                     repository = _SERVED[name](ctx)
                 else:
                     repository = _unsupported(name, protocol, ctx)
@@ -280,19 +274,8 @@ class AuroraBackend:
         self._lock = threading.Lock()
         self._executor: Optional[ThreadPoolExecutor] = None
         self._closed = False
-        self._locals: dict[str, LocalCoordination] = {}
         self._physical: dict[str, PhysicalRepositories] = {}
         self._turn_leases: dict[str, PendingTurnLeases] = {}
-
-    def local(self, scope: ProfileScope) -> LocalCoordination:
-        """Only host-local repositories use this auxiliary store; construction touches no file."""
-        with self._lock:
-            if self._closed:
-                raise StoreUnavailable("aurora backend is closed")
-            key = scope.hermes_home_key
-            if key not in self._locals:
-                self._locals[key] = LocalCoordination(scope.profile_dir, read_only=self._read_only)
-            return self._locals[key]
 
     def turn_leases(self, scope: ProfileScope) -> PendingTurnLeases:
         """Per-profile tracker for pre-creation turn leases awaiting Control Plane sync."""
@@ -376,10 +359,7 @@ class AuroraBackend:
         with self._lock:
             self._closed = True
             executor, self._executor = self._executor, None
-            locals_, self._locals = tuple(self._locals.values()), {}
             physical, self._physical = tuple(self._physical.values()), {}
-        for local in locals_:
-            local.close()
         for repositories in physical:
             repositories.close()
         self.transport.close()

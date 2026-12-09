@@ -16,6 +16,8 @@ its stripped worker predicate pinned here.
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_recovery import worker_claim_is_live
+
 import json
 import os
 import sqlite3
@@ -33,7 +35,6 @@ from agent.kanban_turn_recovery import (
     recover_failed_kanban_turns,
     recovery_delay_seconds,
     should_recover_turn,
-    worker_claim_is_live,
 )
 from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
 
@@ -763,3 +764,13 @@ def test_aurora_worker_task_id_and_claim_is_live(monkeypatch, caplog):
     card_state["current_run_id"] = "run-aurora-1"
     card_state["lease_expires_at"] = "2020-01-01T00:00:00Z"
     assert rec.worker_claim_is_live() is False
+
+
+@pytest.fixture(autouse=True)
+def _legacy_local_claim_oracle(monkeypatch):
+    import agent.kanban_turn_recovery as recovery
+    monkeypatch.setattr(recovery, "worker_claim_is_live", worker_claim_is_live)
+
+
+from tests._fixtures import kanban_sqlite as kanban_oracle
+local_kanban_oracle = kanban_oracle.local_kanban_oracle

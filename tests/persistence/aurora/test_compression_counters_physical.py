@@ -8,7 +8,7 @@ import pytest
 
 from persistence.aurora._lineage import AuroraLineage
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation.lineage import SQLiteLineageRepository
+from tests._fixtures.persistence_sqlite.conversation.lineage import SQLiteLineageRepository
 from tests.persistence.aurora import test_transcript_replace_physical as helpers
 
 cp = helpers.cp

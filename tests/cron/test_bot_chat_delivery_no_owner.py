@@ -1,9 +1,14 @@
 """A Bot Chat cron delivery whose target owner is not running is parked, never booked failed:
 a later tick admits it to the owner once, under the same delivery id."""
+
+import pytest
+
 from unittest.mock import Mock
 
 from cron import scheduler_delivery as delivery
 from bots import live_delivery as mailbox
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_bot_chat_target_without_live_owner_is_parked_and_admitted_later(tmp_path, monkeypatch):

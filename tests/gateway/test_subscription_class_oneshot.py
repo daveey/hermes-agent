@@ -50,7 +50,7 @@ def test_class_oneshot_native_send_and_terminal_receipt(tmp_path, overlay):
                     return False
             assert wait_until(ready, timeout=60), (home / 'gw.log').read_text()
             assert daemon.poll() is None, (home / 'gw.log').read_text()
-            result = subprocess.run([sys.executable, '-m', 'hermes_cli.main', '--ignore-rules', '-t', 'todo',
+            result = subprocess.run([sys.executable, '-m', 'tests.fixtures.pytest_module', 'hermes_cli.main', '--ignore-rules', '-t', 'todo',
                 '-m', 'class:deep', '--usage-file', str(usage), '-z', 'reply OK', 'chat',
                 '--format', 'stream-json', '--oneshot'], cwd=work, env=env,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)

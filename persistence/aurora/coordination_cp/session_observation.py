@@ -9,8 +9,8 @@ import copy
 from dataclasses import dataclass
 from typing import Any
 
-from ...sqlite.conversation._store.local import POLICY_PREFIX
-from ...sqlite.conversation._store.retirement import VIEWER_CLOSE_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import VIEWER_CLOSE_PREFIX
 from .._worker_graph_rows import DOMAINS, bad
 from .binding_rows import raw_delete, raw_get, raw_rows
 from .json_extract import extract

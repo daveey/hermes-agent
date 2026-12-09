@@ -4,14 +4,14 @@ from __future__ import annotations
 import http.client
 import json
 import re
-import sqlite3
+from persistence.core.errors import PersistenceError, PermanentStoreError, StoreUnavailable
 import urllib.error
 import urllib.request
 
 from cron.storage.config import PrimaryConfig
 
 
-class _BridgeRouteNotFound(sqlite3.OperationalError):
+class _BridgeRouteNotFound(StoreUnavailable):
     """An older control plane may not yet expose an observation route."""
 
 
@@ -39,10 +39,10 @@ class Row:
 
 
 class Cursor:
-    def __init__(self, result, *, row_factory=sqlite3.Row):
+    def __init__(self, result):
         columns = tuple(result["columns"])
         rows = result["rows"]
-        self._rows = iter(Row(columns, values) if row_factory is sqlite3.Row else tuple(values) for values in rows)
+        self._rows = iter(Row(columns, values) for values in rows)
         self.rowcount = result["rowcount"]
         self.description = [(c, None, None, None, None, None, None) for c in columns] or None
 
@@ -57,7 +57,7 @@ class Cursor:
 
 
 class Connection:
-    """The sqlite3 subset used by cron; each transaction serializes writers within one home.
+    """The remote SQL interface used by cron; each transaction serializes writers within one home.
 
     Cron contains read-modify-write operations without an explicit BEGIN, relying on its local
     connection discipline. Acquire the CP's per-scope advisory lock before even those reads so
@@ -77,7 +77,7 @@ class Connection:
 
     def _check_open(self):
         if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed cron connection")
+            raise PermanentStoreError("Cannot operate on a closed cron connection")
 
     def _send_post(
         self,
@@ -97,8 +97,8 @@ class Connection:
             with opener.open(req, timeout=timeout) as response:
                 result = json.loads(response.read())
         except urllib.error.HTTPError as exc:
-            error = (sqlite3.IntegrityError if exc.code == 409 else
-                     _BridgeRouteNotFound if exc.code == 404 else sqlite3.OperationalError)
+            error = (PermanentStoreError if exc.code == 409 else
+                     _BridgeRouteNotFound if exc.code == 404 else StoreUnavailable)
             if include_error_detail:
                 try:
                     detail = exc.read().decode(errors="replace")
@@ -111,12 +111,12 @@ class Connection:
             if close_on_transport_error:
                 self._closed = True
             if include_error_detail:
-                raise sqlite3.OperationalError(f"{error_prefix} unavailable or invalid response: {exc}") from None
-            raise sqlite3.OperationalError(f"{error_prefix} unavailable ({type(exc).__name__})") from None
+                raise StoreUnavailable(f"{error_prefix} unavailable or invalid response: {exc}") from None
+            raise StoreUnavailable(f"{error_prefix} unavailable ({type(exc).__name__})") from None
         if not isinstance(result, dict):
             if close_on_transport_error:
                 self._closed = True
-            raise sqlite3.OperationalError(f"{error_prefix} returned a non-object")
+            raise StoreUnavailable(f"{error_prefix} returned a non-object")
         return result
 
     def _post(self, path, payload, *, timeout: float = 30):
@@ -143,7 +143,7 @@ class Connection:
         try:
             return tuple(row[0] for row in Cursor(result["results"][0]).fetchall())
         except (KeyError, IndexError, TypeError):
-            raise sqlite3.OperationalError("invalid cron queue observation") from None
+            raise StoreUnavailable("invalid cron queue observation") from None
 
     def exec_batch(self, statements, *, read_only: bool = False, timeout: float = 30) -> list[Cursor]:
         """Run one or more statements atomically in a single POST /exec round-trip.
@@ -154,7 +154,7 @@ class Connection:
         """
         self._check_open()
         if self._tx_id is not None:
-            raise sqlite3.ProgrammingError("Cannot run exec_batch while a transaction is open")
+            raise PermanentStoreError("Cannot run exec_batch while a transaction is open")
         payload_stmts = []
         if not read_only:
             payload_stmts.append({"sql": "BEGIN IMMEDIATE", "params": []})
@@ -174,7 +174,7 @@ class Connection:
                 raise IndexError("statement result count mismatch")
             return [Cursor(r) for r in raw_results[offset:]]
         except (KeyError, IndexError, TypeError):
-            raise sqlite3.OperationalError("invalid cron control plane batch result") from None
+            raise StoreUnavailable("invalid cron control plane batch result") from None
 
     def exec_one(self, sql, parameters=(), *, read_only: bool = False, timeout: float = 30) -> Cursor:
         """Run a single statement atomically via POST /exec (1 HTTP round-trip)."""
@@ -188,7 +188,7 @@ class Connection:
         tx_id = result.get("tx_id")
         if not isinstance(tx_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", tx_id):
             self._closed = True
-            raise sqlite3.OperationalError("cron control plane omitted transaction id")
+            raise StoreUnavailable("cron control plane omitted transaction id")
         self._tx_id = tx_id
         try:
             self._post(f"/tx/{tx_id}/exec", {"sql": "BEGIN IMMEDIATE", "params": []})
@@ -204,7 +204,7 @@ class Connection:
             result = self._post(f"/tx/{self._tx_id}/exec", {"sql": sql, "params": list(parameters)})
             return Cursor(result)
         except (KeyError, TypeError):
-            raise sqlite3.OperationalError("invalid cron control plane statement result") from None
+            raise StoreUnavailable("invalid cron control plane statement result") from None
 
     def executemany(self, sql, seq_of_parameters):
         self._begin()
@@ -229,7 +229,7 @@ class Connection:
             tx_id, self._tx_id = self._tx_id, None
             try:
                 self._post(f"/tx/{tx_id}/rollback", {})
-            except sqlite3.Error:
+            except PersistenceError:
                 # Preserve the original caller error; the CP expires abandoned transactions.
                 self._closed = True
 

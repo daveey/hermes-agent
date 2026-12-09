@@ -110,7 +110,7 @@ def test_retry_fails_closed_when_transcript_changes_after_snapshot(
     tmp_path, monkeypatch
 ):
     cli = _make_cli()
-    from persistence.sqlite.conversation._store import rewind as rewind_store
+    from tests._fixtures.persistence_sqlite.conversation._store import rewind as rewind_store
 
     cli._session_db.close()
     store = storage_handle(tmp_path)

@@ -2,6 +2,7 @@
 
 Narrow regressions for the in-memory ownership portion of #88688.
 """
+
 from concurrent.futures import Future
 import threading
 import time
@@ -11,6 +12,8 @@ import pytest
 
 from cron import jobs, scheduler as sched
 from tools import cronjob_tools as tools
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_live_direct_run_survives_stale_sweep(tmp_path, monkeypatch):

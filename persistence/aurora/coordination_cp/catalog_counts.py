@@ -10,7 +10,7 @@ import json
 from collections import Counter
 
 from ...conversation.sessions import SessionCountQuery
-from ...sqlite._schema_ddl import _RESET_END_REASONS
+from persistence.conversation.continuation import _RESET_END_REASONS
 from .._worker_graph_rows import bad
 from .json_extract import extract
 from .original_compression import _order

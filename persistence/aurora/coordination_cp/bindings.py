@@ -23,15 +23,16 @@ from ...authority.bindings import (
 from ...authority.vocabulary import OwnerRule
 from ...core.errors import AuthorityRefusal, PermanentStoreError
 from ...core.identity import JsonValue, SessionId
-from ...sqlite.authority._binding_history import BINDING_PREFIX
-from ...sqlite.authority._local import binding_record
-from ...sqlite.authority.bindings import _new_receipt
-from ...sqlite.conversation._store.local import API_BINDING_PREFIX, API_DECLARED_PREFIX, POLICY_PREFIX, _policy_target
-from ...sqlite.conversation._store.local_migration import LEGACY_PREFIX
-from ...sqlite.conversation._store.retirement import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
+from persistence.authority.metadata_keys import BINDING_PREFIX
+from persistence.authority.receipt_codec import binding_record
+from persistence.authority.receipt_codec import _new_receipt
+from persistence.authority.metadata_keys import API_BINDING_PREFIX, API_DECLARED_PREFIX, POLICY_PREFIX
+from persistence.authority.receipt_codec import _policy_target
+from persistence.authority.metadata_keys import LEGACY_PREFIX
+from persistence.authority.metadata_keys import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
 from .._base import Context
 from .._binding_sessions import BindingSessions
-from .._bindings import _encode_json, _legacy_record_matches, _legacy_record_payload
+from .._coordination_payloads import _encode_json, _legacy_record_matches, _legacy_record_payload
 from .adoption_write import adopt as adopt_original
 from .binding_rows import lineage_owner, permanent_fence, raw_delete, raw_get, raw_has, raw_put, raw_rows, target
 from .transaction import GraphSnapshot, GraphTransaction
@@ -332,7 +333,7 @@ class CPBindings(BindingSessions):
     def retained_origin(self, session_id: SessionId, *, epoch: int, source=None):
         """Positively select a reconciled closure; never reinterpret an original-read failure.
 
-        Selection is not authorization: the fresh complete cut revalidates the
+        Selection is not authorization: the *** complete cut revalidates the
         marker, raw bytes, owner, epoch and idle/queued runtime facts afterwards.
         """
         from .origin_reconciliation import PREFIX

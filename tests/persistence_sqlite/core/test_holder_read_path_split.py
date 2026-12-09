@@ -14,13 +14,13 @@ import threading
 import pytest
 
 from persistence.authority.coordination import HandoffState, HandoffStatus
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message, get_ancestor_display_prefix, get_messages, get_messages_around, get_messages_as_conversation,
     get_resume_conversations,
 )
-from persistence.sqlite.conversation._store.search import get_anchored_view, search_messages
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.search import get_anchored_view, search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     clear_session_activity_labels, create_session, end_session, get_session,
 )
 from tests.persistence_sqlite.core._lent_store import lent_store
@@ -128,7 +128,7 @@ def test_read_conn_open_failure_marks_thread(db, monkeypatch, tmp_path):
     fresh = StoreHolder(tmp_path / "state2.db")
     try:
         create_session(fresh, "x", "cli", model="m")
-        monkeypatch.setattr("persistence.sqlite._holder.sqlite3.connect", failing_connect)
+        monkeypatch.setattr("tests._fixtures.persistence_sqlite._holder.sqlite3.connect", failing_connect)
         assert get_session(fresh, "x")["id"] == "x"
         assert get_session(fresh, "x")["id"] == "x"
         assert calls["n"] == 1, "open failure should be remembered per thread"

@@ -4,12 +4,17 @@ The in-process owner refuses the submit with the store's ``not_found`` refusal, 
 admission, and the run's stored failure names the refusal as ``RuntimeStoreError``, as on main, not as
 the interface's ``AuthorityRefusal`` class. Real SessionAuthority over SQLite.
 """
+
+import pytest
+
 import asyncio
 
 from cron import jobs
 from cron.scheduler_authority import run_canonical_job
 from gateway import session_cron
 from tests.cron.test_cron_recovery import _owner
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_a_job_deleted_before_submit_fails_with_mains_refusal_name(tmp_path, monkeypatch):

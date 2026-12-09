@@ -67,7 +67,7 @@ class Diagnostic:
 # --- Rule helpers ---
 
 def _task_field(task, name, default=None):
-    """Read a field from a sqlite3.Row, a kanban_db.Task dataclass, or a dict."""
+    """Read a field from a Any, a kanban_db.Task dataclass, or a dict."""
     if task is None:
         return default
     try:

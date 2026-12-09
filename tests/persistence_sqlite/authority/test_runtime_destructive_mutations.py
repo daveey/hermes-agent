@@ -2,13 +2,13 @@
 import pytest
 
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._admission_store import admit_session_input, claim_session_input, recover_session_inputs
-from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.messages import append_message, get_messages_as_conversation
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
-from persistence.sqlite.workers._executions import register_worker_execution
+from tests._fixtures.persistence_sqlite.authority._admission_store import admit_session_input, claim_session_input, recover_session_inputs
+from tests._fixtures.persistence_sqlite.authority._mutation import mutate_runtime_session
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages_as_conversation
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
 
 
 @pytest.mark.parametrize('obligation', ['queued', 'started', 'unknown', 'worker'])

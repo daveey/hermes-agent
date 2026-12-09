@@ -39,7 +39,7 @@ except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None
 
 
-pytestmark = pytest.mark.skipif(fcntl is None, reason="flock semantics are POSIX-only")
+pytestmark = [pytest.mark.skipif(fcntl is None, reason="flock semantics are POSIX-only"), pytest.mark.usefixtures("cron_sqlite")]
 
 
 def _hold_jobs_flock(path: Path, release: threading.Event, held: threading.Event):

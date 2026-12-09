@@ -150,7 +150,7 @@ def test_a_store_error_reading_the_policy_falls_back_to_the_row_cwd(tmp_path, mo
 
     from hermes_cli.worktree_ops import _setup_worktree
     from hermes_constants import get_hermes_home
-    from persistence.sqlite.authority import _local
+    from tests._fixtures.persistence_sqlite.authority import _local
 
     repo = _repo(tmp_path)
     monkeypatch.chdir(repo)

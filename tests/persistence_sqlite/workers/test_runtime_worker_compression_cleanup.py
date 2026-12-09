@@ -1,5 +1,5 @@
 """Compression cleanup keeps physical and logical lease identities separate."""
-from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session, get_session
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 

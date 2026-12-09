@@ -13,10 +13,10 @@ from datetime import datetime
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.admin._lost_and_found import _is_session_id, map_lost_and_found_rows
-from persistence.sqlite.admin._recovery import _quoted_columns, _table_columns
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.admin._lost_and_found import _is_session_id, map_lost_and_found_rows
+from tests._fixtures.persistence_sqlite.admin._recovery import _quoted_columns, _table_columns
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 # Exactly as the minting sites build them.
 CRON_ID = "cron_0b36145ae5c7_20260626_100059"

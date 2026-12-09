@@ -9,6 +9,7 @@ dashboard surface it, and ``mark_job_run`` clears the stamp on the next
 successful run so it always describes CURRENT auto-fire health.
 """
 
+
 import pytest
 
 from cron.jobs import (
@@ -17,6 +18,8 @@ from cron.jobs import (
     mark_job_run,
     note_fire_forward_failure,
 )
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

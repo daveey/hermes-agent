@@ -8,6 +8,7 @@ re-runs through `cron resume` — but the removal must log at WARNING with a
 remediation hint, never a silent INFO delete.
 """
 
+
 import logging
 from datetime import timedelta
 
@@ -22,6 +23,8 @@ from cron.jobs import (
     save_jobs,
     _hermes_now,
 )
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 @pytest.fixture()
 def temp_home(tmp_path, monkeypatch):

@@ -54,7 +54,7 @@ class ACPPeer:
 async def editor(daemon, tmp_path):
     _, _, env, root = daemon
     with (tmp_path / "acp.log").open("w") as log:
-        process = await asyncio.create_subprocess_exec(sys.executable, "-m", "acp_adapter.entry",
+        process = await asyncio.create_subprocess_exec(sys.executable, "-m", "tests.fixtures.pytest_module", "acp_adapter.entry",
             cwd=root, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log)
         peer = ACPPeer(process)
         try:

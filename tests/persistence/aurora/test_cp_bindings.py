@@ -10,15 +10,15 @@ import pytest
 
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.bindings import NewApiBinding, NewSessionBinding, SessionBindingRepository, api_generation_id, local_session_id
-from persistence.aurora._bindings import AuroraBindings
+from tests.persistence.aurora.legacy._bindings import AuroraBindings
 from persistence.aurora.coordination_cp.binding_rows import permanent_fence
 from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from persistence.sqlite.authority._binding_history import BINDING_PREFIX
-from persistence.sqlite.conversation._store.local import API_BINDING_PREFIX, API_DECLARED_PREFIX, POLICY_PREFIX
-from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
-from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
+from persistence.authority.metadata_keys import BINDING_PREFIX
+from persistence.authority.metadata_keys import API_BINDING_PREFIX, API_DECLARED_PREFIX, POLICY_PREFIX
+from persistence.authority.metadata_keys import LEGACY_PREFIX
+from persistence.authority.metadata_keys import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
 from tests.persistence.aurora import test_cp_profile_identity as profile
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers

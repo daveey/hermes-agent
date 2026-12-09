@@ -1,44 +1,8 @@
 """Regression coverage for FTS storage upgrade discoverability."""
 
 import sqlite3
-from types import SimpleNamespace
 
 import pytest
-
-
-def test_update_notice_offers_v1_trigram_tool_calls_rebuild(tmp_path, monkeypatch, capsys):
-    """A deployed v1 trigram projection still receives the opt-in notice."""
-    from hermes_cli import update_cmd
-    import hermes_constants
-
-    db_path = tmp_path / "state.db"
-    db_path.touch()
-    conn = sqlite3.connect(db_path)
-    conn.executescript(
-        """
-        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE messages_fts (content TEXT, tool_name TEXT, tool_calls TEXT);
-        CREATE TABLE messages_fts_trigram (content TEXT, tool_name TEXT, tool_calls TEXT);
-        """
-    )
-
-    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: tmp_path)
-    # Report a large state.db without patching Path.stat globally: a
-    # 1-arg lambda on the class breaks pathlib.exists(follow_symlinks=...)
-    # for every caller in the process (pytest's own teardown included).
-    real_stat = update_cmd.Path.stat
-
-    def _stat(path, *args, **kwargs):
-        if path.name == "state.db":
-            return SimpleNamespace(st_size=512 * 1024 ** 2)
-        return real_stat(path, *args, **kwargs)
-
-    monkeypatch.setattr(update_cmd.Path, "stat", _stat)
-
-    update_cmd._print_fts_optimize_available_notice()
-
-    assert "hermes sessions optimize-storage" in capsys.readouterr().out
-    conn.close()
 
 
 @pytest.mark.parametrize("base_layout", ["absent", "legacy", "current"])
@@ -50,7 +14,7 @@ def test_doctor_collects_structural_fts_upgrade_status(
 ):
     """Real read-only collection must ignore forged or lagging version markers."""
     from hermes_cli import doctor_state
-    from persistence.sqlite._state.dbfile import collect_state_db_stats
+    from tests._fixtures.persistence_sqlite._state.dbfile import collect_state_db_stats
     from tests.fixtures.storage_holder import fts_vtable_sql
 
     db_path = tmp_path / "state.db"
@@ -89,7 +53,7 @@ def test_doctor_collects_structural_fts_upgrade_status(
 @pytest.mark.parametrize("progress, pending", [(0, True), (10, False)])
 def test_doctor_collects_pending_rebuild_with_settled_layout(tmp_path, monkeypatch, progress, pending):
     from hermes_cli import doctor_state
-    from persistence.sqlite._state.dbfile import collect_state_db_stats
+    from tests._fixtures.persistence_sqlite._state.dbfile import collect_state_db_stats
     from tests.fixtures.storage_holder import fts_vtable_sql
 
     db_path = tmp_path / "state.db"

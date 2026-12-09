@@ -18,7 +18,6 @@ import pytest
 
 from agent import prepared_compaction as pc
 from hermes_cli.observability import shared_metrics_contract as contract
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_snapshot import collect_install_snapshot
 from tests.agent.test_prepared_compaction import _agent, _compressor, _grow, _messages
 
@@ -215,3 +214,12 @@ def test_waste_modes_say_why(monkeypatch, marks):
     assert ("pass_cancelled", "tool_batch", "wait_timeout", "none", "none") in rows
     assert ("compaction_failed", "none", "none", "session_split_failed", "none") in rows
     assert ("pass_failed", "tool_batch", "none", "summary_auth_failure", "none") in rows
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

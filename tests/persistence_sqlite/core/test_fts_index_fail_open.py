@@ -21,12 +21,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from persistence.sqlite import _holder, _schema
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.errors import StateDbCorruptError
-from persistence.sqlite._state.health import mark_storage_corrupt, reset_storage_state
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite import _holder, _schema
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.errors import StateDbCorruptError
+from tests._fixtures.persistence_sqlite._state.health import mark_storage_corrupt, reset_storage_state
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 from persistence_assembly import open_persistence, profile_scope
 from run_agent import AIAgent
 from tests.fixtures.storage_holder import raw_holder

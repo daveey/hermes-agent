@@ -10,9 +10,9 @@ import pytest
 
 from persistence import ExecutionGeneration, SessionId
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._runtime import refused
-from persistence.sqlite.workers import _gateway, executions
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.authority._runtime import refused
+from tests._fixtures.persistence_sqlite.workers import _gateway, executions
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 from persistence.workers.compaction import WorkerCompaction, WorkerCompressionPublication
 from persistence.workers.executions import WorkerTurnLease
 from tests.persistence_sqlite.authority._support import dump

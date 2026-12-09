@@ -10,7 +10,7 @@ import time
 from typing import Any
 
 from ...housekeeping.profile_identity import ProfileIdentityCollision, ProfilePurgeCounts, ProfileRekeyCounts
-from ...sqlite.conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
+from persistence.authority.metadata_keys import API_BINDING_PREFIX, POLICY_PREFIX
 from .profile_graph import ProfileSnapshot, ProfileTransaction
 
 

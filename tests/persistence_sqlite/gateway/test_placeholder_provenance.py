@@ -3,9 +3,9 @@ import pytest
 
 from hermes_cli.gateway_session_store import SurfaceLabelReader
 from hermes_cli.session_listing import query_session_listing
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
-from persistence.sqlite.conversation._store.titles import set_session_title
-from persistence.sqlite.conversation._store.usage import update_token_counts
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.titles import set_session_title
+from tests._fixtures.persistence_sqlite.conversation._store.usage import update_token_counts
 from persistence_assembly import open_persistence_reader
 
 

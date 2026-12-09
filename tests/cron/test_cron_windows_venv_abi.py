@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.platforms("windows")
+pytestmark = [pytest.mark.platforms("windows"), pytest.mark.usefixtures("cron_sqlite")]
 
 
 def _write_venv(venv: Path) -> Path:

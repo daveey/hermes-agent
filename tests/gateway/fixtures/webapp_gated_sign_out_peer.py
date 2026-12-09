@@ -198,4 +198,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from tests.fixtures.pytest_process import call_fixture
+    call_fixture(lambda: main())

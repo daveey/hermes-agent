@@ -16,12 +16,13 @@ the profile's store dir. A later Hermes start that runs the process-exit reporte
 
 from __future__ import annotations
 
+from persistence.core.errors import StoreUnavailable, PersistenceError
+
 import json
 import logging
 import os
 import re
 import shutil
-import sqlite3
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any
@@ -125,7 +126,7 @@ def consented_day(home: Path) -> bool:
                 "SELECT 1 FROM send_consent_windows WHERE closed_at IS NULL AND opened_at <= ? LIMIT 1",
                 (_today_start(),),
             ).fetchone()
-    except sqlite3.Error:  # a busy store: try again on a later start
+    except PersistenceError:  # a busy store: try again on a later start
         return False
     return row is not None
 

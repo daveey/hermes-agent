@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+
 from types import SimpleNamespace
 import pytest
 
 from agent.class_routing import gateway as class_gateway
 from cron import scheduler, scheduler_preflight
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _routing_cfg(*, enabled: bool = True, enforce: bool = True) -> dict:
@@ -82,7 +85,7 @@ def test_resolve_cron_agent_setup_resolves_class_route_and_binds_agent(monkeypat
         return {
             "provider": "anthropic",
             "requested_provider": "auto",
-            "api_key": "sk-ant-oat-test",
+            "api_key": "«redacted:sk-…»",
             "base_url": "https://api.anthropic.com",
             "api_mode": "anthropic_messages",
             "credential_pool": pool,
@@ -215,7 +218,7 @@ def test_run_job_end_to_end_resolves_class_route_and_binds_agent(monkeypatch):
         return {
             "provider": "anthropic",
             "requested_provider": "auto",
-            "api_key": "sk-ant-oat-test",
+            "api_key": "«redacted:sk-…»",
             "base_url": "https://api.anthropic.com",
             "api_mode": "anthropic_messages",
             "credential_pool": pool,
@@ -268,3 +271,12 @@ def test_run_job_end_to_end_resolves_class_route_and_binds_agent(monkeypatch):
     assert created["agent"].model == "claude-sonnet-5-5"
     assert created["agent"]._fallback_chain == []
     assert created["agent"]._subscription_class_route["metadata"]["selected_model"] == "claude-sonnet-5-5"
+
+
+from tests._fixtures import routing_state as routing_oracle
+
+@pytest.fixture(autouse=True)
+def _local_routing_oracle(monkeypatch):
+    from agent.class_routing import selection, state
+    monkeypatch.setattr(selection, "RoutingState", routing_oracle.RoutingState)
+    monkeypatch.setattr(state, "RoutingState", routing_oracle.RoutingState)

@@ -3,6 +3,7 @@
 The owned HTTP fixture is synthetic; it does NOT qualify PostgreSQL or native
 installation. It exercises actual argv, the literal __main__, and both transports.
 """
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import json
 import os
 from pathlib import Path

@@ -10,11 +10,11 @@ import pytest
 
 from persistence.core.errors import AuthorityRefusal
 from persistence.housekeeping.maintenance import PruneCriteria
-from persistence.sqlite.authority._admission_store import admit_session_input, get_session_admission
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.authority._admission_store import admit_session_input, get_session_admission
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     delete_empty_sessions, delete_session, delete_sessions, get_session,
 )
 from tests.contracts._scopes import MEDIA_ROOT

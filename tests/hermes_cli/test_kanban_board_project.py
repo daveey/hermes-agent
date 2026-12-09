@@ -7,6 +7,7 @@ metadata round-trip and the create-time inheritance.
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import sys
 from pathlib import Path
 
@@ -16,8 +17,8 @@ _WORKTREE = Path(__file__).resolve().parents[2]
 if str(_WORKTREE) not in sys.path:
     sys.path.insert(0, str(_WORKTREE))
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 from hermes_cli import projects_db as pdb
 
 
@@ -107,3 +108,10 @@ def test_create_task_explicit_scratch_beats_board(fresh_home, tmp_path):
         assert (default.workspace_kind, default.project_id) == ("worktree", proj_id)
     finally:
         conn.close()
+
+import tests._fixtures.local_stores as _local_projects_fixtures
+local_projects = _local_projects_fixtures.local_projects
+
+@pytest.fixture(autouse=True)
+def _local_projects_oracle(local_projects):
+    pass

@@ -11,6 +11,9 @@ These tests exercise the full run_job path (real imports, mocked AIAgent +
 resolve_runtime_provider against a temp HERMES_HOME) and the job-store pin helpers.
 """
 
+import pytest
+
+
 import asyncio
 import json
 import sys
@@ -19,6 +22,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 # Ensure project root is importable.
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))

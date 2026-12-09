@@ -12,12 +12,15 @@ mocks) per the E2E-over-mocks discipline for file-touching code.
 
 from __future__ import annotations
 
+
 import json
 import os
 import socket
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

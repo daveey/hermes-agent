@@ -12,14 +12,14 @@ from typing import Any, Callable
 
 import pytest
 
-from persistence.sqlite._state import common as hermes_state_common
-from persistence.sqlite._state.common import fts_rebuild_admission
+from tests._fixtures.persistence_sqlite._state import common as hermes_state_common
+from tests._fixtures.persistence_sqlite._state.common import fts_rebuild_admission
 from persistence import SessionId
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.search import SearchIndexRebuildStatus
 from persistence.conversation.sessions import NewSession
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 from tests.persistence_sqlite.conftest import store_for
 
 EPOCH = 1767225600.0  # 2026-01-01T00:00:00Z

@@ -80,8 +80,8 @@ def test_jsonl_backup_refuses_a_session_over_max_export_messages(tmp_path, monke
     cfg.setdefault("sessions", {})["max_export_messages"] = 0 if disabled else live + 1
     save_config(cfg)
     assert stored > live + 1
-    from persistence.sqlite.conversation import sessions as session_repository
-    from persistence.sqlite.housekeeping import _portability
+    from tests._fixtures.persistence_sqlite.conversation import sessions as session_repository
+    from tests._fixtures.persistence_sqlite.housekeeping import _portability
     scans = []
     real_search = session_repository.search_sessions
     for module in (session_repository, _portability):

@@ -9,17 +9,17 @@ import uuid
 
 import pytest
 
-from persistence.sqlite.authority._admission_store import admit_session_input
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.messages import append_message, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, delete_empty_sessions, get_session
+from tests._fixtures.persistence_sqlite.authority._admission_store import admit_session_input
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, delete_empty_sessions, get_session
 from tests.contracts._scopes import MEDIA_ROOT
 from tests.persistence_sqlite.housekeeping._local_session import _local_session, _mutate
 
 
 def _store_reset(db, epoch, sid):
     from gateway.session import SessionEntry
-    from persistence.sqlite.authority._local import local_receipt, reset_local_target
+    from tests._fixtures.persistence_sqlite.authority._local import local_receipt, reset_local_target
     old = SessionEntry.from_dict(local_receipt(db, sid)['entry'])
     child = uuid.uuid4().hex
     entry = SessionEntry(old.session_key, child, old.created_at, old.updated_at, origin=old.origin,
@@ -31,7 +31,7 @@ def _store_reset(db, epoch, sid):
 @pytest.mark.parametrize('sweep', ['retention', 'empty'])
 @pytest.mark.parametrize('producer', ['canonical', 'session_store'])
 def test_sweeps_keep_the_owner_a_retained_reset_child_needs(backend, scope_a, tmp_path, producer, sweep):
-    from persistence.sqlite.authority._local import local_physical_target
+    from tests._fixtures.persistence_sqlite.authority._local import local_physical_target
     store = backend.open(scope_a)
     db = store.holder()
     epoch = begin_runtime_epoch(db, instance_id='owner')

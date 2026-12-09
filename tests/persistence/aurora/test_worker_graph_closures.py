@@ -5,11 +5,11 @@ import sqlite3
 
 import pytest
 
-from persistence.aurora._bindings import AuroraBindings
-from persistence.aurora._coordination import AuroraCoordination
-from persistence.aurora._worker_executions import AuroraWorkerExecutions
+from tests.persistence.aurora.legacy._bindings import AuroraBindings
+from tests.persistence.aurora.legacy._coordination import AuroraCoordination
+from tests.persistence.aurora.legacy._worker_executions import AuroraWorkerExecutions
 from persistence.core.errors import AuthorityRefusal, FenceStale, PersistenceError
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
 from persistence.workers.delegations import WorkerDelegationDispatch, WorkerDelegationCompletion
 from persistence.workers.executions import WorkerTurnLease
 from tests.persistence.aurora import worker_graph_helpers as helpers
@@ -19,7 +19,7 @@ CLAIM = dict(epoch=1, execution_id='root', session_id='sid', generation=2)
 
 
 def seeded(state):
-    from persistence.aurora._worker_graph_coordination import WorkerGraphCoordination
+    from tests.persistence.aurora.legacy._worker_graph_coordination import WorkerGraphCoordination
     state.local = WorkerGraphCoordination(state.remote, read_only=False)
     state.snapshot['workers']['executions'] = [helpers.execution()]
     return AuroraWorkerExecutions(state.local)
@@ -220,8 +220,8 @@ def test_real_receipt_conflict_rechecks_epoch_before_handler(owned_graph):
 
 
 def test_real_receipt_cancel_after_insert_rolls_back(owned_graph, monkeypatch):
-    from persistence.aurora import _worker_graph as graph
-    from persistence.aurora._worker_graph_sql import Connection
+    from tests.persistence.aurora.legacy import _worker_graph as graph
+    from tests.persistence.aurora.legacy._worker_graph_sql import Connection
     original = sqlite3.connect
 
     class CancelAfterInsert(Connection):
@@ -246,7 +246,7 @@ def test_real_receipt_cancel_after_insert_rolls_back(owned_graph, monkeypatch):
 
 def test_real_raw_first_and_legacy_fallback_in_single_cut(owned_graph):
     state = owned_graph
-    from persistence.aurora._worker_graph_coordination import WorkerGraphCoordination
+    from tests.persistence.aurora.legacy._worker_graph_coordination import WorkerGraphCoordination
     bindings = AuroraBindings(WorkerGraphCoordination(state.remote, read_only=False))
     # list_lineages is the existing closure that reads raw AND legacy in one
     # callback; no separate metadata/authority reads are issued by the bridge.

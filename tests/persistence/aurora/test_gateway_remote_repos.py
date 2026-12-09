@@ -20,8 +20,8 @@ from persistence import (
 )
 from persistence.aurora import AuroraBackend
 from persistence.aurora._base import Context
-from persistence.aurora._coordination import AuroraCoordination
-from persistence.aurora._local import LocalCoordination
+from tests.persistence.aurora.legacy._coordination import AuroraCoordination
+from tests.persistence.aurora.legacy._local import LocalCoordination
 from persistence.aurora._remote_registry import REMOTE_SERVED
 from persistence.authority.completions import CompletionRepository
 from persistence.aurora._transport import AuroraTransport

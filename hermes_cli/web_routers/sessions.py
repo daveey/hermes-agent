@@ -10,7 +10,6 @@ import asyncio
 import contextlib
 import json
 import re
-import sqlite3
 import time
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -215,8 +214,6 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
     try:
         return store.sessions.resolve_id(session_id)
     except CorruptStoreError as exc:
-        if isinstance(exc.__cause__, sqlite3.DatabaseError) and not is_malformed_db_error(exc.__cause__):
-            raise
         _log.error("state.db is corrupt while resolving session %s: %s", session_id, exc)
         raise HTTPException(
             status_code=503,
@@ -327,8 +324,7 @@ def _compute_sessions(
         if isinstance(exc, AuthorityRefusal) and exc.reason == 'storage_unavailable':
             # Read-only classification, not a grant to retry authority mutations.
             raise HTTPException(status_code=503, detail={'reason': exc.reason}) from exc
-        cause = exc.__cause__ if isinstance(exc.__cause__, sqlite3.Error) else None
-        if is_transient_store_error(exc) or isinstance(cause, sqlite3.OperationalError):
+        if is_transient_store_error(exc):
             _log.exception("GET /api/sessions failed")
             # 503, not 500: the store is busy, not gone — the desktop keeps its
             # sidebar instead of reading a 500 as an authoritative empty list.
@@ -343,8 +339,7 @@ def _compute_sessions(
         # A damaged store is unavailable, not empty and not an internal error (#72046). Damage SQLite scopes to
         # the search index counts only when it reads as a malformed image.
         db_path = _session_db_path_for_profile(profile)
-        if not (isinstance(exc, CorruptStoreError) and (
-                cause is None or not isinstance(exc, SearchIndexCorrupt) or is_malformed_db_error(cause))):
+        if not isinstance(exc, CorruptStoreError) or isinstance(exc, SearchIndexCorrupt):
             _log.exception("GET /api/sessions failed")
             raise HTTPException(status_code=500, detail="Internal server error") from exc
         _log.error("GET /api/sessions: state.db at %s is corrupt: %s", db_path, exc)

@@ -9,7 +9,12 @@ no equivalent moment of its own, so the self-heal never ran for it.
 
 from __future__ import annotations
 
+import pytest
+
+
 import sys
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 

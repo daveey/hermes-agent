@@ -9,8 +9,8 @@ from persistence.aurora._sessions import AuroraSessions
 from persistence.aurora._base import Context
 from persistence.aurora._transport import AuroraTransport
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.authority import _runtime_picks as original
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+from tests._fixtures.persistence_sqlite.authority import _runtime_picks as original
+from persistence.authority.metadata_keys import POLICY_PREFIX
 from tests.persistence.aurora import test_runtime_coordination_state as state
 
 cp = state.cp

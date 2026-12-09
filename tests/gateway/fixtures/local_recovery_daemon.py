@@ -20,4 +20,4 @@ def crash_barrier(self, ref):
 
 SessionAuthority._schedule = crash_barrier
 # submit's ordinary path must use the same production scheduler for this barrier.
-runpy.run_module('gateway.run', run_name='__main__')
+runpy.run_module('tests.fixtures.pytest_gateway', run_name='__main__')

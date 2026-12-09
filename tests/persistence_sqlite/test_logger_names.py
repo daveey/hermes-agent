@@ -12,7 +12,7 @@ import importlib
 import logging
 import pkgutil
 
-import persistence.sqlite
+import tests._fixtures.persistence_sqlite
 
 # The names main logs under in the modules this backend's code comes from.
 _MAIN_LOGGER_NAMES = frozenset({
@@ -36,8 +36,8 @@ _MAIN_LOGGER_NAMES = frozenset({
 
 
 def _backend_loggers():
-    """``(module, global, logger name)`` for every logger a module of ``persistence.sqlite`` holds."""
-    for info in pkgutil.walk_packages(persistence.sqlite.__path__, "persistence.sqlite."):
+    """``(module, global, logger name)`` for every logger a module of ``tests._fixtures.persistence_sqlite`` holds."""
+    for info in pkgutil.walk_packages(tests._fixtures.persistence_sqlite.__path__, "tests._fixtures.persistence_sqlite."):
         module = importlib.import_module(info.name)
         for attr, value in vars(module).items():
             if isinstance(value, logging.Logger):
@@ -46,6 +46,6 @@ def _backend_loggers():
 
 def test_every_backend_logger_carries_a_name_main_logs_under():
     found = sorted(_backend_loggers())
-    assert found, "no logger found under persistence.sqlite"
+    assert found, "no logger found under tests._fixtures.persistence_sqlite"
     strays = [f"{module}.{attr}: {name}" for module, attr, name in found if name not in _MAIN_LOGGER_NAMES]
     assert not strays, "backend loggers named outside main's names:\n" + "\n".join(strays)

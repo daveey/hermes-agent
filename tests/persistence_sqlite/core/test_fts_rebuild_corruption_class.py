@@ -12,12 +12,12 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import _present_fts_tables
-from persistence.sqlite.admin._maintenance import _optimize_fts
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import rebuild_fts
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema import _present_fts_tables
+from tests._fixtures.persistence_sqlite.admin._maintenance import _optimize_fts
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import rebuild_fts
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture

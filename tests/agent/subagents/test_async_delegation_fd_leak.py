@@ -157,7 +157,7 @@ def test_post_open_hardening_failure_closes_connection(monkeypatch, tmp_path):
     descriptors, and the error must reach the caller."""
     import errno
 
-    from persistence.sqlite import _holder
+    from tests._fixtures.persistence_sqlite import _holder
 
     _point_ledger(monkeypatch, tmp_path)
     opened = _track_connections(monkeypatch)

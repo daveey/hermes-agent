@@ -12,8 +12,8 @@ that itself reads as a subject.
 import pytest
 
 from persistence.authority.runtime import HistoryActor
-from persistence.sqlite.authority._binding_history import authorize_history
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.authority._binding_history import authorize_history
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 from session_rules.legacy_local import login_label
 
 LOGIN = 'auth:v1:["basic","","e2e"]'

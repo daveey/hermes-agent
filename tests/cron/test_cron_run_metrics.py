@@ -1,13 +1,24 @@
 """hermes.cron.run: one row per terminal execution and per dropped occurrence."""
 
+
 from datetime import timedelta
 
 import pytest
+from tests._fixtures.local_stores import install_metrics
+
+
+@pytest.fixture(autouse=True)
+def _metrics_oracle(monkeypatch):
+    install_metrics(monkeypatch)
+
+
 
 from cron import executions, jobs
 from hermes_cli.observability import relay_shared_metrics as rsm
 from hermes_cli.observability import shared_metrics_contract as contract
 from hermes_cli.observability import shared_metrics_gateway as smg
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

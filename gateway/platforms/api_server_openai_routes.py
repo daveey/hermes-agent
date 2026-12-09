@@ -19,6 +19,7 @@ from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
 from agent.i18n import t
+from persistence import STORE_FAILURES
 
 try:
     from aiohttp import web
@@ -97,6 +98,12 @@ _RESPONSES_FINGERPRINT_KEYS = (
 )
 
 
+def _storage_refusal_response(exc):
+    from gateway.platforms.api_server import _openai_error
+    from gateway.platforms.api_server_authority_runs import store_error_response
+    return store_error_response(_openai_error, exc)
+
+
 def _settled(record):
     """A stored idempotency record that carries its answer. A claim written without one (an
     older release recorded the claim before the run) has an unknown outcome and never replays."""
@@ -125,14 +132,7 @@ def _matching_replay(store, key, binding):
 
 def _store_nonstream_response(store, snapshot, replay_record, conversation, terminal_replay):
     """Non-streaming /v1/responses persistence as one store unit: body, conversation pointer, replay record."""
-    if snapshot is not None:
-        response_id, data = snapshot
-        advance = conversation and (not terminal_replay or store.get_conversation(conversation) in (None, response_id))
-        store.put(response_id, data)
-        if advance:
-            store.set_conversation(conversation, response_id)
-    if replay_record is not None:
-        store.put(*replay_record)
+    store.publish_response(snapshot, replay_record, conversation, terminal_replay)
 
 
 def _response_status(result):
@@ -384,20 +384,16 @@ class _ResponsesStream:
     def _persist_snapshot(self, response_env, history, session_id):
         """One store unit (worker thread, store lock held): the settled check, the body and the
         conversation pointer can not interleave with another observer's."""
-        if self.durable_key and _settled(self.response_store.get(self.durable_key[0])):
-            return  # A concurrent observer already committed the exact terminal envelope.
         if response_env.get('status') == 'incomplete' and self.terminal_snapshot_persisted:
-            # A cancel that interrupted the await of a terminal commit: its worker still finished it.
             return
-        advance_conversation = self.conversation and (not self.terminal_replay
-            or self.response_store.get_conversation(self.conversation) in (None, self.response_id))
-        self.response_store.put(self.response_id, {
+        snapshot = (self.response_id, {
             "response": response_env,
             "conversation_history": self._history_with_user() if history is None else history,
             "instructions": self.instructions,
             "session_id": session_id or self.session_id})
-        if advance_conversation:
-            self.response_store.set_conversation(self.conversation, self.response_id)
+        if not self.response_store.publish_response(snapshot, None, self.conversation, self.terminal_replay,
+                settled_key=self.durable_key[0] if self.durable_key else None):
+            return
         if response_env.get('status') != 'in_progress':
             # Set by the worker, under the store lock: a cancel of the awaiting handler cannot lose it.
             self.terminal_snapshot_persisted = True
@@ -1090,12 +1086,11 @@ class OpenAICompatRoutesMixin:
         authority = active_authority(self.gateway_runner)
         if authority is None:
             return session_id, None  # admission refuses the unserved profile with its own verdict
-        import sqlite3
         from persistence import STORE_FAILURES, AuthorityRefusal
         try:
             return await asyncio.to_thread(implicit_api_session, authority.persistence, session_id,
                                            self._chat_request_id(request)), None
-        except (AuthorityRefusal, sqlite3.Error, OSError, *STORE_FAILURES) as exc:
+        except (AuthorityRefusal, OSError, *STORE_FAILURES) as exc:
             from gateway.platforms.api_server import _openai_error
             from gateway.platforms.api_server_authority_runs import store_error_response
             return session_id, store_error_response(_openai_error, exc)
@@ -1267,13 +1262,14 @@ class OpenAICompatRoutesMixin:
         settled, so an exact retry replays this stream instead of admitting different history.
         """
         from gateway.platforms.api_server import _abandon_agent_task, _redact_api_error_text
-        response = await self._prepare_sse_response(request, session_id, gateway_session_key)
-        st = _ResponsesStream(
-            self, response, response_id=response_id, model=model, created_at=created_at,
-            conversation_history=conversation_history, user_message=user_message,
-            instructions=instructions, conversation=conversation, store=store, session_id=session_id,
-            durable_key=durable_key, terminal_replay=terminal_replay)
+        st = None
         try:
+            response = await self._prepare_sse_response(request, session_id, gateway_session_key)
+            st = await asyncio.to_thread(
+                _ResponsesStream, self, response, response_id=response_id, model=model, created_at=created_at,
+                conversation_history=conversation_history, user_message=user_message,
+                instructions=instructions, conversation=conversation, store=store, session_id=session_id,
+                durable_key=durable_key, terminal_replay=terminal_replay)
             await st.emit_created()
             async for item in _iter_stream_items(stream_q, agent_task, response):
                 if item is None:  # EOS sentinel
@@ -1289,8 +1285,10 @@ class OpenAICompatRoutesMixin:
             else:
                 await st.emit_completed()
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
-            await st.persist_incomplete_if_needed()
             await _abandon_agent_task(agent_ref, agent_task, "SSE client disconnected")
+            if st is None:
+                raise
+            await st.persist_incomplete_if_needed()
             logger.info("SSE client disconnected; interrupted agent task %s", response_id)
         except asyncio.CancelledError:
             # Server-side cancellation (shutdown, timeout): abandon the agent first (a second cancel
@@ -1298,10 +1296,14 @@ class OpenAICompatRoutesMixin:
             await _abandon_agent_task(
                 agent_ref, agent_task, "SSE task cancelled",
                 reap_source="api_server_sse_cancelled", await_cancel=False)
-            await st.persist_incomplete_if_needed()
-            logger.info("SSE task cancelled; persisted incomplete snapshot for %s", response_id)
+            if st is not None:
+                await st.persist_incomplete_if_needed()
+            logger.info("SSE task cancelled for %s", response_id)
             raise
         except Exception as exc:
+            if st is None:
+                await _abandon_agent_task(agent_ref, agent_task, "SSE initialization failed")
+                raise
             # Unhandled agent error (BadRequestError, AuthenticationError, ...): emit
             # response.failed and end the stream cleanly (no TransferEncodingError).
             import traceback as _tb
@@ -1348,9 +1350,12 @@ class OpenAICompatRoutesMixin:
                            _make_request_fingerprint(body, keys=_responses_fingerprint_keys(body)))
             from gateway.platforms.api_server import _openai_error
             from gateway.platforms.api_server_response_admissions import request_binding
-            response_store = self._current_response_store()
-            binding = request_binding(self, request, durable_key)
-            matches, replay = await response_store.off_loop(_matching_replay, response_store, durable_key[0], binding)
+            try:
+                response_store = await asyncio.to_thread(self._current_response_store)
+                binding = request_binding(self, request, durable_key)
+                matches, replay = await response_store.off_loop(_matching_replay, response_store, durable_key[0], binding)
+            except STORE_FAILURES as exc:
+                return durable_key, idempotency_scope, idempotency_key, _storage_refusal_response(exc)
             if not matches:
                 return durable_key, idempotency_scope, idempotency_key, web.json_response(
                     _openai_error('admission_conflict', code='admission_conflict'), status=409)
@@ -1414,7 +1419,7 @@ class OpenAICompatRoutesMixin:
         session_id, user_message = context['session_id'], context['user_message']
         conversation_history, instructions = context['conversation_history'], context['instructions']
         run_kwargs, run_agent = context['run_kwargs'], context['run_agent']
-        response_store = self._current_response_store()
+        response_store = await asyncio.to_thread(self._current_response_store)
         response_id, created_at = await _response_identity(response_store, durable_key)
         response_model = body.get('model', self._model_name)
         if durable_key:
@@ -1462,7 +1467,7 @@ class OpenAICompatRoutesMixin:
         if err is not None:
             return err
         if durable_key is not None:
-            response_store = self._current_response_store()
+            response_store = await asyncio.to_thread(self._current_response_store)
             replay = await response_store.off_loop(response_store.get, durable_key[0])
             if _settled(replay):
                 return web.json_response(replay['response'], headers=replay.get('headers') or {})
@@ -1488,7 +1493,7 @@ class OpenAICompatRoutesMixin:
             "output": self._extract_output_items(result, start_index=output_start_index,
                 **({'response_id': response_id} if durable_key else {})),
             "usage": _responses_usage_payload(usage)}
-        response_store = self._current_response_store()  # at use time: the store can be swapped mid-turn
+        response_store = await asyncio.to_thread(self._current_response_store)  # at use time: the store can be swapped mid-turn
         if durable_key:
             response_data['output'] = await response_store.off_loop(
                 response_store.order_output, durable_key[0], response_data['output'])
@@ -1504,8 +1509,11 @@ class OpenAICompatRoutesMixin:
                          'headers': response_headers}) if durable_key is not None else None
         if snapshot is not None or replay_record is not None:
             # Awaited before answering, so the returned id (and its replay record) read back at once.
-            await response_store.off_loop(_store_nonstream_response, response_store, snapshot, replay_record,
-                                          conversation, bool(context.get('terminal_replay')))
+            try:
+                await response_store.off_loop(_store_nonstream_response, response_store, snapshot, replay_record,
+                                              conversation, bool(context.get('terminal_replay')))
+            except STORE_FAILURES as exc:
+                return _storage_refusal_response(exc)
         return web.json_response(response_data, headers=response_headers)
 
     async def _handle_get_response(self, request: web.Request) -> web.Response:
@@ -1515,8 +1523,11 @@ class OpenAICompatRoutesMixin:
         if auth_err:
             return auth_err
         response_id = request.match_info["response_id"]
-        store = self._current_response_store()
-        stored = await store.off_loop(store.get, response_id)
+        try:
+            store = await asyncio.to_thread(self._current_response_store)
+            stored = await store.off_loop(store.get, response_id)
+        except STORE_FAILURES as exc:
+            return _storage_refusal_response(exc)
         if stored is None:
             return _error_response(f"Response not found: {response_id}", 404)
         return web.json_response(stored["response"])
@@ -1528,8 +1539,12 @@ class OpenAICompatRoutesMixin:
         if auth_err:
             return auth_err
         response_id = request.match_info["response_id"]
-        store = self._current_response_store()
-        if not await store.off_loop(store.delete, response_id):
+        try:
+            store = await asyncio.to_thread(self._current_response_store)
+            deleted = await store.off_loop(store.delete, response_id)
+        except STORE_FAILURES as exc:
+            return _storage_refusal_response(exc)
+        if not deleted:
             return _error_response(f"Response not found: {response_id}", 404)
         return web.json_response({"id": response_id, "object": "response", "deleted": True})
 

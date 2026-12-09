@@ -11,7 +11,7 @@ import sqlite3
 from pathlib import Path
 
 from persistence import PermanentStoreError, ProfileScope, StoreUnavailable
-from persistence.sqlite import SQLiteBackend, _registry
+from tests._fixtures.persistence_sqlite import SQLiteBackend, _registry
 from tests.persistence_sqlite.hosted.conftest import NOW, dump, tables
 
 

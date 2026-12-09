@@ -4,20 +4,20 @@ import sys
 
 
 def test_runtime_storage_modules_import_without_loading_gateway():
-    probe = ("import sys, persistence.sqlite, persistence.sqlite._holder, persistence.sqlite.conversation._store.core, "
-             "persistence.sqlite.authority._admission_store, persistence.sqlite.authority._mutation, "
-             "persistence.sqlite.authority._runtime, persistence.sqlite.authority._runtime_ends, "
-             "persistence.sqlite.workers._executions, persistence.sqlite.workers._receipt, "
-             "persistence.sqlite.authority._local, persistence.sqlite.conversation._store.local, "
-             "persistence.sqlite.conversation._store.local_lineage, persistence.sqlite.gateway._local_lineage, "
-             "persistence.sqlite.authority._mutation_publish, persistence.sqlite.workers._compression; "
+    probe = ("import sys, tests._fixtures.persistence_sqlite, tests._fixtures.persistence_sqlite._holder, tests._fixtures.persistence_sqlite.conversation._store.core, "
+             "tests._fixtures.persistence_sqlite.authority._admission_store, tests._fixtures.persistence_sqlite.authority._mutation, "
+             "tests._fixtures.persistence_sqlite.authority._runtime, tests._fixtures.persistence_sqlite.authority._runtime_ends, "
+             "tests._fixtures.persistence_sqlite.workers._executions, tests._fixtures.persistence_sqlite.workers._receipt, "
+             "tests._fixtures.persistence_sqlite.authority._local, tests._fixtures.persistence_sqlite.conversation._store.local, "
+             "tests._fixtures.persistence_sqlite.conversation._store.local_lineage, tests._fixtures.persistence_sqlite.gateway._local_lineage, "
+             "tests._fixtures.persistence_sqlite.authority._mutation_publish, tests._fixtures.persistence_sqlite.workers._compression; "
              "print(sorted(m for m in sys.modules if m == 'gateway' or m.startswith('gateway.')))")
     out = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == '[]', out.stdout
 
 
 def test_gateway_names_are_the_storage_definitions():
-    from persistence.sqlite._state import keys
+    from persistence.authority import identity_keys as keys
     import session_keys
     from gateway import session_worker
     from gateway.session import SessionStore, profile_from_session_key_namespace

@@ -13,9 +13,9 @@ from threading import Event, Thread
 import pytest
 
 from hermes_cli import config
-from sqlite_support import apply_wal_with_fallback
+from tests._fixtures.sqlite_support import apply_wal_with_fallback
 from utils import atomic_yaml_write
-import sqlite_support
+from tests._fixtures import sqlite_support
 
 
 def test_config_import_and_provider_env_catalog_never_read_config(tmp_path):
@@ -29,7 +29,7 @@ def test_config_import_and_provider_env_catalog_never_read_config(tmp_path):
         import os, sqlite3
 
         import providers
-        import sqlite_support
+        from tests._fixtures import sqlite_support
 
         listed = []
         providers.list_providers = lambda: listed.append(1) or []

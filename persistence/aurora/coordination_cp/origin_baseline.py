@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from .._local import LocalCoordination
+from ...migrations.retained_coordination import RetainedCoordinationSource
 from . import origin_reconciliation, origin_source
 
 
@@ -19,7 +19,7 @@ _MUTABLE = frozenset({'updated_at', 'display_name', 'input_tokens', 'output_toke
 
 def read(local, owner, sid, marker):
     """Read the original sealed epoch, never the current physical epoch."""
-    if not isinstance(local, LocalCoordination) or not local.read_only:
+    if not isinstance(local, RetainedCoordinationSource) or not local.read_only:
         origin_source.refuse()
     frozen = origin_source.read(local, owner, sid, marker['source_epoch'])
     authenticate(frozen, owner, sid, marker)

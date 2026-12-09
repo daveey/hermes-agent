@@ -1,8 +1,11 @@
 """Suppressed automatic diagnostics retain failed jobs without invented delivery receipts."""
+
 import pytest
 
 from cron import executions, incidents, jobs, scheduler
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def delivery_queue_rows():

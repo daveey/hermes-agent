@@ -10,7 +10,6 @@ import contextlib
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import partial
-import sqlite3
 import threading
 from types import SimpleNamespace
 import uuid
@@ -1440,7 +1439,7 @@ class SessionAuthority:
                     return None
             except (CorruptStoreError, StoreReplaced):
                 raise
-            except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:
+            except (OSError, *STORE_FAILURES) as exc:
                 # A writer held past its patience or a full disk is transient, and every _schedule
                 # caller is event-driven: a dead drain would strand the committed head and hang its
                 # waiters until the next submit. Retry in place (like recover_failed_settlement),

@@ -1,9 +1,14 @@
+
+import pytest
+
 import asyncio
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from cron.scheduler import _deliver_result
 from gateway.config import Platform, PlatformConfig
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_shared_bot_named_topic_is_persisted_in_the_bot_owners_config(tmp_path, monkeypatch):

@@ -12,11 +12,11 @@ import pytest
 
 from persistence import DiskFull
 from persistence.authority.coordination import acquire_turn_lease_waiting
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.errors import SessionTurnLeaseLostError
-from persistence.sqlite.conversation._store.compression import _session_turn_lease_key_on_conn
-from persistence.sqlite.conversation._store.messages import append_message, append_messages_batch, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.errors import SessionTurnLeaseLostError
+from tests._fixtures.persistence_sqlite.conversation._store.compression import _session_turn_lease_key_on_conn
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, append_messages_batch, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 from tests.persistence_sqlite.core._lent_store import lent_store
 
 
@@ -260,7 +260,7 @@ def test_turn_lease_write_txn_does_not_trust_fail_open_key_helper(store):
 
 def test_turn_lease_retries_locked_in_txn_key_walk(store, monkeypatch: pytest.MonkeyPatch):
     """A locked lineage walk must retry, not INSERT under the child id."""
-    from persistence.sqlite.authority import coordination
+    from tests._fixtures.persistence_sqlite.authority import coordination
     db, lease = store.holder(), store.coordination
     create_session(
         db,

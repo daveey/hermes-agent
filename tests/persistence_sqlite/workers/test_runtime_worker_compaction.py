@@ -1,8 +1,8 @@
 """Watermarked compaction and rotation share the worker receipt transaction."""
 import pytest
 
-from persistence.sqlite.conversation._store.messages import append_messages_batch, get_messages_as_conversation
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_messages_batch, get_messages_as_conversation
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 
@@ -15,7 +15,7 @@ def test_watermarked_compaction_preserves_foreign_tail_and_rejects_stale_holder(
     append_messages_batch(holder, 'owned', [{'role': 'user', 'content': 'foreign tail', 'api_content': ' EXACT ',
                                             'display_metadata': {'_accepted_input_id': 'input-tail'}}])
     seq = store.journal['next_sequence']
-    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
     with pytest.raises(Exception, match='lease'):
         mutate_worker_execution(holder, **store.scope, sequence=seq, operation='compression.archive', payload={
             'messages': [{'role': 'assistant', 'content': 'bad'}], 'model_config_patch': None,

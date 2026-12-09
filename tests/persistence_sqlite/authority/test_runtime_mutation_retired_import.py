@@ -1,9 +1,9 @@
 """A retired physical ID cannot be assigned to a different imported transcript."""
 import pytest
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.authority._mutation import mutate_runtime_session
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 def test_import_cannot_reuse_a_deleted_receipt_identity(store):

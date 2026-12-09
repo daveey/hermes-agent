@@ -1136,8 +1136,6 @@ _CLEAN_LANE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9\-_]{0,63}$")
 
 def _project_lane_slug(project: Any) -> str | None:
     """Resolve a clean lane slug from ``--project`` / ``project_id`` without leaking ``p_<hex>`` IDs."""
-    import sqlite3
-
     raw = str(project or "").strip()
     if not raw:
         return None
@@ -1146,21 +1144,19 @@ def _project_lane_slug(project: Any) -> str | None:
         try:
             from hermes_cli import projects_db
 
-            if is_primary() or projects_db.projects_db_path().exists():
-                with projects_db.connect_closing() as conn:
-                    proj = projects_db.get_project(conn, raw)
-                if proj is not None:
-                    resolved = str(proj.board_slug or proj.slug or "").strip().lower()
-                    if (
-                        resolved
-                        and not _INTERNAL_PROJECT_ID_RE.fullmatch(resolved)
-                        and _CLEAN_LANE_SLUG_RE.fullmatch(resolved)
-                    ):
-                        return resolved
+            with projects_db.connect_closing() as conn:
+                proj = projects_db.get_project(conn, raw)
+            if proj is not None:
+                resolved = str(proj.board_slug or proj.slug or "").strip().lower()
+                if (
+                    resolved
+                    and not _INTERNAL_PROJECT_ID_RE.fullmatch(resolved)
+                    and _CLEAN_LANE_SLUG_RE.fullmatch(resolved)
+                ):
+                    return resolved
         except (
             ImportError,
             OSError,
-            sqlite3.Error,
             AuroraKanbanError,
             ControlPlaneError,
             ValueError,

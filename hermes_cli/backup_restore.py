@@ -30,7 +30,7 @@ drop_stale_root_modules()
 
 from persistence.core.admin import AdminUnsupported
 from persistence_assembly import open_store_admin
-from sqlite_support import read_only_db_uri
+from persistence.migrations.file_probes import read_only_db_uri
 from hermes_cli.config_backend import drop_other_access
 from utils import (
     atomic_replace, mkstemp_beside, preserve_file_mode, preserve_file_owner, restore_file_mode,
@@ -260,7 +260,7 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
     Callers go through ``_safe_restore_db``, which validates *src* and holds
     the maintenance reservation around this publication.
     """
-    from hermes_cli.sqlite_safe_read import connect_tracked
+    from persistence.migrations.sqlite_connections import connect_tracked
 
     dst_conn: Optional[sqlite3.Connection] = None
     try:

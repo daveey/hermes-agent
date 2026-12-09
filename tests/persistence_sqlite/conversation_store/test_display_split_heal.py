@@ -15,15 +15,10 @@ compaction write path (not the read path) so paged display reads stay bounded
 in the size of the page, not the transcript.
 """
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import (
-    _encode_content,
-    append_message,
-    archive_and_compact,
-    get_messages,
-    get_messages_as_conversation,
-)
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from persistence.conversation.transcript.rows import _encode_content
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, archive_and_compact, get_messages, get_messages_as_conversation
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def _carry_and_split(db, sid, reply_text):

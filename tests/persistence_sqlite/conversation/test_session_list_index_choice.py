@@ -11,12 +11,12 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_messages_batch
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_messages_batch
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session, list_recent_sessions_bounded, list_sessions_rich, set_session_pinned,
 )
-from persistence.sqlite.conversation._store.telegram import list_unlinked_telegram_sessions_for_user
+from tests._fixtures.persistence_sqlite.conversation._store.telegram import list_unlinked_telegram_sessions_for_user
 
 _READERS = {
     "sidebar": lambda db: list_sessions_rich(db, limit=2, order_by_last_active=True, include_pinned=True),

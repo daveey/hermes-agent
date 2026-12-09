@@ -38,8 +38,8 @@ from persistence.authority.coordination import (
     RetryDue,
 )
 from persistence.authority.subagents import SubagentLimits, SubagentState, SubagentWrite
-from persistence.aurora._local import LocalCoordination
-from persistence.aurora._local_registry import LOCAL_SERVED
+from tests.persistence.aurora.legacy._local import LocalCoordination
+from tests.persistence.aurora.legacy._local_registry import LOCAL_SERVED
 from persistence.conversation.sessions import TitleConflict
 from persistence.core.fences import AuthorityEpoch, ExecutionGeneration
 from persistence.gateway.hosted_rooms import (
@@ -979,8 +979,8 @@ def test_profile_identity_rekey_collision_and_purge(tmp_path):
 def test_aurora_validate_lineage_accepts_json_legacy_binding_and_rejects_mismatch(tmp_path) -> None:
     """``validate_lineage`` accepts JSON ``gateway.local_legacy.v1:*`` records written by ``local_migration``."""
     import json
-    from persistence.aurora._bindings import AuroraBindings, ensure_binding_tables
-    from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
+    from tests.persistence.aurora.legacy._bindings import AuroraBindings, ensure_binding_tables
+    from persistence.authority.metadata_keys import LEGACY_PREFIX
 
     local = LocalCoordination(tmp_path / "aurora-coordination.db", read_only=False)
     try:
@@ -1069,7 +1069,7 @@ def test_aurora_validate_lineage_accepts_json_legacy_binding_and_rejects_mismatc
         local.close()
 
 def test_default_local_pinned_method_preserves_inherited_store_boundary(tmp_path):
-    from persistence.aurora._local import LocalCoordination
+    from tests.persistence.aurora.legacy._local import LocalCoordination
     local = LocalCoordination(tmp_path, read_only=False)
     coord = LOCAL_SERVED["coordination"](local)
     try:

@@ -13,6 +13,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+
+from tests.fixtures import cron_sqlite as _cron_oracle
+
+cron_sqlite = _cron_oracle.cron_sqlite
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 

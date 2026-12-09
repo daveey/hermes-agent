@@ -5,12 +5,12 @@ is the write that fills the column, and it carries the surface to the NULL root.
 """
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
-from persistence.sqlite.conversation._store.usage import update_token_counts
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.usage import update_token_counts
+from tests.gateway.fixtures.storage_handles import storage_handle
 
 
 def _compress(db, parent_created, child):
@@ -35,9 +35,9 @@ def test_desktop_worker_heals_gui_to_desktop(tmp_path, child_created):
     """A managed Desktop worker's platform is the policy label ``gui``. The healed
     column is ``desktop``, the same surface the in-process agent and the insert stamp.
     An auxiliary-usage ``unknown`` placeholder is unset too, as in the creator upsert."""
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-    from persistence.sqlite.workers._executions import register_worker_execution
-    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+    from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
+    from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 
     db = StoreHolder(db_path=tmp_path / "state.db")
     try:
@@ -99,7 +99,7 @@ def test_compressing_a_stamped_tip_stamps_its_legacy_root(tmp_path, root_created
 def test_unset_parent_behind_a_reset_edge_takes_the_fast_path(tmp_path):
     """A stamped chain whose root was reset from a legacy NULL row has nothing to stamp: the
     ancestor stamp returns after its two lookups instead of walking the chain on every write."""
-    from persistence.sqlite.conversation._store.compression import stamp_compression_ancestors
+    from tests._fixtures.persistence_sqlite.conversation._store.compression import stamp_compression_ancestors
 
     db = StoreHolder(db_path=tmp_path / "state.db")
     try:
@@ -188,7 +188,7 @@ def test_owner_start_skips_a_branch_child_of_an_unset_compression_parent(tmp_pat
     """A branch child is no continuation: the stamp never follows it, so it is no repair candidate
     either, and a later start does not walk its unset compression parent again."""
     from gateway.session_authority import backfill_compression_created_sources
-    from persistence.sqlite.conversation._store.compression import _UNSTAMPED_EDGE_CHILD_SQL
+    from tests._fixtures.persistence_sqlite.conversation._store.compression import _UNSTAMPED_EDGE_CHILD_SQL
 
     db = StoreHolder(db_path=tmp_path / "state.db")
     try:
@@ -209,7 +209,8 @@ def test_owner_start_skips_a_branch_child_of_an_unset_compression_parent(tmp_pat
 def test_unset_ancestor_probe_reads_only_the_walked_rows(tmp_path):
     """The fast path runs on every usage write of a stamped compression child: its final lookup
     must join the walked ids to sessions by key, never scan the table (ms per write at 30k rows)."""
-    from persistence.sqlite.conversation._store.compression import _CHAIN_CAP, _UNSET_ANCESTOR_SQL
+    from persistence.conversation.continuation import _CHAIN_CAP
+    from tests._fixtures.persistence_sqlite.conversation._store.compression import _UNSET_ANCESTOR_SQL
 
     db = StoreHolder(db_path=tmp_path / "state.db")
     try:

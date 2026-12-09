@@ -27,10 +27,13 @@ Design under test:
   user_id would create an orphan session no reply ever resolves to.
 """
 
+
 import pytest
 
 from cron.scheduler import _deliver_result, _resolve_delivery_targets
 from cron.scheduler_delivery import _target_mirror_eligible
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

@@ -5,7 +5,7 @@ import gc
 import sqlite3
 from pathlib import Path
 
-from persistence.sqlite._state import repair
+from tests._fixtures.persistence_sqlite._state import repair
 from tests.persistence_sqlite.core import test_fts_cjk_index_retirement as retirement
 from tests.persistence_sqlite.core.test_state_db_malformed_repair import _corrupt_duplicate_fts
 

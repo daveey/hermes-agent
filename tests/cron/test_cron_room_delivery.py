@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+
 import sqlite3
 from contextlib import closing
 
@@ -12,6 +13,8 @@ from gateway import hosted_rooms
 from hermes_constants import get_hermes_home
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import hosted_owner_key
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 ROOM_ID = "room-cron"
 MEMBERS = [{"member_id": f"m-{p}", "profile": p, "handle": p} for p in ("alpha", "beta")]

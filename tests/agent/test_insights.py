@@ -8,7 +8,7 @@ from agent.insights import (
     _estimate_cost,
     _bar_chart,
 )
-from persistence.sqlite.conversation.usage_analytics import _InsightQueries
+from tests._fixtures.persistence_sqlite.conversation.usage_analytics import _InsightQueries
 from agent.usage_pricing import (
     format_duration_compact as _format_duration,
     has_known_pricing as _has_known_pricing,

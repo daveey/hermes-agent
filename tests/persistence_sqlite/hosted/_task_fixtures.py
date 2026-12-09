@@ -14,10 +14,10 @@ from typing import Any, Callable
 
 from hermes_constants import get_hermes_home
 from persistence import ProfileScope
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite._backend import SQLiteStore
-from persistence.sqlite.gateway._hosted_rooms_schema import ROOMS_STEP
-from persistence.sqlite.gateway._hosted_store import HostedFiles
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite._backend import SQLiteStore
+from tests._fixtures.persistence_sqlite.gateway._hosted_rooms_schema import ROOMS_STEP
+from tests._fixtures.persistence_sqlite.gateway._hosted_store import HostedFiles
 
 MEMBERS = [{"member_id": "m1", "profile": "p1"}, {"member_id": "m2", "profile": "p2"}]
 ROOM = "room"

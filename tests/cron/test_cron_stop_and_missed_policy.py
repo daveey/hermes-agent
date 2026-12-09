@@ -5,12 +5,15 @@ Real store, real execution ledger, real cancel markers under a temp HERMES_HOME.
 
 from __future__ import annotations
 
+
 import sqlite3
 from datetime import timedelta
 
 import pytest
 
 from cron import jobs
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

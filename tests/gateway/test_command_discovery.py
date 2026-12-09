@@ -142,7 +142,7 @@ sys.__stdout__.write(json.dumps(results) + '\\n')
                 'unauthenticated_ws': 'rejected', 'foreign_profile': 'rejected'}
 
     with (tmp_path / 'gateway.log').open('w+') as log:
-        process = subprocess.Popen([sys.executable, '-m', 'gateway.run'], cwd=root, env=env,
+        process = subprocess.Popen([sys.executable, '-m', 'tests.fixtures.pytest_gateway'], cwd=root, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             descriptor = {}

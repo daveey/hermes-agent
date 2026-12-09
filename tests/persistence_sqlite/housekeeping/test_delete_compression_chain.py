@@ -22,8 +22,8 @@ of them, but not all"). Invariants this module locks in:
 
 import pytest
 
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session, delete_session, delete_sessions, end_session, get_session, list_sessions_rich,
 )
 from session_retention import after_sessions_removed

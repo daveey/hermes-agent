@@ -10,14 +10,15 @@ row while that worker kept executing. The guard mirrors ``request_review``'s: a
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import os
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 
 @pytest.fixture

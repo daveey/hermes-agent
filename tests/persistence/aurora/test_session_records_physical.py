@@ -20,7 +20,7 @@ from persistence.aurora._sessions import AuroraSessions
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.core.errors import PersistenceError, StoreUnavailable
-from persistence.sqlite.conversation._store.compression import get_compression_lineage
+from tests._fixtures.persistence_sqlite.conversation._store.compression import get_compression_lineage
 from tests.persistence.aurora import test_session_identity_physical as identity
 from tests.persistence.aurora.test_binding_original_cells import tagged
 

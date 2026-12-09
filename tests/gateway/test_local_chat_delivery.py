@@ -32,8 +32,8 @@ async def test_kanban_wake_is_admitted_into_a_local_chat(tmp_path, monkeypatch):
 async def _kanban_wakes_into_a_local_chat(tmp_path, monkeypatch, *extra_events):
     import queue
     from types import SimpleNamespace
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
     from hermes_cli.gateway_connection import SessionState
     from hermes_cli.gateway_tools_notify import queue_admitted_turn
     from tests.gateway.test_kanban_wake_scope import _completed_subscription, _one_notifier_tick
@@ -234,3 +234,8 @@ async def test_cron_result_for_a_local_origin_without_its_owner_is_an_error(tmp_
                                     loop=asyncio.get_running_loop())
     assert error and 'local' in error
     assert not _admissions(authority, ref, 'CRON_RESULT_j1')
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

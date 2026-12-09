@@ -34,18 +34,3 @@ def activity(home: Path, *, exclusive: bool = False):
             yield True
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
-
-
-@contextmanager
-def constructor(path: Path):
-    """Fixture overrides stay local; real owning-home constructors lease creation."""
-    from hermes_constants import get_hermes_home
-
-    home = get_hermes_home().resolve()
-    if path.resolve() not in {(home / "cron" / name).resolve() for name in (
-        "executions.db", "notepad.db", "deliveries.db"
-    )}:
-        yield
-        return
-    with activity(home):
-        yield

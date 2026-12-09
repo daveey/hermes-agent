@@ -1,4 +1,5 @@
 """An admitted fire ends once even when it never constructs an agent."""
+
 import builtins
 import threading
 import time
@@ -9,6 +10,8 @@ import pytest
 
 from cron import scheduler as sched
 from tests.cron.test_cleanup_timeout import _owner_execution, _RUNTIME
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

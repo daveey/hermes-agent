@@ -11,8 +11,8 @@ import pytest
 
 from hermes_cli.sessions_repair_profiles import _EMPTY_STORE
 from persistence import PermanentStoreError, ProfileScope
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite.admin import SQLiteProfileRepairAdmin
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite.admin import SQLiteProfileRepairAdmin
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 ROOT_KEY = "agent:main:telegram:dm:100"

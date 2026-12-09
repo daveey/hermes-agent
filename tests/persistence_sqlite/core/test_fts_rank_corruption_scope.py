@@ -18,14 +18,14 @@ import sqlite3
 
 import pytest
 
-import persistence.sqlite._schema as schema
+import tests._fixtures.persistence_sqlite._schema as schema
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import FTS_TOOL_CONTENT_PREFIX_CHARS
-from persistence.sqlite._state.health import STORAGE_CORRUPT, STORAGE_OK, reset_storage_state, storage_state
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema_ddl import FTS_TOOL_CONTENT_PREFIX_CHARS
+from tests._fixtures.persistence_sqlite._state.health import STORAGE_CORRUPT, STORAGE_OK, reset_storage_state, storage_state
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 # The v3 projection cuts tool rows at FTS_TOOL_CONTENT_PREFIX_CHARS; this body puts the
 # cut inside "fragmenttail", so the index holds the fragment "frag" while the full

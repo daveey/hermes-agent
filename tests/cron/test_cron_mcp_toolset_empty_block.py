@@ -7,6 +7,9 @@ discovering profile's registry overlay, so another profile's job sees the name b
 
 from __future__ import annotations
 
+import pytest
+
+
 import asyncio
 import json
 from pathlib import Path
@@ -15,6 +18,8 @@ from unittest.mock import MagicMock, patch
 
 import cron.jobs as cron_jobs
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _run_owned_job(job, tmp_path):

@@ -6,11 +6,11 @@ import types
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.authority._local import local_receipt_ids
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
-from persistence.sqlite.conversation._store.retirement import VIEWER_CLOSE_PREFIX
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.authority._local import local_receipt_ids
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import VIEWER_CLOSE_PREFIX
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 # The scan before the index: LIKE over the keys and a JSON parse of every receipt blob.
 _BLOB_SCAN_SQL = (

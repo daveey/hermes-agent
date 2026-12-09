@@ -54,7 +54,7 @@ def reduce(rows, sid, operation, value, notify=True, messages=()):
     ids = lineage(rows, sid)
     if operation == 'recover':
         from .original_compression import CompressionCut, _COLUMNS
-        from ...sqlite.conversation._store.compression import _walk_compression_chain
+        from persistence.conversation.continuation import _walk_compression_chain
         row = rows.get(sid)
         if not row or not row['archived']:return False
         projected = [{k:r[k] for k in _COLUMNS} for r in rows.values()]

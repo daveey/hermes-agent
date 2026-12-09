@@ -9,7 +9,7 @@ import pytest
 
 from hermes_cli.control_plane import ControlPlaneError
 from persistence.core.errors import AuthorityRefusal, PermanentStoreError, PersistenceError
-from persistence.aurora import _worker_graph as graph
+from tests.persistence.aurora.legacy import _worker_graph as graph
 from persistence.aurora._worker_graph_rows import DOMAINS, TABLES
 from tests.persistence.aurora import worker_graph_helpers as helpers
 
@@ -17,7 +17,7 @@ owned_graph = helpers.owned_graph
 
 
 def test_coherent_empty_read():
-    graph = importlib.import_module('persistence.aurora._worker_graph')
+    graph = importlib.import_module('tests.persistence.aurora.legacy._worker_graph')
     class Remote:
         def call(self, method, path, **payload):
             assert method == 'POST' and path == 'worker-graph/read' and not payload

@@ -347,7 +347,7 @@ class TestWebServerEndpoints:
         """Busy store, not a gone store: the desktop keeps the list it has."""
         import sqlite3
 
-        from persistence.sqlite._backend import translated
+        from tests._fixtures.persistence_sqlite._backend import translated
 
         def boom(*_args, **_kwargs):
             with translated():
@@ -359,7 +359,7 @@ class TestWebServerEndpoints:
     def test_get_sessions_non_transient_operational_error_is_500(self, monkeypatch):
         import sqlite3
 
-        from persistence.sqlite._backend import translated
+        from tests._fixtures.persistence_sqlite._backend import translated
 
         def boom(*_args, **_kwargs):
             with translated():
@@ -2394,7 +2394,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             )
         finally:
             db.close()
-        from persistence.sqlite.conversation.messages import SQLiteMessageRepository
+        from tests._fixtures.persistence_sqlite.conversation.messages import SQLiteMessageRepository
         calls, original_read_transcript = [], SQLiteMessageRepository.read_transcript
 
         def tracked_read_transcript(self, session_id, request):

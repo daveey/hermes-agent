@@ -23,8 +23,8 @@ soft-deleted Undo/Rewind rows stay hidden.
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     archive_and_compact,
     assert_resume_safe,
@@ -34,7 +34,7 @@ from persistence.sqlite.conversation._store.messages import (
     get_resume_conversations,
     rewind_to_message,
 )
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 
 
 @pytest.fixture
@@ -212,7 +212,7 @@ class TestResumeGuardBoundsWhatResumeLoads:
         assert _resume_count(db, sid) >= len(display)
 
     def test_guard_rejects_a_lineage_over_the_limit(self, db):
-        from persistence.sqlite.conversation._store.core import SessionResumeTooLargeError
+        from tests._fixtures.persistence_sqlite.conversation._store.core import SessionResumeTooLargeError
 
         sid = _compact_in_place(db, "chat", epochs=4)
 

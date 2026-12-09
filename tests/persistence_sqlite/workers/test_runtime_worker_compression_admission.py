@@ -2,11 +2,11 @@
 import pytest
 
 from agent.runtime_session_store import RuntimeSessionStore
-from persistence.sqlite.authority._admission_store import admit_session_input, claim_session_input, get_session_admission
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.sessions import create_session
-from persistence.sqlite.workers._executions import register_worker_execution
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.authority._admission_store import admit_session_input, claim_session_input, get_session_admission
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 
 
 def test_rotation_preserves_admission_identity_and_lost_ack_fifo(backend, scope_a, tmp_path):

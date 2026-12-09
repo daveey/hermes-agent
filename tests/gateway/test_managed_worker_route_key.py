@@ -217,6 +217,7 @@ def _kanban_failures():
 
 
 @pytest.mark.parametrize('error, expected', _kanban_failures())
+@pytest.mark.usefixtures("local_kanban_oracle")
 def test_keyless_worker_credential_failure_keeps_the_kanban_start_exit(tmp_path, monkeypatch, error, expected):
     """An AuthError from the key-less worker's own route resolution goes through the worker's real
     start-failure path (``execute`` -> ``_construct_agent`` -> ``record_start_failure``): a quota wall
@@ -274,6 +275,7 @@ def test_primary_auth_failure_reaches_the_turns_refreshed_fallback_chain(tmp_pat
     assert built['fallback_model'] == [FALLBACK] and built['api_key'] is None
 
 
+@pytest.mark.usefixtures("local_kanban_oracle")
 def test_primary_auth_failure_with_an_unusable_turn_chain_keeps_the_kanban_start_exit(tmp_path, monkeypatch):
     from gateway import session_kanban
     from hermes_cli import kanban_db as kb
@@ -313,3 +315,7 @@ def test_keyless_worker_on_a_fallback_never_sends_its_key_to_the_primary_endpoin
     assert primary and fallback_key not in primary
     assert all(fallback_key != key for key, _ in clients)
     assert built['api_key'] is None
+
+
+from tests._fixtures import kanban_sqlite as kanban_oracle
+local_kanban_oracle = kanban_oracle.local_kanban_oracle

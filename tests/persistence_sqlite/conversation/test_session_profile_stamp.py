@@ -14,9 +14,9 @@ import sqlite3
 import pytest
 
 from persistence import ProfileScope
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.sessions import backfill_null_session_profiles, create_session
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import backfill_null_session_profiles, create_session
 
 
 @pytest.fixture

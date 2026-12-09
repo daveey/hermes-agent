@@ -151,8 +151,9 @@ async def test_a_responses_key_of_a_deleted_session_never_reruns_and_never_503s(
         assert (await client.post("/v1/responses", json=body, headers=headers)).status == 200
         store = api._current_response_store()
         # The replay body was evicted; the compact key -> admission pointer stays.
-        store._conn.execute("DELETE FROM responses WHERE response_id LIKE 'idem:%'")
-        store._conn.commit()
+        def evict_replay_bodies(state):
+            state['responses'] = {k: v for k, v in state['responses'].items() if not k.startswith('idem:')}
+        store._document.run(evict_replay_bodies)
         with raw_holder(owner.persistence)._read_ctx() as conn:
             sid = conn.execute("SELECT * FROM session_admissions").fetchone()["target_session_id"]
         at = time.time() - days_ago * 86400

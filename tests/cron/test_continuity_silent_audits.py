@@ -1,8 +1,13 @@
 """Silent audit records must not replace useful continuity output (#104541)."""
+
+import pytest
+
 import os
 
 from cron import jobs
 from cron.scheduler_prompt import _inject_context_from
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_silent_audits_preserve_latest_payload(tmp_path):

@@ -109,9 +109,8 @@ def test_room_link_is_enabled_only_when_this_gateway_can_host_a_member(gateway, 
     assert room_link(authority) == {'enabled': False, 'reason': 'endpoint_required'}
     monkeypatch.setenv('HERMES_ROOM_LINK_URL', 'http://127.0.0.1:9')
     durable = adapter._run_idempotency_store
-    adapter._run_idempotency_store = RunIdempotencyStore(':memory:')
+    adapter._run_idempotency_store = SimpleNamespace(durable=False)
     assert room_link(authority) == {'enabled': False, 'reason': 'durable_run_storage_required'}
-    adapter._run_idempotency_store.close()
     adapter._run_idempotency_store = durable
     (gateway.home / 'config.yaml').write_text('approvals:\n  mode: "off"\n')
     assert room_link(authority) == {'enabled': False, 'reason': 'execution_policy_unsupported'}
@@ -675,7 +674,6 @@ async def test_a_deferred_peer_turn_offers_retry_on_its_own_generation(gateway, 
     """A deferred peer turn without a receipt offers Retry, which asks for that exact generation
     and never sends another; Discard is offered too (P2-3), and refused once Retry is watching
     the run again."""
-    import sqlite3
     _service, _db, identity = await _deferred_unreceipted_peer_turn(gateway, monkeypatch, linked_peer)
     actions = (await call(gateway.owner, 'groups.state', room_id='linked'))['driver_status']['pending_actions']
     assert [(a['kind'], a['member_id'], a['task_id'], a['execution_generation']) for a in actions] == [
@@ -686,8 +684,8 @@ async def test_a_deferred_peer_turn_offers_retry_on_its_own_generation(gateway, 
     assert retried['task']['execution_generation'] == 1, retried
     # The member still runs generation 1, so the turn is watched again, at that generation.
     assert retried['task']['status'] == 'indeterminate', retried
-    with sqlite3.connect(tmp_path / 'runs.db') as runs:
-        keys = [k for (k,) in runs.execute('SELECT idempotency_key FROM run_idempotency')]
+    keys = gateway.adapter._run_idempotency_store._document.run(
+        lambda state: [row['key'] for row in state['rows']], write=False)
     assert keys == [f'room:{identity.task_id}:1'], keys
     assert 'discard' not in {a['kind'] for a in
                              (await call(gateway.owner, 'groups.state', room_id='linked'))['driver_status']['pending_actions']}

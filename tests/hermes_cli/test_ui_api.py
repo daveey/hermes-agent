@@ -12,6 +12,9 @@ import time
 import urllib.request
 
 import pytest
+from tests._fixtures import local_stores
+
+local_projects = local_stores.local_projects
 from fastapi.testclient import TestClient
 
 from hermes_cli.ui_api.server import create_app
@@ -54,7 +57,7 @@ class NoTurnImports(importlib.abc.MetaPathFinder):
             pytest.fail(f"stateless route imported turn composition root: {fullname}")
 
 
-def test_profile_routes_do_not_load_turn_server(client, monkeypatch):
+def test_profile_routes_do_not_load_turn_server(client, monkeypatch, local_projects):
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()) as store:
         store.ready()

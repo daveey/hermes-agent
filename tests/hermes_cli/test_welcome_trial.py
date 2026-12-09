@@ -447,3 +447,8 @@ def test_first_run_on_the_free_tier_says_which_model_actually_answers(portal, mo
     setup_quick._print_first_run_primer({"model": {"default": "anthropic/claude-opus-4.6"}})
 
     assert f"Model: {anon_auth.GUEST_MODEL} (free)" in capsys.readouterr().out
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

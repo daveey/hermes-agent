@@ -1,9 +1,9 @@
 import time
 
 from persistence.housekeeping.maintenance import PruneCriteria
-from persistence.sqlite.conversation._store.compression import get_compression_lineage
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite.conversation._store.compression import get_compression_lineage
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 
 
 def test_export_candidates_via_prune_filters_ended_old_sessions(backend, scope_a, monkeypatch):

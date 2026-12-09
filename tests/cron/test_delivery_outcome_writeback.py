@@ -6,10 +6,13 @@ say what actually happened (main's inline ``ok``/``delivered`` and ``delivery_fa
 ``failed`` + error) — including when the drain wins the race against the run's own
 bookkeeping write.
 """
+
 import pytest
 
 from cron import executions, jobs, scheduler
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.mark.parametrize("drain_timing", ["after_run", "before_bookkeeping"])

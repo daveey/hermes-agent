@@ -1,6 +1,7 @@
 """A cron route naming a platform that left core (``deliver: <platform>:<chat>``, saved while core shipped
 it) keeps delivering once the plugin registers the platform, and names the install when it does not."""
 
+
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,8 @@ from cron.scheduler import _deliver_result
 from gateway.config import Platform, PlatformConfig
 from gateway.platform_registry import PlatformEntry, platform_registry
 from hermes_cli.left_core_migration import LEFT_CORE
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 # Platforms that left core with no static ``Platform`` member: only the plugin can register them.
 _MOVED = [f for f in LEFT_CORE if f.platform and f.platform not in Platform._value2member_map_]

@@ -104,7 +104,7 @@ def test_corrupt_guidance_pins_the_failing_profile(tmp_path, monkeypatch):
     import asyncio
 
     import gateway.run as gateway_run
-    from persistence.sqlite._state.repair import _persistent_repair_exhausted_error
+    from tests._fixtures.persistence_sqlite._state.repair import _persistent_repair_exhausted_error
     from run_agent import AIAgent
 
     root = tmp_path / "hermes"

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import pytest
+
+
 import json
 import os
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _point_ledger(monkeypatch, tmp_path):
@@ -258,7 +263,7 @@ def test_restart_marks_interrupted_execution_unknown_without_requeue(tmp_path):
         [
             sys.executable,
             "-c",
-            "from cron.executions import create_execution, mark_execution_running; "
+            "from tests.fixtures.cron_sqlite import install_cron_sqlite; install_cron_sqlite(); from cron.executions import create_execution, mark_execution_running; "
             "r=create_execution('restart-job', source='builtin'); "
             "mark_execution_running(r['id']); print(r['id'])",
         ],
@@ -274,7 +279,7 @@ def test_restart_marks_interrupted_execution_unknown_without_requeue(tmp_path):
         [
             sys.executable,
             "-c",
-            "import json; from cron.executions import recover_interrupted_executions, list_executions; "
+            "from tests.fixtures.cron_sqlite import install_cron_sqlite; install_cron_sqlite(); import json; from cron.executions import recover_interrupted_executions, list_executions; "
             "print(recover_interrupted_executions()); "
             "print(json.dumps(list_executions(job_id='restart-job'))) ",
         ],
@@ -438,7 +443,7 @@ def _count_open_connections(executions, monkeypatch):
         opened_ids.append(id(conn))
         return _TrackingConnection(conn, closed_ids)
 
-    monkeypatch.setattr(executions.sqlite3, "connect", tracking_connect)
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
     return opened_ids, closed_ids
 
 

@@ -3,15 +3,15 @@ import sqlite3
 import pytest
 
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._admission_store import (
+from tests._fixtures.persistence_sqlite.authority._admission_store import (
     admit_session_input, claim_session_input, get_session_admission, recover_session_inputs,
     resolve_unknown_session_input, settle_session_input,
 )
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.messages import get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
-from persistence.sqlite.workers._executions import adopt_worker_execution, register_worker_execution
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.messages import get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.workers._executions import adopt_worker_execution, register_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 
 
 def append(holder, *, epoch, sequence, content, **assignment):

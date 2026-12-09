@@ -7,7 +7,7 @@ import pytest
 from persistence.aurora._codec import session_record
 from persistence.aurora._lineage import AuroraLineage
 from persistence.core.errors import PersistenceError, StoreUnavailable
-from persistence.sqlite.conversation._store import compression, messages, stored_reads
+from tests._fixtures.persistence_sqlite.conversation._store import compression, messages, stored_reads
 from tests.persistence.aurora import test_session_identity_physical as identity
 
 cp = identity.cp

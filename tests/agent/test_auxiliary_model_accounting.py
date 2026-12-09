@@ -13,9 +13,9 @@ import pytest
 from agent import auxiliary_client as ac
 from agent.class_routing import auxiliary as class_aux
 from agent.aux_accounting import reset_accounting_context, set_accounting_context
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session
-from persistence.sqlite.conversation._store.usage import record_auxiliary_usage
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.usage import record_auxiliary_usage
 
 
 @pytest.mark.parametrize("async_mode", [False, True])

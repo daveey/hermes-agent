@@ -17,7 +17,6 @@ from agent import relay_runtime
 from hermes_cli import plugins
 from hermes_cli.observability import relay_shared_metrics
 from hermes_cli.observability import shared_metrics_events as events
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.plugins import PluginManager
 
 _AUX_USAGE = {"input_tokens": 1000, "output_tokens": 10}
@@ -117,3 +116,11 @@ def test_a_turn_relay_skipped_still_gates_marks(relay_home):
     _run_after(inside_skipped, close_turns)
 
     assert _recorded(relay_home) == {"slash": 0, "aux_input": 0}
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from persistence.aurora._worker_executions import AuroraWorkerExecutions
+from tests.persistence.aurora.legacy._worker_executions import AuroraWorkerExecutions
 from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.hygiene import CPHygiene
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
@@ -137,9 +137,9 @@ def compare(cp, monkeypatch, name, *args, **kwargs):
     'same-holder', 'other-holder', 'expired', 'foreign-target'])
 def test_worker_pure_effect_receipt_matches_actual_sql_closure(cp, monkeypatch, case):
     monkeypatch.setattr('persistence.aurora.coordination_cp.workers.time.time', lambda: 42.0)
-    monkeypatch.setattr('persistence.aurora._worker_executions.holder_process_is_dead', lambda h: False)
+    monkeypatch.setattr('tests.persistence.aurora.legacy._worker_executions.holder_process_is_dead', lambda h: False)
     monkeypatch.setattr('persistence.aurora.coordination_cp.workers.new_session_id', lambda: 'child-sid')
-    monkeypatch.setattr('persistence.aurora._worker_executions.new_session_id', lambda: 'child-sid')
+    monkeypatch.setattr('tests.persistence.aurora.legacy._worker_executions.new_session_id', lambda: 'child-sid')
     monkeypatch.setattr('persistence.aurora.coordination_cp.workers.secrets.token_hex', lambda n: 'child-id')
     compare(cp, monkeypatch, 'register', **CLAIM, kind='kanban', adoption_secret=callers.SECRET)
     if case.startswith('child'):

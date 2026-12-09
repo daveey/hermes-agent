@@ -38,6 +38,11 @@ async def test_response_store_writes_leave_the_loop_and_read_back_at_once(api, o
         return real_put(self, response_id, data)
 
     monkeypatch.setattr(ResponseStore, 'put', _put)
+    real_publish = ResponseStore.publish_response
+    def _publish(self, *args, **kwargs):
+        put_threads.append(threading.get_ident())
+        return real_publish(self, *args, **kwargs)
+    monkeypatch.setattr(ResponseStore, 'publish_response', _publish)
     app = web.Application()
     app.router.add_post('/v1/responses', api._handle_responses)
     app.router.add_get('/v1/responses/{response_id}', api._handle_get_response)
@@ -151,5 +156,132 @@ async def test_disconnect_never_waits_on_a_worker_held_store_lock_on_the_loop(ap
         release.set()
         await worker
         await teardown
-    with pytest.raises(Exception):
-        store._conn.execute('SELECT 1')  # the connection was still closed
+    from persistence.core.errors import StoreUnavailable
+    with pytest.raises(StoreUnavailable, match='closed'):
+        store.get('after-close')
+
+
+@pytest.mark.asyncio
+async def test_cold_response_store_construction_is_off_loop_and_close_fenced(api, monkeypatch):
+    from gateway.platforms import api_server
+    from persistence.core.errors import StoreUnavailable
+
+    real = api_server.ResponseStore
+    threads = []
+    loop_thread = threading.get_ident()
+
+    def open_store(*args, **kwargs):
+        threads.append(threading.get_ident())
+        assert threading.get_ident() != loop_thread, 'cold constructor performed CP work on loop'
+        return real(*args, **kwargs)
+
+    # Force the routed cold-open path, rather than testing an already-warm handle.
+    api._response_store_home = 'not-the-request-home'
+    monkeypatch.setattr(api_server, 'ResponseStore', open_store)
+    api._api_key = _API_KEY
+    app = web.Application()
+    app.router.add_get('/v1/responses/{response_id}', api._handle_get_response)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get('/v1/responses/missing', headers=_AUTH)
+        assert response.status == 404
+    assert len(threads) == 1
+    await api.disconnect()
+    with pytest.raises(StoreUnavailable, match='closed'):
+        await asyncio.to_thread(api._current_response_store)
+    assert len(threads) == 1, 'disconnect allowed a new CP-backed cache handle'
+
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_stream_construction_abandons_spawned_agent(api, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from gateway.platforms import api_server, api_server_openai_routes
+    from tests.waiting import async_wait_until
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def blocked_constructor(*args, **kwargs):
+        entered.set()
+        try:
+            assert release.wait(10)
+            return MagicMock()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(api_server_openai_routes, '_ResponsesStream', blocked_constructor)
+    api._prepare_sse_response = AsyncMock(return_value=MagicMock())
+    agent_task = asyncio.create_task(asyncio.Event().wait())
+
+    async def abandon(*args, **kwargs):
+        agent_task.cancel()
+
+    abandon_mock = AsyncMock(side_effect=abandon)
+    monkeypatch.setattr(api_server, '_abandon_agent_task', abandon_mock)
+    handler = asyncio.create_task(api._write_sse_responses(
+        request=MagicMock(), response_id='response', model='model', created_at=0,
+        stream_q=asyncio.Queue(), agent_task=agent_task, agent_ref={},
+        conversation_history=[], user_message='hi', instructions=None,
+        conversation=None, store=True, session_id='sid'))
+    try:
+        await async_wait_until(entered.is_set)
+        handler.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await handler
+        abandon_mock.assert_awaited_once()
+        assert agent_task.cancelled()
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+        agent_task.cancel()
+        try:
+            await agent_task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_cancelled_disconnect_still_drains_every_accepted_store_close(api, monkeypatch):
+    from tests.waiting import async_wait_until
+
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    events = []
+    response_close = api._response_store.close
+    run_close = api._run_idempotency_store.close
+    cache_close = api._close_cached_session_dbs
+
+    def block_response_close():
+        entered.set()
+        assert release.wait(10)
+        response_close()
+        events.append('responses')
+
+    def close_run():
+        run_close()
+        events.append('runs')
+
+    def close_cache():
+        try:
+            cache_close()
+            events.append('cache')
+        finally:
+            done.set()
+
+    monkeypatch.setattr(api._response_store, 'close', block_response_close)
+    monkeypatch.setattr(api._run_idempotency_store, 'close', close_run)
+    monkeypatch.setattr(api, '_close_cached_session_dbs', close_cache)
+    handler = asyncio.create_task(api.disconnect())
+    try:
+        await async_wait_until(entered.is_set)
+        handler.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await handler
+        assert events == []
+        release.set()
+        assert await asyncio.to_thread(done.wait, 5)
+        assert events == ['responses', 'runs', 'cache']
+        assert api._app is None
+    finally:
+        release.set()
+        if not await asyncio.to_thread(done.wait, 5):
+            await asyncio.to_thread(run_close)
+            await asyncio.to_thread(close_cache)

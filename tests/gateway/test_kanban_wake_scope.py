@@ -15,9 +15,9 @@ from gateway.config import Platform, PlatformConfig
 from gateway.kanban_watchers_notifier import _wake_scope_id
 from gateway.run import GatewayRunner
 from gateway.session import build_session_key
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_notify as kbn
 from plugins.platforms.slack.adapter import SlackAdapter
 
 TEAM = "T0B8U2M6NRE"
@@ -225,3 +225,8 @@ def test_slack_adapter_reports_no_scope_for_ambiguous_channels():
     adapter._remember_channel_team("D_SHARED", "T_TWO")
 
     assert adapter.scope_id_for_chat("D_SHARED") is None
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

@@ -115,7 +115,7 @@ def test_launchd_fleet_labels_follow_the_owner(monkeypatch):
 def test_session_store_owner_follows_the_owner(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from persistence.sqlite.conversation._store.sessions import _own_profile_name
+    from tests._fixtures.persistence_sqlite.conversation._store.sessions import _own_profile_name
 
     root = tmp_path / ".hermes"
     monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: root)

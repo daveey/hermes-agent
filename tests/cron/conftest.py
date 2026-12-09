@@ -18,6 +18,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.fixtures.cron_sqlite import cron_sqlite
+
 
 @pytest.fixture()
 def make_cron_provider():

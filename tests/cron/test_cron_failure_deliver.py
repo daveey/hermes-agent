@@ -11,6 +11,7 @@ The grammar is exactly the ``deliver`` grammar — same normalization, same
 validation — reused, not duplicated.
 """
 
+
 import json
 
 import pytest
@@ -19,6 +20,8 @@ import cron.scheduler as s
 from cron import scheduler_delivery as sched_delivery
 from cron import scheduler_preflight as sched_preflight
 from cron.scheduler import _resolve_delivery_targets
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

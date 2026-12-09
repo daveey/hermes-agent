@@ -7,6 +7,7 @@ the job's next_run_at stays parked in the past and nothing ever runs it
 gateway housekeeping, claims and fires those jobs after a grace window.
 """
 
+
 import threading
 from datetime import timedelta
 
@@ -18,6 +19,8 @@ from cron.scheduler_provider import (
     InProcessCronScheduler,
     fire_overdue_jobs,
 )
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

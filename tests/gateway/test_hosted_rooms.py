@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests._fixtures import hosted_rooms as room_path_oracle
+
 import json
 import logging
 import sqlite3
@@ -12,11 +14,11 @@ import pytest
 
 from gateway import hosted_room_driver as driver
 from gateway import hosted_rooms as rooms
-import sqlite_support
+from tests._fixtures import sqlite_support
 from gateway.hosted_room_policy_checkpoint import HostedRoomPolicyCheckpoint
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.gateway import _hosted_rooms_schema as backend_schema
-from persistence.sqlite.gateway import hosted_rooms as backend_rooms
+from tests._fixtures.persistence_sqlite.gateway import _hosted_rooms_schema as backend_schema
+from tests._fixtures.persistence_sqlite.gateway import hosted_rooms as backend_rooms
 from persistence_assembly import open_persistence, profile_scope
 from persistence.gateway.hosted_rooms import (
     AuthorityConflictError, AuthoritySupersededError, EventConflictError, HostedRoomError, HostedTaskIdentity, RoomConflictError, RoomHistoryExpiredError, RoomNotFoundError)
@@ -75,10 +77,13 @@ def _create_pre_actor_database(path) -> None:
 
 
 def _read_legacy_state(path: str) -> tuple[str, int]:
+    from tests.fixtures.pytest_process import call_fixture
     placement = "shared" if Path(path).name == "shared-state.db" else "profile"
-    with open_persistence(profile_scope(home=Path(path).parent)) as store:
-        state = rooms.room_state(store, placement=placement, room_id="room-1")
-    return state["authority_gateway_id"], state["latest_seq"]
+    def read():
+        with open_persistence(profile_scope(home=Path(path).parent)) as store:
+            state = rooms.room_state(store, placement=placement, room_id="room-1")
+        return state["authority_gateway_id"], state["latest_seq"]
+    return call_fixture(read)
 
 
 def _create(handle, room_id="room-1", placement="profile"):
@@ -238,7 +243,7 @@ def test_authority_claim_fences_stale_gateway_events(tmp_path, handle):
         authority_epoch=1,
         payload={"member": "ops"},
     )
-    claimed = rooms.claim_authority(
+    claimed = room_path_oracle.claim_authority(
         db,
         room_id="room-1",
         expected_gateway_id="gateway-a",
@@ -247,7 +252,7 @@ def test_authority_claim_fences_stale_gateway_events(tmp_path, handle):
         event_id="claim-gateway-b",
         now=30,
     )
-    retried = rooms.claim_authority(
+    retried = room_path_oracle.claim_authority(
         db,
         room_id="room-1",
         expected_gateway_id="gateway-a",
@@ -344,7 +349,7 @@ def test_concurrent_authority_claim_has_one_winner(tmp_path, handle):
 
     def claim(gateway_id):
         try:
-            return rooms.claim_authority(
+            return room_path_oracle.claim_authority(
                 db,
                 room_id="room-1",
                 expected_gateway_id="gateway-a",
@@ -370,7 +375,7 @@ def test_concurrent_authority_claim_has_one_winner(tmp_path, handle):
 def test_retry_of_successful_but_superseded_claim_is_distinct(tmp_path, handle):
     db = tmp_path / "state.db"
     _create(handle)
-    rooms.claim_authority(
+    room_path_oracle.claim_authority(
         db,
         room_id="room-1",
         expected_gateway_id="gateway-a",
@@ -378,7 +383,7 @@ def test_retry_of_successful_but_superseded_claim_is_distinct(tmp_path, handle):
         new_gateway_id="gateway-b",
         event_id="claim-b",
     )
-    rooms.claim_authority(
+    room_path_oracle.claim_authority(
         db,
         room_id="room-1",
         expected_gateway_id="gateway-b",
@@ -388,7 +393,7 @@ def test_retry_of_successful_but_superseded_claim_is_distinct(tmp_path, handle):
     )
 
     with pytest.raises(AuthoritySupersededError, match="later superseded"):
-        rooms.claim_authority(
+        room_path_oracle.claim_authority(
             db,
             room_id="room-1",
             expected_gateway_id="gateway-a",
@@ -705,7 +710,7 @@ def test_disband_is_idempotent_and_room_id_cannot_be_reused(tmp_path, handle):
 def test_disband_rejects_stale_authority(tmp_path, handle):
     db = tmp_path / "state.db"
     _create(handle)
-    rooms.claim_authority(
+    room_path_oracle.claim_authority(
         db,
         room_id="room-1",
         expected_gateway_id="gateway-a",
@@ -1018,7 +1023,7 @@ def test_peer_reservation_rejects_stale_or_conflicting_authority(tmp_path, handl
             expires_at=300,
             now=100,
         )
-    assert rooms.peer_room_is_reserved(
+    assert room_path_oracle.peer_room_is_reserved(
         db,
         room_id="room-peer",
         target_profile="reviewer",
@@ -1208,7 +1213,7 @@ def test_legacy_remote_run_receipt_migrates_without_current_lineage_access(
         "execution_generation": 1,
     }
     assert rooms.remote_run_receipt(handle, placement="profile", record=current) is None
-    legacy = rooms.list_remote_run_receipts(db)
+    legacy = room_path_oracle.list_remote_run_receipts(db)
     assert legacy[0]["home_install_id"] == "legacy"
     assert legacy[0]["authority_gateway_id"] == "legacy"
 

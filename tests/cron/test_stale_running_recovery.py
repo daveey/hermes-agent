@@ -9,6 +9,7 @@ timeout is unlimited or not a finite positive number.
 
 from __future__ import annotations
 
+
 import sqlite3
 import time
 import uuid
@@ -18,6 +19,8 @@ import pytest
 
 import cron.executions as executions_mod
 from cron.executions import _hermes_now, _transaction, recover_interrupted_executions
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

@@ -4,20 +4,20 @@ from types import SimpleNamespace
 
 import pytest
 from gateway.session_results import retain_result, admission_result
-from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._admission_store import (
+from tests._fixtures.persistence_sqlite.authority._admission_store import (
     admit_session_input, claim_session_input, get_session_admission, recover_session_inputs, settle_session_input,
 )
-from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.authority._runtime_retirement import delete_in_transaction, retired_session
-from persistence.sqlite.conversation._store.messages import append_message, get_messages
-from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX, retire_terminal_receipts
-from persistence.sqlite.conversation._store.sessions import create_session, delete_session, get_session
-from persistence.sqlite.conversation._store.usage import update_token_counts
-from persistence.sqlite.workers._executions import register_worker_execution
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.authority._mutation import mutate_runtime_session
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.authority._runtime_retirement import delete_in_transaction, retired_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from persistence.authority.metadata_keys import RETIRED_PREFIX
+from tests._fixtures.persistence_sqlite.conversation._store.retirement import retire_terminal_receipts
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, delete_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.usage import update_token_counts
+from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 
 MEDIA_ROOT = "/nonexistent/native-inputs"
 
@@ -345,7 +345,7 @@ def test_tombstones_past_the_retry_horizon_are_reclaimed_by_the_prune_pass(store
     young, young_id = settle_and_delete('young', now - 6 * 86400)
 
     def rows_naming(sid, admission_id):
-        from persistence.sqlite.conversation._store.terminal import ADMISSION_PREFIX, RESULT_PREFIX, identity_key
+        from persistence.authority.terminal import ADMISSION_PREFIX, RESULT_PREFIX, identity_key
         keys = (ADMISSION_PREFIX + admission_id, RESULT_PREFIX + admission_id,
                 identity_key('api', sid, 'r'), RETIRED_PREFIX + sid)
         return [k for k in keys if store.state_meta.get(k) is not None]

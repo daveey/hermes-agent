@@ -3,7 +3,7 @@
 import pytest
 
 from persistence.conversation.sessions import SessionLineageKind
-from persistence.sqlite.conversation.sessions import session_record
+from persistence.conversation.session_records import session_record
 
 
 @pytest.mark.parametrize("marker, kind", [

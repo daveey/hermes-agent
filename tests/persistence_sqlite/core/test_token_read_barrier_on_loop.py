@@ -6,7 +6,7 @@ import threading
 import time
 
 from persistence.conversation.sessions import NewSession, SessionQuery, SessionWindow
-from persistence.sqlite import _holder
+from tests._fixtures.persistence_sqlite import _holder
 
 SID = "s-loop"
 

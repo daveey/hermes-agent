@@ -8,11 +8,14 @@ the most recent failure (``{at, detail}``) on the job record and a later
 success does NOT clear it; the recency window is the consumer's call.
 """
 
+
 from datetime import datetime
 
 import pytest
 
 from cron.jobs import create_job, get_job, mark_job_run
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

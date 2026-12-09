@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from persistence.aurora import _worker_graph as graph
+from tests.persistence.aurora.legacy import _worker_graph as graph
 from persistence.core.errors import PersistenceError
 from tests.persistence.aurora import worker_graph_helpers as helpers
 

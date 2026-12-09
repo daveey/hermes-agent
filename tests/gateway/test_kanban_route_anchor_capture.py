@@ -4,6 +4,10 @@ from gateway.run import GatewayRunner
 from gateway.session import SessionContext, SessionSource
 from gateway.session_context import get_session_env
 
+# Explicit historical local-board consumer; production uses Aurora only.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle
+
 
 def test_session_route_anchors_reach_metadata_and_context_then_clear(monkeypatch):
     runner = GatewayRunner.__new__(GatewayRunner)
@@ -29,7 +33,7 @@ def test_session_route_anchors_reach_metadata_and_context_then_clear(monkeypatch
 def test_slash_subscription_keeps_the_routed_source_owner(tmp_path, monkeypatch):
     import asyncio
     from gateway.platforms.event import MessageEvent
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
+    from tests._fixtures.kanban_sqlite import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
     runner = GatewayRunner.__new__(GatewayRunner)

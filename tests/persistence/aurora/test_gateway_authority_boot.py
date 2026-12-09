@@ -165,7 +165,7 @@ async def test_initialize_session_authority_legacy_label_protocol(tmp_path, monk
 
         scope = assembly.profile_scope(home=home)
         from persistence.aurora import AuroraBackend
-        from persistence.aurora._local import LocalCoordination
+        from tests.persistence.aurora.legacy._local import LocalCoordination
         from tests.persistence.aurora.legacy_wire import label_store
 
         backend = AuroraBackend()
@@ -241,7 +241,7 @@ def test_legacy_bindings_reserve_creates_matching_projection(tmp_path, monkeypat
 
         scope = assembly.profile_scope(home=home)
         from persistence.aurora import AuroraBackend
-        from persistence.aurora._local import LocalCoordination
+        from tests.persistence.aurora.legacy._local import LocalCoordination
         from tests.persistence.aurora.legacy_wire import label_store
 
         backend = AuroraBackend()

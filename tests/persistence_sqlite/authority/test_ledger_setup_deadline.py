@@ -11,7 +11,7 @@ import time
 import pytest
 
 from persistence import StoreContention
-from persistence.sqlite.authority import coordination as coordination_module
+from tests._fixtures.persistence_sqlite.authority import coordination as coordination_module
 
 
 def test_a_held_writer_lock_refuses_the_setup_within_the_ledger_wait(backend, scope_a, monkeypatch):

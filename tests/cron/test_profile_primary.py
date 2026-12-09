@@ -1,6 +1,8 @@
 """Profile cron configuration inherits only the canonical root CP file."""
 from __future__ import annotations
 
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
+
 import json
 import os
 import sqlite3
@@ -90,6 +92,6 @@ def test_no_root_dotenv_inheritance(homes):
 
 def test_unactivated_resolvable_primary_fails_closed(homes):
     _, profile = homes
-    with pytest.raises(sqlite3.OperationalError, match="activation receipt"):
+    with pytest.raises(StoreUnavailable, match="activation receipt"):
         live_primary_config(profile)
     assert not (profile / "cron" / "executions.db").exists()

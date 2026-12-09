@@ -3,6 +3,7 @@ open a fresh thread per run (#76548). Off by default: such a job keeps deliverin
 topic, the guard b693bee100bd added. Drives the production ``_deliver_result`` with a live adapter
 whose ``create_handoff_thread`` is the only thread primitive."""
 
+
 from concurrent.futures import Future
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,6 +11,8 @@ import pytest
 
 from cron.scheduler import _deliver_result
 from gateway.config import Platform
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _deliver(extra, *, origin_thread="100", deliver="origin"):

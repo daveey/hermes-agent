@@ -25,9 +25,9 @@ from agent.context_compressor import (
     _MERGED_SUMMARY_DELIMITER,
     _SUMMARY_END_MARKER,
 )
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store import messages as messages_store
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     append_messages_batch,
     archive_and_compact,
@@ -35,7 +35,9 @@ from persistence.sqlite.conversation._store.messages import (
     rewind_to_message,
     set_message_reaction,
 )
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+from persistence.conversation.transcript.rows import _display_identity
+from tests._fixtures.persistence_sqlite.conversation._store import messages as messages_store
 
 
 @pytest.fixture
@@ -228,7 +230,7 @@ class TestDisplayDedupe:
     ])
     def test_legacy_page_keeps_one_snapshot_during_rewind(self, tmp_path, monkeypatch, journal_mode):
         """WAL commits beside the snapshot; rollback journaling waits for its release."""
-        monkeypatch.setattr("sqlite_support.resolve_journal_mode", lambda: journal_mode)
+        monkeypatch.setattr("tests._fixtures.sqlite_support.resolve_journal_mode", lambda: journal_mode)
         path = tmp_path / "snapshot.db"
         writer = StoreHolder(path)
         assert writer._read_one("PRAGMA journal_mode")[0] == journal_mode
@@ -238,7 +240,7 @@ class TestDisplayDedupe:
             "UPDATE messages SET display_order = NULL, display_identity = NULL"))
         writer._conn.execute("PRAGMA busy_timeout = 0")
         reader = StoreHolder(path, read_only=True)
-        identity = messages_store._display_identity
+        identity = _display_identity
 
         def rewind():
             writer._execute_write(lambda conn: conn.execute(
@@ -278,7 +280,7 @@ class TestDisplayDedupe:
             "UPDATE messages SET display_order = NULL, display_identity = NULL"))
         writer.close()
         reader = StoreHolder(path, read_only=True)
-        identity = messages_store._display_identity
+        identity = _display_identity
         connection = reader._conn
         assert connection is not None
 

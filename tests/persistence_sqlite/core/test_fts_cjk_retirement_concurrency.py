@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import drop_retired_cjk_index
-from persistence.sqlite._state import repair
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema import drop_retired_cjk_index
+from tests._fixtures.persistence_sqlite._state import repair
 from tests.persistence_sqlite.core import test_fts_cjk_index_retirement as retirement
 from tests.persistence_sqlite.core.test_fts_cjk_index_retirement import (
     _cjk_residue,
@@ -264,7 +264,7 @@ def test_retirement_succeeds_beside_an_index_whose_tokenizer_is_missing(cjk_db):
 @pytest.mark.parametrize("mode", [0o400, 0o000], ids=["read-only", "unopenable"])
 def test_a_copy_failing_its_final_scan_is_not_reported_as_damage(cjk_db, monkeypatch, mode):
     """Copy and retirement succeed; the copy then turns read-only or unopenable, so only its own scan fails."""
-    from persistence.sqlite import _schema
+    from tests._fixtures.persistence_sqlite import _schema
 
     retire = _schema.drop_retired_cjk_index
     frozen = []

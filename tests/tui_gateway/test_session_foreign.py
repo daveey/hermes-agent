@@ -84,7 +84,7 @@ def test_foreign_pages_confine_handles_and_failed_import_rolls_back(tmp_path, mo
     # A fabricated well-shaped handle cannot become a file-read request.
     with pytest.raises(ValueError):
         browser.resolve_foreign_session("0" * 64)
-    from persistence.sqlite.housekeeping import _portability
+    from tests._fixtures.persistence_sqlite.housekeeping import _portability
     from persistence_assembly import open_persistence, profile_scope
     store = open_persistence(profile_scope(home=tmp_path / ".hermes"))
     insert = _portability._insert_message_rows

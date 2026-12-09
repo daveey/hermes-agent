@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests._fixtures import hosted_rooms as room_path_oracle
+
 import threading
 import time
 from contextlib import contextmanager
@@ -1958,7 +1960,7 @@ def test_authority_loss_stops_terminal_commit(db: Path, store):
 
     runtime.start()
     assert rpc.submitted.wait(1.0)
-    hosted_rooms.claim_authority(
+    room_path_oracle.claim_authority(
         db,
         room_id=ROOM_ID,
         expected_gateway_id="gateway-a",

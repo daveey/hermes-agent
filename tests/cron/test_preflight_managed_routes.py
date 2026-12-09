@@ -6,6 +6,7 @@ satellite-side helper shared by preflight rescue and delivery-time ``SharedRoute
 the raw user file alone, false-blocking every routed job and failing delivery closed.
 """
 
+
 import hermes_yaml as yaml
 import pytest
 
@@ -16,6 +17,8 @@ from cron.scheduler_preflight import (
 )
 from hermes_cli import managed_scope
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _routes(*entries):

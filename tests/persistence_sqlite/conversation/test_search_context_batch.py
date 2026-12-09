@@ -1,8 +1,8 @@
 """Batched context preserves neighboring rows and projection fast paths."""
 
-from persistence.sqlite.conversation._store.messages import append_message, append_messages_batch
-from persistence.sqlite.conversation._store.search import _finalize_search_matches, search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, append_messages_batch
+from tests._fixtures.persistence_sqlite.conversation._store.search import _finalize_search_matches, search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 

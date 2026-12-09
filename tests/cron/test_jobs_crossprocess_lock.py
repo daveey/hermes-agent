@@ -13,6 +13,7 @@ lock. This test proves the lock actually excludes a *separate process*, which an
 in-process ``threading.Lock`` cannot do.
 """
 
+
 import os
 import subprocess
 import sys
@@ -22,6 +23,8 @@ import time
 import pytest
 
 from cron import jobs
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 # Repo root (parent of the ``cron`` package) so the child process can import it.

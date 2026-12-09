@@ -23,8 +23,8 @@ from pathlib import Path
 import pytest
 
 import storage_user_copy
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.repair import preflight_db_writability
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.repair import preflight_db_writability
 
 pytestmark = [
     pytest.mark.platforms("posix"),  # POSIX chmod semantics

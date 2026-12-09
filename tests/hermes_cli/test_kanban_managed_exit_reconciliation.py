@@ -1,8 +1,9 @@
 """Join authority-owned worker receipts with main's exit classification."""
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_dispatch as dispatch
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as dispatch
 
 
 @pytest.mark.parametrize(

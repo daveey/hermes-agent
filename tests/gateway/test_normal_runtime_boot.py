@@ -1,4 +1,8 @@
-"""The ordinary no-platform process must earn its bootstrap readiness."""
+"""Historical bootstrap handshake oracle and Aurora-only production refusal.
+
+The positive subprocess is an explicit pytest/SQLite unit oracle, not evidence
+that an unconfigured production gateway can earn authority readiness.
+"""
 import asyncio
 import json
 import os
@@ -13,6 +17,37 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 from tests.fixtures.child_env import hermes_child_env
+from tests.waiting import wait_until
+
+
+# Only run_fixture's active pytest callback may select the retained SQLite
+# backend. Calling the actual lifecycle here avoids main's os._exit bypassing
+# pytest's verdict; the separate production control uses the untouched entrypoint.
+_SQLITE_BOOT_ORACLE = '''
+import asyncio
+import os
+from pathlib import Path
+import sys
+import persistence_assembly as storage
+from tests.fixtures.pytest_process import run_fixture
+
+assert not storage._unit_tests()
+assert storage._provider_for_home(Path(os.environ['HERMES_HOME'])) == 'aurora'
+
+def boot():
+    assert os.environ['PYTEST_CURRENT_TEST'].endswith('(call)')
+    assert storage._unit_tests()
+    assert storage._provider_for_home(Path(os.environ['HERMES_HOME'])) == 'sqlite'
+    from gateway.run import start_gateway
+    assert asyncio.run(start_gateway()) is True
+
+status = run_fixture(boot)
+assert not storage._unit_tests()
+assert storage._provider_for_home(Path(os.environ['HERMES_HOME'])) == 'aurora'
+sys.stdout.flush()
+sys.stderr.flush()
+os._exit(status)
+'''
 
 
 def control(home, verb, params=None):
@@ -126,8 +161,9 @@ async def handshake(home, descriptor):
             pass
 
 
-@pytest.mark.platforms("linux")
-def test_normal_entrypoint_earns_authenticated_authority_readiness(tmp_path, model_peer):
+@pytest.fixture
+def gateway_process_env(tmp_path, model_peer):
+    """A usable loopback model, but no install identity or CP configuration."""
     home = tmp_path / 'state'
     home.mkdir(mode=0o700)
     user = tmp_path / 'user'
@@ -143,20 +179,43 @@ def test_normal_entrypoint_earns_authenticated_authority_readiness(tmp_path, mod
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                PYTHONPATH=str(root), PYTHONUNBUFFERED='1',
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=model_url)
+    return home, root, env
+
+
+def stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+@pytest.mark.platforms("linux")
+def test_sqlite_unit_oracle_earns_authenticated_authority_readiness(
+        tmp_path, model_peer, gateway_process_env):
+    home, root, env = gateway_process_env
+    # Plugin discovery must not introduce parent-runner fixtures into this
+    # deliberately isolated child pytest item (run_fixture uses --noconftest).
+    env['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     with (tmp_path / 'gateway.log').open('w+') as log:
-        process = subprocess.Popen([sys.executable, '-m', 'gateway.run'], cwd=root, env=env,
+        process = subprocess.Popen([sys.executable, '-c', _SQLITE_BOOT_ORACLE], cwd=root, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         descriptor = {}
         try:
-            deadline = time.monotonic() + 35
-            while process.poll() is None and time.monotonic() < deadline:
+            def ready_or_exited():
+                nonlocal descriptor
+                if process.poll() is not None:
+                    return True
                 try:
                     descriptor = control(home, 'identify')
-                    if descriptor.get('state') == 'ready':
-                        break
                 except (OSError, ValueError):
-                    pass
-                time.sleep(.1)
+                    return False
+                return descriptor.get('state') == 'ready'
+
+            wait_until(ready_or_exited, timeout=35, interval=.1,
+                       what='historical unit oracle readiness or startup failure')
             log.flush()
             log.seek(0)
             assert descriptor.get('state') == 'ready', (descriptor, log.read())
@@ -175,13 +234,57 @@ def test_normal_entrypoint_earns_authenticated_authority_readiness(tmp_path, mod
             assert not (home / 'gateway.sock').exists()
             print(json.dumps({k: descriptor[k] for k in ('instance_id', 'authority_epoch', 'state', 'capabilities')}))
         finally:
-            if process.poll() is None:
-                process.terminate()
+            stop_process(process)
+
+
+@pytest.mark.platforms("linux")
+def test_unconfigured_production_entrypoint_fails_closed(tmp_path, model_peer, gateway_process_env):
+    home, root, env = gateway_process_env
+    # This is plain production Python: no pytest import, inherited pytest
+    # context, fixture backend installation, Aurora credentials or rollout flags.
+    assert not any(key.startswith('PYTEST_') for key in env)
+    assert not any('AURORA' in key or 'CONTROL_PLANE' in key or 'CP_API' in key for key in env)
+    assert not (home / 'install_id').exists()
+    with (tmp_path / 'production-gateway.log').open('w+') as log:
+        process = subprocess.Popen([sys.executable, '-m', 'gateway.run'], cwd=root, env=env,
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        observed = []
+        try:
+            def exited_without_readiness():
                 try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+                    descriptor = control(home, 'identify')
+                except (OSError, ValueError):
+                    descriptor = None
+                if descriptor is not None:
+                    observed.append(descriptor)
+                    assert descriptor.get('state') != 'ready', descriptor
+                    assert 'session-authority-v1' not in descriptor.get('capabilities', []), descriptor
+                return process.poll() is not None
+
+            wait_until(exited_without_readiness, timeout=40, interval=.1,
+                       what='unconfigured production gateway refusal')
+            log.seek(0)
+            output = log.read()
+            assert process.returncode != 0, (observed, output)
+            # A dependency/import failure is not proof of the ownership gate.
+            assert 'Aurora coordination install identity is unavailable' in output, output
+            assert not model_peer.requests, model_peer.requests
+            with pytest.raises(OSError):
+                control(home, 'identify')
+            assert not (home / 'gateway.pid').exists()
+            assert not (home / 'gateway.sock').exists()
+            # A failed-start status file is diagnostic, not persistence authority.
+            status_file = home / 'gateway_state.json'
+            if status_file.exists():
+                status = json.loads(status_file.read_text())
+                assert status.get('status') != 'ready', status
+            forbidden = {'install_id', 'state.json', 'sessions.json'}
+            state_files = [str(path.relative_to(tmp_path)) for path in tmp_path.rglob('*')
+                           if path.is_file() and (path.name in forbidden or any(
+                               suffix.startswith(('.db', '.sqlite')) for suffix in path.suffixes))]
+            assert not state_files, (state_files, output)
+        finally:
+            stop_process(process)
 
 
 @pytest.mark.asyncio

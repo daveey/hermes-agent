@@ -1,9 +1,12 @@
 """Coverage for on-demand cancellation of an in-flight cron run (`hermes cron cancel`)."""
 
+
 import threading
 import time
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

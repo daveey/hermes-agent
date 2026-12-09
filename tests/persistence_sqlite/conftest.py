@@ -9,8 +9,8 @@ import pytest
 
 from hermes_constants import get_hermes_home
 from persistence import ProfileScope
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite import _registry
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite import _registry
 from tests.contracts._scopes import profile_scope
 
 

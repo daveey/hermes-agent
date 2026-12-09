@@ -9,10 +9,10 @@ from __future__ import annotations
 from ...conversation.sessions import DeclaredScopeIdentity
 from ...core.errors import PermanentStoreError
 from ...core.identity import SessionId
-from ...sqlite.conversation._store.compression import _walk_compression_chain
-from ...sqlite.conversation._store.messages import _is_explicit_fork_child_row
-from ...sqlite.conversation._store.sessions import _parse_model_config
-from ...sqlite._schema_ddl import _RESET_END_REASONS
+from persistence.conversation.continuation import _walk_compression_chain
+from persistence.conversation.continuation import _is_explicit_fork_child_row
+from persistence.conversation.model_config import _parse_model_config
+from persistence.conversation.continuation import _RESET_END_REASONS
 from .._base import Context
 from .original_compression import _order
 from .catalog_counts import _marker

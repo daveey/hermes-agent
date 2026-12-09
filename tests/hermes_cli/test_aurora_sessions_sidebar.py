@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import httpx
 import pytest
+from tests._fixtures import local_stores
+
+local_projects = local_stores.local_projects
 
 from hermes_cli import aurora_sessions, projects_db
 from hermes_constants import get_hermes_home
@@ -13,7 +16,7 @@ from tests.hermes_cli._fake_aurora_cp import _FakeControlPlane, _sample_cp_sessi
 
 
 @pytest.fixture
-def fake_cp(monkeypatch):
+def fake_cp(monkeypatch, local_projects):
     cp = _FakeControlPlane()
     # This double implements sessions, not the projects SQL bridge. Keep the
     # unrelated project inventory explicitly disposable and profile-scoped.

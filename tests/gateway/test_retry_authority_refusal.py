@@ -93,7 +93,7 @@ async def test_retry_into_a_draining_authority_keeps_the_exchange(served):
 async def test_retry_into_a_full_fifo_keeps_the_exchange(served, monkeypatch):
     runner, root = served
     source, sid, sent = await _exchange(runner, root)
-    monkeypatch.setattr('persistence.sqlite.authority._admission_store.ADMISSION_QUEUE_MAX', 0)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_store.ADMISSION_QUEUE_MAX', 0)
     monkeypatch.setattr('persistence.authority.vocabulary.ADMISSION_QUEUE_MAX', 0)
 
     reply = await _retry(runner, root, source)

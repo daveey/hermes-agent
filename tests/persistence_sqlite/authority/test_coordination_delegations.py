@@ -24,7 +24,7 @@ import agent.subagents.recovery_hints as hints
 from gateway.status import get_process_start_time
 from persistence import PersistenceError
 from persistence.authority.coordination import DELEGATION_CLAIM_STALE_SECONDS, DelegationRecovery, OwnerStamp, RecordedOwner
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 from tests.contracts.authority.test_coordination import dead_pid
 from tests.persistence_sqlite.authority.conftest import NOW
 from tests.persistence_sqlite.conftest import store_for

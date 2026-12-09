@@ -1,5 +1,5 @@
 """Per-job durable KV notepad (cursors, watermarks) carried across cron wake-ups; profile-local
-SQLite next to the executions ledger (same connection/pragma pattern as ``cron/executions.py``).
+Aurora storage scoped to the owning profile (shared with the executions ledger).
 
 Caps are a documented contract: ``MAX_VALUE_BYTES`` (16 KB per value, UTF-8) and
 ``MAX_JOB_TOTAL_BYTES`` (64 KB per job, key+value). Oversized writes raise ``ValueError`` and leave
@@ -9,12 +9,13 @@ the store untouched — the notepad is prompt-injected each run. Write path is t
 
 from __future__ import annotations
 
-import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Iterator, Optional
 
+from cron.storage import connect_primary, transaction
+from cron.storage.connection import Connection
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 
@@ -33,42 +34,12 @@ def _current_notepad_file() -> Path:
     return NOTEPAD_FILE or (get_hermes_home().resolve() / "cron" / "notepad.db")
 
 
-def _connect() -> sqlite3.Connection:
-    # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
-    # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
-    # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
-    from cron.jobs import _ensure_cron_dir
-    from hermes_cli.sqlite_util import open_db
-
-    path = _current_notepad_file()
-    from cron.storage import connect_primary
-
-    from cron.storage.fence import constructor
-
-    with constructor(path):
-        primary = connect_primary(path)
-        if primary is not None:
-            return primary
-        _ensure_cron_dir(path.parent)
-        return open_db(path, db_label="cron/notepad.db", initialize=_initialize_schema)
-
-
-def _initialize_schema(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS cron_notepad (
-             job_id TEXT NOT NULL,
-             key TEXT NOT NULL,
-             value TEXT NOT NULL,
-             updated_at TEXT NOT NULL,
-             PRIMARY KEY (job_id, key)
-           )"""
-    )
+def _connect() -> Connection:
+    return connect_primary(_current_notepad_file())
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
-    from hermes_cli.sqlite_util import transaction
-
+def _transaction() -> Iterator[Connection]:
     with _lock, transaction(_connect()) as conn:
         yield conn
 
@@ -113,7 +84,7 @@ def set_note(job_id: str, key: str, value: str) -> dict[str, Any]:
     return {"job_id": job_id, "key": key, "value": value, "updated_at": now}
 
 
-def _run_one(conn: sqlite3.Connection, sql: str, parameters=(), *, read_only: bool = False):
+def _run_one(conn: Connection, sql: str, parameters=(), *, read_only: bool = False):
     from cron.storage import run_one
 
     return run_one(conn, sql, parameters, read_only=read_only)
@@ -155,12 +126,7 @@ def list_notes(job_id: str) -> list[dict[str, Any]]:
 
 
 def clear_notepad(job_id: str) -> int:
-    """Delete every key for one job (called from ``cron.jobs.remove_job``). Returns row count;
-    no-ops without creating the DB when no notepad file exists yet."""
-    from cron.storage import is_primary_path
-
-    if not is_primary_path(_current_notepad_file()) and not _current_notepad_file().exists():
-        return 0
+    """Delete every key for one job in its activated Aurora scope. Returns row count."""
     with _transaction() as conn:
         cur = _run_one(
             conn,

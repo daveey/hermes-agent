@@ -1,4 +1,5 @@
 """Two lifecycle invariants, using real SQLite and a local GitHub HTTP contract."""
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import json
 import os
 import sys
@@ -7,8 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import connect
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite.kanban_db_connect import connect
 
 
 @pytest.fixture

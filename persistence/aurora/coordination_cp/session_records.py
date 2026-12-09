@@ -9,7 +9,7 @@ from __future__ import annotations
 from ...conversation.sessions import SessionListRow
 from ...core.errors import PermanentStoreError
 from ...core.identity import SessionId
-from ...sqlite.conversation._store.messages import _is_explicit_fork_child_row
+from persistence.conversation.continuation import _is_explicit_fork_child_row
 from .._worker_graph_rows import bad
 from .original_cells import scalar
 from .original_compression import _order

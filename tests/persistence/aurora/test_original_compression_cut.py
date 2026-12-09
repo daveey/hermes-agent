@@ -5,7 +5,7 @@ import sqlite3
 import pytest
 
 from persistence.aurora.coordination_cp.original_compression import CompressionCut
-from persistence.sqlite.conversation._store.compression import _CHAIN_STEP_SQL
+from tests._fixtures.persistence_sqlite.conversation._store.compression import _CHAIN_STEP_SQL
 
 
 @pytest.fixture
@@ -128,7 +128,7 @@ def test_malformed_cut_is_refused_not_normalized(original, patch):
     ('session_reset', '{"_reset_from":"root","_reset_from":null}'),
     ('session_reset', None), ('tui_close', '{}')])
 def test_actual_original_lineage_validator_uses_its_distinct_json_rules(original, parent_reason, raw):
-    from persistence.sqlite.conversation._store.local_lineage import validate_local_lineage
+    from tests._fixtures.persistence_sqlite.conversation._store.local_lineage import validate_local_lineage
     add(original, 'root', parent_session_id=None, end_reason=parent_reason)
     add(original, 'child', model_config=raw)
     original.execute('CREATE TABLE state_meta(key TEXT PRIMARY KEY,value TEXT)')
@@ -151,7 +151,7 @@ def test_actual_original_lineage_validator_uses_its_distinct_json_rules(original
                                     'reset_wrong_parent', 'missing_parent', 'missing_child',
                                     'wrong_root', 'wrong_tip', 'new_continuation', 'noncanonical'])
 def test_lineage_receipt_and_successor_guards(original, changed):
-    from persistence.sqlite.conversation._store.local_lineage import validate_local_lineage
+    from tests._fixtures.persistence_sqlite.conversation._store.local_lineage import validate_local_lineage
     add(original, 'root', parent_session_id=None, end_reason='compression')
     add(original, 'child')
     original.execute('CREATE TABLE state_meta(key TEXT PRIMARY KEY,value TEXT)')

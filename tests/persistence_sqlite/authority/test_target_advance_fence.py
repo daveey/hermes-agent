@@ -8,12 +8,12 @@ from dataclasses import asdict
 import pytest
 
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._admission_store import (
+from tests._fixtures.persistence_sqlite.authority._admission_store import (
     admit_session_input, claim_session_input, list_session_admissions, settle_session_input,
 )
-from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.sessions import get_session
+from tests._fixtures.persistence_sqlite.authority._mutation import mutate_runtime_session
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import get_session
 
 
 def _local_session(store, epoch, cwd):

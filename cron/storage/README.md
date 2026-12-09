@@ -9,8 +9,12 @@ home `aurora-cp.env` > root CP file for existing direct named profiles. `CRON=1`
 works even with global `PRIMARY=0`; `CRON=0` disables cron selection even when
 `PRIMARY=1`. With no CRON declaration, legacy PRIMARY semantics remain unchanged.
 Invalid declarations refuse storage. No session/Kanban selectors are modified.
-A configured primary
-without a valid per-home activation receipt now refuses storage; it never opens SQLite.
+Runtime cron storage is Aurora-only. An unset/disabled selector, a non-owning store
+path, or a configured primary without a valid per-home activation receipt refuses
+storage; none can open or create a local database. Retained SQLite schemas and local
+connections live only in `tests/fixtures/cron_sqlite.py`, installed explicitly by
+unit-test fixtures. Offline migration and handoff tools below remain separate from
+runtime construction.
 Plan activation promptly after deployment for every configured home, including empty
 profiles, or they will correctly refuse cron work until imported and activated.
 

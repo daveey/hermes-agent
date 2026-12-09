@@ -11,7 +11,7 @@ import json
 
 from agent.turn_failure_copy import CONTENT_REFUSED_DISPLAY_KIND
 from persistence.conversation.messages import ConversationRequest, TranscriptView
-from persistence.sqlite.conversation._store.legacy_refusal import LEGACY_REFUSAL_REPAIR_DONE
+from tests._fixtures.persistence_sqlite.conversation._store.legacy_refusal import LEGACY_REFUSAL_REPAIR_DONE
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, session_row

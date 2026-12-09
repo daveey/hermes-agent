@@ -272,7 +272,7 @@ def test_source_chunk_reads_only_the_requested_slice(tmp_path, monkeypatch):
                          name='blob.bin', mime='application/octet-stream')
     with source.db:
         service, params = source.service, source.params
-        monkeypatch.setattr('persistence.sqlite.gateway.hosted_room_attachments._read_blob',
+        monkeypatch.setattr('tests._fixtures.persistence_sqlite.gateway.hosted_room_attachments._read_blob',
                             lambda *a, **k: pytest.fail('chunk request read the whole blob'))
         hashed = []
         real_sha256 = hashlib.sha256

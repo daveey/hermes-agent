@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from persistence.sqlite.gateway import _hosted_work as backend
+from tests._fixtures.persistence_sqlite.gateway import _hosted_work as backend
 
 
 ROOM = "room-1"

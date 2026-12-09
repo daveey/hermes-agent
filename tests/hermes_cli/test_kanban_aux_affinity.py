@@ -4,6 +4,7 @@ relay-affinity key — the OpenCode Go relay rejects a request without ``x-openc
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import importlib.util
 import sys
 from pathlib import Path
@@ -12,8 +13,8 @@ from unittest.mock import patch
 
 import pytest
 
-from hermes_cli import kanban_decompose as decompose
-from hermes_cli import kanban_specify as specify
+from tests._fixtures.kanban_sqlite import kanban_decompose as decompose
+from tests._fixtures.kanban_sqlite import kanban_specify as specify
 
 
 def _capturing_call_llm(seen: list):
@@ -54,7 +55,7 @@ def test_in_turn_caller_keeps_its_declared_affinity_key():
 def _dashboard_plugin_api():
     mod_name = "hermes_dashboard_plugin_kanban_aux_affinity_test"
     if mod_name not in sys.modules:
-        plugin_file = Path(__file__).resolve().parents[2] / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
+        plugin_file = Path(__file__).resolve().parents[2] / "tests" / "_fixtures" / "kanban_sqlite" / "plugin_api.py"
         spec = importlib.util.spec_from_file_location(mod_name, plugin_file)
         mod = importlib.util.module_from_spec(spec)
         sys.modules[mod_name] = mod

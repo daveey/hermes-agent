@@ -5,10 +5,13 @@ blueprint->suggestion bridge, and the shared command handler. Uses an isolated
 HERMES_HOME so the real suggestions.json is never touched.
 """
 
+
 import importlib
 from unittest.mock import patch
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):

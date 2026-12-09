@@ -1,10 +1,15 @@
 """Failure detail belongs in the local audit, not the delivery summary."""
+
+import pytest
+
 from types import SimpleNamespace
 
 from cron import jobs, scheduler
 from gateway import session_cron
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_run_error_persists_redacted_cause_but_returns_summary(tmp_path, monkeypatch):

@@ -12,13 +12,14 @@ Covers three layers:
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 from hermes_cli import goals
 
 
@@ -215,7 +216,7 @@ class TestCLIJudgeGate:
         import argparse
         import types
         from unittest.mock import MagicMock
-        from hermes_cli.kanban import _cmd_complete
+        from tests._fixtures.kanban_sqlite.kanban import _cmd_complete
 
         fake_task = types.SimpleNamespace(
             id="t_goal",
@@ -237,10 +238,10 @@ class TestCLIJudgeGate:
             complete_calls.append(tid)
             return complete_ok
 
-        monkeypatch.setattr("hermes_cli.kanban.kb.get_task", lambda conn, tid: fake_task)
-        monkeypatch.setattr("hermes_cli.kanban.kb.complete_task", fake_complete_task)
-        monkeypatch.setattr("hermes_cli.kanban.kbc.connect_closing", fake_connect_closing)
-        monkeypatch.setattr("hermes_cli.kanban._worker_run_id_for", lambda _: None)
+        monkeypatch.setattr("tests._fixtures.kanban_sqlite.kanban.kb.get_task", lambda conn, tid: fake_task)
+        monkeypatch.setattr("tests._fixtures.kanban_sqlite.kanban.kb.complete_task", fake_complete_task)
+        monkeypatch.setattr("tests._fixtures.kanban_sqlite.kanban.kbc.connect_closing", fake_connect_closing)
+        monkeypatch.setattr("tests._fixtures.kanban_sqlite.kanban._worker_run_id_for", lambda _: None)
 
         _aux_client = (object(), "judge-model") if judge_available else (None, None)
         monkeypatch.setattr(

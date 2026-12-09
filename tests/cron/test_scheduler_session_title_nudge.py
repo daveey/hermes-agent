@@ -1,6 +1,11 @@
 """Tests for cron/scheduler.py — cron session titling and the repeated-failure review nudge."""
 
+import pytest
+
+
 from unittest.mock import MagicMock, patch
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class TestSetCronSessionTitle:

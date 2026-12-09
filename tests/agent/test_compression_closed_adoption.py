@@ -199,7 +199,7 @@ def test_flush_adopts_exactly_once_no_retry_loop(tmp_path: Path, monkeypatch) ->
 # ---------------------------------------------------------------------------
 
 def test_compression_closed_error_classifies_as_compression_closed() -> None:
-    from persistence.sqlite._state.errors import (
+    from tests._fixtures.persistence_sqlite._state.errors import (
         PERSISTENCE_ERROR_CAUSES, CompressionSessionClosedError, classify_persistence_error,
     )
 

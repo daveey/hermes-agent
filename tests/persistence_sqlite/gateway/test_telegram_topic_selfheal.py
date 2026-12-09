@@ -13,7 +13,7 @@ import sqlite3
 from pathlib import Path
 
 from persistence import ProfileScope
-from persistence.sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite import SQLiteBackend
 
 
 CHAT = "208214988"

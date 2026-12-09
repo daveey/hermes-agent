@@ -11,7 +11,7 @@ import session_retention
 from agent.runtime_scope import bind_state, scope_for_profile
 from hermes_constants import get_hermes_home
 from hermes_scope import current_scope
-from persistence.sqlite._backend import _home_bound
+from tests._fixtures.persistence_sqlite._backend import _home_bound
 
 
 @pytest.fixture

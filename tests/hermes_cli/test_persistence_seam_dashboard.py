@@ -3,6 +3,9 @@ helpers read through it, on one state.db connection of its own, released with th
 import sqlite3
 
 import pytest
+from tests._fixtures.local_stores import local_projects
+
+pytestmark = pytest.mark.usefixtures("local_projects")
 
 from hermes_constants import get_hermes_home
 from persistence_assembly import open_persistence, profile_scope

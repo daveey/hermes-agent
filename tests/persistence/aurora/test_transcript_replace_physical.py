@@ -20,9 +20,9 @@ from persistence.aurora.coordination_cp import transaction
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.conversation.messages import NewMessage, ReplaceMode
 from persistence.core.errors import PersistenceError, TurnLeaseLost, CompressionInProgress, CompressionClosed
-from persistence.sqlite._schema_ddl import SCHEMA_SQL, DEFERRED_INDEX_SQL
-from persistence.sqlite.conversation.messages import _message_dict
-from persistence.sqlite.conversation._store.messages import replace_messages
+from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_SQL, DEFERRED_INDEX_SQL
+from persistence.conversation.transcript.records import _message_dict
+from tests._fixtures.persistence_sqlite.conversation._store.messages import replace_messages
 from tests.persistence.aurora import test_transcript_physical_write as old
 
 _SQLITE=sqlite3.connect

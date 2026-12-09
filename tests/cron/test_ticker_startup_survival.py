@@ -4,9 +4,14 @@ multiplex per-cycle enumeration/gate, and the status-marker writes. And when a t
 gateway housekeeping respawns it (#111010).
 """
 
+import pytest
+
+
 import threading
 import time
 from unittest.mock import patch
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _wait_until(predicate, timeout=10.0, interval=0.005):

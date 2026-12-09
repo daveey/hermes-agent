@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS, PruneCriteria
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 from tests.fixtures.storage_holder import omit_session_list_revision
 
 

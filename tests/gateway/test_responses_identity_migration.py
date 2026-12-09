@@ -9,22 +9,21 @@ from tests.gateway.test_responses_identity_retention import _app
 
 
 def _to_pre_settlement_schema(store):
-    """The on-disk layout an older release left behind: no settlement columns, and the
-    replay records of finished requests already evicted by its body LRU."""
-    conn = store._conn
-    conn.execute('DROP INDEX response_keys_settled')
-    conn.execute('DROP INDEX response_keys_response')
-    conn.execute('ALTER TABLE response_keys DROP COLUMN settled_at')
-    conn.execute('ALTER TABLE response_keys DROP COLUMN response_id')
-    conn.execute("DELETE FROM responses WHERE response_id LIKE 'idem:%'")
-    conn.commit()
+    """A retained document without settlement markers or finished replay bodies."""
+    def remove_markers(state):
+        for row in state['keys'].values():
+            row.pop('settled_at', None)
+            row.pop('response_id', None)
+        state['responses'] = {k: v for k, v in state['responses'].items() if not k.startswith('idem:')}
+    store._document.run(remove_markers)
+
 
 
 @pytest.mark.asyncio
 async def test_migrated_terminal_identities_age_out_but_a_live_one_is_kept(api, owner):
     from gateway.platforms.api_server_response_store import ResponseStore
     calls, gate = [], (asyncio.Event(), asyncio.Event())
-    path = api._response_store._db_path
+    path = str(api._response_store._home / 'response_store.db')
     async with TestClient(TestServer(_app(api, owner, calls, gate))) as client:
         for index in range(12):
             response = await client.post('/v1/responses', json={'input': f'old {index}'},
@@ -42,8 +41,8 @@ async def test_migrated_terminal_identities_age_out_but_a_live_one_is_kept(api, 
                 response = await client.post('/v1/responses', json={'input': f'new {index}'},
                                              headers={'Idempotency-Key': f'new-{index}'})
                 assert response.status == 200
-            keys = sorted(row[0].rsplit(':', 1)[1] for row in
-                          api._response_store._conn.execute('SELECT request_key FROM response_keys'))
+            keys = api._response_store._document.run(lambda state: sorted(k.rsplit(':', 1)[1]
+                for k in state['keys']), write=False)
             # Migrated finished identities age out first; the request still running keeps its identity.
             assert keys == ['live', 'new-2', 'new-3', 'new-4'], keys
         finally:

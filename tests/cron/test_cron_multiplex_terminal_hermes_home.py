@@ -3,6 +3,7 @@ terminal command must see THAT profile's HERMES_HOME — through the real owner 
 (``gateway.session_cron.execute`` -> ``_profile_runtime_scope`` -> ``asyncio.to_thread(run_job)``)
 and the real terminal tool / local backend."""
 
+
 import asyncio
 import json
 import sys
@@ -10,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

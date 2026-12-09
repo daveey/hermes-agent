@@ -46,7 +46,7 @@ def spawn_child(script_body: str, *, cwd: Path | None = None, env: dict | None =
     if env:
         child_env.update(env)
     return subprocess.Popen(
-        [sys.executable, "-c", script_body],
+        [sys.executable, "-m", "tests.fixtures.pytest_script", "-c", script_body],
         cwd=str(cwd or REPO_ROOT),
         env=child_env,
         stdout=subprocess.PIPE,

@@ -2,8 +2,7 @@
 
 The contract under test: data lives under ``<hermes home>/plugin-data/<name>/``
 (NOT the ``plugins/<name>/`` install tree), names that could escape the root
-are rejected, and the sqlite helper opens a WAL-mode connection inside the
-data dir.
+are rejected, and the former SQL extension refuses without touching files.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from persistence import CapabilityUnsupported
 from plugins.plugin_storage import plugin_data_dir, plugin_db
 from tests.fixtures.dead_profile_home import MOVES, dead_named_home
 
@@ -40,23 +40,16 @@ def test_hostile_names_are_rejected(hermes_home, bad):
         plugin_data_dir(bad)
 
 
-def test_plugin_db_journal_mode_is_the_shared_fallback_verdict(hermes_home):
-    """Plugin DBs take the journal mode the core WAL helper decides for this SQLite build and
-    filesystem (WAL normally; DELETE on WAL-reset-bug builds or network FS) — never a raw PRAGMA."""
-    from sqlite_support import is_sqlite_wal_reset_vulnerable
+def test_plugin_db_refuses_without_touching_legacy_data(hermes_home):
+    with pytest.raises(CapabilityUnsupported, match="plugin_db"):
+        plugin_db("board")
+    assert not (hermes_home / "plugin-data").exists()
 
-    conn = plugin_db("board")
-    try:
-        conn.execute("CREATE TABLE t (x)")
-        conn.execute("INSERT INTO t VALUES (1)")
-        conn.commit()
-
-        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-        assert mode == ("delete" if is_sqlite_wal_reset_vulnerable() else "wal")
-    finally:
-        conn.close()
-
-    assert (hermes_home / "plugin-data" / "board" / "data.db").exists()
+    legacy = plugin_data_dir("board") / "data.db"
+    legacy.write_bytes(b"legacy database")
+    with pytest.raises(CapabilityUnsupported, match="plugin_db"):
+        plugin_db("board")
+    assert legacy.read_bytes() == b"legacy database"
 
 
 def test_plugin_db_rejects_path_shaped_filenames(hermes_home):

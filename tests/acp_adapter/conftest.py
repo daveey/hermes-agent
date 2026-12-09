@@ -76,7 +76,7 @@ def daemon(tmp_path, model_peer, request):
                PYTHONPATH=str(root), PYTHONUNBUFFERED="1",
                OPENAI_API_KEY="loopback-only", OPENAI_BASE_URL=model_url,
                HERMES_ACP_SKIP_CONFIGURED_MCP="1")
-    command = [sys.executable, "-m", "gateway.run"]
+    command = [sys.executable, "-m", "tests.fixtures.pytest_gateway"]
     if getattr(request, 'param', None) == 'proposed-acp-descriptor':
         # API-owner handoff only: execution/create/policy stay unmodified. This
         # fixture explicitly distinguishes the proposed advert from shipped HEAD.
@@ -90,7 +90,7 @@ async def describe(self, ref, params):
     return result
 AuthorityConnection.describe = describe
 import runpy
-runpy.run_module('gateway.run', run_name='__main__')
+runpy.run_module('tests.fixtures.pytest_gateway', run_name='__main__')
 ''']
     log_path = tmp_path / "gateway.log"
     with log_path.open("w") as log:

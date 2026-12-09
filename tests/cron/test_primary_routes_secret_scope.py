@@ -7,6 +7,7 @@ resolve against the satellite's .env: a missing key re-logged "keeping the liter
 tick, and a satellite key of the same name was substituted into the primary's config.
 """
 
+
 import logging
 
 import hermes_yaml as yaml
@@ -16,6 +17,8 @@ from agent.secret_scope import reset_secret_scope, set_secret_scope
 from cron.scheduler_preflight import _primary_profile_routes_for_current_home
 from hermes_cli import managed_scope
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

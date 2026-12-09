@@ -16,8 +16,7 @@ import pytest
 
 from hermes_cli import backup as backup_mod
 from hermes_cli import backup_restore as backup_restore_mod
-from hermes_cli import update_cmd
-from hermes_cli.sqlite_safe_read import connect_tracked
+from persistence.migrations.sqlite_connections import connect_tracked
 
 
 def _make_db(path, marker):
@@ -92,21 +91,6 @@ def test_safe_restore_fallback_refuses_under_own_live_connection(live_held_db):
     assert _own_deleted_fds(str(dst.name)) == []
 
 
-def test_update_autorestore_refuses_under_own_live_connection(
-    live_held_db, capsys
-):
-    src, dst = live_held_db
-    wal = dst.with_name(dst.name + "-wal")
-    wal_ino = wal.stat().st_ino
-
-    assert update_cmd._restore_state_db_from_snapshot(dst, src) is False
-
-    out = capsys.readouterr().out
-    assert "Auto-restore refused" in out
-    assert wal.exists() and wal.stat().st_ino == wal_ino
-    assert _own_deleted_fds(str(dst.name)) == []
-
-
 def test_safe_restore_fallback_still_works_without_holder(tmp_path):
     # A genuinely non-runtime store has no canonical authority epoch to preserve.
     dst = tmp_path / "projects.db"
@@ -123,7 +107,7 @@ def test_safe_restore_fallback_still_works_without_holder(tmp_path):
 def test_safe_restore_fallback_refuses_when_holder_scan_is_inconclusive(tmp_path, monkeypatch):
     # An unfinished scan (no psutil, unreadable /proc, a failed Restart
     # Manager call) is "unknown", not "no holders": the inode swap must wait.
-    from persistence.sqlite.admin import _doctor
+    from tests._fixtures.persistence_sqlite.admin import _doctor
 
     dst = tmp_path / "projects.db"
     src = tmp_path / "snap.db"
@@ -162,16 +146,3 @@ def test_safe_restore_refuses_unreadable_canonical_epoch(tmp_path, caplog):
     before = config.read_bytes(), dst.read_bytes()
     assert backup_mod.restore_quick_snapshot(snapshot, hermes_home=tmp_path) is False
     assert (config.read_bytes(), dst.read_bytes()) == before
-
-
-def test_update_autorestore_still_works_without_holder(tmp_path):
-    dst = tmp_path / "state.db"
-    src = tmp_path / "snap.db"
-    _make_db(src, "snapshot-good")
-    _make_db(dst, "live-old")
-    # Stale WAL from a crashed writer must still be cleared.
-    dst.with_name(dst.name + "-wal").write_bytes(b"\x00" * 1024)
-    # Keep the canonical epoch readable; header corruption now requires salvage.
-    assert update_cmd._restore_state_db_from_snapshot(dst, src) is True
-    assert _read_marker(dst) == "snapshot-good"
-    assert not dst.with_name(dst.name + "-wal").exists()

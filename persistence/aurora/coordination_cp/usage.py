@@ -216,7 +216,7 @@ class PhysicalUsage(AuroraUsage):
             if row is None or current in ids:
                 break
             ids.add(current)
-            from ...sqlite.conversation._store.sessions import _parse_model_config
+            from persistence.conversation.model_config import _parse_model_config
             if _parse_model_config(row['model_config']).get('_branched_from'):
                 break
             current = row['parent_session_id']

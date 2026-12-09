@@ -3,7 +3,7 @@ moves to a new generation: it is neither refused forever (``not_found``) nor all
 the deleted transcript id. The history comes from the response store, so nothing is lost.
 """
 import json
-import sqlite3
+from persistence.core.errors import StoreUnavailable
 
 import pytest
 from aiohttp import web
@@ -78,7 +78,7 @@ async def test_a_busy_store_during_the_chain_lookup_is_retryable(api, owner, mon
         response_id = json.loads(await opened.text())['id']
 
         def busy(*args, **kwargs):
-            raise sqlite3.OperationalError('database is locked')
+            raise StoreUnavailable('store is unavailable')
 
         monkeypatch.setattr(session_api, 'implicit_api_session', busy)
         resumed = await client.post(path, json={'input': 'next', 'previous_response_id': response_id},

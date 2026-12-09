@@ -1,7 +1,11 @@
 """Primary queues must wake the between-tick drain without touching SQLite files."""
 from __future__ import annotations
 
-import sqlite3
+from tests.fixtures.cron_primary import activate_cron as _activate
+import tests.fixtures.cron_primary as _remote_queue_fixtures
+remote_queue = _remote_queue_fixtures.remote_queue
+
+from persistence.core.errors import StoreUnavailable
 import threading
 
 import pytest
@@ -10,87 +14,6 @@ from cron import delivery_queue
 from cron.storage.connection import Connection
 from gateway.run_delivery_queue_watch import DeliveryQueueWatch
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-
-
-def _activate(home):
-    import json
-    from cron.storage.config import primary_config
-    config = primary_config(home)
-    assert config is not None
-    (home / "cron-aurora-primary.json").write_text(json.dumps({"version": 1, "scope": config.scope}))
-
-
-@pytest.fixture
-def remote_queue(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
-    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
-    monkeypatch.setattr(delivery_queue, "DELIVERY_DB", None)
-    _activate(home)
-    databases, requests = {}, []
-    lock = threading.RLock()
-
-    def post(client, path, payload, *, timeout=30):
-        scope = client.config.scope
-        requests.append((scope, path, payload))
-        if scope not in databases:
-            db = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
-            delivery_queue._initialize_schema(db)
-            databases[scope] = db
-        db = databases[scope]
-        if path == "/observe":
-            path = "/exec"
-            payload = {"read_only": True, "statements": [{"sql":
-                "SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id"}]}
-        if path == "/exec":
-            results = []
-            read_only = bool(payload.get("read_only", False))
-            if not read_only:
-                lock.acquire()
-                db.execute("BEGIN IMMEDIATE")
-            try:
-                for statement in payload["statements"]:
-                    sql = statement["sql"]
-                    if sql == "BEGIN IMMEDIATE":
-                        results.append({"columns": [], "rows": [], "rowcount": -1})
-                        continue
-                    cursor = db.execute(sql, statement.get("params", []))
-                    results.append({
-                        "columns": [c[0] for c in cursor.description or []],
-                        "rows": cursor.fetchall(),
-                        "rowcount": cursor.rowcount,
-                    })
-                if not read_only:
-                    db.commit()
-            except BaseException:
-                if not read_only:
-                    db.rollback()
-                raise
-            finally:
-                if not read_only:
-                    lock.release()
-            return {"results": results}
-        if path == "/tx/begin":
-            lock.acquire()
-            db.execute("BEGIN IMMEDIATE")
-            return {"tx_id": "test-tx"}
-        if path.endswith("/commit") or path.endswith("/rollback"):
-            db.commit() if path.endswith("/commit") else db.rollback()
-            lock.release()
-            return {}
-        sql = payload["sql"]
-        if sql == "BEGIN IMMEDIATE":
-            return {"columns": [], "rows": [], "rowcount": -1}
-        cursor = db.execute(sql, payload.get("params", []))
-        return {"columns": [c[0] for c in cursor.description or []],
-                "rows": cursor.fetchall(), "rowcount": cursor.rowcount}
-
-    monkeypatch.setattr(Connection, "_post", post)
-    yield home, requests
-    for db in databases.values():
-        db.close()
 
 
 def test_remote_pending_rows_wake_once_and_settle_after_drain(remote_queue):
@@ -139,7 +62,7 @@ def test_primary_outage_does_not_kill_watch_or_open_local_queue(remote_queue, mo
     watch = DeliveryQueueWatch(lambda: [home], lambda: None)
 
     def unavailable(*args, **kwargs):
-        raise sqlite3.OperationalError("offline primary")
+        raise StoreUnavailable("offline primary")
 
     monkeypatch.setattr(Connection, "_post", unavailable)
     assert watch.changed() is False
@@ -160,7 +83,7 @@ def test_one_unavailable_home_does_not_hide_another_queue(remote_queue, monkeypa
 
     def sometimes_unavailable(client, path, payload, **kwargs):
         if client.config.scope == unavailable_scope:
-            raise sqlite3.OperationalError("offline primary")
+            raise StoreUnavailable("offline primary")
         return original(client, path, payload, **kwargs)
 
     monkeypatch.setattr(Connection, "_post", sometimes_unavailable)
@@ -225,12 +148,12 @@ def test_queue_observation_is_one_short_read_only_http_request(monkeypatch):
 
 
 @pytest.mark.parametrize("response", [{}, {"results": []}, {"results": [{}]}, {"results": None}])
-def test_malformed_observation_is_a_sqlite_error(monkeypatch, response):
+def test_malformed_observation_is_a_storage_error(monkeypatch, response):
     from cron.storage.config import PrimaryConfig
 
     monkeypatch.setattr(Connection, "_post", lambda *args, **kwargs: response)
     conn = Connection(PrimaryConfig("http://127.0.0.1:1", "offline", "test-scope"))
-    with pytest.raises(sqlite3.OperationalError, match="invalid cron queue observation"):
+    with pytest.raises(StoreUnavailable, match="invalid cron queue observation"):
         conn.pending_delivery_keys()
     conn.close()
 

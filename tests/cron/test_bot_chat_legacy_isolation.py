@@ -4,12 +4,17 @@
 field (or any per-record failure) is set aside as ``ambiguous`` evidence, and the tick
 still fires the due job beside it.
 """
+
+import pytest
+
 import json
 from datetime import timedelta
 
 import cron.jobs as J
 import cron.scheduler as S
 from cron import scheduler_authority
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_corrupt_legacy_record_is_isolated_and_due_job_still_fires(tmp_path, monkeypatch):

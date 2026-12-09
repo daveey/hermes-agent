@@ -6,12 +6,12 @@ import pytest
 
 from persistence.conversation.sessions import NewSession
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._admission_store import (
+from tests._fixtures.persistence_sqlite.authority._admission_store import (
     admit_session_input, cancel_session_input, claim_session_input, get_session_admission, list_session_admissions,
     recover_session_inputs, rehome_queued_inputs, resolve_unknown_session_input, settle_session_input,
 )
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.sessions import get_session
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import get_session
 
 
 def _holder(store):
@@ -126,7 +126,7 @@ def test_a_lone_surrogate_in_an_admission_payload_survives_rehome_and_compaction
     assert json.loads(raw)['text'] == _NORMALIZED_TEXT
 
     # Compaction rewrites a stored payload that keeps its surrogate.
-    from persistence.sqlite.authority._admission_owner import compact_api_payloads
+    from tests._fixtures.persistence_sqlite.authority._admission_owner import compact_api_payloads
     store.sessions.create(NewSession(session_id='a', source='api_server'))
     api, _ = admit_session_input(holder, epoch=epoch, principal_id='api', session_id='a', request_id='req', payload={
         'text': _SURROGATE_TEXT, 'api_turn_v1': {'media': [], 'history': [{'role': 'user', 'content': 'x'}]}})
@@ -140,7 +140,7 @@ def test_a_lone_surrogate_in_an_admission_payload_survives_rehome_and_compaction
 
 
 def test_settlement_and_captured_recovery_sanitize_only_unpaired_surrogates(store):
-    from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX, load_result
+    from persistence.authority.terminal import RESULT_PREFIX, load_result
 
     holder = _holder(store)
     epoch = begin_runtime_epoch(holder, instance_id='boot')
@@ -195,8 +195,8 @@ def test_a_stored_surrogate_payload_is_read_and_rewritten_by_every_later_step(st
 
 
 def test_a_stored_surrogate_document_path_does_not_abort_the_prune_sweep(store):
-    from persistence.sqlite.authority._admission_media import retired_candidates
-    from persistence.sqlite.conversation._store.retirement import retire_prunable
+    from tests._fixtures.persistence_sqlite.authority._admission_media import retired_candidates
+    from tests._fixtures.persistence_sqlite.conversation._store.retirement import retire_prunable
     holder = _holder(store)
     store.sessions.create(NewSession(session_id='s2', source='test'))
     epoch = begin_runtime_epoch(holder, instance_id='boot')

@@ -18,7 +18,7 @@ RANK = {'derived': 0, 'llm': 1, 'user': 2}
 
 
 def tip(rows, messages, sid):
-    from ...sqlite.conversation._store.compression import _walk_compression_chain
+    from persistence.conversation.continuation import _walk_compression_chain
     projected = [{k:r[k] for k in _COLUMNS} for r in rows.values()]
     for row in projected:
         if isinstance(row['model_config'], bytes):
@@ -48,7 +48,7 @@ def resolve(rows, messages, sid, title):
     if ancestor(rows, conflict['id'], sid):
         conflict['title'] = None
         return
-    from ...sqlite.conversation._store.titles import bot_chat_title_released
+    from persistence.conversation.continuation import bot_chat_title_released
     last = rows.get(tip(rows, messages, conflict['id']), conflict)
     retired = title == CANONICAL_BOT_CHAT_TITLE and bot_chat_title_released(
         conflict['archived'], conflict['auto_archived'], last['end_reason'])

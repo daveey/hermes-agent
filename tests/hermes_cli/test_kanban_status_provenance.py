@@ -5,13 +5,14 @@ responses. A matching creator name, URL or isRequired flag is not app attributio
 """
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import json
 
 import pytest
 
-from hermes_cli import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db as kb
 from hermes_cli import kanban_pr_acceptance as acceptance
-from hermes_cli.kanban_db_connect import connect
+from tests._fixtures.kanban_sqlite.kanban_db_connect import connect
 
 
 @pytest.fixture

@@ -8,7 +8,7 @@ import time
 from ...conversation.messages import Reaction, UnseenReaction
 from ...core.errors import AuthorityRefusal, PermanentStoreError
 from ...core.identity import MessageId
-from ...sqlite.conversation._store import messages as codec
+
 from .._runtime_physical import observation
 from .._worker_graph_rows import bad, clocks
 from .json_extract import extract
@@ -16,6 +16,7 @@ from .transaction import CoordinationClient, proven_conflict
 from .transcript_edit import PATH, cell, prepare
 from .transcript_reads import lineage
 from .transcript_rows import increment, visible
+from persistence.conversation.transcript import codec as row_codec, rows as row_rules
 
 WRITE='runtime/transcript/reactions/replace'
 
@@ -63,13 +64,13 @@ def set_reaction(ctx,sid,mid,emoji,author):
         ids=lineage(state.sessions,sid)
         row=next((r for r in state.messages if r['id']==mid and r['session_id'] in ids and visible(r)),None)
         if row is None:return None
-        meta=codec._decode_display_metadata(row['display_metadata']) or {}
+        meta=row_rules._decode_display_metadata(row['display_metadata']) or {}
         items=meta.get('reactions')
         existing=[r for r in items if isinstance(r,dict)] if isinstance(items,list) else []
         reactions=[r for r in existing if r.get('author')!=author]
         previous=next((r for r in existing if r.get('author')==author),None)
         if emoji and (previous is None or previous.get('emoji')!=emoji):
-            reactions.append(dict(emoji=codec._scrub_surrogates(emoji),author=author,at=now))
+            reactions.append(dict(emoji=row_codec._scrub_surrogates(emoji),author=author,at=now))
         if reactions:meta['reactions']=reactions
         else:meta.pop('reactions',None)
         write(state,row,meta,touched)
@@ -92,14 +93,14 @@ def take_unseen(ctx,sid,author):
             try:value=extract(raw,'reactions',strict=True)
             except (ValueError,TypeError):value=None
             if value is None:continue
-            meta=codec._decode_display_metadata(row['display_metadata'])
+            meta=row_rules._decode_display_metadata(row['display_metadata'])
             items=meta.get('reactions') if meta else None
             if not isinstance(items,list):continue
             changed=False
             for reaction in items:
                 if not isinstance(reaction,dict) or reaction.get('author')!=author or reaction.get('seen'):continue
                 reaction['seen']=True;changed=True
-                content=codec._decode_content(row['content'])
+                content=row_rules._decode_content(row['content'])
                 pending.append(UnseenReaction(row_id=MessageId(row['id']),role=row['role'],emoji=reaction.get('emoji') or '',text=content if isinstance(content,str) else ''))
             if changed:write(state,row,meta,touched)
         return tuple(pending)

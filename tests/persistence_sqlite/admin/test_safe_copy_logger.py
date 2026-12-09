@@ -9,7 +9,7 @@ import logging
 import pytest
 
 from hermes_cli import backup_sqlite
-from persistence.sqlite.admin import _backup
+from tests._fixtures.persistence_sqlite.admin import _backup
 
 _MAIN_LOGGER = "hermes_cli.backup_sqlite"
 

@@ -7,7 +7,7 @@ import sqlite3
 
 from hermes_constants import get_hermes_home, profile_tombstone_path
 from persistence.authority.subagents import SubagentState, SubagentWrite
-from persistence.sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite import SQLiteBackend
 from tests.contracts._scopes import profile_scope
 from tests.persistence_sqlite.conftest import store_for
 

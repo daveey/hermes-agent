@@ -4,8 +4,8 @@ import os
 
 import pytest
 
-from persistence.sqlite._state.errors import SessionActiveWriteGuardError
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite._state.errors import SessionActiveWriteGuardError
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session, delete_session, delete_session_if_empty, delete_sessions, end_session, get_session,
 )
 from tests.contracts._scopes import MEDIA_ROOT

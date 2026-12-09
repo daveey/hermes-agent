@@ -7,6 +7,10 @@ from typing import Any, Mapping
 import uuid
 
 import pytest
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+@pytest.fixture
+def local_kanban_oracle(monkeypatch):
+    _kanban_oracles.install(monkeypatch)
 
 from agent import kanban_stop
 from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS
@@ -607,6 +611,7 @@ def test_tool_complete_passes_completion_and_exit_envelope_and_fails_loud_on_422
     assert legacy_comp_calls[0]["exit_envelope"]["exit_kind"] == "completed"
 
 
+@pytest.mark.usefixtures("local_kanban_oracle")
 def test_sqlite_fallback_structural_tools(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """When Aurora is disabled, SQLite fallback handlers use supported kanban_db APIs cleanly."""
     from hermes_cli import control_plane, kanban_db as kb, kanban_db_connect as kbc
@@ -980,6 +985,7 @@ def test_normalize_and_validate_wait_populates_structured_github_targets() -> No
     assert "pr_number" not in deploy_sha and "gh_run_id" not in deploy_sha
 
 
+@pytest.mark.usefixtures("local_kanban_oracle")
 def test_sqlite_cli_and_tools_reject_ephemeral_wake_check(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

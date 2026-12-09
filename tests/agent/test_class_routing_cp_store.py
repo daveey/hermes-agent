@@ -109,20 +109,18 @@ def test_aurora_cp_env_selects_control_plane_for_live_path(cp_home):
     assert profile is not None and profile[2] == "profile:coach"
 
 
-def test_non_live_path_and_opt_out_stay_on_sqlite(cp_home, monkeypatch, tmp_path):
+def test_non_live_path_and_opt_out_have_no_authority(cp_home, monkeypatch, tmp_path):
     write_cp_env(cp_home, "HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_URL=http://127.0.0.1:18780\n")
     assert aurora_routing_config(tmp_path / "scratch.sqlite3") is None
     monkeypatch.setenv("HERMES_AURORA_MODEL_ROUTING", "0")
     assert aurora_routing_config(cp_home / "model-routing.sqlite3") is None
 
 
-def test_without_primary_stays_on_sqlite(cp_home):
+def test_without_primary_refuses_before_local_io(cp_home):
     write_cp_env(cp_home, "HERMES_AURORA_CP_TOKEN=tok-example\n")
-    state = RoutingState(cp_home / "model-routing.sqlite3")
-    assert not state.uses_control_plane
-    meta = state.allocate("s1", None, "fast", ROUTES, 1, set())
-    assert meta["selected_provider"] == "anthropic"
-    assert (cp_home / "model-routing.sqlite3").is_file()
+    with pytest.raises(RoutingStoreError, match="requires Aurora"):
+        RoutingState(cp_home / "model-routing.sqlite3")
+    assert not (cp_home / "model-routing.sqlite3").exists()
 
 
 @pytest.fixture

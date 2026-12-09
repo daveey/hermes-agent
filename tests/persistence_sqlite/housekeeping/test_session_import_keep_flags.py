@@ -20,12 +20,12 @@ import pytest
 import lineage_adoption
 import session_retention
 from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session, end_session, get_session, list_sessions_rich, reopen_session, set_session_hidden,
     set_session_pinned,
 )
-from persistence.sqlite.conversation._store.titles import set_session_title
+from tests._fixtures.persistence_sqlite.conversation._store.titles import set_session_title
 
 SESSION_ID = "20260301_120000_abc123"
 

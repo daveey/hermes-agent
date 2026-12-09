@@ -9,8 +9,8 @@ import hashlib
 import json
 
 from ...core.errors import StoreUnavailable
-from ...sqlite.conversation._store.local import POLICY_PREFIX
-from ...sqlite.conversation._store.terminal import RESULT_PREFIX
+from ...authority.metadata_keys import POLICY_PREFIX
+from ...authority.terminal import RESULT_PREFIX
 from .snapshots import Snapshots, canonical
 from .receipt_retirement import AUDIT_PREFIX
 

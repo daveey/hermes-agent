@@ -13,9 +13,9 @@ from typing import Any
 
 from ...authority.runtime import StoredDeferredPick, mutation_receipt_key
 from ...core.errors import AuthorityRefusal, FenceStale, StaleFenceKind
-from ...sqlite.authority._runtime import _sqlite_payload_json
-from ...sqlite.authority._runtime_picks import DEFERRED_PICK_PREFIX
-from ...sqlite.conversation._store.retirement import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
+from persistence.authority.payloads import _sqlite_payload_json
+from persistence.authority.metadata_keys import DEFERRED_PICK_PREFIX
+from persistence.authority.metadata_keys import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
 from .binding_rows import raw_delete, raw_get, raw_has, raw_put, raw_rows
 from .json_extract import extract
 from .subagent_rows import truth

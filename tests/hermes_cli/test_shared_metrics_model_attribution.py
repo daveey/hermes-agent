@@ -30,7 +30,6 @@ def _flush() -> None:
 
 
 def _all_rows(home) -> list[tuple[str, dict]]:
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     root = home / "telemetry" / "shared_metrics"
     if not (root / "metrics.sqlite3").exists():
@@ -358,3 +357,12 @@ def test_context_peak_is_one_row_per_conversation_across_compression_rotation(di
     assert _stored_values(tmp_path, "hermes.context_peak.count") == [
         ({"limit_hit": "no", "model": PUBLIC, "peak_fill_bucket": "75_to_90", "provider": "openrouter",
           "window_bucket": "128k_to_256k"}, 1)]
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

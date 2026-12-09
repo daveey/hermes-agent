@@ -7,7 +7,12 @@ a non-push session never stamps an origin (so the creation-time local-only notic
 a job already stamped with such an origin resolves to the configured home channel instead.
 """
 
+import pytest
+
+
 from gateway.session_context import clear_session_vars, set_session_vars
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_non_push_session_stamps_no_origin_and_gets_creation_notice():

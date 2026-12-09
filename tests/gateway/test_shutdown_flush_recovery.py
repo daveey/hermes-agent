@@ -335,7 +335,7 @@ def test_a_row_the_database_rejects_is_quarantined_not_retried(flush_dir, make_s
     live drain it is moved aside instead of holding back the session's later rows."""
     def append_message(**kwargs):
         if kwargs["content"].startswith("poison"):
-            raise sqlite3.InterfaceError("Error binding parameter 3: unsupported type")
+            raise TypeError("unsupported message content type")
         return 1
 
     mock_db = MagicMock()
@@ -363,15 +363,17 @@ def test_a_row_the_database_rejects_is_quarantined_not_retried(flush_dir, make_s
 
 def test_only_errors_about_the_rows_own_values_are_rejections():
     """A rejection is quarantined for good, so it must be an error no retry can clear."""
-    assert is_row_rejection(sqlite3.ProgrammingError("Error binding parameter 4: type 'dict' is not supported"))
-    assert is_row_rejection(sqlite3.InterfaceError("Error binding parameter 3 - probably unsupported type"))
+    assert is_row_rejection(TypeError("unsupported message value"))
+    assert is_row_rejection(ValueError("invalid message content"))
+    assert not is_row_rejection(sqlite3.ProgrammingError("Error binding parameter 4: type 'dict' is not supported"))
+    assert not is_row_rejection(sqlite3.InterfaceError("Error binding parameter 3 - probably unsupported type"))
     assert is_row_rejection(OverflowError("Python int too large to convert to SQLite INTEGER"))
     assert not is_row_rejection(sqlite3.InterfaceError("no more rows available"))
     assert not is_row_rejection(sqlite3.OperationalError("database is locked"))
     assert not is_row_rejection(sqlite3.IntegrityError("FOREIGN KEY constraint failed"))
     assert not is_row_rejection(sqlite3.DatabaseError("database disk image is malformed"))
     from persistence.core.errors import PermanentStoreError
-    for cause, rejected in ((sqlite3.ProgrammingError("Error binding parameter 1: type 'dict' is not supported"), True),
+    for cause, rejected in ((sqlite3.ProgrammingError("Error binding parameter 1: type 'dict' is not supported"), False),
                             (sqlite3.OperationalError("database is locked"), False)):
         wrapped = PermanentStoreError(str(cause))  # the storage interface raises it chained from the sqlite error
         wrapped.__cause__ = cause

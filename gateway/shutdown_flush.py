@@ -17,7 +17,6 @@ import json
 import logging
 import math
 import os
-import sqlite3
 import time
 import uuid
 from pathlib import Path
@@ -271,18 +270,15 @@ def _spool_sort_key(payload: dict[str, Any], name: str) -> tuple:
 
 
 def is_row_rejection(exc: BaseException) -> bool:
-    """True when the database refused this row's own values, so no retry can succeed: a value sqlite
-    cannot bind (an unsupported type, or an int outside 64 bits), or a malformed field that fails
-    before the write. Lock, I/O, corruption and routing failures stay retryable, and so do constraint
-    failures, which can be session-wide. Only a binding message counts among sqlite errors:
-    ``InterfaceError("no more rows available")`` is WAL contention that the store retries and
-    re-raises unchanged once its patience runs out. A storage interface error raised from a sqlite
-    error is judged by that sqlite error."""
-    if isinstance(exc, PersistenceError) and isinstance(exc.__cause__, sqlite3.Error):
-        exc = exc.__cause__
-    if isinstance(exc, sqlite3.Error):
-        return (isinstance(exc, (sqlite3.InterfaceError, sqlite3.ProgrammingError))
-                and "binding parameter" in str(exc).lower())
+    """Only local value validation proves a permanently invalid row.
+
+    Storage failures and authority refusals retain the spool: neither their text
+    nor their chained driver cause proves that publication did not occur.
+    """
+    # A storage refusal (including unknown publication) is never proof that a
+    # single payload is invalid, even when it also subclasses ValueError.
+    if isinstance(exc, PersistenceError):
+        return False
     return isinstance(exc, (TypeError, ValueError, AttributeError, OverflowError))
 
 

@@ -2,17 +2,17 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import _db_has_legacy_inline_fts
-from persistence.sqlite._schema_ddl import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema import _db_has_legacy_inline_fts
+from tests._fixtures.persistence_sqlite._schema_ddl import (
     FTS_TOOL_CONTENT_PREFIX_CHARS,
     LEGACY_FTS_SQL,
     _FTS_TRIGGERS,
 )
-from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import rebuild_fts, search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.admin._maintenance import _FtsStorageOptimizer
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import rebuild_fts, search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def _long_message(prefix: str, tail: str) -> str:

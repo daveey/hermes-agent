@@ -63,7 +63,6 @@ def test_unsent_truncation_keeps_the_fingerprint_of_records_stored_before_it_was
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stream', [False, True])
 async def test_claim_recorded_without_its_answer_refuses_an_exact_retry_without_running_it(api, owner, stream):
-    import json
     calls = []
     async def handle(event):
         calls.append(event.text)
@@ -75,11 +74,12 @@ async def test_claim_recorded_without_its_answer_refuses_an_exact_retry_without_
     async with TestClient(TestServer(app)) as client:
         assert (await client.post('/v1/responses', json=body, headers=headers)).status == 200
         store = api._current_response_store()
-        key, data = store._conn.execute("SELECT response_id, data FROM responses WHERE response_id LIKE 'idem:%'").fetchone()
-        # An older release left only its claim: the outcome of that attempt is unknown.
-        store._conn.execute('UPDATE responses SET data=? WHERE response_id=?',
-                            (json.dumps({'fingerprint': json.loads(data)['fingerprint']}), key))
-        store._conn.commit()
+        # A retained claim with no terminal answer has an unknown outcome.
+        def remove_answer(state):
+            key = next(k for k in state['responses'] if k.startswith('idem:'))
+            data = state['responses'][key]['data']
+            state['responses'][key]['data'] = {'fingerprint': data['fingerprint']}
+        store._document.run(remove_answer)
         retry = await client.post('/v1/responses', json={**body, 'stream': stream}, headers=headers)
         assert retry.status == 409
         assert (await retry.json())['error']['code'] == 'unknown_execution'

@@ -212,8 +212,8 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
         required=("from agent.class_routing.auxiliary import",),
     ),
     FileInvariant(
-        rel_path="persistence/aurora/_bindings.py",
-        feature="legacy Aurora binding lineage validation",
+        rel_path="persistence/aurora/coordination_cp/bindings.py",
+        feature="CP Aurora binding lineage validation",
         required=("def validate_lineage(", "self.validate_lineage("),
     ),
     FileInvariant(

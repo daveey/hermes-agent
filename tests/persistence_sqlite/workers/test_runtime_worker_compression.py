@@ -3,11 +3,11 @@ import time
 
 import pytest
 
-from persistence.sqlite.conversation._store.compression import (
+from tests._fixtures.persistence_sqlite.conversation._store.compression import (
     get_compression_failure_cooldown_row, get_compression_fallback_streak, get_compression_ineffective_count,
     get_compression_recovery_deadline,
 )
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 

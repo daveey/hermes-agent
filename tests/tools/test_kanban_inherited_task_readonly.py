@@ -7,6 +7,9 @@ import json
 
 import pytest
 
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle
+
 
 @pytest.fixture
 def worker_board(monkeypatch, tmp_path):

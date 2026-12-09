@@ -16,8 +16,8 @@ import time
 
 import pytest
 
-import sqlite_support
-from sqlite_support import apply_wal_with_fallback, is_sqlite_wal_reset_vulnerable
+from tests._fixtures import sqlite_support
+from tests._fixtures.sqlite_support import apply_wal_with_fallback, is_sqlite_wal_reset_vulnerable
 
 @pytest.fixture(autouse=True)
 def _reset_wal_reset_bug_warnings():
@@ -346,7 +346,7 @@ class TestNoDowngradeUnderConcurrentOpeners:
             str(tmp_path / "nfs.db"), factory=_LockedProbeConnection
         )
         try:
-            with caplog.at_level(logging.WARNING, logger="sqlite_support"):
+            with caplog.at_level(logging.WARNING, logger="tests._fixtures.sqlite_support"):
                 result = apply_wal_with_fallback(conn, db_label="nfs.db")
             # The set-pragma never ran (it would have raised "locking
             # protocol" above); the configured WAL mode is assumed instead.

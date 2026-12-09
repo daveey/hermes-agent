@@ -15,9 +15,12 @@ Covers:
 
 from __future__ import annotations
 
+
 from unittest.mock import patch
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 @pytest.fixture
 def hermes_env(tmp_path, monkeypatch):

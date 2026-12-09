@@ -9,11 +9,12 @@ from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY, split_user_orig
 
 from ...conversation.messages import PromptPage, SessionTimeline, TimelineEntry
 from ...core.identity import MessageId
-from ...sqlite.conversation import messages as public
-from ...sqlite.conversation._store import messages as codec
-from ...sqlite.conversation._store.timeline import _prompt_preview
+
+
+from persistence.conversation.previews import _prompt_preview
 from .json_extract import extract
 from .original_compression import _order
+from persistence.conversation.transcript import records as record_rules, rows as row_rules
 
 
 def visible(row):
@@ -66,10 +67,10 @@ def display_rows(cut, session_id, *, users_only=False):
         for row in eligible:
             content = row['content']
             if row['role'] == 'user':
-                handoff, live = split_user_originated_turn(dict(role='user', content=codec._decode_content(content),
+                handoff, live = split_user_originated_turn(dict(role='user', content=row_rules._decode_content(content),
                                                                display_kind=row['display_kind']))
                 if handoff is not None and live is not None:
-                    content = codec._encode_content(live.get('content'))
+                    content = row_rules._encode_content(live.get('content'))
             key = (row['role'], content, row['timestamp'], row['tool_call_id'], row['tool_calls'], row['tool_name'])
             if key not in groups:
                 groups[key] = (row['id'], row)
@@ -95,7 +96,7 @@ def prompt_page(cut, session_id, row_id, limit):
     if index is None:
         return None
     page = rows[index:] if limit < 0 else rows[index:][:limit]
-    messages = tuple(public._transcript_row(codec._row_to_message_dict(None, row,
+    messages = tuple(record_rules._transcript_row(row_rules._row_to_message_dict(None, row,
         warn_context='physical prompt page', summary_flag=True)) for _, row in page)
     return PromptPage(messages=messages, row_id=MessageId(row_id), limit=limit, returned=len(page),
                       offset=index, total=len(rows), has_older=index > 0, has_newer=index+len(page) < len(rows))

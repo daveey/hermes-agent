@@ -936,14 +936,6 @@ class TestCapabilitiesEndpoint:
             assert data["endpoints"]["skills"] == {"method": "GET", "path": "/v1/skills"}
             assert data["endpoints"]["toolsets"] == {"method": "GET", "path": "/v1/toolsets"}
 
-    @pytest.mark.asyncio
-    async def test_capabilities_reports_in_memory_idempotency_fallback(self, adapter):
-        adapter._run_idempotency_store._db_path = None
-        app = _create_app(adapter)
-        async with TestClient(TestServer(app)) as cli:
-            response = await cli.get("/v1/capabilities")
-            data = await response.json()
-        assert data["features"]["runs_idempotency"]["durable"] is False
 
 
 # ---------------------------------------------------------------------------

@@ -10,7 +10,7 @@ import pytest
 import persistence_assembly
 from hermes_constants import get_hermes_home, hermes_home_key
 from persistence import ProfileScope, StorageHealth, StorageProbe, StorageState, StoreUnavailable
-from persistence.sqlite import _registry
+from tests._fixtures.persistence_sqlite import _registry
 from tests.persistence_sqlite.conftest import profile_home
 from tests.fixtures.storage_holder import raw_holder
 

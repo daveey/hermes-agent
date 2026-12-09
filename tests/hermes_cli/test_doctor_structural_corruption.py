@@ -13,7 +13,7 @@ import sqlite3
 
 from hermes_cli.doctor_report import Finding
 from hermes_cli.doctor_state import _state_db_health
-from persistence.sqlite._state.repair import integrity_damage_is_structural, state_db_has_structural_damage
+from tests._fixtures.persistence_sqlite._state.repair import integrity_damage_is_structural, state_db_has_structural_damage
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session
 

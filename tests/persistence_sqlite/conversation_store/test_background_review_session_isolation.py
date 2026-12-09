@@ -12,10 +12,7 @@ removes any such stray harness message (and the assistant reply that followed
 it) so a polluted session resumes clean.
 """
 
-from persistence.sqlite.conversation._store.core import (
-    _is_background_review_harness_message,
-    _strip_background_review_harness,
-)
+from persistence.conversation.transcript.cleanup import _is_background_review_harness_message, _strip_background_review_harness
 from tests.fixtures.storage_holder import raw_holder
 
 
@@ -70,9 +67,9 @@ class TestGetMessagesAsConversationStripsHarness:
         import tempfile
         from pathlib import Path
 
-        from persistence.sqlite._holder import StoreHolder
-        from persistence.sqlite.conversation._store.messages import append_message, get_messages_as_conversation
-        from persistence.sqlite.conversation._store.sessions import create_session
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages_as_conversation
+        from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
         with tempfile.TemporaryDirectory() as tmp:
             db = StoreHolder(db_path=Path(tmp) / "t.db")
@@ -113,7 +110,7 @@ class TestPersistDisabledHardStop:
         from pathlib import Path
         from unittest.mock import patch
 
-        from persistence.sqlite.conversation._store.messages import get_messages
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import get_messages
         from persistence_assembly import open_persistence, profile_scope
 
         with tempfile.TemporaryDirectory() as tmp:

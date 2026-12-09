@@ -9,13 +9,13 @@ import pytest
 
 from gateway.session_policy import LocalSessionPolicy
 from persistence.authority.bindings import local_session_id
-from persistence.aurora._bindings import ensure_binding_tables
-from persistence.aurora._local import LocalCoordination
+from tests.persistence.aurora.legacy._bindings import ensure_binding_tables
+from tests.persistence.aurora.legacy._local import LocalCoordination
 from persistence.aurora.coordination_cp import origin_source as source
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
-from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import RETIRED_PREFIX
 
 
 @pytest.fixture
@@ -181,7 +181,7 @@ def test_missing_trigger_is_not_trusted_export(retained):
 def test_routing_refusal_never_publishes_mirror_or_generation(retained, tmp_path, fast, mirror):
     from gateway.session import SessionEntry, SessionStore
     from gateway.config import GatewayConfig
-    from persistence.aurora._routing import AuroraRouting
+    from tests.persistence.aurora.legacy._routing import AuroraRouting
     from persistence_assembly import Persistence, profile_scope
 
     r = retained

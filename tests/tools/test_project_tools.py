@@ -301,3 +301,10 @@ def test_sub_agents_never_get_desktop_project():
     assert "desktop_project" in DELEGATE_BLOCKED_TOOLS
     assert _strip_blocked_tools(["terminal", "project"]) == ["terminal"]
     assert all("project" in _blocked_toolsets_for_role(role) for role in ("leaf", "orchestrator"))
+
+import tests._fixtures.local_stores as _local_projects_fixtures
+local_projects = _local_projects_fixtures.local_projects
+
+@pytest.fixture(autouse=True)
+def _local_projects_oracle(local_projects):
+    pass

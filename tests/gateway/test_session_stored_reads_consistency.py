@@ -27,7 +27,7 @@ def _write(db, sql, params):
 @pytest.mark.asyncio
 async def test_a_compaction_between_the_cursor_lookup_and_the_page_read_skips_nothing(tmp_path, monkeypatch):
     from agent.context_compressor import SUMMARY_PREFIX
-    from persistence.sqlite.conversation._store import stored_reads
+    from tests._fixtures.persistence_sqlite.conversation._store import stored_reads
     with _session(tmp_path, monkeypatch) as (db, _authority, owner, ref, target):
         for i in (1, 2, 3):
             _append(db, target, 'user', f'question {i}')

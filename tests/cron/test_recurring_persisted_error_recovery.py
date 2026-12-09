@@ -28,12 +28,15 @@ execution row, no re-dispatch); with the recovery it re-fires and completes.
 """
 from __future__ import annotations
 
+
 import sys
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from unittest import mock
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 

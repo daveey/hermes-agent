@@ -2,10 +2,15 @@
 so in the delivered report (#74349): the cron agent has no status rail, so the pre-agent switch would
 otherwise live only in the scheduler log. Drives the real ``run_job`` path with AIAgent and
 ``resolve_runtime_provider`` mocked."""
+
+import pytest
+
 from unittest.mock import MagicMock, patch
 
 from hermes_cli.auth import AuthError
 from tests.cron.test_scheduler import _run_owned_job, close_storage_handles
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 _JOB = {"id": "fb-test", "name": "fb test", "prompt": "hello", "model": None, "provider": None,
         "provider_snapshot": None, "base_url": None}

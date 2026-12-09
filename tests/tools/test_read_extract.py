@@ -20,6 +20,11 @@ import zipfile
 from pathlib import PurePosixPath
 from unittest import mock
 
+import pytest
+from tests._fixtures import external_sqlite as _external_oracles
+external_sqlite_oracles = _external_oracles.external_sqlite_oracles
+pytestmark = pytest.mark.usefixtures("external_sqlite_oracles")
+
 from tools.read_extract import (
     ExtractionError,
     extract_document_text,

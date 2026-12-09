@@ -10,8 +10,8 @@ import sqlite3
 
 import pytest
 
-import sqlite_support
-from sqlite_support import WalUnsupportedError, _detect_cross_vm_fs, apply_wal_with_fallback
+from tests._fixtures import sqlite_support
+from tests._fixtures.sqlite_support import WalUnsupportedError, _detect_cross_vm_fs, apply_wal_with_fallback
 
 
 def _mountinfo(tmp_path, lines):

@@ -4,6 +4,15 @@ profile the request names, never the launch profile."""
 
 from __future__ import annotations
 
+import pytest
+from tests._fixtures.local_stores import install_metrics
+
+
+@pytest.fixture(autouse=True)
+def _metrics_oracle(monkeypatch):
+    install_metrics(monkeypatch)
+
+
 import sqlite3
 from pathlib import Path
 

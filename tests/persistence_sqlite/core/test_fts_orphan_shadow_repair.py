@@ -7,9 +7,9 @@ shadows must survive untouched.
 
 import sqlite3
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def _orphan_family(db_path, family: str) -> None:

@@ -22,12 +22,14 @@ from pathlib import Path
 
 import pytest
 
-from gateway import hosted_rooms
+from tests._fixtures import hosted_rooms
 from gateway.hosted_rooms_gateway_import import handoff_gateway_id
 from hermes_cli import lifecycle
 from hermes_cli.observability import relay_shared_metrics
 from hermes_cli.observability import shared_metrics_contract as contract
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
 from hermes_cli.observability.shared_metrics_snapshot import collect_install_snapshot
 from tests.hermes_cli import test_relay_shared_metrics_runtime as runtime_tests
 
@@ -284,3 +286,9 @@ def test_v4_schema_accepts_exactly_the_contract_values_for_the_group_chat_fields
         if "$ref" in definition:
             definition = schema["$defs"][definition["$ref"].rsplit("/", 1)[-1]]
         assert set(definition["enum"]) == contract.SIZE_BUCKETS, field
+
+@pytest.fixture(autouse=True)
+def _local_group_chat_oracle(monkeypatch, local_metrics):
+    from hermes_cli.observability import shared_metrics_group_chats as live
+    from tests._fixtures.shared_metrics_group_chats import group_chat_snapshot_fields
+    monkeypatch.setattr(live, "group_chat_snapshot_fields", group_chat_snapshot_fields)

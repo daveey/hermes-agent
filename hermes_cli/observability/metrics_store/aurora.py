@@ -5,8 +5,9 @@ A verified-import receipt activates this home; failures never reopen SQLite.
 """
 from __future__ import annotations
 
+from persistence.core.errors import StoreUnavailable, PersistenceError
+
 import json
-import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -28,14 +29,14 @@ def live_config(database_path: Path, *, home: Path | None = None):
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
-        raise sqlite3.OperationalError("unreadable shared metrics activation receipt") from None
+        raise StoreUnavailable("unreadable shared metrics activation receipt") from None
     config = primary_config(home)
     if config is None:
-        raise sqlite3.OperationalError("activated shared metrics requires Aurora primary configuration")
+        raise StoreUnavailable("activated shared metrics requires Aurora primary configuration")
     config = replace(config, scope="metrics-" + config.scope)
     if (not isinstance(receipt, dict) or type(receipt.get("version")) is not int
             or receipt["version"] != 1 or receipt.get("scope") != config.scope):
-        raise sqlite3.OperationalError("invalid shared metrics activation receipt")
+        raise StoreUnavailable("invalid shared metrics activation receipt")
     return config
 
 
@@ -43,7 +44,6 @@ class Connection(ScopedConnection):
     """Same scoped transaction protocol as cron, a separate schema and lock identity."""
 
     _ROOT = "/v1/stores/pg-schema/shared_metrics"
-    row_factory = sqlite3.Row
 
     def execute(self, sql, parameters=()):
         command = sql.strip().rstrip(";").upper()

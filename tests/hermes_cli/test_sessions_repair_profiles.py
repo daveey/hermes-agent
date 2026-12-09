@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from persistence.conversation.sessions import MAX_TITLE_LENGTH
-from persistence.sqlite.admin import SQLiteProfileRepairAdmin
+from tests._fixtures.persistence_sqlite.admin import SQLiteProfileRepairAdmin
 from persistence_assembly import open_persistence, open_profile_repair, profile_scope
 from tests.fixtures.storage_holder import api_binding_key, policy_key
 from tests.fixtures.storage_read import session_row, transcript_rows

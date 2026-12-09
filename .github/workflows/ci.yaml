@@ -516,9 +516,11 @@ jobs:
           ref: ${{ inputs.commit || github.sha }}
           sparse-checkout: |
             persistence
+            tests/_fixtures/persistence_sqlite
           sparse-checkout-cone-mode: true
       - name: Verify persistence package layout
         run: |
           test -f persistence/__init__.py
-          test -d persistence/sqlite
+          test -d tests/_fixtures/persistence_sqlite
+          test ! -d persistence/sqlite
           test -d persistence/aurora

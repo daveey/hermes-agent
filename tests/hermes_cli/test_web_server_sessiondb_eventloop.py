@@ -125,7 +125,7 @@ def test_session_rename_runs_writer_open_and_update_off_event_loop(monkeypatch, 
     authority's SQLite transaction runs off the event loop thread."""
     from types import SimpleNamespace
 
-    from persistence.sqlite.authority import _mutation as _mutations
+    from tests._fixtures.persistence_sqlite.authority import _mutation as _mutations
     from gateway.session_authority import LiveSession, SessionAuthority
     from gateway.session_contract import SessionActor
 

@@ -38,6 +38,10 @@ PROJECT_ROOT = Path(__file__).parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from tests._fixtures.persistence_backend import install as _install_test_backend
+
+_install_test_backend()
+
 from hermes_agent.compat.finder import Finder as _CompatFinder
 from hermes_agent.compat.moves import MOVES as _COMPAT_MOVES
 
@@ -103,7 +107,7 @@ def _hermes_home_points_at_production(value: str) -> bool:
         # ``%LOCALAPPDATA%\hermes``, and a dev shell exporting that path used to be honored as
         # "custom", pinning import-time paths (``tui_gateway.server._hermes_home``) to the live
         # install so the state.db guard tripped on every store-touching test (#112692).
-        from persistence.sqlite._state.guard import _real_platform_state_root
+        from tests._fixtures.persistence_sqlite._state.guard import _real_platform_state_root
 
         resolved = Path(value).expanduser().resolve()
         real_root = _real_platform_state_root() or (Path.home() / ".hermes").resolve()
@@ -142,7 +146,7 @@ if _HERMES_EXPORTED_TMP:
             del os.environ[_key]
     del os.environ[SCRATCH_DIR_MARKER_ENV]
 
-from persistence.sqlite._state.guard import _real_platform_state_root
+from tests._fixtures.persistence_sqlite._state.guard import _real_platform_state_root
 
 _real_test_root = _real_platform_state_root() or (Path.home() / ".hermes").resolve()
 _guarded_tmp_roots = [_real_test_root]
@@ -187,7 +191,7 @@ except AttributeError:
 # the child at the same moment the child lost the HERMES_HOME redirect.
 # HERMES_TEST_ISOLATION is OUR marker: exported here (before any test module
 # imports), inherited by every child by default, and honored by
-# persistence.sqlite._state.guard._running_under_pytest() as a test-context signal. A child
+# tests._fixtures.persistence_sqlite._state.guard._running_under_pytest() as a test-context signal. A child
 # that carries it and still resolves the production state.db fails hard.
 # Tests that legitimately need a child to look like a non-test process AND
 # open a real DB must export HERMES_STATE_DB_GUARD_BYPASS=1 in that child's
@@ -510,7 +514,7 @@ def _close_leaked_session_dbs():
     OOM-killed three times in one day.
 
     Rather than editing every test file, ``StoreHolder.__init__`` registers each
-    instance in ``persistence.sqlite._state.guard._test_instance_registry`` (a WeakSet,
+    instance in ``tests._fixtures.persistence_sqlite._state.guard._test_instance_registry`` (a WeakSet,
     populated only when the ``HERMES_TEST_ISOLATION`` marker is set — i.e.
     only under this suite). This teardown closes whatever the test left open.
     ``close()`` is idempotent (``self._conn`` is None afterwards) and also
@@ -521,7 +525,7 @@ def _close_leaked_session_dbs():
     were leaked by an earlier test in the same process) and the simpler
     close-everything sweep is what actually bounds the process.
 
-    Instances opened through ``persistence.sqlite._registry.acquire()`` are skipped:
+    Instances opened through ``tests._fixtures.persistence_sqlite._registry.acquire()`` are skipped:
     on those ``close()`` releases a refcount rather than closing, so a sweep
     would silently retire a shared generation that a wider-scoped fixture
     still holds. The registry owns that lifecycle (``close_all()``). A
@@ -543,7 +547,7 @@ def _close_leaked_session_dbs():
     if wait is not None:
         wait()
     try:
-        from persistence.sqlite._state.guard import _test_instance_registry as registry
+        from tests._fixtures.persistence_sqlite._state.guard import _test_instance_registry as registry
     except Exception:
         return
     if not registry:
@@ -727,7 +731,7 @@ def scratch_prune_spawns(monkeypatch):
 
 # ── Live state.db write guard ───────────────────────────────────────────────
 # Companion to the kanban guard above, for the MAIN state database.
-# ``persistence.sqlite._holder._ensure_test_isolation`` (the single choke point every
+# ``tests._fixtures.persistence_sqlite._holder._ensure_test_isolation`` (the single choke point every
 # store holder's construction goes through) refuses, under pytest, any DB
 # path that resolves inside the REAL Hermes root. This fixture wires the
 # test-side knobs:
@@ -742,7 +746,7 @@ def scratch_prune_spawns(monkeypatch):
 
 
 # The module that opens state.db keeps the guard knobs.
-_STATE_DB_GUARD_MODULES = ("persistence.sqlite._holder",)
+_STATE_DB_GUARD_MODULES = ("tests._fixtures.persistence_sqlite._holder",)
 
 
 @pytest.fixture(autouse=True)

@@ -9,6 +9,7 @@ Covers:
   - Backward compatibility with naive timestamps
 """
 
+
 import os
 import sys
 import pytest
@@ -16,6 +17,8 @@ from datetime import datetime, timedelta, timezone, UTC
 from unittest.mock import patch
 
 import hermes_time
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _reset_hermes_time_cache():

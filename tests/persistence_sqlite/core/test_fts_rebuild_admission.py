@@ -9,7 +9,7 @@ state.db (two documented production incidents, 2026-08-15 and 2026-08-23).
 The fix: every full structural rebuild entry point — ``rebuild_fts()``, the
 ``_init_schema`` trigger-repair rebuilds, and ``_recover_stale_fts`` — admits
 through one cross-process file lock (``fts_rebuild_admission`` in
-``persistence.sqlite._state.common``) and FAILS CLOSED: a process that cannot acquire the
+``tests._fixtures.persistence_sqlite._state.common``) and FAILS CLOSED: a process that cannot acquire the
 authority defers the rebuild instead of racing the holder. These tests use
 real spawned processes holding the real lock file, per the review contract
 on PR #93200 — the bug is cross-process ownership, so monkeypatched helpers
@@ -26,13 +26,13 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import retry_deferred_fts_recovery
-from persistence.sqlite._schema_ddl import FTS_STALE_KEY, _FTS_TRIGGERS
-from persistence.sqlite._state import common as state_common
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import rebuild_fts
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema import retry_deferred_fts_recovery
+from tests._fixtures.persistence_sqlite._schema_ddl import FTS_STALE_KEY, _FTS_TRIGGERS
+from tests._fixtures.persistence_sqlite._state import common as state_common
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import rebuild_fts
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="POSIX flock child-process harness"
@@ -249,9 +249,9 @@ class TestSchemaPathAdmission:
 _ORPHANING_HOLDER_SCRIPT = """
 import os, sys, time
 sys.path.insert(0, {repo!r})
-import persistence.sqlite._state.common
+import tests._fixtures.persistence_sqlite._state.common
 
-admission = persistence.sqlite._state.common.fts_rebuild_admission({db!r})
+admission = tests._fixtures.persistence_sqlite._state.common.fts_rebuild_admission({db!r})
 admitted = admission.__enter__()
 assert admitted is True
 pid = os.fork()
@@ -274,7 +274,7 @@ def _orphaned_fork_holder(db_path: Path):
     import signal
 
     script = _ORPHANING_HOLDER_SCRIPT.format(
-        repo=str(Path(state_common.__file__).parents[3]), db=str(db_path)
+        repo=str(Path(__file__).resolve().parents[3]), db=str(db_path)
     )
     proc = subprocess.Popen(
         [sys.executable, "-c", script], stdout=subprocess.PIPE, text=True
@@ -332,7 +332,7 @@ class TestOrphanedHolderStalenessBreak:
     @pytest.mark.live_system_guard_bypass
     def test_repair_lock_breaks_orphaned_holder(self, tmp_path, monkeypatch):
         """_cross_process_repair_lock shares the same staleness break."""
-        from persistence.sqlite._state import repair
+        from tests._fixtures.persistence_sqlite._state import repair
 
         monkeypatch.setattr(repair, "_REPAIR_LOCK_TIMEOUT_SECONDS", 0.5)
         db_path = tmp_path / "state.db"
@@ -340,11 +340,11 @@ class TestOrphanedHolderStalenessBreak:
 
         script = f"""
 import os, sys, time
-sys.path.insert(0, {str(Path(state_common.__file__).parents[3])!r})
+sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r})
 from pathlib import Path
-import persistence.sqlite._state.repair
+import tests._fixtures.persistence_sqlite._state.repair
 
-lock_cm = persistence.sqlite._state.repair._cross_process_repair_lock(Path({str(db_path)!r}))
+lock_cm = tests._fixtures.persistence_sqlite._state.repair._cross_process_repair_lock(Path({str(db_path)!r}))
 assert lock_cm.__enter__() is True
 pid = os.fork()
 if pid == 0:
@@ -362,7 +362,7 @@ os._exit(1)
         grandchild = int(proc.stdout.readline().strip().split()[1])
         proc.wait(timeout=10)
         try:
-            from persistence.sqlite._state import repair as state_repair
+            from tests._fixtures.persistence_sqlite._state import repair as state_repair
 
             with state_repair._cross_process_repair_lock(db_path) as holding:
                 assert holding is True
@@ -395,7 +395,7 @@ class TestNonContentionErrnoFailsFast:
         self, tmp_path, monkeypatch
     ):
         """Gateway-shaped: same StoreHolder stays open and retries after deferral."""
-        from persistence.sqlite import _schema
+        from tests._fixtures.persistence_sqlite import _schema
 
         monkeypatch.setattr(_schema, "_FTS_STALE_RETRY_SECONDS", 0.0)
         db_path = tmp_path / "state.db"
@@ -466,7 +466,7 @@ class TestNonContentionErrnoFailsFast:
         """Sibling site: the state.db repair lock shares the errno filter."""
         import fcntl
 
-        from persistence.sqlite._state import repair as state_repair
+        from tests._fixtures.persistence_sqlite._state import repair as state_repair
 
         monkeypatch.setattr(state_repair, "_REPAIR_LOCK_TIMEOUT_SECONDS", 30.0)
 
@@ -516,7 +516,7 @@ class TestDeferredFtsRetryInProcess:
     def test_retry_is_non_blocking_while_live_holder_and_backs_off(
         self, tmp_path, fast_timeout, monkeypatch
     ):
-        from persistence.sqlite import _schema
+        from tests._fixtures.persistence_sqlite import _schema
 
         db_path = tmp_path / "state.db"
         d = StoreHolder(db_path=db_path)
@@ -575,7 +575,7 @@ class TestDeferredFtsRetryInProcess:
         import threading
 
         import gateway.run as grun
-        from persistence.sqlite import _registry, _schema
+        from tests._fixtures.persistence_sqlite import _registry, _schema
 
         monkeypatch.setattr(_schema, "_FTS_STALE_RETRY_SECONDS", 0.0)
         db_path = tmp_path / "state.db"

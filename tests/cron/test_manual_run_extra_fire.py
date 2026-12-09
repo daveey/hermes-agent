@@ -4,6 +4,7 @@ Each test drives the real bookkeeping sequence a fire goes through (claim_job_fo
 claim_dispatch -> mark_job_run), the same calls the cronjob tool, the dashboard and the
 ticker make around the agent run.
 """
+
 from datetime import datetime, timedelta
 
 import pytest
@@ -21,6 +22,8 @@ from cron.jobs import (
     save_jobs,
     trigger_job,
 )
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

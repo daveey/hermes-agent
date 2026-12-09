@@ -7,12 +7,15 @@ use the notepad, and the `hermes cron notepad` CLI handler.
 
 from __future__ import annotations
 
+
 import argparse
 import importlib
 import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -90,15 +93,10 @@ class TestNotepadCrud:
         assert notepad.list_notes("job-1") == []
         assert notepad.get_note("job-2", "a") == "keep"
 
-    def test_clear_notepad_noop_without_db_file(self, notepad):
-        """Clearing a job that never used the notepad must not create the DB
-        (remove_job calls clear_notepad unconditionally)."""
-        assert notepad.clear_notepad("never-used") == 0
-        assert not notepad.NOTEPAD_FILE.exists()
 
 
 class TestNotepadProfileIsolation:
-    def test_profile_override_routes_writes_to_current_home(self, tmp_path):
+    def test_profile_override_routes_writes_to_current_home(self, tmp_path, monkeypatch):
         from hermes_constants import (
             reset_hermes_home_override,
             set_hermes_home_override,
@@ -111,6 +109,8 @@ class TestNotepadProfileIsolation:
         import_token = set_hermes_home_override(profile_a)
         try:
             importlib.reload(notepad_mod)
+            from tests.fixtures.cron_sqlite import install_cron_sqlite
+            install_cron_sqlite(monkeypatch)
         finally:
             reset_hermes_home_override(import_token)
 

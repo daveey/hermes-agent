@@ -14,9 +14,9 @@ from hermes_cli.plugins import get_plugin_manager
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from persistence import SessionId
 from persistence.authority.runtime import Delete, Sidebar
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session, get_session
 from tests.contracts._scopes import MEDIA_ROOT
 
 

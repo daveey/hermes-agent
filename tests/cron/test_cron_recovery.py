@@ -1,4 +1,7 @@
 """Terminal owner receipts recover delivery without replay or double bookkeeping."""
+
+import pytest
+
 import asyncio
 import json
 from types import SimpleNamespace
@@ -9,6 +12,8 @@ from gateway.session import SessionStore
 from gateway.session_authority import SessionAuthority
 from gateway.config import GatewayConfig
 from persistence_assembly import open_persistence, profile_scope
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_lost_ack_reconciles_frozen_delivery_once(tmp_path, monkeypatch):
@@ -93,7 +98,7 @@ def test_recovered_receipt_settles_the_departed_firers_execution_row(tmp_path, m
         job = jobs.create_job(prompt='original', schedule='every 1h', deliver='local')
         authority, db = _owner(tmp_path, monkeypatch)
         firer = subprocess.run([sys.executable, '-c', (
-            'import sys; from cron.executions import create_execution, mark_execution_running;'
+            'from tests.fixtures.cron_sqlite import install_cron_sqlite; install_cron_sqlite(); import sys; from cron.executions import create_execution, mark_execution_running;'
             f'r = create_execution({job["id"]!r}, source="direct"); mark_execution_running(r["id"]);'
             'print(r["id"])')], env={**os.environ, 'HERMES_HOME': str(tmp_path)},
             capture_output=True, text=True, check=True, timeout=60)

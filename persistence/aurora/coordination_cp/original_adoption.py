@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from ...sqlite.authority._local import binding_record, receipt_of, with_adopted_compression
+from persistence.authority.receipt_codec import binding_record, receipt_of, with_adopted_compression
 from .._worker_graph_rows import bad
 from .original_cells import OriginalObservation, scalar
 

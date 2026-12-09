@@ -2,10 +2,13 @@
 '⚠️ Cron ... failed' alert: the finalizer stamps ``failure_reason`` for the UI but keeps
 ``failed`` False, and the scheduler recognises the model-named explainer text."""
 
+
 import pytest
 
 from agent.turn_explainers import TurnExplainersMixin
 from cron.scheduler import _final_response_from_result
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class _AIAgent:

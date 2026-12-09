@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import json
 
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite.conversation._store.messages import append_message, archive_and_compact, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
-from persistence.sqlite.conversation._store.titles import set_session_title
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, archive_and_compact, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.titles import set_session_title
 from tests.contracts._scopes import profile_scope
 from tests.persistence_sqlite.conftest import profile_home, store_for
 

@@ -1,11 +1,14 @@
 """The ``inbox`` deliver target: it passes the scheduler's delivery preflight (filing needs no adapter),
 and the Desktop/Web default files only jobs that have a run session to file."""
+
 import json
 from types import SimpleNamespace
 
 import pytest
 
 from cron.scheduler_preflight import _preflight_check_delivery
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_preflight_lets_an_inbox_job_run():

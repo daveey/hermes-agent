@@ -17,15 +17,15 @@ class _Sink:
 async def test_cancel_during_the_terminal_commit_keeps_the_completed_snapshot(api):
     store = api._current_response_store()
     entered, release = threading.Event(), threading.Event()
-    real_put = store.put
+    real_publish = store.publish_response
 
-    def slow_put(response_id, data):
-        if data.get('response', {}).get('status') == 'completed':
+    def slow_publish(snapshot, *args, **kwargs):
+        if snapshot is not None and snapshot[1].get('response', {}).get('status') == 'completed':
             entered.set()
             release.wait(5)
-        return real_put(response_id, data)
+        return real_publish(snapshot, *args, **kwargs)
 
-    store.put = slow_put
+    store.publish_response = slow_publish
     stream = _ResponsesStream(api, _Sink(), response_id='resp_cancel', model='m', created_at=0,
                               conversation_history=[], user_message='hi', instructions=None,
                               conversation=None, store=True, session_id='s')

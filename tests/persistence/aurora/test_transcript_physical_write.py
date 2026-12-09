@@ -19,7 +19,7 @@ from persistence.aurora._messages import AuroraMessages
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from persistence.sqlite.conversation._store.messages import clear_messages
+from tests._fixtures.persistence_sqlite.conversation._store.messages import clear_messages
 from tests.persistence.aurora.test_binding_original_cells import tagged
 from tests.persistence.aurora.test_session_records_physical import row
 

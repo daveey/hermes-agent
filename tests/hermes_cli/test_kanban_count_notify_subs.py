@@ -10,14 +10,15 @@ notifier would skip a board that has a live subscription.
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_notify as kbn
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_notify as kbn
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 
 @pytest.fixture

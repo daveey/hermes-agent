@@ -3,9 +3,9 @@ import json
 import os
 
 from agent import kanban_turn_recovery as rec
-from gateway import session_kanban
-from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import connect_closing
+from tests._fixtures.kanban_sqlite import session_kanban
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite.kanban_db_connect import connect_closing
 
 FAILED = {"failed": True, "failure_retryable": True, "failure_reason": "timeout",
           "error": "stream died", "messages": [{"role": "user", "content": "first"}]}
@@ -78,3 +78,7 @@ def test_unprovable_claim_denies_retry_and_goal_continuation(tmp_path, monkeypat
 
     assert result["failed"] and len(agent.calls) == 1 and goal_calls == []
     assert session_kanban.worker_exit_code(path, context) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+
+
+from tests._fixtures import kanban_sqlite as kanban_oracle
+local_kanban_oracle = kanban_oracle.local_kanban_oracle

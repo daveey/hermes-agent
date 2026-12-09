@@ -1,8 +1,11 @@
 """The operator importer tolerates absent optional stores without creating them."""
 from __future__ import annotations
 
+from tests.fixtures import cron_sqlite as cron_sqlite_oracle
+
 import json
 import sqlite3
+from persistence.core.errors import StoreUnavailable
 
 import pytest
 
@@ -76,16 +79,16 @@ def test_catch_up_does_not_resurrect_pruned_deliveries(tmp_path, monkeypatch, st
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
     with sqlite3.connect(home / "cron" / "executions.db") as conn:
-        executions._initialize_schema(conn)
-        incidents._initialize_schema(conn)
+        cron_sqlite_oracle.executions_schema(conn)
+        cron_sqlite_oracle.incidents_schema(conn)
     source = home / "cron" / "deliveries.db"
     for path in (source, remote):
         with sqlite3.connect(path) as conn:
-            delivery_queue._initialize_schema(conn)
+            cron_sqlite_oracle.delivery_queue_schema(conn)
             if path == remote:
-                executions._initialize_schema(conn)
-                incidents._initialize_schema(conn)
-                notepad._initialize_schema(conn)
+                cron_sqlite_oracle.executions_schema(conn)
+                cron_sqlite_oracle.incidents_schema(conn)
+                cron_sqlite_oracle.notepad_schema(conn)
     tombstone_path = source if tombstone_home == "source" else remote
     if status is not None:
         with sqlite3.connect(tombstone_path) as conn:
@@ -114,7 +117,7 @@ def test_catch_up_does_not_resurrect_pruned_deliveries(tmp_path, monkeypatch, st
     def connect():
         conn = sqlite3.connect(remote)
         conn.row_factory = sqlite3.Row
-        return conn
+        return cron_sqlite_oracle.OracleConnection(conn)
     monkeypatch.setattr(delivery_queue, "_connect", connect)
     claimed = delivery_queue.claim_next()
     assert (claimed["execution_id"] if claimed else None) == (
@@ -136,15 +139,15 @@ def test_catch_up_reconciles_previously_imported_pending(
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
     with sqlite3.connect(home / "cron" / "executions.db") as conn:
-        executions._initialize_schema(conn)
-        incidents._initialize_schema(conn)
+        cron_sqlite_oracle.executions_schema(conn)
+        cron_sqlite_oracle.incidents_schema(conn)
     for path in (source, remote):
         with sqlite3.connect(path) as conn:
-            delivery_queue._initialize_schema(conn)
+            cron_sqlite_oracle.delivery_queue_schema(conn)
             if path == remote:
-                executions._initialize_schema(conn)
-                incidents._initialize_schema(conn)
-                notepad._initialize_schema(conn)
+                cron_sqlite_oracle.executions_schema(conn)
+                cron_sqlite_oracle.incidents_schema(conn)
+                cron_sqlite_oracle.notepad_schema(conn)
     with sqlite3.connect(source) as conn:
         conn.execute("INSERT INTO deliveries (execution_id,job_json,content,status,created_at) "
                      "VALUES ('old','{}','previously imported','pending','2026-01-01T00:00:00Z')")
@@ -196,7 +199,7 @@ def test_catch_up_reconciles_previously_imported_pending(
     def connect():
         conn = sqlite3.connect(remote)
         conn.row_factory = sqlite3.Row
-        return conn
+        return cron_sqlite_oracle.OracleConnection(conn)
     monkeypatch.setattr(delivery_queue, "_connect", connect)
     claimed = delivery_queue.claim_next()
     assert claimed["execution_id"] == ("healthy" if apply else "remote-only" if destination_terminal else "old")
@@ -264,7 +267,7 @@ def test_failure_after_reconciliation_rolls_back_delete_and_import(stores, monke
 
 def test_catch_up_requires_activation(stores):
     home, remote = stores
-    with pytest.raises(sqlite3.OperationalError, match="activation receipt"):
+    with pytest.raises(StoreUnavailable, match="activation receipt"):
         migration.migrate(home, catch_up=True, connection_factory=lambda _: sqlite3.connect(remote))
 
 

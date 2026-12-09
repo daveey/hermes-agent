@@ -178,7 +178,7 @@ def test_fresh_process_resume_restores_identical_full_prompt_without_callback(tm
             TEST_PHASE=phase,
         )
         proc = subprocess.run(
-            [sys.executable, "-c", child],
+            [sys.executable, "-m", "tests.fixtures.pytest_script", "-c", child],
             cwd=os.getcwd(),
             env=env,
             text=True,

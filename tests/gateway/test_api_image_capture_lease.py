@@ -35,7 +35,7 @@ async def test_api_image_survives_a_sweep_before_its_admission_commits(api, owne
                                    primary='older')
             collect_unheld_api_images(owner.persistence)
         return original(*args, **kwargs)
-    monkeypatch.setattr('persistence.sqlite.authority._admission_store.admit_session_input', admit_after_a_sweep)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_store.admit_session_input', admit_after_a_sweep)
     _, _, row = await admit_api_turn_async(api, session_id='newer', request_id='newer', user_message=_image(),
                                            conversation_history=[])
     media = row['payload']['api_turn_v1']['media']

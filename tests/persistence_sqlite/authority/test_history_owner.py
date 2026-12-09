@@ -1,6 +1,6 @@
 """``same_history_owner``: whether a chain member is history the authorizer of the chain's anchor controls."""
 
-from persistence.sqlite.authority._binding_history import same_history_owner
+from tests._fixtures.persistence_sqlite.authority._binding_history import same_history_owner
 from tests.fixtures.storage_seed import seed_session
 
 

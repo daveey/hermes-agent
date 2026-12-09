@@ -66,7 +66,7 @@ def cp(tmp_path,monkeypatch):
     state=SimpleNamespace(requests=[],reply=None)
     # Warm the original schema parser before the runtime SQL veto. Its compact
     # column cache is part of the oracle, not an Aurora evaluator.
-    from persistence.sqlite.conversation._store.portability import _compact_session_cols
+    from tests._fixtures.persistence_sqlite.conversation._store.portability import _compact_session_cols
     _compact_session_cols(tmp_path)
     home=tmp_path/'absent-owner'
     class Handler(BaseHTTPRequestHandler):

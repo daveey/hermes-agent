@@ -10,7 +10,7 @@ from hermes_cli.web_routers import profiles as profiles_router
 from hermes_cli.web_server_sessions import _open_session_db_at_path, _session_rows
 from persistence.conversation.sessions import NewSession
 from persistence.core.identity import SessionId
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
 
 
 def test_open_session_db_at_path_uses_aurora_without_local_state_db(physical_control_plane, monkeypatch):

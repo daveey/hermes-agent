@@ -196,7 +196,7 @@ async def test_lost_ack_restart_and_regrouped_batch_note_each_result_once(tmp_pa
     monkeypatch.undo()
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setattr('persistence.sqlite.authority.coordination.DELEGATION_CLAIM_STALE_SECONDS', -1.0)  # the dead owner's claim is reclaimable
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority.coordination.DELEGATION_CLAIM_STALE_SECONDS', -1.0)  # the dead owner's claim is reclaimable
     runner, authority = await _restart(tmp_path, monkeypatch, authority)
     from gateway.session_authority import SessionAuthority
     monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
@@ -239,7 +239,7 @@ async def test_executed_turn_stays_a_turn_after_lost_ack_detach_and_restart(tmp_
     assert [r['outcome'] for r in _admissions(authority, ref)] == ['completed']
     if producer == 'delegation':
         assert settled and settled[0][0] == 'complete', 'the acknowledgement was the step that got lost'
-        monkeypatch.setattr('persistence.sqlite.authority.coordination.DELEGATION_CLAIM_STALE_SECONDS', -1.0)  # the dead owner's claim is reclaimable
+        monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority.coordination.DELEGATION_CLAIM_STALE_SECONDS', -1.0)  # the dead owner's claim is reclaimable
 
     authority.sessions[ref.session_id].subscribers.clear()  # the viewer leaves
     runner, authority = await _restart(tmp_path, monkeypatch, authority)

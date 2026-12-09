@@ -1,4 +1,5 @@
 """Canonical gateway lifecycle refusals retry only when no submission was attempted."""
+
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
@@ -7,6 +8,8 @@ import pytest
 from cron import jobs, scheduler, scheduler_authority, unreachable_retry as retry
 from cron.scheduler_bookkeeping import finish_completed_run
 from hermes_cli.gateway_client import GatewayUnavailableError
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

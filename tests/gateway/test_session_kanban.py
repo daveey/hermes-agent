@@ -56,28 +56,45 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
         build_policy({'source': 'kanban', 'cwd': str(workspace)}, config)
 
 
-@pytest.mark.parametrize('mode', ['complete', 'timeout', 'rate_limit', 'billing', 'crash'])
-def test_real_dispatcher_lifecycle(tmp_path, mode):
-    import os
+def test_production_local_dispatcher_is_retired_before_any_engine_work(tmp_path):
+    """The external Aurora dispatcher owns lifecycle settlement, not the gateway.
+
+    Exercise the packaged public boundary in a fresh interpreter without pytest's
+    historical board oracle. Local claim/admission/result paths must not reopen it.
+    """
     import subprocess
     import sys
-    repo = Path(__file__).resolve().parents[2]
     from tests.gateway.fixtures.local_recovery_probe import child_env
     env = child_env()
-    env.update(HOME=str(tmp_path / 'home'), USERPROFILE=str(tmp_path / 'home'), HERMES_HOME=str(tmp_path / 'state'), PYTHONPATH=str(repo), KANBAN_PROBE_MODE=mode)
-    result = subprocess.run([sys.executable, str(Path(__file__).parent / 'fixtures' / 'kanban_owner_probe.py')],
-        env=env, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150, check=False)
+    env.update(HERMES_HOME=str(tmp_path / 'state'), PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+    code = """
+import asyncio
+import sqlite3
+from pathlib import Path
+from gateway import session_kanban as k
+from persistence.core.errors import AuthorityRefusal
+
+def veto(*args, **kwargs):
+    raise AssertionError('retired local admission acquired SQLite')
+sqlite3.connect = veto
+for operation in (
+    lambda: k.build_kanban_policy(None, {'board': 'owned'}, {}),
+    lambda: asyncio.run(k.run_task(None, {'board': 'owned'})),
+    lambda: k.worker_result(Path('owned.db'), {}),
+    lambda: k.bind_worker_context({'policy': {'kanban_json': '{"board":"owned"}'}}),
+):
+    try:
+        operation()
+    except AuthorityRefusal as exc:
+        assert str(exc) == 'local_kanban_retired', str(exc)
+    else:
+        raise AssertionError('local board execution remained enabled')
+assert not list(Path(__import__('os').environ['HERMES_HOME']).glob('**/*.db'))
+"""
+    result = subprocess.run([sys.executable, '-c', code], env=env,
+                            cwd=Path(__file__).resolve().parents[2], capture_output=True,
+                            text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
-    receipt = json.loads((tmp_path / 'state' / 'receipt.json').read_text())
-    print(json.dumps(receipt))
-    if mode != 'complete':
-        assert receipt['task_status'] == 'ready'
-        return
-    assert receipt['task_status'] == 'done' and receipt['source'] == 'kanban'
-    assert receipt['tools'] and receipt['task_context'] and receipt['skill_context'] and receipt['hook_effect']
-    assert receipt['admissions'] == 1 and receipt['retry_same_session']
-    assert receipt['goal_continuation'] and receipt['stable_prefix']
-    print(json.dumps(receipt))
 
 
 def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
@@ -147,3 +164,7 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
     assert calls == []
     with closing(connect(board='owned')) as conn:
         assert conn.execute("SELECT count(*) FROM task_events WHERE task_id=? AND kind='owner_admitted'", (task_id,)).fetchone()[0] == 0
+
+
+from tests._fixtures import kanban_sqlite as kanban_oracle
+local_kanban_oracle = kanban_oracle.local_kanban_oracle

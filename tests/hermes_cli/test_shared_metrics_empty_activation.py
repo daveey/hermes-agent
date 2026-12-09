@@ -7,6 +7,7 @@ import pytest
 
 from cron.storage.config import PrimaryConfig
 from hermes_cli.observability import shared_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
 from hermes_cli.observability.metrics_store import activate_empty as activation
 from hermes_cli.observability.metrics_store.aurora import receipt_path
 
@@ -15,7 +16,7 @@ from hermes_cli.observability.metrics_store.aurora import receipt_path
 def empty_home(tmp_path, monkeypatch):
     monkeypatch.setattr(shared_metrics, 'get_hermes_home', lambda: tmp_path)
     monkeypatch.setattr(shared_metrics, 'live_config', lambda path, **kwargs: None)
-    store = shared_metrics.SharedMetricsStore()
+    store = SharedMetricsStore()
     monkeypatch.setattr(activation, 'get_hermes_home', lambda: tmp_path)
     monkeypatch.setattr(activation, 'read_raw_config_readonly', lambda: {'telemetry': {'shared_metrics': {'enabled': False, 'send': False}}})
     monkeypatch.setattr(activation, 'primary_config', lambda home: PrimaryConfig('http://127.0.0.1:1', 'token', 'home-test'))
@@ -25,11 +26,12 @@ def empty_home(tmp_path, monkeypatch):
 def test_empty_snapshot_is_readonly_and_rejects_identity(empty_home):
     home, store = empty_home
     before = activation.data_fence(store.database_path)
-    assert activation.empty_snapshot(store.database_path)['telemetry_state'] == [('schema_version', '2')]
+    with pytest.raises(ValueError, match="offline full-history"):
+        activation.empty_snapshot(store.database_path)
     assert activation.data_fence(store.database_path) == before
     with sqlite3.connect(store.database_path) as connection:
         connection.execute("INSERT INTO telemetry_state VALUES ('install_id','private')")
-    with pytest.raises(ValueError, match='identity/latches'):
+    with pytest.raises(ValueError, match='offline full-history'):
         activation.empty_snapshot(store.database_path)
     assert not receipt_path(home).exists()
 

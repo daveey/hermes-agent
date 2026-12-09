@@ -16,7 +16,6 @@ import pytest
 from hermes_cli.observability import relay_shared_metrics
 from hermes_cli.observability import shared_metrics_contract as contract
 from hermes_cli.observability import shared_metrics_desktop as desktop
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from tui_gateway import server
 
 TODAY = "2026-09-27"
@@ -350,3 +349,11 @@ def test_a_visible_day_without_long_frames_still_counts_toward_the_rate(marks):
     _rpc("shared_metrics.desktop_long_frames", day="2026-09-26", visible_ms=10 * 60_000)
     assert _stored(contract.DESKTOP_LONG_FRAMES_METRIC) == [
         ("2026-09-26", {"frame_bucket": "none", "visible_minutes_bucket": "5m_to_30m"}, 1)]
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

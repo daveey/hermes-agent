@@ -23,7 +23,7 @@ import hermes_dir_acl
 import hermes_state
 import persistence
 import process_identity
-import sqlite_support
+from tests._fixtures import sqlite_support
 import storage_errors
 import storage_limits
 import storage_user_copy
@@ -261,10 +261,12 @@ def test_module_names_are_their_replacements(quiet, store):
     assert hermes_state.DeletedWalGenerationError is persistence.DeletedWalGeneration
     assert hermes_state.SessionResumeTooLargeError is ResumeTooLarge
     assert hermes_state.SessionExportTooLargeError is persistence.ExportTooLarge
-    for name in ("classify_persistence_error", "is_sqlite_lock_error", "is_malformed_db_error"):
+    for name in ("classify_persistence_error", "is_malformed_db_error"):
         assert getattr(hermes_state, name) is getattr(storage_errors, name)
+    assert hermes_state.is_sqlite_lock_error is storage_errors.is_lock_contention
     for name in ("apply_wal_with_fallback", "apply_database_pragmas"):
-        assert getattr(hermes_state, name) is getattr(sqlite_support, name)
+        with pytest.raises(AttributeError):
+            getattr(hermes_state, name)
     for name in ("get_hermes_home", "mkdir_under_hermes_home"):
         assert getattr(hermes_state, name) is getattr(hermes_constants, name)
     db_path = store_location(profile_scope())
@@ -276,7 +278,6 @@ def test_module_names_are_their_replacements(quiet, store):
 _MOVED = {
     "format_session_db_unavailable": storage_user_copy, "get_last_init_error": storage_user_copy,
     "holder_pid_checkable": process_identity, "make_user_dir": hermes_dir_acl,
-    "preflight_db_writability": sqlite_support, "read_only_db_uri": sqlite_support,
     "resolved_max_export_messages": storage_limits, "resolved_max_resume_messages": storage_limits,
 }
 
@@ -287,13 +288,10 @@ def test_the_moved_helpers_are_their_replacements(quiet):
 
 
 def test_the_backend_writer_and_read_pool_helpers_are_their_homes_objects(quiet):
-    from persistence.sqlite._state import readpool, write
-
-    for name in ("WriterMutexTimeout", "maintain_after_commit", "write_site", "writer_mutex_until"):
-        assert getattr(hermes_state, name) is getattr(write, name), name
-    from hermes_state import note_read_pool_exhausted
-
-    assert note_read_pool_exhausted is readpool.note_read_pool_exhausted
+    for name in ("WriterMutexTimeout", "maintain_after_commit", "write_site", "writer_mutex_until",
+                 "note_read_pool_exhausted", "preflight_db_writability", "read_only_db_uri"):
+        with pytest.raises(AttributeError):
+            getattr(hermes_state, name)
 
 
 def test_a_diverted_transcript_lands_in_the_profiles_sessions_folder(quiet):
@@ -501,7 +499,7 @@ def test_a_read_only_door_refuses_after_close(sole, tmp_path):
 
 
 def test_a_quarantined_store_is_not_opened_again_after_close(sole, tmp_path):
-    from persistence.sqlite._state.health import mark_storage_corrupt, reset_storage_state
+    from tests._fixtures.persistence_sqlite._state.health import mark_storage_corrupt, reset_storage_state
 
     sole.close()
     mark_storage_corrupt(tmp_path / "state.db", "seeded")

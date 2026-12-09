@@ -4,7 +4,7 @@ SQLite guards a WAL generation with per-PROCESS POSIX locks, so any raw ``open()
 ``state.db`` or ``-shm`` inside the holder (howtocorrupt.html §2.2) silently drops them; the next
 last-connection close anywhere then checkpoints and unlinks ``-wal``/``-shm`` and the holder
 sticky-halts with ``DeletedWalGenerationError`` (#109727, #110042, #110276, Desktop "chat fails
-after update"). ``persistence.sqlite._state.lockguard`` re-holds the same ranges as OFD locks that a stray
+after update"). ``tests._fixtures.persistence_sqlite._state.lockguard`` re-holds the same ranges as OFD locks that a stray
 close cannot cancel. Linux-only: the scenario needs ``/proc``-visible POSIX lock semantics.
 """
 
@@ -16,8 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
 from tests.persistence_sqlite.core._wal_generation import make_db, pin_wal, require_wal
 
 pytestmark = pytest.mark.platforms("linux")

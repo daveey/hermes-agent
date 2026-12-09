@@ -1,8 +1,13 @@
 """Creation is either armed normally or durably paused before registration."""
+
+import pytest
+
 import json
 
 from cron import jobs
 from tools import cronjob_tools
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_paused_creation_is_inert_until_operator_action(tmp_path, monkeypatch, make_cron_provider):

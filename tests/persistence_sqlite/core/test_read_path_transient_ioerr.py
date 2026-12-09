@@ -4,10 +4,10 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite import _holder
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite import _holder
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 _STATE = {"failures_left": 0, "attempts": 0, "fail_prefix": "SELECT"}  # module-level: the tracking factory subclasses _FlakyReads

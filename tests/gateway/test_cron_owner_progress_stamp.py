@@ -8,7 +8,14 @@ import asyncio
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 import cron.executions as executions_mod
+
+from tests.fixtures import cron_sqlite as _cron_oracle
+
+cron_sqlite = _cron_oracle.cron_sqlite
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 from tests.waiting import wait_until
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 

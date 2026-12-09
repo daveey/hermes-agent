@@ -503,7 +503,7 @@ while ad.active_count() and time.time() < deadline:
 print(r["delegation_id"])
 '''
     first = subprocess.run(
-        [sys.executable, "-c", producer], cwd=repo, env=env,
+        [sys.executable, "-m", "tests.fixtures.pytest_script", "-c", producer], cwd=repo, env=env,
         text=True, capture_output=True, timeout=15, check=True,
     )
     delegation_id = first.stdout.strip().splitlines()[-1]
@@ -519,7 +519,7 @@ evt = process_registry.completion_queue.get_nowait()
 print(json.dumps(evt, sort_keys=True))
 '''
     second = subprocess.run(
-        [sys.executable, "-c", consumer], cwd=repo, env=env,
+        [sys.executable, "-m", "tests.fixtures.pytest_script", "-c", consumer], cwd=repo, env=env,
         text=True, capture_output=True, timeout=15, check=True,
     )
     evt = json.loads(second.stdout.strip().splitlines()[-1])
@@ -534,11 +534,11 @@ assert ad.claim_completion_delivery({delegation_id!r}, 'acker')
 assert ad.complete_completion_delivery({delegation_id!r}, 'acker')
 '''
     subprocess.run(
-        [sys.executable, "-c", acker], cwd=repo, env=env,
+        [sys.executable, "-m", "tests.fixtures.pytest_script", "-c", acker], cwd=repo, env=env,
         text=True, capture_output=True, timeout=15, check=True,
     )
     probe = subprocess.run(
-        [sys.executable, "-c", "from terminal_backends.process_registry import process_registry; process_registry.restore_completions(); print(process_registry.completion_queue.qsize())"],
+        [sys.executable, "-m", "tests.fixtures.pytest_script", "-c", "from terminal_backends.process_registry import process_registry; process_registry.restore_completions(); print(process_registry.completion_queue.qsize())"],
         cwd=repo, env=env, text=True, capture_output=True, timeout=15, check=True,
     )
     assert probe.stdout.strip().splitlines()[-1] == "0"
@@ -1075,14 +1075,14 @@ dt.delegate_task(tasks=[{"goal": "fast member of the group task", "group": "g"},
 time.sleep(2.0)
 sys.stdout.flush(); os._exit(1)
 '''
-    subprocess.run([sys.executable, "-c", producer], cwd=repo, env=env, text=True, capture_output=True, timeout=30, check=False)
+    subprocess.run([sys.executable, "-m", "tests.fixtures.pytest_script", "-c", producer], cwd=repo, env=env, text=True, capture_output=True, timeout=30, check=False)
     consumer = r'''
 import json, queue
 from agent.subagents import background as ad
 q = queue.Queue(); ad.restore_undelivered_completions(q)
 print(json.dumps(q.get_nowait(), sort_keys=True))
 '''
-    second = subprocess.run([sys.executable, "-c", consumer], cwd=repo, env=env, text=True, capture_output=True,
+    second = subprocess.run([sys.executable, "-m", "tests.fixtures.pytest_script", "-c", consumer], cwd=repo, env=env, text=True, capture_output=True,
                             timeout=15, check=True)
     evt = json.loads(second.stdout.strip().splitlines()[-1])
     by_index = {r["task_index"]: r for r in evt["results"]}
@@ -1126,7 +1126,7 @@ dtd._finalize_child_results = held_finalize
 dt.delegate_task(tasks=[{"goal": "single background subagent"}], background=True, parent_agent=parent)
 time.sleep(600)
 '''
-    proc = subprocess.Popen([sys.executable, "-u", "-c", producer], cwd=repo, env=env,
+    proc = subprocess.Popen([sys.executable, "-u", "-m", "tests.fixtures.pytest_script", "-c", producer], cwd=repo, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 60
@@ -1143,7 +1143,7 @@ from agent.subagents import background as ad
 q = queue.Queue(); ad.restore_undelivered_completions(q)
 print(json.dumps(q.get_nowait(), sort_keys=True))
 '''
-    second = subprocess.run([sys.executable, "-u", "-c", consumer], cwd=repo, env=env, text=True,
+    second = subprocess.run([sys.executable, "-u", "-m", "tests.fixtures.pytest_script", "-c", consumer], cwd=repo, env=env, text=True,
                             capture_output=True, timeout=30, check=True)
     evt = json.loads(second.stdout.strip().splitlines()[-1])
     (entry,) = evt["results"]  # the finished child, not a fabricated "unknown"

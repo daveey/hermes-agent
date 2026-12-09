@@ -12,16 +12,17 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 from agent.deadline import poll_until
 from agent.redact import redact_sensitive_text
 from cron.executions import _owner_is_live, _process_start_time
+from cron.storage import connect_primary, transaction
+from cron.storage.connection import Connection
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 
@@ -36,7 +37,7 @@ MAX_TERMINAL_DELIVERIES = 1000
 DEFAULT_DELIVERY_WAIT_TIMEOUT_SECONDS = 300.0
 
 
-def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
+def _prune_terminal_unlocked(conn: Connection) -> None:
     """Redact terminal payloads and retain only bounded outcome metadata."""
     conn.execute(
         """UPDATE deliveries SET job_json='{}', content=''
@@ -86,86 +87,15 @@ def _path() -> Path:
     return queue_path()
 
 
-def _initialize_schema(conn: sqlite3.Connection) -> None:
-    from hermes_cli.sqlite_util import add_column_if_missing
-
-    # SQLite cannot widen a CHECK in place. Preserve all old rows atomically,
-    # including claimed sends, while admitting a distinct never-sent disposition.
-    for table in ("deliveries", "delivery_tombstones"):
-        row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-        if row and "'suppressed'" not in row[0]:
-            conn.execute("SAVEPOINT notification_disposition")
-            try:
-                conn.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
-                conn.execute(row[0].replace("'unknown'", "'unknown','suppressed'"))
-                conn.execute(f"INSERT INTO {table} SELECT * FROM {table}_old")
-                conn.execute(f"DROP TABLE {table}_old")
-                conn.execute("RELEASE notification_disposition")
-            except BaseException:
-                conn.execute("ROLLBACK TO notification_disposition")
-                conn.execute("RELEASE notification_disposition")
-                raise
-
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS deliveries (
-             execution_id TEXT PRIMARY KEY,
-             job_json TEXT NOT NULL,
-             content TEXT NOT NULL,
-             for_failure INTEGER NOT NULL DEFAULT 0,
-             status TEXT NOT NULL CHECK(status IN
-               ('pending','delivering','delivered','failed','unknown','suppressed')),
-             owner_process_id TEXT,
-             owner_pid INTEGER,
-             owner_started_at INTEGER,
-             created_at TEXT NOT NULL,
-             finished_at TEXT,
-             error TEXT
-           )"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS delivery_tombstones (
-             execution_id TEXT PRIMARY KEY,
-             terminal_status TEXT NOT NULL CHECK(terminal_status IN
-               ('delivered','failed','unknown','suppressed')),
-             finished_at TEXT
-           )"""
-    )
-    add_column_if_missing(
-        conn, "deliveries", "for_failure",
-        "for_failure INTEGER NOT NULL DEFAULT 0",
-    )
-
-
-def _connect() -> sqlite3.Connection:
-    # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
-    # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
-    # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
-    from hermes_cli.sqlite_util import open_db
-
-    path = _path()
-    from cron.storage import connect_primary
-
-    from cron.storage.fence import constructor
-
-    with constructor(path):
-        primary = connect_primary(path)
-        if primary is not None:
-            return primary
-        conn = open_db(path, db_label="cron/deliveries.db", synchronous_full=True, initialize=_initialize_schema)
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-    return conn
+def _connect() -> Connection:
+    return connect_primary(_path())
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
+def _transaction() -> Iterator[Connection]:
     # Pruning is done explicitly by the paths that create terminal
     # rows (_finish / recover_abandoned / _terminalize_wait_timeout);
     # read-only polls must not pay for a full-table UPDATE + COUNT.
-    from hermes_cli.sqlite_util import transaction
-
     with _lock, transaction(_connect()) as conn:
         yield conn
 
@@ -211,13 +141,13 @@ def enqueue(
     return dict(row)
 
 
-def _run_batch(conn: sqlite3.Connection, statements, *, read_only: bool = False):
+def _run_batch(conn: Connection, statements, *, read_only: bool = False):
     from cron.storage import run_batch
 
     return run_batch(conn, statements, read_only=read_only)
 
 
-def _run_one(conn: sqlite3.Connection, sql: str, parameters=(), *, read_only: bool = False):
+def _run_one(conn: Connection, sql: str, parameters=(), *, read_only: bool = False):
     return _run_batch(conn, [(sql, parameters)], read_only=read_only)[0]
 
 
@@ -255,18 +185,8 @@ def claim_next() -> Optional[dict]:
     # Fast read-only probe so idle ticks do not acquire the per-scope writer lock or
     # open an interactive transaction when the queue is empty.
     with _transaction() as conn:
-        from cron.storage.connection import Connection
-        if isinstance(conn, Connection):
-            # A <=2s observation may delay new work, never authorize a send:
-            # after a positive hint the locked fresh SELECT/CAS below still owns it.
-            pending = bool(conn.pending_delivery_keys())
-        else:
-            pending = _run_one(
-                conn,
-                "SELECT execution_id FROM deliveries WHERE status='pending' "
-                "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1",
-                read_only=True,
-            ).fetchone() is not None
+        # A positive observation is only a hint; the locked SELECT/CAS below owns the send.
+        pending = bool(conn.pending_delivery_keys())
     if not pending:
         return None
     pid = os.getpid()

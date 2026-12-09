@@ -19,6 +19,7 @@ Two-part fix under test here:
 
 from __future__ import annotations
 
+
 import subprocess
 import sys
 import time
@@ -28,6 +29,8 @@ import pytest
 
 import cron.scheduler as scheduler_mod
 from hermes_constants import hermes_home_key
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

@@ -14,11 +14,11 @@ drive the real guard function) and assert outcomes — no source reading.
 
 import pytest
 
-from persistence.sqlite._state import guard as state_guard
+from tests._fixtures.persistence_sqlite._state import guard as state_guard
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
-from persistence.sqlite import _holder
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite import _holder
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 import persistence_assembly
 
 # These probe the live-DB guard against the real root on purpose.

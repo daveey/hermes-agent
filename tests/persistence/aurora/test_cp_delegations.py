@@ -14,7 +14,7 @@ from persistence.authority.coordination import (
     DELEGATION_REPLAY_MAX_AGE_SECONDS, DELEGATION_RETENTION_SECONDS, DelegationRecovery, OwnerStamp, RecordedOwner,
 )
 from persistence.authority.subagents import SubagentLimits, SubagentRecovery, SubagentState, SubagentWrite
-from persistence.aurora._coordination import AuroraCoordination
+from tests.persistence.aurora.legacy._coordination import AuroraCoordination
 from persistence.aurora.coordination_cp.delegations import CPDelegations
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
 from persistence.core.errors import AuthorityRefusal, PersistenceError
@@ -203,9 +203,9 @@ def test_prune_sql_affinity_and_ascii_numeric_coercion(cp, monkeypatch, did, raw
 
 
 def test_prune_caps_match_actual_legacy(cp, monkeypatch):
-    monkeypatch.setattr('persistence.aurora._coordination.DELEGATION_MAX_RETAINED_TERMINAL', 4)
+    monkeypatch.setattr('tests.persistence.aurora.legacy._coordination.DELEGATION_MAX_RETAINED_TERMINAL', 4)
     monkeypatch.setattr('persistence.aurora.coordination_cp.delegations.DELEGATION_MAX_RETAINED_TERMINAL', 4)
-    monkeypatch.setattr('persistence.aurora._coordination.DELEGATION_MAX_DURABLE_PENDING', 2)
+    monkeypatch.setattr('tests.persistence.aurora.legacy._coordination.DELEGATION_MAX_DURABLE_PENDING', 2)
     monkeypatch.setattr('persistence.aurora.coordination_cp.delegations.DELEGATION_MAX_DURABLE_PENDING', 2)
     for i in range(9):
         cp.snapshot['ledger']['delegations'].append(delegation(str(i)))

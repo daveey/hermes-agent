@@ -1,4 +1,5 @@
 """Real cron router/queue with local transport doubles; no external network."""
+
 import asyncio
 import threading
 from types import SimpleNamespace
@@ -8,6 +9,8 @@ import pytest
 from cron import delivery_queue, scheduler
 from cron.scheduler_delivery import _deliver_result
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

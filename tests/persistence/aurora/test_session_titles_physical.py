@@ -20,8 +20,8 @@ from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.conversation.sessions import TitleSource
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation._store import titles
-from persistence.sqlite.conversation.sessions import session_record
+from tests._fixtures.persistence_sqlite.conversation._store import titles
+from persistence.conversation.session_records import session_record
 from tests.persistence.aurora import test_session_records_physical as original
 from tests.persistence.aurora.test_session_hydration_physical import prompt
 

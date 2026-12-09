@@ -161,26 +161,16 @@ def test_secondary_local_session_adapter_does_not_count_as_messaging(tmp_path, m
         db.close()
 
 
-def test_kanban_busy_skips_sqlite_when_aurora_owns_kanban(tmp_path, monkeypatch):
-    """Aurora-owned kanban never scans local kanban.db; non-Aurora scans stay read-only."""
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_retired_local_kanban_does_not_hold_gateway_open(tmp_path, monkeypatch, enabled):
+    """Retained local files are not runnable work, regardless of old selector flags."""
+    import sqlite3
     from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-
+    path = tmp_path / "kanban.db"
+    path.write_bytes(b"retained legacy bytes")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
-    monkeypatch.delenv("HERMES_AURORA_KANBAN", raising=False)
-    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
-    monkeypatch.delenv("HERMES_CONTROL_PLANE_URL", raising=False)
-    monkeypatch.delenv("HERMES_AURORA_CP_URL", raising=False)
-
-    conn = kbc.connect()
-    try:
-        kb.create_task(conn, title="pending local work", assignee="worker")
-    finally:
-        conn.close()
-
-    assert run_idle_exit._kanban_busy() == "kanban work on board default"
-
-    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
-    monkeypatch.setattr(kb, "list_boards", lambda **_kw: (_ for _ in ()).throw(AssertionError("scanned local boards")))
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", enabled)
+    monkeypatch.setattr(kb, "list_boards", lambda **kw: pytest.fail("scanned retired boards"))
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("opened local board"))
     assert run_idle_exit._kanban_busy() is None
+    assert path.read_bytes() == b"retained legacy bytes"

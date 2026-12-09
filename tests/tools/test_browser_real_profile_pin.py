@@ -12,6 +12,11 @@ Invariants under test:
 """
 import json
 
+import pytest
+from tests._fixtures import external_sqlite as _external_oracles
+external_sqlite_oracles = _external_oracles.external_sqlite_oracles
+pytestmark = pytest.mark.usefixtures("external_sqlite_oracles")
+
 from tests.browser.test_browser_real_profile import _auth_db
 
 

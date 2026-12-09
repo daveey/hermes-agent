@@ -1,4 +1,6 @@
 """Observation rollout is read-only and falls back only on an absent route."""
+
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
 import io
 import json
 import sqlite3
@@ -31,7 +33,7 @@ def test_cron_observe_fallback_only_for_old_cp(monkeypatch, status):
         assert len(calls) == 2
         assert json.loads(calls[1].data)['read_only'] is True
     else:
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(StoreUnavailable):
             connection.pending_delivery_keys()
         assert len(calls) == 1
     assert calls[0].headers['X-hermes-store-scope'] == 'scope-a'

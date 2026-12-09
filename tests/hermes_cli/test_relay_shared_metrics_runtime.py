@@ -16,19 +16,17 @@ from hermes_cli import lifecycle, plugins
 from agent import relay_runtime
 from hermes_cli.observability import relay_shared_metrics
 from hermes_cli.plugins import PluginManager
-
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
 
 class _Request:
     def __init__(self, headers: dict[str, Any], content: dict[str, Any]) -> None:
         self.headers = headers
         self.content = content
 
-
 class _ToolExecutionResult:
     def __init__(self, result: Any, annotation: Any = None) -> None:
         self.result = result
         self.annotation = annotation
-
 
 class _Relay:
     def __init__(self) -> None:
@@ -214,9 +212,7 @@ class _Relay:
     def _flush(self) -> None:
         self.events.append(("subscribers.flush",))
 
-
 _EXPORT_WORKER = "hermes-shared-metrics-flush"
-
 
 def _join_export_workers() -> None:
     """Task/session exports run on a background worker; wait for it before reading the store."""
@@ -225,9 +221,10 @@ def _join_export_workers() -> None:
             worker.join(timeout=10)
             assert not worker.is_alive()
 
-
 @pytest.fixture
 def direct_runtime(tmp_path, monkeypatch):
+    from tests._fixtures.local_stores import install_metrics
+    install_metrics(monkeypatch)
     fake = _Relay()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
     monkeypatch.setattr(relay_runtime, "_load_nemo_relay", lambda: fake)
@@ -245,7 +242,6 @@ def direct_runtime(tmp_path, monkeypatch):
     yield fake
     relay_shared_metrics._reset_for_tests()
     relay_runtime._reset_for_tests()
-
 
 @pytest.fixture
 def real_binding_runtime(tmp_path, monkeypatch):
@@ -265,7 +261,6 @@ def real_binding_runtime(tmp_path, monkeypatch):
     yield relay
     relay_shared_metrics._reset_for_tests()
     relay_runtime._reset_for_tests()
-
 
 def test_direct_runtime_records_without_enabling_a_plugin(direct_runtime, tmp_path):
     base = {
@@ -514,7 +509,6 @@ def test_direct_runtime_records_without_enabling_a_plugin(direct_runtime, tmp_pa
     assert metrics["hermes.task_cost.count"]["dimensions"]["api_calls_bucket"] == "1"
     assert metrics["hermes.task_cost.count"]["dimensions"]["tool_calls_bucket"] == "1"
 
-
 def test_real_binding_drives_lifecycle_aggregation_export_and_snapshot(
     real_binding_runtime,
     tmp_path,
@@ -663,7 +657,6 @@ def test_real_binding_drives_lifecycle_aggregation_export_and_snapshot(
     )
     lifecycle.finalize_session(session_id=cancelled["session_id"])
 
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     _join_export_workers()
     root = tmp_path / "hermes-home" / "telemetry" / "shared_metrics"
@@ -810,13 +803,11 @@ def test_real_binding_drives_lifecycle_aggregation_export_and_snapshot(
     ):
         assert canary not in serialized_analytics
 
-
 def test_real_binding_correlates_plugin_approval_denial_to_tool_metric(
     real_binding_runtime,
     tmp_path,
     monkeypatch,
 ):
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
     from approval import gate as approval
     from approval import prompt as approval_prompt
     from approval import context as approval_context
@@ -916,7 +907,6 @@ def test_real_binding_aggregates_tool_and_approval_timeouts(
     real_binding_runtime,
     tmp_path,
 ):
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     assert real_binding_runtime._native is not None
     base = {
@@ -1268,7 +1258,6 @@ def test_managed_config_cannot_override_shared_metrics_consent(
 def test_disabling_shared_metrics_stops_collection_and_shutdown_export(
     tmp_path, monkeypatch
 ):
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     fake = _Relay()
     profile = tmp_path / "profile"
@@ -2789,7 +2778,6 @@ def test_real_binding_concurrent_task_close_skips_pop_under_sibling_scope(
 
 
 def _stored_counters(tmp_path) -> dict[str, list[dict[str, Any]]]:
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     root = tmp_path / "hermes-home" / "telemetry" / "shared_metrics"
     by_metric: dict[str, list[dict[str, Any]]] = {}
@@ -2869,7 +2857,6 @@ def test_install_snapshot_is_daily_and_carries_only_bucketed_counts(
 
 
 def _stored_values(tmp_path, metric: str) -> list[tuple[dict[str, Any], int]]:
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     root = tmp_path / "hermes-home" / "telemetry" / "shared_metrics"
     return [
@@ -2904,7 +2891,6 @@ def test_user_named_providers_and_models_never_reach_counters(direct_runtime, tm
     """A custom endpoint's name (``custom:<key>``), its model id and loopback-server models read
     ``custom``; shipped providers and their public model ids stay readable."""
     from hermes_cli.observability import shared_metrics_events as events
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     events.record_setup_completed(surface="cli", provider="custom:acme-secret-llm")
     events.record_model_switch(from_provider="custom:acme-secret-llm", to_provider="lmstudio", surface="cli")
@@ -2931,7 +2917,6 @@ def test_milestone_install_age_is_the_subscriber_profile_not_the_relay_thread(tm
     import sqlite3 as _sqlite3
     import time
 
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
     from hermes_cli.observability.shared_metrics_subscriber import SharedMetricsSubscriber
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -2984,7 +2969,6 @@ def test_token_usage_is_summed_per_model_and_auxiliary_task(direct_runtime, tmp_
 
 
 def test_recovered_rows_report_saved_only_once_the_store_holds_them(real_binding_runtime, monkeypatch):
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     row = ("hermes.process.exit", {"crash_class": "none", "exit_kind": "killed", "process_kind": "gateway"})
     real_store_write = SharedMetricsStore.record_counter
@@ -3038,3 +3022,11 @@ def test_finite_cli_runs_report_their_own_entrypoint(direct_runtime, tmp_path, m
         ("background", "cli", "1"), ("interactive", "cli", "1"), ("interactive", "desktop", "1"),
         ("one_shot", "cli", "1"),
     ]
+
+from tests._fixtures import local_stores as store_fixtures
+
+local_metrics = store_fixtures.local_metrics
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

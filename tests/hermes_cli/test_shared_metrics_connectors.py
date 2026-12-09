@@ -10,7 +10,6 @@ import pytest
 
 from hermes_cli import lifecycle
 from hermes_cli.observability import shared_metrics_contract as contract
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_connectors import tool_batch_fields
 
 from tests.hermes_cli.test_relay_shared_metrics import _schema_validator
@@ -265,3 +264,11 @@ def test_a_package_with_each_new_row_validates_against_the_v4_schema(tmp_path, m
     _schema_validator().validate(package)
     assert {metric["name"] for metric in package["metrics"]} >= {
         contract.TOOL_SEARCH_METRIC, contract.TOOL_BATCH_METRIC, contract.CONNECTOR_CHAIN_METRIC}
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

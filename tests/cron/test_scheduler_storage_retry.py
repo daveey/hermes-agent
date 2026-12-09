@@ -7,6 +7,7 @@ or a job whose pre-run script already ran, must never be re-run automatically. K
 from ``test_scheduler.py`` (over its FILE_LINES cap).
 """
 
+
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +20,8 @@ from cron.scheduler_bookkeeping import finish_completed_run
 from gateway import session_cron
 from hermes_constants import get_hermes_home
 from tests.cron.test_scheduler import _run_owned_job
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 _CALL = {"id": "call-1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
 _PRE_TOOL = [

@@ -143,6 +143,11 @@ def login(client, issuer, actor):
 
 
 def probe(tmp_path):
+    from tests.fixtures.pytest_process import call_fixture
+    return call_fixture(lambda: _probe(tmp_path))
+
+
+def _probe(tmp_path):
     root = Path(__file__).resolve().parents[3]
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700)

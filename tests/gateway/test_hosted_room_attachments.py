@@ -406,7 +406,7 @@ def test_uncommitted_expiry_and_disband_grace_release_deduplicated_blob(tmp_path
 
 def test_new_upload_reclaims_expired_uncommitted_quota_without_restart(tmp_path, monkeypatch):
     now = [100.0]
-    monkeypatch.setattr("persistence.sqlite.gateway.hosted_room_attachments.MAX_ROOM_ATTACHMENT_BYTES", len(PNG))
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.gateway.hosted_room_attachments.MAX_ROOM_ATTACHMENT_BYTES", len(PNG))
     store = HostedRoomAttachmentStore(
         storage_handle(tmp_path),
         clock=lambda: now[0],
@@ -454,14 +454,14 @@ def test_integrity_check_rejects_tampering_and_symlink_replacement(tmp_path):
 
 
 def test_room_and_gateway_quotas_are_bounded(tmp_path, monkeypatch):
-    monkeypatch.setattr("persistence.sqlite.gateway.hosted_room_attachments.MAX_ROOM_ATTACHMENT_BYTES", len(PNG))
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.gateway.hosted_room_attachments.MAX_ROOM_ATTACHMENT_BYTES", len(PNG))
     room_limited = HostedRoomAttachmentStore(storage_handle(tmp_path / "room"))
     _put(room_limited)
     with pytest.raises(AttachmentQuotaError, match="room"):
         _put(room_limited, upload_id="upload-2")
 
     monkeypatch.undo()
-    monkeypatch.setattr("persistence.sqlite.gateway.hosted_room_attachments.MAX_GATEWAY_BLOB_BYTES", len(PNG))
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.gateway.hosted_room_attachments.MAX_GATEWAY_BLOB_BYTES", len(PNG))
     gateway_limited = HostedRoomAttachmentStore(storage_handle(tmp_path / "gateway"))
     _put(gateway_limited)
     with pytest.raises(AttachmentQuotaError, match="gateway"):

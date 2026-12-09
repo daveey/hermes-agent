@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import shutil
 
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite import _registry as registry
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite import _registry as registry
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 from session_retention import run_auto_prune_and_vacuum
 from tests.contracts._scopes import MEDIA_ROOT
 

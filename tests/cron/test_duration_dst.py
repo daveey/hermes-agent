@@ -1,11 +1,14 @@
 """Duration schedules measure elapsed time, including across UTC offset changes."""
 
+
 from datetime import datetime, timedelta, timezone, UTC
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from cron import jobs
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(params=[

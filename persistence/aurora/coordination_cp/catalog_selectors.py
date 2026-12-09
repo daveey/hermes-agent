@@ -11,7 +11,7 @@ import re
 from ...conversation.sessions import SessionRecencyEntry
 from ...core.errors import AuthorityRefusal
 from ...core.identity import SessionId
-from ...sqlite.conversation.sessions import session_record
+from persistence.conversation.session_records import session_record
 from .._worker_graph_rows import bad
 from .json_extract import extract
 from .original_cells import scalar

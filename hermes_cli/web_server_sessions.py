@@ -313,7 +313,6 @@ _MUTATION_REFUSAL_STATUS = {'permission_denied': 403, 'profile_mismatch': 403, '
 async def _mutate_session_request(request, profile, session_id, *, request_id,
                                   expected_revision, operation, payload, expected_generation=None):
     """Resolve the authenticated principal and owner; never open a second writer."""
-    import sqlite3
     from fastapi import HTTPException
     from gateway.session_contract import SessionRef
     from gateway.session_mutations import mutate_session
@@ -359,7 +358,7 @@ async def _mutate_session_request(request, profile, session_id, *, request_id,
         raise HTTPException(status_code=409, detail='session_busy') from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except (sqlite3.Error, TransientStoreError, PermanentStoreError, StoreUnavailable) as exc:
+    except (TransientStoreError, PermanentStoreError, StoreUnavailable) as exc:
         raise HTTPException(status_code=503, detail='storage_unavailable') from exc
 
 
@@ -395,7 +394,6 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     owned store is refused by name instead. Explicit mutation APIs get the profile's
     shared writer.
     """
-    import sqlite3
     from contextlib import ExitStack
 
     from fastapi import HTTPException
@@ -462,9 +460,7 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     except StoreReplaced:
         raise
     except (PersistenceError, UnicodeDecodeError) as exc:
-        cause = exc.__cause__
-        if isinstance(exc, CorruptStoreError) and (
-                not isinstance(cause, sqlite3.DatabaseError) or is_malformed_db_error(cause)):
+        if isinstance(exc, CorruptStoreError):
             # Same structured 503 the analytics routers publish (``corrupt_store_as_status``): a
             # corrupt image names the repair (`hermes doctor`), never a generic "schema unavailable".
             from hermes_cli.web_routers._common import corrupt_store_status

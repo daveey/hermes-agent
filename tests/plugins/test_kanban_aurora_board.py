@@ -250,21 +250,16 @@ def test_done_filter_cache_and_zero_total(board_env, cp_http, no_sqlite):
     assert queries[0]["current_step_key"] == ["step"]
 
 
-@pytest.mark.parametrize("limit,expected", [(None, 80), (0, 85), (1, 1)])
-def test_local_board_done_limit_matches_remote_contract(board_env, cp_http, monkeypatch, limit, expected):
-    client, _ = board_env
+@pytest.mark.parametrize("limit", [None, 0, 1])
+def test_disabled_board_history_refuses_local_backend(board_env, cp_http, no_sqlite, monkeypatch, limit):
+    client, home = board_env
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
-    with kbc.connect() as conn:
-        conn.executemany(
-            "INSERT INTO tasks (id, title, status, created_at, completed_at) VALUES (?, 'history', 'done', 1, ?)",
-            [(f"t_{i:04d}", i + 1) for i in range(85)],
-        )
-        conn.commit()
+    retained = home / "kanban.db"
+    retained.write_bytes(b"retained history")
     response = client.get(URL, params={} if limit is None else {"done_limit": limit})
-    assert [row["id"] for row in columns(response)["done"]] == [f"t_{i:04d}" for i in reversed(range(85))][:expected]
-    assert response.json()["done_total"] == 85
-    assert response.json()["done_truncated"] is (expected < 85)
+    assert response.status_code == 503
     assert cp_http.calls == []
+    assert retained.read_bytes() == b"retained history"
 
 
 def test_delete_boundary_and_mutable_status_priority_do_not_skip_tail(board_env, cp_http, no_sqlite):
@@ -500,27 +495,25 @@ def test_rendered_board_cache_isolates_cp_endpoints(board_env, cp_http, no_sqlit
 
 
 @pytest.mark.parametrize("selection", ["pin", "explicit", "active", "scoped"])
-def test_local_selector_keeps_real_sqlite_board(board_env, cp_http, monkeypatch, selection):
+def test_local_selectors_refuse_retired_board(board_env, cp_http, no_sqlite, monkeypatch, selection):
     client, home = board_env
-    monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
-    kb.create_board("scratch")
-    with kb.scoped_current_board("scratch"):
-        with kbc.connect() as conn:
-            conn.execute("INSERT INTO tasks (id, title, status, created_at) VALUES ('t_local', 'local', 'todo', 1)")
-            conn.commit()
-    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    retained = home / "kanban/boards/scratch/kanban.db"
+    retained.parent.mkdir(parents=True)
+    (retained.parent / "board.json").write_text('{"slug": "scratch"}')
+    retained.write_bytes(b"retained local board")
     if selection == "pin":
-        monkeypatch.setenv("HERMES_KANBAN_DB", str(home / "kanban/boards/scratch/kanban.db"))
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(retained))
     elif selection == "active":
         monkeypatch.setenv("HERMES_KANBAN_BOARD", "scratch")
     params = {"board": "scratch"} if selection == "explicit" else {}
     if selection == "scoped":
         with kb.scoped_current_board("scratch"):
-            out = columns(client.get(URL, params=params))
+            response = client.get(URL, params=params)
     else:
-        out = columns(client.get(URL, params=params))
-    assert [row["id"] for row in out["todo"]] == ["t_local"]
+        response = client.get(URL, params=params)
+    assert response.status_code == 503
     assert cp_http.calls == []
+    assert retained.read_bytes() == b"retained local board"
 
 
 @pytest.mark.parametrize("kind", ["direct", "symlink", "hardlink"])
@@ -540,30 +533,28 @@ def test_default_db_identity_alias_routes_remote(board_env, cp_http, no_sqlite, 
     assert columns(client.get(URL))["ready"][0]["id"] == "t_remote"
 
 
-def test_explicit_default_keeps_existing_pin_precedence(board_env, cp_http, monkeypatch):
+def test_explicit_default_cannot_reopen_pinned_local_board(board_env, cp_http, no_sqlite, monkeypatch):
     client, home = board_env
-    monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
-    kb.create_board("scratch")
-    path = kb.kanban_db_path(board="scratch")
-    with kbc.connect(board="scratch") as conn:
-        conn.execute("INSERT INTO tasks (id, title, status, created_at) VALUES ('t_local', 'local', 'todo', 1)")
-        conn.commit()
-    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(path))
+    retained = home / "kanban/boards/scratch/kanban.db"
+    retained.parent.mkdir(parents=True)
+    (retained.parent / "board.json").write_text('{"slug": "scratch"}')
+    retained.write_bytes(b"retained local board")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(retained))
     cp_http.cards = [card("t_remote")]
     assert columns(client.get(URL, params={"board": "default"}))["ready"][0]["id"] == "t_remote"
     cp_http.calls.clear()
     with kb.pin_first_board_resolution():
-        assert columns(client.get(URL, params={"board": "default"}))["todo"][0]["id"] == "t_local"
+        assert client.get(URL, params={"board": "default"}).status_code == 503
     assert cp_http.calls == []
+    assert retained.read_bytes() == b"retained local board"
     assert not (home / "kanban.db").exists()
 
 
-def test_disabled_feature_retains_default_sqlite(board_env, cp_http, monkeypatch):
-    client, _ = board_env
+def test_disabled_feature_refuses_instead_of_opening_retained_board(board_env, cp_http, no_sqlite, monkeypatch):
+    client, home = board_env
     monkeypatch.setenv("HERMES_AURORA_KANBAN", "0")
-    with kbc.connect() as conn:
-        conn.execute("INSERT INTO tasks (id, title, status, created_at) VALUES ('t_local', 'local', 'todo', 1)")
-        conn.commit()
-    assert columns(client.get(URL))["todo"][0]["id"] == "t_local"
+    retained = home / "kanban.db"
+    retained.write_bytes(b"retained local board")
+    assert client.get(URL).status_code == 503
     assert cp_http.calls == []
+    assert retained.read_bytes() == b"retained local board"

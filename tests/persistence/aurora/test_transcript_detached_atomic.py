@@ -10,8 +10,9 @@ import pytest
 from persistence.aurora._messages import AuroraMessages
 from persistence.conversation.messages import DelegationDelivery
 from persistence.core.errors import PersistenceError,TurnLeaseLost
-from persistence.sqlite.conversation._store import detached_results as original
-from persistence.sqlite.conversation._store import messages,rules
+from tests._fixtures.persistence_sqlite.conversation._store import detached_results as original
+from tests._fixtures.persistence_sqlite.conversation._store import messages
+from persistence.conversation import message_rules as rules
 from tests.persistence.aurora import test_transcript_replace_physical as helpers
 
 cp=helpers.cp

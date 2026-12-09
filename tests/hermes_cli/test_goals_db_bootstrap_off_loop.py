@@ -51,7 +51,7 @@ def _clean_cache(monkeypatch):
 def _patch_sessiondb(monkeypatch, cls=_RecordingDB):
     # goals.py acquires through the store registry (shared writer per home); patch its
     # construction seam. Every test runs on its own HERMES_HOME, so no two tests share a fake.
-    from persistence.sqlite import _registry
+    from tests._fixtures.persistence_sqlite import _registry
 
     monkeypatch.setattr(_registry, "_open_holder", lambda path: cls(db_path=path))
 

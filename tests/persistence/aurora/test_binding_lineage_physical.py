@@ -11,8 +11,9 @@ from persistence.aurora._base import Context
 from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX, local_lineage_owner, local_conversation_ids
-from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from tests._fixtures.persistence_sqlite.conversation._store.local import local_lineage_owner, local_conversation_ids
+from persistence.authority.metadata_keys import LEGACY_PREFIX
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
 

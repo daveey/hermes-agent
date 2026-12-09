@@ -6,6 +6,7 @@ that sender positively reports nothing was sent (``retryable`` on its result dic
 (the request left, no reply came back) or a partial multi-chunk send must not queue: the redelivery
 sweep would post the report a second time (#153474 review).
 """
+
 import asyncio
 import sys
 import threading
@@ -20,6 +21,8 @@ from gateway.config import GatewayConfig, Platform
 from gateway.delivery import DeliveryRouter, DeliverySendError, DeliveryTarget
 from gateway.platforms.base import SendResult
 from persistence_assembly import profile_scope
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

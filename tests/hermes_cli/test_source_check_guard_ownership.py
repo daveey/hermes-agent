@@ -62,7 +62,7 @@ def test_inflight_downgrade_probes_die_with_their_caller(tmp_path):
         fake_git.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(blocker))}\n",
                             encoding="utf-8")
         fake_git.chmod(0o755)
-    owner = subprocess.Popen([sys.executable, "-c", caller, str(home), *map(str, roots)])
+    owner = subprocess.Popen([sys.executable, "-m", "tests.fixtures.pytest_script", "-c", caller, str(home), *map(str, roots)])
     processes = []
 
     def alive(proc):

@@ -19,10 +19,10 @@ from pathlib import Path
 import pytest
 
 import persistence
-from persistence.sqlite._holder import StoreHolder
-import sqlite_support
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures import sqlite_support
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def pin_wal(monkeypatch) -> None:
@@ -106,14 +106,14 @@ _GATEWAY_CHILD = textwrap.dedent(
     repo, hermes_home, db_path = sys.argv[1], sys.argv[2], sys.argv[3]
     sys.path.insert(0, repo)
     os.environ["HERMES_HOME"] = hermes_home
-    import sqlite_support
+    from tests._fixtures import sqlite_support
     if sqlite_support.is_sqlite_wal_reset_vulnerable():
         sqlite_support.is_sqlite_wal_reset_vulnerable = lambda version_info=None: False
     sqlite_support.resolve_journal_mode = lambda: "wal"
-    from persistence.sqlite._holder import StoreHolder
-    from persistence.sqlite._state.errors import DeletedWalGenerationError
-    from persistence.sqlite.conversation._store.messages import append_message
-    from persistence.sqlite.conversation._store.sessions import create_session
+    from tests._fixtures.persistence_sqlite._holder import StoreHolder
+    from tests._fixtures.persistence_sqlite._state.errors import DeletedWalGenerationError
+    from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+    from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
     def emit(**e):
         sys.stdout.write(json.dumps(e) + "\\n"); sys.stdout.flush()

@@ -144,3 +144,10 @@ def test_per_profile_isolation(tmp_path):
         b.close()
 
 
+
+import tests._fixtures.local_stores as _local_projects_fixtures
+local_projects = _local_projects_fixtures.local_projects
+
+@pytest.fixture(autouse=True)
+def _local_projects_oracle(local_projects):
+    pass

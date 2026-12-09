@@ -14,7 +14,7 @@ from datetime import datetime
 from ...authority.bindings import SessionBinding, local_session_id
 from ...conversation.sessions import BOUNDARY_END_REASONS
 from ...core.errors import AuthorityRefusal
-from ...sqlite.authority._local import binding_record
+from persistence.authority.receipt_codec import binding_record
 from . import origin_baseline, origin_observation, origin_reconciliation, origin_source
 from .binding_rows import raw_get
 from .origin_routing import select as select_routes
@@ -91,7 +91,7 @@ def _closure(cut, owner, sid, frozen=None):
     # markers as permission. Legacy identity is the sole allowed extra marker.
     allowed = {origin_source.POLICY_PREFIX + sid}
     if binding.legacy_session_id is not None:
-        from .._bindings import _legacy_record_matches
+        from .._coordination_payloads import _legacy_record_matches
         legacy_key = origin_source.LEGACY_PREFIX + sid
         if not _legacy_record_matches(raw_get(graph, legacy_key), session_id=sid,
                 profile_id=binding.profile_id, principal_id=binding.principal_id, legacy_session_id=sid):

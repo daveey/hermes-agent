@@ -483,8 +483,7 @@ def test_fresh_process_cold_owner_and_receipt_recovery(tmp_path):
     env = dict(os.environ, HERMES_HOME=str(home))
 
     def run(phase, sid=''):
-        completed = subprocess.run([sys.executable, '-c',
-            'import runpy,sys; sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")',
+        completed = subprocess.run([sys.executable, '-m', 'tests.fixtures.pytest_script',
             str(script), str(home), phase, sid], cwd=root, env=env,
             capture_output=True, text=True, timeout=60, check=True)
         return json.loads(completed.stdout.splitlines()[-1])

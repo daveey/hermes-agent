@@ -10,12 +10,13 @@ import copy
 from session_rules.turns import TYPED_ASK, _DB_PERSISTED_MARKER, is_content_blank, message_uid_or_none
 
 from ...conversation.messages import BatchAppendProgress, BatchAppendResult, RowUids
-from ...sqlite.conversation import messages as public
-from ...sqlite.conversation._store import messages as original, transcript_repair as repair
-from ...sqlite.conversation._store.identity import _fill_missing_tool_call_uids, _restore_row_identity
-from ...sqlite.conversation._store.rules import CANONICAL_ROW, DB_ROW_SNAPSHOT, RESTORED_FROM_STORE
+
+
+from persistence.conversation.transcript.identity import _fill_missing_tool_call_uids, _restore_row_identity
+from persistence.conversation.message_rules import CANONICAL_ROW, DB_ROW_SNAPSHOT, RESTORED_FROM_STORE
 from .transcript_edit import run
 from .transcript_rows import affinity, guards, increment, insert, staged_identity, visible
+from persistence.conversation.transcript import codec as row_codec, records as record_rules, repair as repair_rules, rows as row_rules
 
 
 def logical(rows, role, uid):
@@ -28,7 +29,7 @@ def addressed(rows, row_id, role):
     if row is None or row['role']!=role:return None
     if int(row['active'] or 0)==1 or row['display_identity'] is None:return row
     clones=[r for r in rows if r['active']==1 and r['role']==role and r['id']!=row_id
-            and all(r[k]==row[k] for k in ('display_identity','timestamp',*repair._REPAIR_COLUMNS))]
+            and all(r[k]==row[k] for k in ('display_identity','timestamp',*repair_rules._REPAIR_COLUMNS))]
     return clones[0] if len(clones)==1 else row
 
 
@@ -49,7 +50,7 @@ def rewrite(state,sid,row,serialized):
     except (ValueError,TypeError):stale=False
     if stale:metadata=edit(metadata,removes=(TYPED_ASK,))
     old=dict(row)
-    row.update({k:serialized[k] for k in repair._OWNED_COLUMNS},display_metadata=metadata)
+    row.update({k:serialized[k] for k in repair_rules._OWNED_COLUMNS},display_metadata=metadata)
     affinity(row)
     # Both UPDATE OF triggers fire even if some assigned values are unchanged.
     state.sessions[sid]['transcript_revision']=increment(state.sessions[sid]['transcript_revision'],2)
@@ -72,9 +73,9 @@ def rewrite(state,sid,row,serialized):
 
 
 def restored(msg,stored,serialize):
-    from ...sqlite.conversation._store.rules import _PERSIST_AFTER_ADMISSION_INTERRUPT
-    return stored and not msg.get(_PERSIST_AFTER_ADMISSION_INTERRUPT) and repair._same_as_stored(
-        msg,stored,serialize,original._encode_content,original._decode_content)
+    from persistence.conversation.message_rules import _PERSIST_AFTER_ADMISSION_INTERRUPT
+    return stored and not msg.get(_PERSIST_AFTER_ADMISSION_INTERRUPT) and repair_rules._same_as_stored(
+        msg,stored,serialize,row_rules._encode_content,row_rules._decode_content)
 
 
 def repair_existing(state,sid,msg,row,expected,serialize,decode):
@@ -83,14 +84,14 @@ def repair_existing(state,sid,msg,row,expected,serialize,decode):
     msg['_row_id']=row['id'];_fill_missing_tool_call_uids(row,msg)
     canonical=None;adopt=hand_back=False
     if isinstance(expected,str):
-        adopt=repair.transcript_row_snapshot(row)!=expected
+        adopt=repair_rules.transcript_row_snapshot(row)!=expected
         if not adopt:
             serialized=serialize(msg,float(row['timestamp']))
             if serialized['token_count'] is None:serialized['token_count']=row['token_count']
-            if any(row[k]!=serialized[k] for k in repair._OWNED_COLUMNS):rewrite(state,sid,row,serialized)
+            if any(row[k]!=serialized[k] for k in repair_rules._OWNED_COLUMNS):rewrite(state,sid,row,serialized)
             hand_back=True
-    elif role=='assistant' and is_content_blank(original._decode_content(row['content'])):
-        content=original._encode_content(msg.get('content'))
+    elif role=='assistant' and is_content_blank(row_rules._decode_content(row['content'])):
+        content=row_rules._encode_content(msg.get('content'))
         if content!=row['content']:
             old_identity=row['display_identity']
             row['content']=content;affinity(row)
@@ -100,14 +101,14 @@ def repair_existing(state,sid,msg,row,expected,serialize,decode):
                     if peer is not row and visible(peer) and peer['display_identity']==old_identity:
                         peer['display_identity']=peer['display_order']=None
         state.sessions[sid]['transcript_revision']=increment(state.sessions[sid]['transcript_revision'],1)
-    elif role=='assistant':canonical=dict(content=original._decode_content(row['content']),_content_only=True)
+    elif role=='assistant':canonical=dict(content=row_rules._decode_content(row['content']),_content_only=True)
     if hand_back:
-        missing={k:row[k] for k in repair._LIVE_MISSING_METADATA if msg.get(k) is None}
+        missing={k:row[k] for k in repair_rules._LIVE_MISSING_METADATA if msg.get(k) is None}
         if any(v is not None for v in missing.values()):
             decoded=decode(row)
             canonical={k:decoded[k] for k in missing if k in decoded}|dict(_metadata_only=True)
     msg['timestamp']=row['timestamp'];_restore_row_identity(row,msg)
-    msg[DB_ROW_SNAPSHOT]=repair.transcript_row_snapshot(row)
+    msg[DB_ROW_SNAPSHOT]=repair_rules.transcript_row_snapshot(row)
     if adopt:canonical=decode(row)
     if canonical:msg[CANONICAL_ROW]=canonical
     else:msg.pop(CANONICAL_ROW,None)
@@ -118,8 +119,8 @@ def resolve(state,sid,items):
     candidates={message_uid_or_none(m) for m in items if m.get(RESTORED_FROM_STORE) is True
                 and not isinstance(m.get('_row_id'),int) and not isinstance(m.get(DB_ROW_SNAPSHOT),str)}
     durable={uid:[r for r in rows if r['active']==1 and r['message_uid']==uid] for uid in candidates if uid}
-    serialize=lambda m,t:original._serialized_message_row(None,sid,m,t)
-    decode=lambda r:original._decoded_repair_row(None,r)
+    serialize=lambda m,t:row_rules._serialized_message_row(None,sid,m,t)
+    decode=lambda r:row_rules._decoded_repair_row(None,r)
     fresh=[]
     for msg in items:
         row_id=msg.get('_row_id');role=msg.get('role','unknown');expected=msg.get(DB_ROW_SNAPSHOT)
@@ -140,18 +141,18 @@ def resolve(state,sid,items):
     for msg in items:
         if msg.get(RESTORED_FROM_STORE) and msg.get(_DB_PERSISTED_MARKER) and '_row_id' not in msg:
             row=logical(rows,msg['role'],message_uid_or_none(msg))
-            msg.update(_row_id=row['id'],timestamp=row['timestamp'],**{DB_ROW_SNAPSHOT:repair.transcript_row_snapshot(row)})
+            msg.update(_row_id=row['id'],timestamp=row['timestamp'],**{DB_ROW_SNAPSHOT:repair_rules.transcript_row_snapshot(row)})
             _restore_row_identity(row,msg)
     return count
 
 
 def append_batch(ctx,sid,messages,*,turn_lease_holder=None,chunk_rows=None,turn_lease_ttl_seconds=300.):
     ctx.require_writable()
-    items=[public._message_dict(m) for m in messages]
+    items=[record_rules._message_dict(m) for m in messages]
     chunks=[items]
     if chunk_rows is not None and len(items)>chunk_rows:
         index={}
-        for msg in items:original._stamp_tool_call_uids(msg,original._parse_tool_calls(msg.get('tool_calls')),index)
+        for msg in items:row_rules._stamp_tool_call_uids(msg,row_codec._parse_tool_calls(msg.get('tool_calls')),index)
         chunks=[items[start:start+chunk_rows] for start in range(0,len(items),chunk_rows)]
     # Preparation is host-side and stable across proven-conflict recomputation.
     # Do not pre-stamp repair rows: the current stored identity owns those rows.
@@ -164,7 +165,7 @@ def append_batch(ctx,sid,messages,*,turn_lease_holder=None,chunk_rows=None,turn_
                 guards(state,sid,holder=turn_lease_holder,ttl=turn_lease_ttl_seconds)
                 detached=copy.deepcopy(chunk)
                 count=resolve(state,sid,detached)
-                return public._row_outcomes(detached,count),detached
+                return record_rules._row_outcomes(detached,count),detached
             outcomes,detached=run(ctx,sid,reduce)
             committed.extend(outcomes)
             for msg,stored in zip(chunk,detached,strict=True):msg.update(stored)

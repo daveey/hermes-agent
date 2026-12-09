@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite import _holder
-from persistence.sqlite import _registry as registry
-from persistence.sqlite._holder import _READ_BUSY_TIMEOUT_S, StoreHolder, set_token_delta_applier
+from tests._fixtures.persistence_sqlite import _holder
+from tests._fixtures.persistence_sqlite import _registry as registry
+from tests._fixtures.persistence_sqlite._holder import _READ_BUSY_TIMEOUT_S, StoreHolder, set_token_delta_applier
 
 
 @pytest.fixture(autouse=True)
@@ -261,7 +261,7 @@ class TestReadOnlyHolder:
 
 class TestOpenFailureLatch:
     def test_a_failed_open_is_the_last_open_failure_the_notice_names(self, db_path, monkeypatch):
-        from persistence.sqlite._state import guard as hermes_state_guard
+        from tests._fixtures.persistence_sqlite._state import guard as hermes_state_guard
         import storage_user_copy
 
         monkeypatch.setattr(storage_user_copy, "_last_init_error", None)

@@ -142,7 +142,8 @@ class Frames:
 
 @contextlib.contextmanager
 def client(home, env, route):
-    argv = ['-m', 'tui_gateway.entry'] if route == 'stdio' else [str(Path(__file__).with_name('admission_transport_child.py'))]
+    argv = (['-m', 'tests.fixtures.pytest_module', 'tui_gateway.entry'] if route == 'stdio'
+            else ['-m', 'tests.fixtures.pytest_script', str(Path(__file__).with_name('admission_transport_child.py'))])
     with (home / 'client.log').open('w') as errors:
         proc = subprocess.Popen([sys.executable, *argv], cwd=home, env=env, text=True,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
@@ -213,7 +214,7 @@ def test_cli_ctrl_c_stop_does_not_judge(transport):
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(home)
-        os.execve(sys.executable, [sys.executable, '-m', 'hermes_cli.main', 'chat'], env)
+        os.execve(sys.executable, [sys.executable, '-m', 'tests.fixtures.pytest_gateway_client', 'hermes_cli.main', 'chat'], env)
     output, done = bytearray(), threading.Event()
 
     def read():

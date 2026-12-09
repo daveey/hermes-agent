@@ -7,8 +7,9 @@ def test_keep_passed_fences_reports_a_walk_it_could_not_pin(store):
     import json
     from functools import partial
     from gateway.session_api import api_generation_id
-    from persistence.sqlite.authority._runtime_retirement import keep_passed_fences
-    from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX, retire_routes
+    from tests._fixtures.persistence_sqlite.authority._runtime_retirement import keep_passed_fences
+    from persistence.authority.metadata_keys import RETIRED_PREFIX
+    from tests._fixtures.persistence_sqlite.conversation._store.retirement import retire_routes
     derive = partial(api_generation_id, 'root-x')
     passed = ['root-x', derive(1)]
     store.holder()._execute_write(lambda conn: retire_routes(conn, passed, expiring=passed))

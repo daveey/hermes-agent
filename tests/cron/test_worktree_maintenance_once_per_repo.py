@@ -5,12 +5,15 @@ checkout; each prune pass ends in a footprint probe that used to ``du`` the enti
 (millions of node_modules inodes) even when the tree count alone decided the warning.
 """
 
+
 import logging
 import os
 import stat
 import subprocess
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _git_repo(path):

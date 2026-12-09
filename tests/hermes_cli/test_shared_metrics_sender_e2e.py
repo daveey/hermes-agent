@@ -15,7 +15,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_sender import SharedMetricsSender
 
 INSTALL_ID = "12a73e97-4de9-4766-830d-9ca1192c0420"
@@ -87,7 +86,7 @@ def store(tmp_path):
     from hermes_cli.observability.shared_metrics_sender import (
         reconcile_send_consent,
     )
-    from hermes_cli.sqlite_util import write_txn
+    from tests._fixtures.sqlite_util import write_txn
 
     with built._connection() as connection:
         with write_txn(connection):
@@ -252,3 +251,12 @@ class TestRealTransport:
             ).fetchone()
         assert state == "pending"
         assert error
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

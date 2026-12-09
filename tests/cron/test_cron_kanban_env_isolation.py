@@ -28,10 +28,17 @@ is left completely untouched.
 
 from __future__ import annotations
 
+
 import os
 import threading
 
 import pytest
+
+# Explicit historical local-board consumer; production uses Aurora only.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)
@@ -361,7 +368,7 @@ def test_dispatcher_grants_only_the_assigned_worker_scope(tmp_path, monkeypatch)
     import json
     from pathlib import Path
     import sys
-    from hermes_cli import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
     from hermes_cli.kanban_db_dispatch import _default_spawn
 
@@ -377,6 +384,7 @@ def test_dispatcher_grants_only_the_assigned_worker_scope(tmp_path, monkeypatch)
     root = str(Path(__file__).resolve().parents[2])
     worker.write_text(
         f"#!{sys.executable}\nimport sys, os, json;sys.path.insert(0, {root!r})\n"
+        "import pytest; from tests._fixtures.kanban_sqlite import install; install(pytest.MonkeyPatch())\n"
         "from tools.kanban_tools import _handle_complete, heartbeat_current_worker_from_env\n"
         "beat=heartbeat_current_worker_from_env()\n"
         f"result=json.loads(_handle_complete({{'summary':'assigned worker'}}));result['beat']=beat\n"

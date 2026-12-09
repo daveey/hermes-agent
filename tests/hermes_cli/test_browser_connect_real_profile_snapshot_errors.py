@@ -11,6 +11,12 @@ import sqlite3
 
 import pytest
 
+from tests._fixtures import external_sqlite as _external_oracles
+external_sqlite_oracles = _external_oracles.external_sqlite_oracles
+
+# Explicit legacy contract only; production engine refusal has separate coverage.
+pytestmark = pytest.mark.usefixtures("external_sqlite_oracles")
+
 import hermes_cli.browser_connect as bc
 
 _LOCKED = ("Login Data", "Login Data For Account", "Web Data")

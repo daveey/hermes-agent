@@ -6,7 +6,7 @@ import pytest
 def worker_store(holder, scope, outbox):
     """A ``RuntimeSessionStore`` whose RPC is the owner's receipt transaction on *holder*."""
     from agent.runtime_session_store import RuntimeSessionStore
-    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 
     return RuntimeSessionStore(lambda method, **p: mutate_worker_execution(holder, **p), scope, outbox)
 
@@ -14,9 +14,9 @@ def worker_store(holder, scope, outbox):
 def setup_store(persistence, tmp_path):
     """``(holder, RuntimeSessionStore, scope)`` for a compute worker on session ``owned`` (cwd ``/reserved``,
     profile ``fixture``) beside a ``foreign`` session."""
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-    from persistence.sqlite.conversation._store.sessions import create_session
-    from persistence.sqlite.workers._executions import register_worker_execution
+    from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+    from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+    from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
 
     holder = persistence.holder()
     create_session(holder, 'owned', 'cli', cwd='/reserved', profile_name='fixture')
@@ -30,9 +30,9 @@ def setup_store(persistence, tmp_path):
 @pytest.fixture
 def worker(backend, scope_a, tmp_path):
     """``(backend store, RuntimeSessionStore)`` for a registered compute worker execution on session ``owned``."""
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-    from persistence.sqlite.conversation._store.sessions import create_session
-    from persistence.sqlite.workers._executions import register_worker_execution
+    from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+    from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+    from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
 
     persistence = backend.open(scope_a)
     holder = persistence.holder()

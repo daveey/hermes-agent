@@ -8,6 +8,7 @@ import pytest
 
 from cron.storage.config import PrimaryConfig
 from hermes_cli.observability import shared_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
 from hermes_cli.observability.metrics_store import activate_empty as activation, aurora
 from hermes_cli.observability.metrics_store.handoff import admission
 
@@ -19,12 +20,17 @@ def homes(tmp_path, monkeypatch):
     monkeypatch.setattr(activation, 'get_hermes_home', lambda: tmp_path)
     config = PrimaryConfig('http://127.0.0.1:1', 'token', 'home-test')
     monkeypatch.setattr(aurora, 'primary_config', lambda home: config)
-    store = shared_metrics.SharedMetricsStore()
     destination = tmp_path / 'destination.sqlite3'
-    shared_metrics.SharedMetricsStore(destination)
+    SharedMetricsStore(destination)
     connect = sqlite3.connect
-    monkeypatch.setattr(shared_metrics, 'AuroraConnection', lambda config: connect(destination))
-    monkeypatch.setattr(activation, 'Connection', lambda config: connect(destination))
+    def remote(config):
+        conn = connect(destination)
+        conn.row_factory = sqlite3.Row
+        return conn
+    monkeypatch.setattr(shared_metrics, 'AuroraConnection', remote)
+    monkeypatch.setattr(activation, 'Connection', remote)
+    publish(tmp_path)
+    store = shared_metrics.SharedMetricsStore()
     return tmp_path, store, destination
 
 
@@ -55,25 +61,18 @@ def test_retained_store_reselects_and_never_reopens_source(homes, monkeypatch):
         assert connection.execute('SELECT count(*) FROM consent_marks').fetchone()[0] == 1
 
 
-def test_catchup_merges_latest_clock_without_regressing_primary(homes):
-    _, store, destination = homes
+def test_existing_local_clock_requires_offline_migration(homes):
+    _, store, _destination = homes
+    store.database_path.write_bytes(b"retired-source")
+    before = store.database_path.read_bytes()
     config = PrimaryConfig('http://127.0.0.1:1', 'token', 'metrics-home-test')
-    with sqlite3.connect(store.database_path) as connection:
-        connection.execute("INSERT INTO consent_marks VALUES ('obs','2026-12-04T01:00:00Z')")
-    activation.copy_empty_state(store.database_path, config)
-    with sqlite3.connect(store.database_path) as connection:
-        connection.execute("UPDATE consent_marks SET stamp='2026-12-04T01:00:10Z'")
-    activation.copy_empty_state(store.database_path, config)
-    with sqlite3.connect(destination) as connection:
-        assert connection.execute('SELECT stamp FROM consent_marks').fetchone()[0] == '2026-12-04T01:00:10Z'
-        connection.execute("UPDATE consent_marks SET stamp='2026-12-04T01:00:20Z'")
-    activation.copy_empty_state(store.database_path, config)
-    with sqlite3.connect(destination) as connection:
-        assert connection.execute('SELECT stamp FROM consent_marks').fetchone()[0] == '2026-12-04T01:00:20Z'
+    with pytest.raises(ValueError, match="offline full-history"):
+        activation.copy_empty_state(store.database_path, config)
+    assert store.database_path.read_bytes() == before
 
 
 def test_inflight_connection_blocks_handoff_and_waiter_reselects(homes):
-    home, store, _ = homes
+    home, store, destination = homes
     entered, release, attempted = threading.Event(), threading.Event(), threading.Event()
 
     def writer():
@@ -85,7 +84,7 @@ def test_inflight_connection_blocks_handoff_and_waiter_reselects(homes):
     def activate():
         attempted.set()
         with admission(home):
-            with sqlite3.connect(store.database_path) as connection:
+            with sqlite3.connect(destination) as connection:
                 assert connection.execute('SELECT count(*) FROM consent_marks').fetchone()[0] == 1
             publish(home)
 
@@ -94,7 +93,7 @@ def test_inflight_connection_blocks_handoff_and_waiter_reselects(homes):
         assert entered.wait(10)
         pending_flip = pool.submit(activate)
         assert attempted.wait(10)
-        assert not aurora.receipt_path(home).exists()
+        assert aurora.receipt_path(home).exists()
         release.set()
         pending_writer.result(10)
         pending_flip.result(10)

@@ -18,8 +18,8 @@ from persistence.aurora._sessions import AuroraSessions
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.core.errors import PersistenceError
-from persistence.sqlite._schema_ddl import SCHEMA_SQL, DEFERRED_INDEX_SQL
-from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_SQL, DEFERRED_INDEX_SQL
+from tests._fixtures.persistence_sqlite.conversation.sessions import SQLiteSessionRepository
 from tests.persistence.aurora.test_binding_original_cells import tagged
 
 _SQLITE=sqlite3.connect

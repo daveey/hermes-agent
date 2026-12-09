@@ -1,9 +1,12 @@
 """Tests for cron job context_from feature (issue #5439 Option C)."""
 
+
 import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 

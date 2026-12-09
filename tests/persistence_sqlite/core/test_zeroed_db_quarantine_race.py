@@ -10,9 +10,9 @@ import os
 import threading
 from pathlib import Path
 
-from persistence.sqlite._state import repair as repair_module
-from persistence.sqlite import _holder
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state import repair as repair_module
+from tests._fixtures.persistence_sqlite import _holder
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 
 
 def test_preflight_cannot_observe_db_mid_quarantine(tmp_path, monkeypatch):

@@ -37,6 +37,7 @@ Design notes
   ``_running_job_ids`` with no future ever installed.
 """
 
+
 import time
 from datetime import datetime, timezone, UTC
 from unittest.mock import patch
@@ -44,6 +45,8 @@ from unittest.mock import patch
 import pytest
 
 import cron.scheduler as sched
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

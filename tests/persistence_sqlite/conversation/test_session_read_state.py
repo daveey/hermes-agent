@@ -2,8 +2,8 @@ import time
 
 import pytest
 
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, list_sessions_rich, set_session_read
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, list_sessions_rich, set_session_read
 
 
 @pytest.fixture

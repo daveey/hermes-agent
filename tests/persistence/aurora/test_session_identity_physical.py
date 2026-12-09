@@ -9,7 +9,7 @@ import pytest
 from persistence.aurora._lineage import AuroraLineage
 from persistence.aurora._sessions import AuroraSessions
 from persistence.core.errors import PersistenceError, StoreUnavailable
-from persistence.sqlite.conversation._store import compression, core, messages, sessions
+from tests._fixtures.persistence_sqlite.conversation._store import compression, core, messages, sessions
 from tests.persistence.aurora import test_binding_original_cells as original
 
 original_cp = original.cp

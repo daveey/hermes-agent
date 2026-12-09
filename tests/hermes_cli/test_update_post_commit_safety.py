@@ -186,20 +186,15 @@ def _run_completion(tmp_path: Path, mode: str, *, sqlite: str | None = None) -> 
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("sqlite, safe", [("3.46.1", False), ("3.53.1", True)])
-def test_unsafe_sqlite_runtime_keeps_exit_zero_but_vetoes_topology_migration(tmp_path, sqlite, safe):
+@pytest.mark.parametrize("sqlite", ["3.46.1", "3.53.1"])
+def test_retired_sqlite_version_does_not_veto_aurora_topology_migration(tmp_path, sqlite):
     summary = _run_completion(tmp_path, f"sqlite-{sqlite}", sqlite=sqlite)
     # Committed code: success and exit 0 either way.
     assert summary["code"] == 0, summary["output"]
     assert summary["outcome"] == "success"
-    if safe:
-        assert summary["followups"] == []
-        assert summary["migration_entered"] is True
-    else:
-        # The unsafe runtime is a visible, owed step — and it must still veto the migration.
-        assert f"SQLite ({sqlite})" in summary["output"]
-        assert summary["followups"] == ["sqlite_runtime"]
-        assert summary["migration_entered"] is False
+    assert summary["followups"] == []
+    assert summary["migration_entered"] is True
+    assert "sqlite_runtime" not in summary["output"]
 
 
 @pytest.mark.platforms("posix")

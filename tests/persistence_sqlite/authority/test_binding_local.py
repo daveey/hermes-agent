@@ -76,7 +76,7 @@ def test_reserve_is_one_write(store):
 
 def _lineage_seed(store: Any) -> None:
     """A reserved local session advanced once by a ``/new`` reset, plus a second session without lineage."""
-    from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+    from persistence.authority.metadata_keys import POLICY_PREFIX
 
     def reset(db: Any) -> None:
         db.store.bindings.reset_target(epoch=1, parent_session_id=SessionId(SID), entry=_child_entry("child-1"))

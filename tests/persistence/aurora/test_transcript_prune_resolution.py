@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from persistence.conversation.messages import HeldMessage, NewMessage, PrunedRowChange
-from persistence.sqlite.conversation._store.transcript_repair import transcript_row_snapshot
+from persistence.conversation.transcript.repair import transcript_row_snapshot
 from tests.persistence.aurora import test_transcript_prune_physical as h
 
 cp=h.cp

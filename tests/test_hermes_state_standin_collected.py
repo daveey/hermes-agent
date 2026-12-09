@@ -18,7 +18,7 @@ import pytest
 
 import hermes_state
 import persistence_assembly
-from persistence.sqlite import _registry as holders
+from tests._fixtures.persistence_sqlite import _registry as holders
 from persistence_assembly import close_all_stores, open_persistence, profile_scope
 from tests.waiting import wait_until
 
@@ -31,9 +31,9 @@ from pathlib import Path
 warnings.simplefilter("ignore", DeprecationWarning)
 import hermes_state
 import persistence_assembly
-from persistence.sqlite import _registry as holders
-from persistence.sqlite._state import lockguard
-from persistence.sqlite._state.readpool import _read_budget_for
+from tests._fixtures.persistence_sqlite import _registry as holders
+from tests._fixtures.persistence_sqlite._state import lockguard
+from tests._fixtures.persistence_sqlite._state.readpool import _read_budget_for
 from tests.waiting import wait_until
 
 faulthandler.dump_traceback_later({DEADLINE_S * 4}, exit=True)
@@ -81,7 +81,7 @@ def quiet(monkeypatch):
 def _run_bounded(tmp_path, scenario: str) -> str:
     """Run *scenario* in a child under the deadline; its stdout, or a failure carrying every thread's stack."""
     child = subprocess.run(
-        [sys.executable, "-c", _PRELUDE + textwrap.dedent(scenario), str(tmp_path)],
+        [sys.executable, "-m", "tests.fixtures.pytest_script", "-c", _PRELUDE + textwrap.dedent(scenario), str(tmp_path)],
         cwd=_ROOT, capture_output=True, text=True, timeout=DEADLINE_S * 8, check=False,
     )
     if child.returncode:

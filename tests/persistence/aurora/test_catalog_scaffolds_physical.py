@@ -6,7 +6,7 @@ import pytest
 
 from persistence.aurora._sessions import AuroraSessions
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation._store.rules import SKILL_SCAFFOLD_SQL_LIKE, AUTO_LOAD_SCAFFOLD_SQL_LIKE
+from persistence.conversation.message_rules import SKILL_SCAFFOLD_SQL_LIKE, AUTO_LOAD_SCAFFOLD_SQL_LIKE
 from tests.persistence.aurora import test_catalog_listing_physical as listing
 
 cp=listing.cp

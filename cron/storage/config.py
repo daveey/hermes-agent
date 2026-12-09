@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import socket
-import sqlite3
+from persistence.core.errors import StoreUnavailable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,7 +41,7 @@ def primary_config(home: Path) -> PrimaryConfig | None:
     if "HERMES_AURORA_CRON" in values:
         declaration = values["HERMES_AURORA_CRON"].strip().lower()
         if declaration not in aurora_env.TRUTHY | {"0", "false", "no", "off"}:
-            raise sqlite3.OperationalError("invalid HERMES_AURORA_CRON declaration")
+            raise StoreUnavailable("invalid HERMES_AURORA_CRON declaration")
         selected = declaration in aurora_env.TRUTHY
     if not selected:
         return None
@@ -79,13 +79,13 @@ def live_primary_config(home: Path, *, importing: bool = False) -> PrimaryConfig
         receipt = json.loads((home / "cron-aurora-primary.json").read_text(encoding="utf-8-sig"),
                              object_pairs_hook=_receipt_object)
     except FileNotFoundError:
-        raise sqlite3.OperationalError("missing cron activation receipt for configured primary") from None
+        raise StoreUnavailable("missing cron activation receipt for configured primary") from None
     except (OSError, ValueError):
-        raise sqlite3.OperationalError("cannot read cron activation receipt") from None
+        raise StoreUnavailable("cannot read cron activation receipt") from None
     if (not isinstance(receipt, dict) or type(receipt.get("version")) is not int
             or receipt.get("version") != 1 or receipt.get("scope") != config.scope):
-        raise sqlite3.OperationalError("invalid cron activation receipt for this home")
+        raise StoreUnavailable("invalid cron activation receipt for this home")
     phase = receipt.get("phase", "ready")  # B1/B9 version-1 receipts remain valid.
     if not isinstance(phase, str) or phase not in {"ready", "catching-up"} or (phase == "catching-up" and not importing):
-        raise sqlite3.OperationalError("cron activation requires mandatory catch-up completion")
+        raise StoreUnavailable("cron activation requires mandatory catch-up completion")
     return config

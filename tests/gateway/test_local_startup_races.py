@@ -107,7 +107,7 @@ async def test_cancelled_compression_preparation_retains_ownership_until_worker_
     from gateway.session_local_startup import recover_local_sessions_async
     from gateway.session_runtime_workers import mutation_tasks, join_authority_work
     from tests.gateway.test_local_receipt_untracked_compression import _compact_like_0_22_2
-    from persistence.sqlite.authority import _local as lineage
+    from tests._fixtures.persistence_sqlite.authority import _local as lineage
 
     authority, _ = await _owner(tmp_path, monkeypatch)
     sid = _create(authority).session_id

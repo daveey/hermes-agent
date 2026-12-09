@@ -113,7 +113,7 @@ def test_only_a_client_key_pays_for_the_tombstone_scan(api, owner, monkeypatch):
     skips the tombstone scan for it."""
     from gateway.session_api_turn import admit_api_turn
     scanned = []
-    monkeypatch.setattr('persistence.sqlite.authority._admission_owner.terminal_api_admissions',
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_owner.terminal_api_admissions',
                         lambda conn, request_id: scanned.append(request_id) or terminal_api_admissions(conn, request_id))
     admit_api_turn(api, session_id='keyless', user_message='hi', conversation_history=[])
     admit_api_turn(api, session_id='run', active_run_id='run_minted', user_message='hi', conversation_history=[])

@@ -13,4 +13,4 @@ def hold_safe(self, ref):
 
 
 SessionAuthority._schedule = hold_safe
-runpy.run_module('gateway.run', run_name='__main__')
+runpy.run_module('tests.fixtures.pytest_gateway', run_name='__main__')

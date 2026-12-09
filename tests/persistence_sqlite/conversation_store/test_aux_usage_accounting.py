@@ -10,10 +10,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store import usage as usage_store
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
-from persistence.sqlite.conversation._store.usage import record_auxiliary_usage, update_token_counts
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store import usage as usage_store
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.usage import record_auxiliary_usage, update_token_counts
 
 
 @pytest.fixture

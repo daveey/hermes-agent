@@ -17,9 +17,9 @@ import re
 import pytest
 
 from hermes_cli.session_export import to_legacy_export_dict
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     append_messages_batch,
     archive_and_compact,
@@ -28,8 +28,8 @@ from persistence.sqlite.conversation._store.messages import (
     replace_messages,
     rewind_to_message,
 )
-from persistence.sqlite.conversation._store.rewind import rewind_user_turn
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.rewind import rewind_user_turn
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 from tests.fixtures.storage_holder import raw_holder
 
 UID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -113,7 +113,7 @@ class TestMintAndRestore:
     def test_legacy_rows_are_backfilled_in_bounded_slices_across_opens(self, tmp_path, monkeypatch):
         """A single full-table UPDATE held the write lock for minutes on a large store; each open now
         mints at most one chunk past its time budget, keeps earlier uids, and converges."""
-        from persistence.sqlite import _schema
+        from tests._fixtures.persistence_sqlite import _schema
 
         monkeypatch.setattr(_schema, "_MESSAGE_UID_BACKFILL_CHUNK", 2)
         monkeypatch.setattr(_schema, "_MESSAGE_UID_BACKFILL_BUDGET_S", 0.0)
@@ -147,7 +147,7 @@ class TestMintAndRestore:
         like (#141467)."""
         import sqlite3
 
-        from persistence.sqlite import _schema
+        from tests._fixtures.persistence_sqlite import _schema
 
         monkeypatch.setattr(_schema, "_MESSAGE_UID_BACKFILL_CHUNK", 2)
         path = tmp_path / "legacy.db"

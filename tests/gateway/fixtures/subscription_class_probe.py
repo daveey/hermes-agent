@@ -7,6 +7,7 @@ from pathlib import Path
 from hermes_cli import middleware
 
 import httpx
+from tests.fixtures.pytest_process import call_fixture
 
 
 def send(self, request):
@@ -50,4 +51,16 @@ def execution(request, execute, **kwargs):
 
 middleware.run_llm_execution_middleware = execution
 httpx.HTTPTransport.handle_request = send
-runpy.run_module('gateway.run', run_name='__main__')
+
+
+def boot():
+    import pytest
+    from agent.class_routing import selection, state
+    from tests._fixtures.routing_state import RoutingState
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(selection, 'RoutingState', RoutingState)
+        monkeypatch.setattr(state, 'RoutingState', RoutingState)
+        runpy.run_module('tests.fixtures.pytest_gateway', run_name='__main__')
+
+
+call_fixture(boot)

@@ -11,7 +11,7 @@ from persistence.aurora.coordination_cp.hosted_replicas import CPHostedRoomRepli
 from persistence.aurora.coordination_cp.hosted_rooms import CPHostedRooms
 from persistence.aurora.coordination_cp.hosted_peers import CPHostedRoomPeers
 from persistence.gateway.hosted_rooms import HostedRoomReplicaRepository, ReplicaError
-from persistence.sqlite.gateway.hosted_room_replicas import SQLiteHostedRoomReplicaRepository
+from tests._fixtures.persistence_sqlite.gateway.hosted_room_replicas import SQLiteHostedRoomReplicaRepository
 from persistence.core.errors import PersistenceError
 from tests.contracts.gateway import test_hosted_room_replicas_contract as contracts
 from tests.persistence.aurora import test_cp_hosted_graph as graph

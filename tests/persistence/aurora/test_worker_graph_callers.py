@@ -3,10 +3,10 @@ import copy
 
 import pytest
 
-from persistence.aurora._bindings import AuroraBindings
-from persistence.aurora._coordination import AuroraCoordination
-from persistence.aurora._worker_executions import AuroraWorkerExecutions
-from persistence.aurora._worker_graph_coordination import WorkerGraphCoordination
+from tests.persistence.aurora.legacy._bindings import AuroraBindings
+from tests.persistence.aurora.legacy._coordination import AuroraCoordination
+from tests.persistence.aurora.legacy._worker_executions import AuroraWorkerExecutions
+from tests.persistence.aurora.legacy._worker_graph_coordination import WorkerGraphCoordination
 from persistence.authority.bindings import NewSessionBinding
 from persistence.core.errors import AuthorityRefusal, CapabilityUnsupported
 from persistence.workers.delegations import (

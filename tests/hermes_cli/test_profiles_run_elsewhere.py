@@ -463,9 +463,9 @@ def test_gateway_ensure_command_prints_the_refusal(root, monkeypatch, capsys):
 
 
 def test_dispatcher_never_claims_a_card_for_a_marked_profile(root, all_assignees_spawnable):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_dispatch as kbd
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+    from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 
     kb.init_db()
     pre.mark_profile_run_elsewhere("ops", "sandbox-plugin")
@@ -529,9 +529,9 @@ def test_dashboard_refuses_requests_scoped_to_a_link_to_a_marked_profiles_home(r
 
 
 def test_dispatcher_never_claims_a_card_for_a_link_to_a_marked_profiles_home(root, alias, all_assignees_spawnable):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_dispatch as kbd
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+    from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 
     kb.init_db()
     assert pre.profile_exists_here("alias") is True
@@ -626,9 +626,9 @@ def test_dashboard_refuses_requests_scoped_to_the_directory_of_a_marked_link(roo
 
 
 def test_dispatcher_never_claims_a_card_for_the_directory_of_a_marked_link(root, linked, all_assignees_spawnable):
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_dispatch as kbd
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+    from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 
     kb.init_db()
     assert pre.profile_exists_here("dev") is True
@@ -754,3 +754,8 @@ def test_homes_that_are_not_directories_are_never_the_same_directory(root, monke
     dev = root / "profiles" / "dev"
     assert pre.run_elsewhere_for_home(dev) is None and not pre.home_runs_elsewhere(dev)
     assert pre.home_runs_elsewhere(root / "profiles" / "ops")  # by its own name, as before
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

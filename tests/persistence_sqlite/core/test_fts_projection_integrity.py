@@ -18,11 +18,11 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import FTS_STORAGE_VERSION, FTS_TOOL_CONTENT_PREFIX_CHARS
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema_ddl import FTS_STORAGE_VERSION, FTS_TOOL_CONTENT_PREFIX_CHARS
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 LONG_TOOL_ROW = "prefix " + ("padding " * ((FTS_TOOL_CONTENT_PREFIX_CHARS // 8) + 64)) + " tailtoken"
 

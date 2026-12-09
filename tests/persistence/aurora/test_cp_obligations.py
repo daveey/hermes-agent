@@ -16,7 +16,7 @@ import pytest
 from persistence.aurora.coordination_cp.obligations import CPObligations
 from persistence.authority.coordination import OwnerStamp, RecordedOwner, RetryDue
 from persistence.core.errors import PermanentStoreError, PersistenceError
-from persistence.sqlite.gateway import _delivery_ledger as legacy
+from tests._fixtures.persistence_sqlite.gateway import _delivery_ledger as legacy
 from tests.persistence.aurora import test_cp_routing as routing
 
 isolated_cp = routing.isolated_cp

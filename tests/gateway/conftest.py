@@ -41,6 +41,12 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _api_auxiliary_documents(monkeypatch):
+    from tests.gateway.aurora_api_fixture import install
+    install(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
 def _join_api_turn_workers():
     """Join the API turn workers a test left running, as its loop's teardown used to.
 

@@ -39,14 +39,14 @@ from hermes_cli.backup import (
     verify_sqlite_integrity,
 )
 from persistence import StoreContention
-from persistence.sqlite import _registry
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state import repair as repair_module
-from persistence.sqlite.admin import SQLiteStoreAdmin
-from persistence.sqlite.admin._maintenance import _optimize_fts
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import rebuild_fts
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite import _registry
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state import repair as repair_module
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite.admin._maintenance import _optimize_fts
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import rebuild_fts
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 from session_retention import run_auto_prune_and_vacuum
 from tests.persistence_sqlite.core._lent_store import lent_store
 

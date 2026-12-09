@@ -12,10 +12,10 @@ import pytest
 from cron import jobs
 from gateway import session_cron
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store import portability
-from persistence.sqlite.conversation._store.portability import cron_run_identity, list_cron_job_runs
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store import portability
+from tests._fixtures.persistence_sqlite.conversation._store.portability import cron_run_identity, list_cron_job_runs
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 from tests.fakes.cron_owner import admit_fire, cron_owner
 from tests.gateway.fixtures.storage_handles import close_storage_handles
 from tests.fixtures.storage_holder import raw_holder
@@ -136,3 +136,8 @@ def test_run_lookup_is_index_served_on_new_and_upgraded_stores(tmp_path, monkeyp
         with db._read_ctx() as conn:
             plan = ' '.join(str(r[-1]) for r in conn.execute('EXPLAIN QUERY PLAN ' + sql, params))
     assert 'idx_session_admissions_cron_request' in plan, plan
+
+
+# Explicit historical cron consumer; production constructors remain Aurora-only.
+from tests.fixtures import cron_sqlite as _cron_oracles
+local_cron_oracle = _cron_oracles.local_cron_oracle

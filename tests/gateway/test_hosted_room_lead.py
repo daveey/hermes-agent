@@ -9,7 +9,7 @@ import pytest
 from gateway import hosted_room_context as context
 from gateway import hosted_room_discussion as discussion
 from gateway import hosted_rooms
-from persistence.sqlite.gateway import hosted_rooms as backend_rooms
+from tests._fixtures.persistence_sqlite.gateway import hosted_rooms as backend_rooms
 from persistence_assembly import open_persistence, profile_scope
 
 ROOM_ID = "room-lead"

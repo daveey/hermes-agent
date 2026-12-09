@@ -2,11 +2,11 @@
 import sqlite3
 import pytest
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.authority._admission_store import admit_session_input, list_session_admissions
-from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.messages import get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.authority._admission_store import admit_session_input, list_session_admissions
+from tests._fixtures.persistence_sqlite.authority._mutation import mutate_runtime_session
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.messages import get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 def test_import_rolls_back_rows_with_receipt_failure(store):

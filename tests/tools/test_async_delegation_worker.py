@@ -9,7 +9,7 @@ import psutil
 from hermes_cli.process_identity import worker_birth
 from gateway.session_worker_delegation import _probe
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.workers import _gateway
+from tests._fixtures.persistence_sqlite.workers import _gateway
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session

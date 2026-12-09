@@ -25,10 +25,10 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite import _registry as registry
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.errors import StateDbReplacedError
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite import _registry as registry
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.errors import StateDbReplacedError
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 @pytest.fixture(autouse=True)

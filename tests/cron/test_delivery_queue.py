@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+
 import sqlite3
 from unittest.mock import Mock
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_pending_delivery_is_claimed_and_sent_once(tmp_path, monkeypatch):

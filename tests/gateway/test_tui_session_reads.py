@@ -10,6 +10,7 @@ the slash worker). Through the owner a TUI session got the messaging gateway's m
 from types import SimpleNamespace
 
 import pytest
+from tests.fixtures.cron_sqlite import local_cron_oracle
 import pytest_asyncio
 from persistence_assembly import store_location
 from tests.fixtures.storage_seed import seed_messages

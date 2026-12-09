@@ -24,9 +24,9 @@ from gateway.config import Platform, PlatformConfig
 from gateway.kanban_watchers_notifier import _adapter_for_subscription
 from gateway.profile_routing import parse_profile_routes
 from gateway.run import GatewayRunner, _profile_runtime_scope
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -273,3 +273,8 @@ def test_internal_session_turn_targets_the_live_session_under_the_owner_profile(
         with pytest.raises(ValueError):  # the proof is the caller's; never derived here
             asyncio.run(adapter.run_internal_session_turn(session_id=tip, text="wake", profile=""))
     assert seen == {}
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

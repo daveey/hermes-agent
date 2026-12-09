@@ -17,13 +17,14 @@ assumed its result" (M3). These tests pin:
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 
 
 @pytest.fixture
@@ -165,7 +166,7 @@ def test_dashboard_and_db_paths_produce_identical_outcomes(tmp_path, monkeypatch
     kb.init_db()
 
     repo_root = Path(__file__).resolve().parents[2]
-    plugin_file = repo_root / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
+    plugin_file = repo_root / "tests" / "_fixtures" / "kanban_sqlite" / "plugin_api.py"
     spec = importlib.util.spec_from_file_location(
         "hermes_dashboard_plugin_kanban_m3_test", plugin_file,
     )

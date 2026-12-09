@@ -4,14 +4,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from persistence.core.errors import PermanentStoreError, StoreUnavailable
 from hermes_cli import projects_db as pdb
 from hermes_cli.project_store import views
 from hermes_cli.project_store.aurora import Connection
+from tests._fixtures.projects_store import connect as connect_oracle
 
 
 @pytest.fixture
 def bridge(tmp_path, monkeypatch):
-    db = pdb.connect(tmp_path / "fixture.db")
+    db = connect_oracle(tmp_path / "fixture.db")
     db.isolation_level = None
     pid = pdb.create_project(db, name="First", folders=[str(tmp_path / "one")])
     pdb.add_folder(db, pid, str(tmp_path / "two"), label="Second folder")
@@ -28,7 +30,7 @@ def bridge(tmp_path, monkeypatch):
         if suffix.strip("/") == "observe":
             state["observe"] += 1
             if state["fail"]:
-                raise sqlite3.OperationalError("fixture unavailable")
+                raise StoreUnavailable("fixture unavailable")
             return {"results": [{"rows": [[state["revision"]]]}]}
         assert suffix.strip("/") == "exec"
         assert body["read_only"] is True
@@ -90,11 +92,11 @@ def test_scope_credentials_failures_and_closed_connections_are_not_cache_hits(br
     assert state["exec"] == 4
     conn = Connection("http://fixture", "first", "default")
     state["fail"] = True
-    with pytest.raises(sqlite3.OperationalError, match="unavailable"):
+    with pytest.raises(StoreUnavailable, match="unavailable"):
         views.payload(conn)
     state["fail"] = False
     conn.close()
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(PermanentStoreError, match="closed database"):
         views.payload(conn)
 
 

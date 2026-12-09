@@ -18,15 +18,15 @@ from persistence import MessageId, ProfileScope, RowVisibility, SessionId
 from persistence.core.canonical import canonical_json
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite._backend import SQLiteStore
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite._backend import SQLiteStore
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 from tests.contracts._scopes import CONTRACT_ROOT
 
 
 def _store_module(name: str) -> Any:
     """One of the conversation family's store modules, imported on first use."""
-    return importlib.import_module("persistence.sqlite.conversation._store." + name)
+    return importlib.import_module("tests._fixtures.persistence_sqlite.conversation._store." + name)
 
 
 def _write(store: SQLiteStore, sql: str, params: Sequence[Any]) -> int:

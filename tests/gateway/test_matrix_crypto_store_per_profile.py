@@ -115,3 +115,31 @@ def test_recovery_key_dir_outside_every_named_home_gets_no_elevated_grant(tmp_pa
     assert matrix_adapter._get_matrix_recovery_key_output_target() == (target, "")
     assert matrix_adapter._write_matrix_recovery_key_output_file("key") == target
     assert granted == []
+
+
+@pytest.mark.parametrize("mode, connects", [("required", False), ("optional", True)])
+@pytest.mark.parametrize("legacy_path", ["matrix/store/crypto_store.pickle", "platforms/matrix/store/crypto.db-wal"])
+def test_external_matrix_store_refuses_unmigrated_files(tmp_path, monkeypatch, mode, connects, legacy_path):
+    from unittest.mock import AsyncMock, MagicMock
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("MATRIX_CRYPTO_DATABASE_URL", "postgresql://matrix-db.invalid/hermes_crypto")
+    adapter = _make_adapter()
+    adapter._encryption, adapter._e2ee_mode = True, mode
+    artifact = tmp_path / legacy_path
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(b"legacy crypto state")
+    # A populated old layout may shadow the modern path. Both must be checked.
+    old_store = tmp_path / "matrix/store"
+    old_store.mkdir(parents=True, exist_ok=True)
+    (old_store / "sync.json").touch()
+    adapter._resolve_store_dir()
+    deps = MagicMock()
+    monkeypatch.setattr(matrix_adapter, "_check_e2ee_deps", deps)
+    api = MagicMock(session=MagicMock(close=AsyncMock()))
+
+    assert asyncio.run(adapter._connect_setup_e2ee(MagicMock(), api, MagicMock())) is connects
+    assert adapter._encryption is (mode == "required")
+    assert api.session.close.await_count == (mode == "required")
+    deps.assert_not_called()
+    assert artifact.read_bytes() == b"legacy crypto state"

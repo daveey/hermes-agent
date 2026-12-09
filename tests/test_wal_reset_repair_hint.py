@@ -7,7 +7,7 @@ installs get their steward's update command (#75153).
 
 from unittest.mock import patch
 
-from sqlite_support import wal_reset_repair_hint
+from tests._fixtures.sqlite_support import wal_reset_repair_hint
 
 
 def _hint_for(method):

@@ -12,13 +12,13 @@ from agent.context_compressor import (
     _MERGED_SUMMARY_DELIMITER,
     _SUMMARY_END_MARKER,
 )
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.errors import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.errors import (
     CompressionSessionClosedError,
     SessionCompressionInProgressError,
     SessionTurnLeaseLostError,
 )
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     get_ancestor_display_prefix,
     get_messages_as_conversation,
@@ -27,7 +27,7 @@ from persistence.sqlite.conversation._store.messages import (
     rewind_to_message,
     set_message_reaction,
 )
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 
 
 def _carrier(ask: str = "REAL ASK") -> str:

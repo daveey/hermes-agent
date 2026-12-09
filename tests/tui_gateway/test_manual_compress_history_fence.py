@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from persistence.conversation.messages import NewMessage, ReplaceMode
-from persistence.sqlite.conversation._store.compression import find_live_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.compression import find_live_compression_child
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session

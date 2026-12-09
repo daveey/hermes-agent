@@ -13,9 +13,9 @@ import pytest
 from persistence.aurora._messages import AuroraMessages
 from persistence.conversation.messages import NewMessage, HeldMessage, HeldCoverage, Watermark
 from persistence.core.errors import CompressionInProgress, HeldRowRewritten, PersistenceError
-from persistence.sqlite.conversation.messages import _held_dict, _message_dict, _stamp
-from persistence.sqlite.conversation._store.messages import archive_and_compact
-from persistence.sqlite.conversation._store.transcript_repair import transcript_row_snapshot
+from persistence.conversation.transcript.records import _held_dict, _message_dict, _stamp
+from tests._fixtures.persistence_sqlite.conversation._store.messages import archive_and_compact
+from persistence.conversation.transcript.repair import transcript_row_snapshot
 from tests.persistence.aurora import test_transcript_replace_physical as helpers
 
 cp=helpers.cp

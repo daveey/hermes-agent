@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from persistence.aurora._hosted_rooms import AuroraHostedRooms
+from tests.persistence.aurora.legacy._hosted_rooms import AuroraHostedRooms
 from persistence.aurora.coordination_cp import hosted_authority as auth, hosted_events as events
 from persistence.aurora.coordination_cp.hosted_driver import CPHostedRoomDriver
 from persistence.aurora.coordination_cp.hosted_graph import HostedGraphTransaction, HostedTransferTransaction, HostedPlacementTransaction

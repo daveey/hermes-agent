@@ -19,9 +19,12 @@ the E2E-over-mocks discipline for file-touching code.
 
 from __future__ import annotations
 
+
 from datetime import datetime
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

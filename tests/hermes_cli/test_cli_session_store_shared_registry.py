@@ -11,7 +11,7 @@ from cli import HermesCLI
 
 def test_cli_session_store_is_the_gateway_store_and_opens_no_writer(monkeypatch):
     from hermes_cli.gateway_session_store import GatewaySessionStore
-    from persistence.sqlite import _registry
+    from tests._fixtures.persistence_sqlite import _registry
 
     constructed = []
     monkeypatch.setattr(_registry, "_open_holder", lambda path: constructed.append(path))

@@ -4,9 +4,9 @@ those rows, and repeated in-place compaction leaves one removed copy of the carr
 (review of #140971). The SQLite backend's display reads on a real StoreHolder, real ``archive_and_compact``."""
 import sqlite3
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_messages_batch,
     archive_and_compact,
     get_messages,
@@ -14,7 +14,7 @@ from persistence.sqlite.conversation._store.messages import (
     get_resume_conversations,
     rewind_to_message,
 )
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 BIG = 'x' * 100_000
 
@@ -74,7 +74,7 @@ def test_a_rewound_turn_stays_hidden_without_its_body(tmp_path):
 
 def test_the_worker_history_read_agrees_with_the_owner_display_read(backend, scope_a):
     """``worker_history`` (a worker's display read) applies the same removed-copy rule as the owner's."""
-    from persistence.sqlite.workers._compression import worker_history
+    from tests._fixtures.persistence_sqlite.workers._compression import worker_history
     store = backend.open(scope_a)
     db = store.holder()
     create_session(db, 's', source='test')

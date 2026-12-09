@@ -6,8 +6,8 @@ import sqlite3
 import pytest
 
 from gateway import hosted_room_driver as driver
-from gateway import hosted_room_work_records as work
-from gateway import hosted_room_work_storage as storage
+from tests._fixtures import hosted_room_work_records as work
+from tests._fixtures import hosted_room_work_storage as storage
 from persistence.gateway.hosted_rooms import HostedTaskIdentity
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder

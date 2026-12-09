@@ -7,8 +7,8 @@ and the whole machine (dashboard included) became unreachable.
 
 Covers the two safeguards added in response:
 
-1. :func:`hermes_cli.kanban_db_dispatch.derive_default_max_in_progress` /
-   :func:`hermes_cli.kanban_db_dispatch.resolve_max_in_progress` — memory-derived
+1. :func:`tests._fixtures.kanban_sqlite.kanban_db_dispatch.derive_default_max_in_progress` /
+   :func:`tests._fixtures.kanban_sqlite.kanban_db_dispatch.resolve_max_in_progress` — memory-derived
    default global concurrency cap when the operator never set one.
 2. The live memory-pressure guard inside ``dispatch_once`` — critical
    pressure spawns nothing; elevated pressure spawns at most one; unknown
@@ -17,13 +17,14 @@ Covers the two safeguards added in response:
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 
 @pytest.fixture

@@ -3,7 +3,7 @@
 Before this, a damaged store showed up as an empty Desktop sidebar (200 + an ``errors`` row),
 a 500 from ``/api/sessions``, ``components.storage: ok`` on ``/api/status`` and green
 readiness. Each surface guessed; none said the store was damaged, so it read as deleted
-history. ``persistence.sqlite._state.health`` is now the one latch: readers, writers and the readiness
+history. ``tests._fixtures.persistence_sqlite._state.health`` is now the one latch: readers, writers and the readiness
 probe publish into it, and every surface below reads it.
 """
 
@@ -11,16 +11,16 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.errors import StateDbCorruptError, classify_persistence_error
-from persistence.sqlite._state.health import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.errors import StateDbCorruptError, classify_persistence_error
+from tests._fixtures.persistence_sqlite._state.health import (
     is_structural_corruption_error,
     note_storage_error,
     reset_storage_state,
     storage_state,
 )
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, list_sessions_rich
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, list_sessions_rich
 
 
 @pytest.fixture(autouse=True)

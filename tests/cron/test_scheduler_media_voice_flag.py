@@ -1,9 +1,14 @@
 """Cron media delivery forwards the voice flag to ``send_voice`` (#132120): the adapter decides
 voice bubble vs plain audio from ``is_voice``, matching the gateway dispatch."""
+
+import pytest
+
 from concurrent.futures import Future
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from cron.scheduler_delivery import _send_media_via_adapter
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class TestSendMediaVoiceFlag:

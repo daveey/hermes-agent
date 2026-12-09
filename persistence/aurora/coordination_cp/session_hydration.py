@@ -6,7 +6,7 @@ physical system_prompts table is shared by system_prompt_hash AND tool_names.
 from __future__ import annotations
 
 from ...core.errors import PermanentStoreError
-from ...sqlite.conversation.sessions import session_record
+from persistence.conversation.session_records import session_record
 from .._worker_graph_rows import bad
 from .original_cells import scalar
 from .record_pages import read_cut

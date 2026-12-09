@@ -372,3 +372,10 @@ class TestSidebarSyntheticSourceFiltering:
         assert set(tree["scoped_session_ids"]) == {"real-desktop", "real-local"}
         home = next(p for p in tree["projects"] if p.get("isNoProject"))
         assert {s["id"] for s in home["previewSessions"]} == {"real-desktop", "real-local"}
+
+import tests._fixtures.local_stores as _local_projects_fixtures
+local_projects = _local_projects_fixtures.local_projects
+
+@pytest.fixture(autouse=True)
+def _local_projects_oracle(local_projects):
+    pass

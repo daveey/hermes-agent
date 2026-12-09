@@ -7,9 +7,9 @@ from gateway.kanban_watchers_common import (
     _release_singleton_lock,
 )
 from gateway.run import GatewayRunner
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_notify as kbn
 
 
 class RecordingAdapter:
@@ -814,3 +814,8 @@ def test_kanban_watchers_disabled_when_aurora_kanban_enabled(tmp_path, monkeypat
     asyncio.run(runner._kanban_notifier_watcher(interval=1))
     assert runner._kanban_dispatcher_boot() is None
     assert not db_path.exists()
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

@@ -4,6 +4,7 @@
 Env vars (config.yaml ``matrix:`` keys alias several — env wins):
   MATRIX_HOMESERVER, MATRIX_ACCESS_TOKEN (preferred) | MATRIX_USER_ID + MATRIX_PASSWORD;
   MATRIX_E2EE_MODE off|optional|required (legacy MATRIX_ENCRYPTION=true => required);
+  MATRIX_CRYPTO_DATABASE_URL (external PostgreSQL E2EE store, scoped to this profile);
   MATRIX_DEVICE_ID (stable E2EE device), MATRIX_RECOVERY_KEY (cross-signing after key rotation),
   MATRIX_RECOVERY_KEY_OUTPUT_FILE (one-time 0600 write of a bootstrapped key), MATRIX_PROXY;
   MATRIX_ALLOWED_USERS, MATRIX_ALLOWED_ROOMS (whitelist; DMs exempt), MATRIX_IGNORE_USER_PATTERNS
@@ -319,14 +320,17 @@ def _resolve_max_message_length(config) -> int:
 # the multiplex gateway imports this once and a module constant would collide every profile's Olm
 # identity in one crypto.db.
 # Store directory for E2EE keys and sync state. Mirrors the pairing-store fix (a6397c379). See #89168.
-from hermes_constants import get_hermes_dir as _get_hermes_dir, mkdir_under_hermes_home, named_profile_home
+from hermes_constants import (
+    assert_named_profile_home_live, get_hermes_dir as _get_hermes_dir, get_hermes_home,
+    mkdir_under_hermes_home, named_profile_home,
+)
 
 _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds before startup
 
 _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)")
 
 _E2EE_INSTALL_HINT = ("Install with: hermes pm install --extra matrix-e2ee (python-olm builds libolm: needs cmake + a C++ "
-                      "compiler; a venv Hermes does not manage: pip install 'mautrix[encryption]' asyncpg aiosqlite)")
+                      "compiler; a venv Hermes does not manage: pip install 'mautrix[encryption]' asyncpg)")
 
 _MATRIX_IMAGE_FILENAME_EXTS = frozenset({
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic", ".heif", ".avif"})
@@ -398,15 +402,24 @@ def _create_matrix_session(proxy_url: str | None):
     return aiohttp.ClientSession(proxy=proxy_url)
 
 
+class _CryptoStoreRefusal(ValueError):
+    """Operator-facing E2EE custody refusal whose message carries no database credentials."""
+
+
+def _is_crypto_database_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in {"postgresql", "postgres"} and bool(parts.hostname and parts.path.strip("/"))
+    except ValueError:
+        return False
+
+
 def _check_e2ee_deps() -> bool:
-    """True if all four E2EE deps import: olm (via OlmMachine), PgCryptoStore (also drives the sqlite
-    backend in mautrix 0.21), asyncpg (upgrade_table machinery) and aiosqlite (the ``sqlite:///`` URL
-    passed to ``Database.create``). Without all four, encrypted rooms fail at connect (#31116)."""
+    """Check the SDK dependencies for the external PostgreSQL crypto store."""
     try:
         from mautrix.crypto import OlmMachine
         from mautrix.crypto.store.asyncpg import PgCryptoStore
         import asyncpg
-        import aiosqlite
         return True
     except (ImportError, AttributeError):
         return False
@@ -571,6 +584,9 @@ def check_matrix_requirements() -> bool:
     if not ensure_matrix_deps():
         return False
     e2ee_mode = _resolve_e2ee_mode()
+    if e2ee_mode == "required" and not _is_crypto_database_url(_get_scoped_secret("MATRIX_CRYPTO_DATABASE_URL", "").strip()):
+        logger.error("Matrix: required E2EE needs MATRIX_CRYPTO_DATABASE_URL for an external PostgreSQL crypto store")
+        return False
     if e2ee_mode == "required" and not _check_e2ee_deps():
         logger.error(
             "Matrix: E2EE is required but dependencies are missing. %s. Without this, encrypted "
@@ -591,7 +607,7 @@ def _extra_names(config: Any) -> list[str]:
 def ensure_matrix_deps() -> bool:
     """ACTIVE deps-only installer (registry ``ensure_deps_fn``); rebinds the type globals. Installs the
     whole ``matrix`` extra when ANY declared package is missing (short-circuiting on ``import mautrix``
-    left asyncpg/aiosqlite uninstalled forever, #31116). It sees no platform config, so ``[matrix-e2ee]``
+    left E2EE dependencies uninstalled forever, #31116). It sees no platform config, so ``[matrix-e2ee]``
     installs at connect (``_connect_setup_e2ee``) under the adapter's own E2EE mode.
     """
     from pm import extras
@@ -639,7 +655,8 @@ class MatrixAdapter(BasePlatformAdapter):
     def _resolve_store_dir(self) -> Path:
         """Pin the crypto-store dir to the active profile (connect() runs inside the profile
         scope); cached so later out-of-scope reads report the store actually in use."""
-        self._store_dir = _get_hermes_dir("platforms/matrix/store", "matrix/store")
+        self._store_home = get_hermes_home()
+        self._store_dir = _get_hermes_dir("platforms/matrix/store", "matrix/store", home=self._store_home)
         return self._store_dir
 
     @property
@@ -666,6 +683,7 @@ class MatrixAdapter(BasePlatformAdapter):
         self._device_id_unverified: bool = False
         self._client: Any = None  # mautrix.client.Client
         self._crypto_db: Any = None  # mautrix.util.async_db.Database
+        self._store_home: Optional[Path] = None
         self._store_dir: Optional[Path] = None  # pinned per profile in connect()
         self._sync_task: Optional[asyncio.Task] = None
         self._invite_join_tasks: dict[str, asyncio.Task] = {}
@@ -809,24 +827,13 @@ class MatrixAdapter(BasePlatformAdapter):
             return False
         return True
 
-    async def _reset_crypto_store_if_device_changed(self, crypto_store: Any, device_id: str) -> bool:
-        """Reset the Olm account when the token's device changed; True if reset. The store is keyed
-        by user ID, so a new device would inherit the old Olm account whose identity keys can never
-        be published under the new device ID."""
+    @staticmethod
+    async def _verify_crypto_store_device(crypto_store: Any, device_id: str) -> None:
         if not device_id:
-            return False
-        try:
-            stored_device_id = await crypto_store.get_device_id()
-        except Exception as exc:
-            logger.warning("Matrix: could not read stored device ID: %s", exc)
-            return False
-        if not stored_device_id or stored_device_id == device_id:
-            return False
-        logger.warning(
-            "Matrix: access token belongs to a new device (%s -> %s) — resetting local Olm account "
-            "so fresh identity keys are generated for this device", stored_device_id, device_id)
-        await crypto_store.delete()
-        return True
+            return
+        stored_device_id = await crypto_store.get_device_id()
+        if stored_device_id and stored_device_id != device_id:
+            raise _CryptoStoreRefusal("External Matrix crypto store belongs to a different device")
 
     async def _migrate_legacy_crypto_pickle(
             self, crypto_store: Any, crypto_db: Any, acct_id: str, pickle_key: str) -> bool:
@@ -918,20 +925,10 @@ class MatrixAdapter(BasePlatformAdapter):
             return await _reupload("Matrix: failed to re-upload device keys: %s")
         if self._extract_server_ed25519(our_keys) == local_ed25519:
             return True
-        if olm.account.shared:
-            logger.error(
-                "Matrix: server has different identity keys for device %s — local crypto state is "
-                "stale. Delete %s and restart.", client.device_id, str(self._crypto_db_path))
-            return False
-        logger.warning("Matrix: server has stale keys for device %s — attempting re-upload", client.device_id)
-        with suppress(Exception):
-            await client.api.request(
-                client.api.Method.DELETE if hasattr(client.api, "Method") else "DELETE",
-                f"/_matrix/client/v3/devices/{client.device_id}")
-            logger.info("Matrix: deleted stale device %s from server", client.device_id)
-        return await _reupload(
-            "Matrix: cannot upload device keys for %s: %s. Try generating a new access token to get a fresh device.",
-            client.device_id)
+        logger.error(
+            "Matrix: server has different identity keys for device %s. "
+            "Check the configured external crypto store and device ID.", client.device_id)
+        return False
 
     @staticmethod
     async def _abort_connect(api: Any, crypto_db: Any = None) -> bool:
@@ -1007,6 +1004,11 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def _connect_setup_e2ee(self, client: Any, api: Any, state_store: Any) -> bool:
         """Set up the Olm machine + crypto store. Returns False when connect must abort."""
+        try:
+            database_url = self._external_crypto_database_url()
+        except (OSError, ValueError) as exc:
+            return await self._e2ee_setup_failed("configure", exc, api)
+
         # E2EE off never reaches here: python-olm's libolm build needs cmake + a C++ compiler (#139398).
         if not _check_e2ee_deps():
             from pm import extras
@@ -1022,36 +1024,29 @@ class MatrixAdapter(BasePlatformAdapter):
                     "Matrix: E2EE is required but dependencies are missing. %s. Refusing to connect — "
                     "encrypted rooms would silently fail.", _E2EE_INSTALL_HINT)
                 return await self._abort_connect(api)
-        if not self._encryption:
             return True
         phase = "import"
+        crypto_db = None
         try:
             from mautrix.crypto import OlmMachine
             from mautrix.crypto.store.asyncpg import PgCryptoStore
             from mautrix.util.async_db import Database
-            mkdir_under_hermes_home(self._store_dir)
-            phase = "create"
-            if (self._store_dir / "crypto_store.pickle").exists():  # pre-SQLite era
-                logger.info("Matrix: removing legacy crypto_store.pickle (migrated to SQLite)")
-                (self._store_dir / "crypto_store.pickle").unlink()
-            crypto_db = Database.create(
-                f"sqlite:///{self._crypto_db_path}", upgrade_table=PgCryptoStore.upgrade_table)
+            phase = "open external PostgreSQL"
+            crypto_db = Database.create(database_url, upgrade_table=PgCryptoStore.upgrade_table)
             await crypto_db.start()
-            self._crypto_db = crypto_db
+            phase = "load"
             _acct_id = self._user_id or "hermes"
             # Key on the RESOLVED client.device_id (token's real device), not the configured
             # one, or the Olm account is stored under a key that can never be looked up.
             _pickle_key = f"{_acct_id}:{client.device_id or self._device_id or 'default'}"
             crypto_store = PgCryptoStore(account_id=_acct_id, pickle_key=_pickle_key, db=crypto_db)
             await crypto_store.open()
-            _store_was_reset = False
             if client.device_id:
-                _store_was_reset = await self._reset_crypto_store_if_device_changed(crypto_store, client.device_id)
+                await self._verify_crypto_store_device(crypto_store, client.device_id)
+            if not await self._migrate_legacy_crypto_pickle(crypto_store, crypto_db, _acct_id, _pickle_key):
+                raise _CryptoStoreRefusal("External Matrix crypto store has an unreadable Olm account")
+            if client.device_id:
                 await crypto_store.put_device_id(client.device_id)
-            # A just-deleted store has no account to migrate.
-            if not _store_was_reset and not await self._migrate_legacy_crypto_pickle(
-                    crypto_store, crypto_db, _acct_id, _pickle_key):
-                logger.warning("Matrix: crypto pickle migration failed — E2EE may not work correctly")
             from plugins.platforms.matrix.adapter_crypto import _CryptoStateStore
             crypto_state = _CryptoStateStore(state_store, self._joined_rooms, client)
             olm = OlmMachine(client, crypto_store, crypto_state)
@@ -1066,28 +1061,48 @@ class MatrixAdapter(BasePlatformAdapter):
                 if "already exists" in str(exc):
                     logger.error(
                         "Matrix: device %s has stale one-time keys on the server signed with a "
-                        "previous identity key. Delete the device from the homeserver and restart, "
-                        "or generate a new access token to get a fresh device ID.", client.device_id)
+                        "previous identity key. Check the configured external crypto store and device ID.",
+                        client.device_id)
                     return await self._abort_connect(api, crypto_db)
                 logger.warning("Matrix: share_keys() warning during startup: %s", exc)
             await self._verify_or_bootstrap_cross_signing(olm, client)
             client.crypto = olm
-            logger.info(
-                "Matrix: E2EE enabled (store: %s%s)", str(self._crypto_db_path),
-                f", device_id={client.device_id}" if client.device_id else "")
+            self._crypto_db = crypto_db
+            logger.info("Matrix: E2EE enabled with external PostgreSQL (device_id=%s)", client.device_id)
         except Exception as exc:
-            return await self._e2ee_setup_failed(phase, exc, api)
+            if crypto_db is not None:
+                with suppress(Exception):
+                    await crypto_db.stop()
+            # The SDK may include the credential-bearing connection URL in an error.
+            error = exc if isinstance(exc, _CryptoStoreRefusal) else type(exc).__name__
+            return await self._e2ee_setup_failed(phase, error, api)
         return True
 
-    async def _e2ee_setup_failed(self, what: str, exc: Exception, api: Any) -> bool:
+    def _external_crypto_database_url(self) -> str:
+        home = self._store_home or get_hermes_home()
+        assert_named_profile_home_live(self._store_dir or home)
+        legacy_dirs = {self._store_dir, home / "platforms/matrix/store", home / "matrix/store"}
+        for store_dir in sorted(legacy_dirs - {None}):
+            for filename in ("crypto.db", "crypto.db-wal", "crypto.db-shm", "crypto.db-journal", "crypto_store.pickle"):
+                try:
+                    (store_dir / filename).lstat()
+                except FileNotFoundError:
+                    continue
+                raise _CryptoStoreRefusal(f"Legacy Matrix crypto state at {store_dir} requires explicit migration")
+        url = _get_scoped_secret("MATRIX_CRYPTO_DATABASE_URL", "").strip()
+        if _is_crypto_database_url(url):
+            return url
+        raise _CryptoStoreRefusal("Configure MATRIX_CRYPTO_DATABASE_URL for an external PostgreSQL crypto store")
+
+    async def _e2ee_setup_failed(self, what: str, exc: Exception | str, api: Any) -> bool:
         """Optional mode: log + disable E2EE and return True; required mode: close + return False."""
         if self._e2ee_mode == "optional":
             logger.warning(
                 "Matrix: failed to %s optional E2EE client; continuing without encrypted-room "
-                "support: %s. %s", what, exc, _E2EE_INSTALL_HINT)
+                "support: %s", what, exc)
             self._encryption = False
             return True
-        logger.error("Matrix: failed to %s E2EE client: %s. %s", what, exc, _E2EE_INSTALL_HINT)
+        logger.error("Matrix: failed to %s E2EE client: %s", what, exc)
         return await self._abort_connect(api)
 
     async def _verify_or_bootstrap_cross_signing(self, olm: Any, client: Any) -> None:
@@ -3056,6 +3071,13 @@ def interactive_setup() -> None:
             print_success("Matrix credentials saved")
     if token or get_env_value("MATRIX_PASSWORD"):
         want_e2ee = prompt_yes_no("Enable end-to-end encryption (E2EE)?", False)
+        if want_e2ee and not _is_crypto_database_url(get_env_value("MATRIX_CRYPTO_DATABASE_URL") or ""):
+            database_url = prompt("External PostgreSQL crypto database URL", password=True).strip()
+            if _is_crypto_database_url(database_url):
+                save_env_value("MATRIX_CRYPTO_DATABASE_URL", database_url)
+            else:
+                print_warning("E2EE setup requires a PostgreSQL crypto database URL.")
+                want_e2ee = False
         if want_e2ee:
             save_env_value("MATRIX_ENCRYPTION", "true")
             print_success("E2EE enabled")

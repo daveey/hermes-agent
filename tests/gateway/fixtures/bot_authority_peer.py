@@ -15,6 +15,11 @@ from tests.fixtures.child_env import hermes_child_env
 
 
 def probe(base):
+    from tests.fixtures.pytest_process import call_fixture
+    return call_fixture(lambda: _probe(base))
+
+
+def _probe(base):
     root = Path(__file__).resolve().parents[3]
     home, user = base / 'state', base / 'user'
     home.mkdir(); user.mkdir()

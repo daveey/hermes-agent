@@ -2,15 +2,15 @@
 import pytest
 
 from agent.runtime_session_store import WorkerPersistenceError
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.compression import (
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.compression import (
     get_compression_failure_cooldown_row, record_compression_failure_cooldown, set_compression_fallback_streak,
     set_compression_ineffective_count, set_compression_recovery_deadline,
 )
-from persistence.sqlite.conversation._store.sessions import create_session, get_session, get_session_model_config_value
-from persistence.sqlite.conversation._store.titles import get_session_title, set_session_title
-from persistence.sqlite.workers._executions import register_worker_execution
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session, get_session_model_config_value
+from tests._fixtures.persistence_sqlite.conversation._store.titles import get_session_title, set_session_title
+from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 from tests.persistence_sqlite.workers._runtime_worker import worker_store
 
 

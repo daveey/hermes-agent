@@ -9,11 +9,12 @@ from typing import Optional
 
 from persistence.core.admin import AdminUnsupported
 from persistence_assembly import open_store_admin
-from sqlite_support import read_only_db_uri
+from persistence.migrations.file_probes import read_only_db_uri
 
 from hermes_cli.backup_restore import _is_store_file
 from hermes_cli.backup_sqlite import _close_quietly
-from hermes_cli.sqlite_safe_read import connect_tracked, read_header_bytes_preopen
+from persistence.migrations.sqlite_connections import connect_tracked
+from hermes_cli.sqlite_safe_read import read_header_bytes_preopen
 
 
 def _query_ro_sqlite(path: Path, fn):

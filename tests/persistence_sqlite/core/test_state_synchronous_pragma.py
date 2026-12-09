@@ -14,9 +14,9 @@ import sqlite3
 
 import pytest
 
-import sqlite_support
-from sqlite_support import apply_database_pragmas
-from sqlite_support import resolve_synchronous_level
+from tests._fixtures import sqlite_support
+from tests._fixtures.sqlite_support import apply_database_pragmas
+from tests._fixtures.sqlite_support import resolve_synchronous_level
 
 
 def _wal_conn(tmp_path):

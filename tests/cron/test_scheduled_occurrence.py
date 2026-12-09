@@ -1,4 +1,5 @@
 """Completed scheduled attempts survive a jobs.json rollback, not just a process restart."""
+
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,11 @@ import pytest
 from datetime import UTC
 from tests.fixtures.child_env import hermes_child_env
 
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
+
 
 _FIRE = """
+from tests.fixtures.cron_sqlite import install_cron_sqlite; install_cron_sqlite();
 import json
 import os
 from pathlib import Path
@@ -36,7 +40,9 @@ else:
         ack = home / (claim['execution_id'] + '.ready')
         payload.write_text(json.dumps({'job': claim, 'profile_home': str(home),
                                        'multiplex_active': False}))
-        subprocess.run([sys.executable, '-m', 'cron.scheduler',
+        subprocess.run([sys.executable, '-c',
+                        'from tests.fixtures.cron_sqlite import install_cron_sqlite; install_cron_sqlite(); '
+                        'import runpy; runpy.run_module("cron.scheduler", run_name="__main__")',
                         '--external-worker-file', str(payload), '--ack-file', str(ack)],
                        stdin=subprocess.DEVNULL, check=True, timeout=60)
         assert json.loads(ack.read_text())['pid'] != os.getpid()

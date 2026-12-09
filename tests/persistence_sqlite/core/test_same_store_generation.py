@@ -3,7 +3,7 @@ generation, and the handle that held the old one does not serve the same store a
 
 import os
 
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 

@@ -6,6 +6,9 @@ agent resource finalizer stops returning after the model turn has ended.
 
 from __future__ import annotations
 
+import pytest
+
+
 import threading
 import time
 from concurrent.futures import Future
@@ -15,6 +18,8 @@ from unittest.mock import MagicMock, patch
 
 from cron.scheduler import _teardown_cron_agent, run_job
 from cron.scheduler_detached_worker import defer_teardown_to_running_worker
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 _RUNTIME = {

@@ -19,7 +19,7 @@ from persistence.aurora.coordination_cp import hosted_work
 from persistence.aurora.coordination_cp.hosted_rooms import CPHostedRooms
 from persistence.core.errors import PersistenceError
 from persistence.gateway.hosted_rooms import AuthorityHistoryError, HostedRoomPeerRepository
-from persistence.sqlite.gateway.hosted_room_peers import SQLiteHostedRoomPeerRepository
+from tests._fixtures.persistence_sqlite.gateway.hosted_room_peers import SQLiteHostedRoomPeerRepository
 from tests.contracts.gateway import test_hosted_room_peers_contract as contracts
 from tests.persistence.aurora import test_cp_hosted_graph as graph
 
@@ -137,8 +137,8 @@ def test_unknown_committed_receipt_no_second_capture_or_replace(cp, peers):
 
 
 def _oracle(rows, tmp_path, monkeypatch):
-    from persistence.sqlite.gateway._hosted_rooms_schema import _SCHEMA_DDL
-    from persistence.sqlite.gateway import _hosted_work
+    from tests._fixtures.persistence_sqlite.gateway._hosted_rooms_schema import _SCHEMA_DDL
+    from tests._fixtures.persistence_sqlite.gateway import _hosted_work
     conn = _SQLITE_CONNECT(tmp_path / 'oracle.db')
     conn.row_factory = sqlite3.Row
     for statement in _SCHEMA_DDL:
@@ -164,7 +164,7 @@ def _oracle(rows, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('scenario', ['valid', 'capacity', 'malformed_previous', 'missing_history', 'unsupported_task', 'bounds', 'disbanded'])
 def test_real_sqlite_capture_oracle_matches_pure_savepoint_and_receipt(cp, peers, tmp_path, monkeypatch, scenario):
-    from persistence.sqlite.gateway import _hosted_work
+    from tests._fixtures.persistence_sqlite.gateway import _hosted_work
     rows = cp.profile['hosted']
     rows['hosted_rooms'].append(room_row(members=[{'member_id': 'm1', 'profile': 'p1'}]))
     if scenario == 'missing_history':
@@ -214,7 +214,7 @@ def test_real_sqlite_capture_oracle_matches_pure_savepoint_and_receipt(cp, peers
 
 
 def test_receipt_capture_tied_sort_keys_match_actual_sqlite_index_order(cp, tmp_path, monkeypatch):
-    from persistence.sqlite.gateway import _hosted_work
+    from tests._fixtures.persistence_sqlite.gateway import _hosted_work
     rows = cp.profile['hosted']
     rows['hosted_rooms'].append(room_row(members=[{'member_id':'m1','profile':'p1'}]))
     for target in ('z', 'a'):

@@ -24,10 +24,10 @@ import time
 
 import pytest
 
-from persistence.sqlite import _holder, _schema
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite import _holder, _schema
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def _hold_write_lock(db_path, hold_s, started_evt):
@@ -215,7 +215,7 @@ def test_open_waits_out_lock_lost_inside_fts_constructor(tmp_path, monkeypatch, 
 def test_lock_lost_inside_fts_constructor_classifies_as_busy(tmp_path):
     """When patience does run out, the same error must read as "busy" (HTTP 503, "locked"
     guidance), not as an internal error: SQLite keeps SQLITE_BUSY but not the wording."""
-    from persistence.sqlite._state.errors import classify_persistence_error, is_transient_sqlite_error
+    from tests._fixtures.persistence_sqlite._state.errors import classify_persistence_error, is_transient_sqlite_error
 
     db_path = tmp_path / "fts.db"
     setup = sqlite3.connect(str(db_path))

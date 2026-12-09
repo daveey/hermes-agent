@@ -16,8 +16,8 @@ from __future__ import annotations
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session, get_session
 
 ROUTING_COLUMNS = ("session_key", "chat_id", "chat_type", "thread_id", "user_id")
 

@@ -14,13 +14,14 @@ form can never decide a path identity question again.
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import subprocess
 import unicodedata
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db_workspace as kbw
+from tests._fixtures.kanban_sqlite import kanban_db_workspace as kbw
 
 
 def _nfd(text: str) -> str:

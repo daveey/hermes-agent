@@ -1,4 +1,5 @@
 """Synthetic frozen PR702 wire evidence; no runtime/user records or write authority."""
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import copy
 from dataclasses import FrozenInstanceError
 import importlib

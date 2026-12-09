@@ -2,6 +2,7 @@
 import sqlite3
 
 import pytest
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
 
 from hermes_cli import projects_db
 from hermes_cli.project_store.aurora import Connection
@@ -51,11 +52,10 @@ def test_live_database_symlink_fail_closed(home, tmp_path, monkeypatch, explicit
     live.symlink_to(target)
     with projects_db.connect_closing(live if explicit else None) as conn:
         assert isinstance(conn, Connection)
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(StoreUnavailable):
             projects_db.create_project(conn, name="must-not-write")
     assert (target.stat().st_mtime_ns, target.read_bytes()) == before
     assert not list(tmp_path.glob("legacy.db-*"))
-    with projects_db.connect_closing(tmp_path / "disposable.db") as conn:
-        assert isinstance(conn, sqlite3.Connection)
-        pid = projects_db.create_project(conn, name="disposable")
-        assert projects_db.get_project(conn, pid).name == "disposable"
+    with pytest.raises(StoreUnavailable, match="retired"):
+        projects_db.connect(tmp_path / "disposable.db")
+    assert not (tmp_path / "disposable.db").exists()

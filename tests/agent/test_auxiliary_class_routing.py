@@ -607,3 +607,12 @@ def test_model_routing_config_keys_and_worktree_gitdir_home_guard(tmp_path):
 
 
 
+from tests._fixtures import routing_state as routing_oracle
+
+@pytest.fixture(autouse=True)
+def _local_routing_oracle(monkeypatch):
+    from agent.class_routing import selection, state
+    monkeypatch.setattr(selection, "RoutingState", routing_oracle.RoutingState)
+    monkeypatch.setattr(state, "RoutingState", routing_oracle.RoutingState)
+
+

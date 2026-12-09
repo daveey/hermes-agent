@@ -15,7 +15,6 @@ from hermes_cli.observability import relay_shared_metrics
 from hermes_cli.observability import shared_metrics_contract as contract
 from hermes_cli.observability import shared_metrics_setup as setup_metrics
 from hermes_cli.observability import shared_metrics_signals as signals
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
 
 @pytest.fixture
@@ -629,3 +628,12 @@ def test_off_thread_setup_records_in_the_owning_profile(marks, tmp_path, monkeyp
         assert flow.marker.parent == setup_metrics.markers_dir(home)
         setup_metrics.finish_provider_setup(flow, "completed")
     assert seen == [str(h) for h in (home_a, home_a, home_b, home_b, home_a, home_a)]
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

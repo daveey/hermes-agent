@@ -1,5 +1,6 @@
 """Due-scan comparisons must use absolute instants across a repeated DST hour."""
 
+
 from datetime import datetime, timezone, UTC
 from zoneinfo import ZoneInfo
 
@@ -7,6 +8,8 @@ import hermes_time
 import pytest
 
 from cron import jobs
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 NEW_YORK = ZoneInfo("America/New_York")

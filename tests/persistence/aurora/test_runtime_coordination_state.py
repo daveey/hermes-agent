@@ -16,8 +16,8 @@ from persistence.aurora._runtime import AuroraRuntime
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.core.errors import AuthorityRefusal, FenceStale, PersistenceError, StaleFenceKind
-from persistence.sqlite.authority import _runtime_ends as ends, _runtime_picks as picks, _runtime_retirement as retirement
-from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
+from tests._fixtures.persistence_sqlite.authority import _runtime_ends as ends, _runtime_picks as picks, _runtime_retirement as retirement
+from persistence.authority.metadata_keys import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
 

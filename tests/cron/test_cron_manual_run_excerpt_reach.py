@@ -6,6 +6,7 @@ topic (#97557), so output a chat already received is not copied there. Output th
 target sent, another refused) already posted the output, so it stays status-only.
 """
 
+
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,6 +14,8 @@ import pytest
 from cron.scheduler import _deliver_result
 from gateway.config import Platform, PlatformConfig
 from tools.cronjob_tools import _manual_run_completion
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 GOOD, BAD = "-100111", "-100222"
 

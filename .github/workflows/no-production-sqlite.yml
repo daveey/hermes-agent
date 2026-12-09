@@ -1,0 +1,17 @@
+name: No production SQLite
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  sqlite-engine-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - name: Guard behavior controls
+        run: python3 -m unittest discover -s tests/scripts -p test_sqlite_guard.py -v
+      - name: Reject production SQLite engines
+        run: python3 scripts/check_sqlite.py

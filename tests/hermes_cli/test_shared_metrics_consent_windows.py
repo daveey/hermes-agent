@@ -15,12 +15,11 @@ from datetime import datetime, timedelta, timezone, UTC
 
 import pytest
 
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_sender import (
     CONSENT_GATE_SQL,
     reconcile_send_consent,
 )
-from hermes_cli.sqlite_util import write_txn
+from tests._fixtures.sqlite_util import write_txn
 
 T0 = datetime(2026, 8, 1, tzinfo=UTC)
 
@@ -308,3 +307,11 @@ class TestReconcilerProperties:
         assert _eligible(store) == []
         _observe(store, True, dt(0, 3))
         assert _eligible(store) == ["fresh"]
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

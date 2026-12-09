@@ -1,6 +1,6 @@
 """Harness for the messaging-adapter contract suite.
 
-``GatewayUnderTest`` runs the REAL ``hermes gateway run`` (``python -m hermes_cli.main gateway run``)
+``GatewayUnderTest`` runs the gateway lifecycle through the named pytest fixture entrypoint
 in a child process on a throwaway HOME/HERMES_HOME, with the real platform adapter plugin loaded and
 its SDK pointed at a local stand-in platform server (``tests/fakes/platforms``). The model is
 ``tests/fakes/fake_llm_provider.FakeLLMServer`` driven by a ``Director`` that answers per inbound
@@ -129,7 +129,7 @@ class GatewayUnderTest:
         assert self.proc is None or self.proc.poll() is not None
         log = open(self.log_path, "a", encoding="utf-8")
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "hermes_cli.main", "gateway", "run"], cwd=str(self.home),
+            [sys.executable, "-m", "tests.fixtures.pytest_gateway"], cwd=str(self.home),
             env=hermetic_env(self.home, dict(self._env)), stdin=subprocess.DEVNULL, stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True)
         log.close()

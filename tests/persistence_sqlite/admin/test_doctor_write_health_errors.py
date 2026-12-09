@@ -8,8 +8,8 @@ import sqlite3
 import pytest
 
 from persistence import CorruptStoreError
-from persistence.sqlite.admin import SQLiteStoreAdmin
-from storage_errors import is_malformed_db_error
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.sqlite_errors import is_malformed_db_error
 from tests.persistence_sqlite.admin.test_doctor_parity import _held, _seed
 
 # The markers the doctor's malformed-store branch tests on the typed error's text.
@@ -20,8 +20,8 @@ def _legacy_write_health_reason(state_db_path, *, should_fix):
     """The legacy doctor's probe of a held store: a read-only snapshot copy, then the probe on the copy."""
     import tempfile
 
-    from persistence.sqlite._state.holders import read_only_db_uri
-    from persistence.sqlite._state.repair import _db_opens_cleanly
+    from tests._fixtures.persistence_sqlite._state.holders import read_only_db_uri
+    from tests._fixtures.persistence_sqlite._state.repair import _db_opens_cleanly
     with tempfile.TemporaryDirectory() as tmp:
         snapshot = tmp + "/state.db"
         src = sqlite3.connect(read_only_db_uri(state_db_path), uri=True, timeout=1.0)

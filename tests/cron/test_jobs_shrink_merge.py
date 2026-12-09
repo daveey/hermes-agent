@@ -8,11 +8,14 @@ unexpected on-disk ids back unless the caller passes ``removed_ids``.
 
 from __future__ import annotations
 
+
 import errno
 import json
 import os
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

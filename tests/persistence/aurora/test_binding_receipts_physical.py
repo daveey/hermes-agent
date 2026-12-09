@@ -5,14 +5,15 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from persistence.authority.receipt_codec import binding_record
 
 from persistence import ProfileScope
 from persistence.aurora._base import Context
 from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from persistence.sqlite.authority import _local
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+from tests._fixtures.persistence_sqlite.authority import _local
+from persistence.authority.metadata_keys import POLICY_PREFIX
 from tests.persistence.aurora import test_cp_bindings as bindings
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
@@ -67,7 +68,7 @@ def oracle(cp, operation, sid='logical'):
                 value = json.loads(row[0])
                 if not isinstance(value, dict):
                     raise ValueError('not a receipt')
-                return outcome(lambda: _local.binding_record(value))
+                return outcome(lambda: binding_record(value))
             except (TypeError, ValueError):
                 return ('refused', 'storage_unavailable')
         if operation == 'local_session_ids':

@@ -16,8 +16,8 @@ from gateway.session_ingress_media import native_inputs_root
 from gateway.session import SessionSource, SessionStore
 from persistence.conversation.lineage import CompressionChild
 from persistence.conversation.messages import NewMessage
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import SCHEMA_VERSION
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_VERSION
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 

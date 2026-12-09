@@ -47,6 +47,6 @@ for action in ('list', 'stats', 'pinned', 'export'):
     after = path.read_bytes() if path.exists() else None
     assert after == before, action + ' created or mutated state.db'
 '''.replace('POPULATED', repr(populated))
-    result = subprocess.run([sys.executable, '-c', code], cwd=repo, env=env, stdin=subprocess.DEVNULL,
+    result = subprocess.run([sys.executable, "-m", "tests.fixtures.pytest_script", '-c', code], cwd=repo, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

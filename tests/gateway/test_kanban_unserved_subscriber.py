@@ -12,8 +12,12 @@ import pytest
 from gateway import kanban_watchers_notifier as notifier
 from gateway.config import Platform
 from gateway.kanban_watchers_notifier import _KanbanNotification
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 from tests.gateway.test_kanban_routed_transport import RecordingAdapter, collect, completion, setup_runner
+
+# Explicit historical local-board consumer; production uses Aurora only.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle
 
 
 def _subscribed(task):

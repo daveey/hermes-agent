@@ -1080,6 +1080,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self._response_store_home = str(get_hermes_home())
         self._response_stores: dict[str, ResponseStore] = {}
         self._response_store_lock = threading.Lock()
+        self._response_stores_closed = False
         _api_runs._initialize_run_state(self, store_factory=RunIdempotencyStore)
         self._session_db: Optional[Any] = None  # explicit override (tests/manual wiring)
         self._home_stores: dict[str, Any] = {}  # per-profile-home storage interface handle cache
@@ -1675,9 +1676,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         shared store let any profile's key read, chain onto and overwrite another's (#84253)."""
         from hermes_constants import get_hermes_home
         home = get_hermes_home()
-        if str(home) == self._response_store_home:
-            return self._response_store
         with self._response_store_lock:
+            if self._response_stores_closed:
+                from persistence.core.errors import StoreUnavailable
+                raise StoreUnavailable('Response state cache is closed')
+            if str(home) == self._response_store_home:
+                return self._response_store
             store = self._response_stores.get(str(home))
             if store is None:
                 store = self._response_stores[str(home)] = ResponseStore(db_path=str(home / "response_store.db"))
@@ -3828,15 +3832,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     _handle_room_member_grant_refresh = _room_grant_delegate("_handle_room_member_grant_refresh")
     _handle_room_member_grant_revoke = _room_grant_delegate("_handle_room_member_grant_revoke")
 
-    def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, Any] | None:
-        return _api_runs._durable_run_status(self, request, run_id)
+    async def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, Any] | None:
+        return await _api_runs._durable_run_status(self, request, run_id)
 
     @_admit_api_agent_request
     async def _handle_runs(self, request: web.Request) -> web.Response:
         return await _api_runs._handle_runs(self, request, _api_server=sys.modules[__name__])
 
-    def _request_owns_run(self, request: web.Request, run_id: str) -> bool:
-        return _api_runs._request_owns_run(self, request, run_id)
+    async def _request_owns_run(self, request: web.Request, run_id: str) -> bool:
+        return await _api_runs._request_owns_run(self, request, run_id)
 
     def _release_run_owner_if_forgotten(self, run_id: str) -> None:
         _api_runs._release_run_owner_if_forgotten(self, run_id)
@@ -4024,15 +4028,6 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         files, #37011).
         """
         self._mark_disconnected()
-        # getattr: disconnect() tolerates bare __new__ fixtures (pinned in test_api_server_run_idempotency).
-        routed = getattr(self, "_response_stores", {})
-        stores = [s for s in (getattr(self, "_response_store", None), *list(routed.values())) if s is not None]
-        routed.clear()
-        for store in stores:
-            try:
-                await asyncio.to_thread(store.close)  # a persistence worker may hold its lock
-            except Exception:
-                logger.debug("Failed to close response store for %s", self.name, exc_info=True)
         with suppress(Exception):
             await asyncio.to_thread(self._memory_sessions.close_all)
         try:
@@ -4043,9 +4038,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 await self._runner.cleanup()
                 self._runner = None
         finally:
-            _api_runs._close_run_state(self)  # after site.stop(): no late request re-mints the executor
-            self._close_cached_session_dbs()
-            self._app = None
+            from gateway.platforms.api_run_state.lifecycle import close_adapter_stores
+            # Cancellation of the bounded disconnect waiter cannot skip later closes.
+            await asyncio.shield(asyncio.to_thread(close_adapter_stores, self))
         logger.info("[%s] API server stopped", self.name)
 
     async def send(

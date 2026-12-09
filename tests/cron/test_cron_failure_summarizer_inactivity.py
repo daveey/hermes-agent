@@ -20,8 +20,13 @@ via get_fallback_chain() and reports "No fallback chain configured." when
 it's empty.
 """
 
+import pytest
+
+
 from cron import scheduler
 from cron.scheduler import _summarize_cron_failure_for_delivery
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_inactivity_timeout_is_not_reported_as_provider_timeout():

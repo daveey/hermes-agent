@@ -39,13 +39,12 @@ async def continued_session(adapter, session_id, request_id=None):
     None)`` or ``(session_id, error response)``: a busy or unreadable store is the retryable 503
     ``storage_unavailable`` (``store_error_response``), as for the header-less chat lookup."""
     import asyncio
-    import sqlite3
     from gateway.platforms.api_server import _openai_error
     from gateway.session_api import continued_api_session
     try:
         return await asyncio.to_thread(
             continued_api_session, adapter.gateway_runner, session_id, request_id), None
-    except (AuthorityRefusal, sqlite3.Error, OSError, *STORE_FAILURES) as exc:
+    except (AuthorityRefusal, OSError, *STORE_FAILURES) as exc:
         return session_id, store_error_response(_openai_error, exc)
 
 

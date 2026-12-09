@@ -7,12 +7,15 @@ up", not "unset") and a corrupt persisted zone (must degrade to the profile zone
 never break the 60s tick).
 """
 
+
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from cron import jobs_time
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 NY = ZoneInfo("America/New_York")
 

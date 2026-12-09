@@ -11,9 +11,9 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import sqlite_safe_read
-from persistence.sqlite._state.errors import StateDbReplacedError
-from persistence.sqlite import _registry as registry
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.errors import StateDbReplacedError
+from tests._fixtures.persistence_sqlite import _registry as registry
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 
 
 @pytest.fixture(autouse=True)

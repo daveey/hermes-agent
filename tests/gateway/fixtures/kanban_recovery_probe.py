@@ -27,7 +27,7 @@ class Model(BaseModel):
 def main():
     root = Path(__file__).resolve().parents[3]
     home = Path(os.environ['HERMES_HOME'])
-    home.mkdir(parents=True)
+    home.mkdir(parents=True, exist_ok=True)
     user = Path(os.environ['HOME'])
     user.mkdir(parents=True)
     mode = os.environ['KANBAN_RECOVERY_MODE']
@@ -189,4 +189,9 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    import pytest
+    from tests._fixtures.kanban_sqlite import install
+    with pytest.MonkeyPatch.context() as oracle:
+        # HOME is deliberately rebound; preserve the parent test runner's real-root fence.
+        install(oracle, protected_root=Path(sys.argv[1]))
+        main()

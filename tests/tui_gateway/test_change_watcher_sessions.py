@@ -84,7 +84,7 @@ def test_sessions_signature_sees_a_commit_inside_the_same_mtime_tick(tmp_path, m
 
 def test_current_store_notifies_on_committed_list_changes_without_scanning_history(tmp_path, monkeypatch):
     from persistence_assembly import open_persistence, profile_scope
-    from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
+    from tests._fixtures.persistence_sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
 
     def count_digest(self, **kwargs):
         digests.append(True)

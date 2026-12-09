@@ -39,6 +39,7 @@ _NON_MIRROR_DIRS = {
     "persistence_aurora",
     "ci", "conformance", "dashboard", "desktop", "docker", "e2e", "evals",
     "fakes", "fixtures", "install", "integration", "manual",
+    "nix",  # Packaged Nix runtime checks, not a Python source package.
     "monitoring", "perf_guards", "scripts", "secret_sources",
     "security", "skills", "verify", "website", "computer_use",
 }

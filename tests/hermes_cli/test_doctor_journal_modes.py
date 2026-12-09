@@ -8,7 +8,6 @@ read-only engine open creates -wal/-shm sidecar files next to a WAL database.
 """
 
 import os
-import re
 import sqlite3
 import subprocess
 import sys
@@ -16,10 +15,8 @@ import types
 
 import pytest
 
-from hermes_cli.sqlite_safe_read import (
-    connect_tracked,
-    has_live_connection,
-)
+from persistence.migrations.sqlite_connections import connect_tracked
+from hermes_cli.sqlite_safe_read import has_live_connection
 from hermes_cli import doctor_platform
 
 VULNERABLE = (3, 50, 4)
@@ -220,9 +217,7 @@ class TestLiveConnectionSafety:
             conn.close()
 
         out = capsys.readouterr().out
-        assert "state.db: journal mode could not be read" in out
-        assert "database is open in this process" in out
-        assert "cannot rule out WAL exposure" in out
+        assert "Session persistence is Aurora-only; local database journals are retired" in out
 
     def test_an_untracked_lock_holder_does_not_block_the_probe(self, tmp_path):
         """Only this process's *registered* connections gate the read.
@@ -287,228 +282,20 @@ class TestUnreadableReason:
         assert doctor_platform._unreadable_reason(db) == "file could not be read"
 
 
-class TestReportDatabaseJournalModes:
-    def test_wal_db_on_cross_vm_fs_is_flagged_with_offline_remedy(self, tmp_path, capsys, monkeypatch):
-        # #110848: startup only refuses WAL for fresh databases on virtiofs/9p; doctor must surface an existing WAL
-        # file there (with a non-vulnerable SQLite, where it used to print a plain info line).
-        _make_db(tmp_path / "state.db", journal_mode="WAL")
-        monkeypatch.setattr("sqlite_support.path_on_cross_vm_fs", lambda p: True)
-
-        doctor_platform._report_database_journal_modes(tmp_path, (3, 51, 3))
-
-        out = capsys.readouterr().out
-        assert "state.db is in WAL mode on a cross-VM filesystem" in out
-        assert "hermes sessions set-journal-mode delete" in out
-
-    def test_wal_db_on_network_fs_is_flagged_with_concurrent_writer_remedy(self, tmp_path, capsys, monkeypatch):
-        # #110848 remainder: network filesystems never refuse WAL for fresh databases (single-writer NFS homes are
-        # legitimate), so doctor is the surface that must flag an existing WAL file there, with the offline remedy.
-        _make_db(tmp_path / "state.db", journal_mode="WAL")
-        monkeypatch.setattr("sqlite_support.path_on_cross_vm_fs", lambda p: False)
-        monkeypatch.setattr("sqlite_support._path_on_network_fs", lambda p: True)
-
-        doctor_platform._report_database_journal_modes(tmp_path, (3, 51, 3))
-
-        out = capsys.readouterr().out
-        assert "state.db is in WAL mode on a network filesystem" in out
-        assert "hermes sessions set-journal-mode delete" in out
-
-    def test_vulnerable_runtime_wal_db_is_exposed(self, tmp_path, capsys):
-        _make_db(tmp_path / "state.db", journal_mode="WAL")
-
-        doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-
-        out = capsys.readouterr().out
-        assert "state.db is in WAL mode" in out
-        assert EXPOSED_TEXT in out
-
-    def test_vulnerable_runtime_rollback_db_is_listed_not_exposed(self, tmp_path, capsys):
-        _make_db(tmp_path / "state.db")
-
-        doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-
-        out = capsys.readouterr().out
-        assert "state.db: rollback journal mode" in out
-        assert EXPOSED_TEXT not in out
-
-    @pytest.mark.parametrize("version", FIXED_VERSIONS)
-    def test_fixed_runtime_wal_db_is_not_exposed(self, tmp_path, capsys, version):
-        _make_db(tmp_path / "state.db", journal_mode="WAL")
-
+class TestRetiredJournalReport:
+    @pytest.mark.parametrize("version", [VULNERABLE, *FIXED_VERSIONS])
+    @pytest.mark.parametrize("kind", ["absent", "wal", "rollback", "corrupt"])
+    def test_aurora_report_never_probes_legacy_files(self, tmp_path, monkeypatch, capsys, version, kind):
+        db = tmp_path / "state.db"
+        if kind in ("wal", "rollback"):
+            _make_db(db, journal_mode="WAL" if kind == "wal" else "DELETE")
+        elif kind == "corrupt":
+            db.write_bytes(b"not a database")
+        before = {path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()}
+        def forbidden(*args, **kwargs):
+            pytest.fail("Retired journal report must neither open nor inspect local databases")
+        monkeypatch.setattr(sqlite3, "connect", forbidden)
+        monkeypatch.setattr(doctor_platform, "_read_journal_mode", forbidden)
         doctor_platform._report_database_journal_modes(tmp_path, version)
-
-        out = capsys.readouterr().out
-        assert "state.db: WAL journal mode" in out
-        assert EXPOSED_TEXT not in out
-        assert "⚠" not in out
-
-    def test_lists_every_managed_database(self, tmp_path, capsys):
-        _make_db(tmp_path / "state.db", journal_mode="WAL")
-        _make_db(tmp_path / "projects.db")
-        _make_db(tmp_path / "kanban.db")
-        board = tmp_path / "kanban" / "boards" / "myboard"
-        board.mkdir(parents=True)
-        _make_db(board / "kanban.db", journal_mode="WAL")
-
-        doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-
-        out = capsys.readouterr().out
-        assert "state.db is in WAL mode" in out
-        assert "projects.db: rollback journal mode" in out
-        assert "kanban.db: rollback journal mode" in out
-        board_rel = os.path.join("kanban", "boards", "myboard", "kanban.db")
-        assert f"{board_rel} is in WAL mode" in out
-
-    def test_missing_databases_are_skipped(self, tmp_path, capsys):
-        doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-
-        out = capsys.readouterr().out
-        assert "state.db" not in out
-        assert EXPOSED_TEXT not in out
-
-    def test_locked_database_does_not_crash_or_block(self, tmp_path, capsys):
-        db = tmp_path / "state.db"
-        _make_db(db)
-        holder = sqlite3.connect(db, isolation_level=None)
-        try:
-            holder.execute("BEGIN EXCLUSIVE")
-
-            doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-        finally:
-            holder.close()
-
-        out = capsys.readouterr().out
-        assert "state.db: rollback journal mode" in out
-
-    @pytest.mark.platforms("posix")  # chmod is a no-op on Windows
-    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores file permissions")
-    def test_unreadable_database_does_not_crash(self, tmp_path, capsys):
-        db = tmp_path / "state.db"
-        _make_db(db)
-        os.chmod(db, 0o000)
-        try:
-            doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-        finally:
-            os.chmod(db, 0o644)
-
-        out = capsys.readouterr().out
-        assert "state.db: journal mode could not be read" in out
-        assert "cannot rule out WAL exposure" in out
-
-    def test_corrupt_database_does_not_crash(self, tmp_path, capsys):
-        (tmp_path / "state.db").write_bytes(b"garbage bytes, not sqlite" * 8)
-
-        doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-
-        out = capsys.readouterr().out
-        assert "state.db: journal mode could not be read" in out
-
-    def test_read_error_is_informational_on_fixed_runtime(self, tmp_path, capsys):
-        (tmp_path / "state.db").write_bytes(b"garbage bytes, not sqlite" * 8)
-
-        doctor_platform._report_database_journal_modes(tmp_path, (3, 51, 3))
-
-        out = capsys.readouterr().out
-        assert "state.db: journal mode could not be read" in out
-        assert "cannot rule out WAL exposure" not in out
-        assert "⚠" not in out
-
-    def test_report_creates_no_wal_sidecars(self, tmp_path, capsys):
-        db = tmp_path / "state.db"
-        _make_db(db, journal_mode="WAL")
-        db_bytes = db.read_bytes()
-
-        doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-
-        assert _sidecars(tmp_path) == []
-        assert db.read_bytes() == db_bytes
-
-
-class TestConfiguredDeleteNeverApplied:
-    """#111729: a database still in WAL while ``database.journal_mode: delete`` is configured is a
-    WARNING naming the unapplied setting (the runtime never live-downgrades and logs that once per
-    process), not the informational line a healthy WAL database gets; a configured ``wal`` is unchanged."""
-
-    @pytest.mark.parametrize("version, exposed", [((3, 51, 3), False), (VULNERABLE, True)])
-    def test_wal_db_under_configured_delete_warns(self, tmp_path, capsys, monkeypatch, version, exposed):
-        _make_db(tmp_path / "state.db", journal_mode="WAL")
-        monkeypatch.setattr("sqlite_support.resolve_journal_mode", lambda: "delete")
-
-        doctor_platform._report_database_journal_modes(tmp_path, version)
-
-        out = capsys.readouterr().out
-        assert "state.db is in WAL mode" in out and "despite database.journal_mode=delete" in out
-        assert "never live-downgraded" in out and "hermes sessions set-journal-mode delete" in out
-        assert "state.db: WAL journal mode" not in out
-        assert ("To clear the exposure:" in out) is exposed
-
-    def test_wal_db_under_configured_delete_names_its_holders(self, tmp_path, capsys, monkeypatch):
-        # The offline conversion needs the file quiet, so doctor must say WHICH process to stop — a
-        # subprocess holding a real connection is named by PID; the doctor process itself is not a holder.
-        db = tmp_path / "state.db"
-        _make_db(db, journal_mode="WAL")
-        monkeypatch.setattr("sqlite_support.resolve_journal_mode", lambda: "delete")
-        holder = subprocess.Popen(
-            [sys.executable, "-c",
-             "import os, sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('SELECT count(*) FROM t'); "
-             "print(f'held:{os.getpid()}', flush=True); sys.stdin.readline()", str(db)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-        )
-        try:
-            marker, sqlite_pid = holder.stdout.readline().strip().split(":", 1)
-            assert marker == "held"  # child-reported: Popen.pid is the venv launcher on Windows
-            doctor_platform._report_database_journal_modes(tmp_path, (3, 51, 3))
-        finally:
-            holder.stdin.write("\n")
-            holder.stdin.flush()
-            holder.wait(timeout=30)
-
-        out = capsys.readouterr().out
-        assert f"state.db is held by PID {sqlite_pid}" in out and "state.db" in out.split("held by PID")[1]
-        assert "no other process holds it" not in out and "cannot prove" not in out
-
-    def test_partial_holder_scan_is_never_an_all_clear(self, tmp_path, capsys, monkeypatch):
-        _make_db(tmp_path / "state.db", journal_mode="WAL")
-        monkeypatch.setattr("sqlite_support.resolve_journal_mode", lambda: "delete")
-        monkeypatch.setattr("persistence_assembly.open_store_admin", lambda path, **_kw: types.SimpleNamespace(
-            foreign_holders=lambda: [(-1, "open-file scan unavailable")]))
-
-        doctor_platform._report_database_journal_modes(tmp_path, (3, 51, 3))
-
-        out = capsys.readouterr().out
-        assert "cannot prove the database is quiet" in out and "open-file scan unavailable" in out
-        assert "no other process holds it" not in out and "held by PID" not in out
-
-    def test_configured_wal_keeps_the_informational_line(self, tmp_path, capsys, monkeypatch):
-        _make_db(tmp_path / "state.db", journal_mode="WAL")
-        monkeypatch.setattr("sqlite_support.resolve_journal_mode", lambda: "wal")
-
-        doctor_platform._report_database_journal_modes(tmp_path, (3, 51, 3))
-
-        out = capsys.readouterr().out
-        assert "state.db: WAL journal mode" in out
-        assert "despite" not in out
-
-
-class TestSizeAndRepairHint:
-    def test_exposed_databases_report_size_and_repair_hint(self, tmp_path, capsys):
-        db = tmp_path / "state.db"
-        _make_db(db, journal_mode="WAL")
-        doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-        out = capsys.readouterr().out
-        # _format_size picks the unit (a fresh test DB is KB-scale).
-        assert re.search(r"\(\d[\d.]* [KMGT]?B\)", out)
-        assert "To clear the exposure:" in out
-
-    def test_no_repair_hint_when_nothing_is_exposed(self, tmp_path, capsys):
-        _make_db(tmp_path / "state.db", journal_mode="DELETE")
-        doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
-        assert "To clear the exposure:" not in capsys.readouterr().out
-
-    def test_no_repair_hint_on_a_fixed_runtime(self, tmp_path, capsys):
-        _make_db(tmp_path / "state.db", journal_mode="WAL")
-        doctor_platform._report_database_journal_modes(tmp_path, FIXED_VERSIONS[0])
-        assert "To clear the exposure:" not in capsys.readouterr().out
-
-    def test_size_failure_does_not_crash(self, tmp_path, capsys):
-        assert doctor_platform._format_db_size(tmp_path / "gone.db") == "size unknown"
+        assert "Session persistence is Aurora-only; local database journals are retired" in capsys.readouterr().out
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()} == before

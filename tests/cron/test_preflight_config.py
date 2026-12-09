@@ -28,7 +28,7 @@ import cron.jobs as cron_jobs
 from cron.scheduler import run_job
 import cron.scheduler as sched
 
-pytestmark = pytest.mark.usefixtures("cron_owner")
+pytestmark = [pytest.mark.usefixtures("cron_owner"), pytest.mark.usefixtures("cron_sqlite")]
 
 
 _RUNTIME = {

@@ -9,7 +9,7 @@ import pytest
 from persistence.aurora._backend import AuroraBackend
 from persistence.aurora._transport import AuroraTransport
 from persistence.core.context import ProfileScope
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, CapabilityUnsupported
 from tests.persistence.aurora.test_binding_receipts_physical import receipt
 
 
@@ -61,10 +61,7 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
     transport = ReceiptTransport(json.dumps(receipt()) if present else None)
     backend = AuroraBackend(transport=transport)
 
-    def no_local(*args, **kwargs):
-        pytest.fail('Aurora primary attempted to select local coordination')
-
-    monkeypatch.setattr(backend, 'local', no_local)
+    assert not hasattr(backend, 'local')
     try:
         store = backend.open(scope)
         assert backend.coordination_owner(scope) == store._owner
@@ -86,39 +83,8 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
         backend.close()
 
 
-@pytest.mark.parametrize('rollback_source', ['process', 'root_file'])
-def test_explicit_physical_owner_rollback_honored_even_when_primary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback_source: str,
-):
-    from persistence.aurora._bindings import AuroraBindings
-
-    (tmp_path / 'install_id').write_text('a' * 32 + '\n')
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
-    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
-    if rollback_source == 'process':
-        monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
-    else:
-        (tmp_path / 'aurora-cp.env').write_text(
-            'HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_PHYSICAL_OWNER=0\n'
-        )
-    transport = ReceiptTransport(None)
-    backend = AuroraBackend(transport=transport)
-    try:
-        scope = ProfileScope(profile_dir=tmp_path, name='default')
-        store = backend.open(scope)
-        assert isinstance(store.bindings, AuroraBindings)
-        assert backend.coordination_owner(scope) is None
-        assert store._owner is None
-        assert transport.calls == []
-    finally:
-        backend.close()
-
-
 @pytest.mark.parametrize('override', ['0', 'false', 'off', ''])
 def test_explicit_process_nonprimary_keeps_legacy_opt_out(tmp_path, monkeypatch, override):
-    from persistence.aurora._bindings import AuroraBindings
-
     (tmp_path / 'install_id').write_text('a' * 32 + '\n')
     (tmp_path / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\n')
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
@@ -129,7 +95,8 @@ def test_explicit_process_nonprimary_keeps_legacy_opt_out(tmp_path, monkeypatch,
     try:
         scope = ProfileScope(profile_dir=tmp_path, name='default')
         store = backend.open(scope)
-        assert isinstance(store.bindings, AuroraBindings)
+        with pytest.raises(CapabilityUnsupported):
+            store.bindings.receipt('logical')
         assert backend.coordination_owner(scope) is None
         assert transport.calls == []
     finally:
@@ -137,8 +104,6 @@ def test_explicit_process_nonprimary_keeps_legacy_opt_out(tmp_path, monkeypatch,
 
 
 def test_profile_nonprimary_does_not_inherit_root_primary(tmp_path, monkeypatch):
-    from persistence.aurora._bindings import AuroraBindings
-
     (tmp_path / 'install_id').write_text('a' * 32 + '\n')
     (tmp_path / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\n')
     home = tmp_path / 'profiles' / 'coder'
@@ -150,7 +115,8 @@ def test_profile_nonprimary_does_not_inherit_root_primary(tmp_path, monkeypatch)
     backend = AuroraBackend(transport=ReceiptTransport(None))
     try:
         scope = ProfileScope(profile_dir=home, name='coder')
-        assert isinstance(backend.open(scope).bindings, AuroraBindings)
+        with pytest.raises(CapabilityUnsupported):
+            backend.open(scope).bindings.receipt('logical')
         assert backend.coordination_owner(scope) is None
     finally:
         backend.close()
@@ -166,7 +132,7 @@ def test_primary_cp_refusal_never_retries_or_selects_local(tmp_path, monkeypatch
     failure = AuthorityRefusal(reason)
     transport = ReceiptTransport(failure)
     backend = AuroraBackend(transport=transport)
-    monkeypatch.setattr(backend, 'local', lambda *a, **k: pytest.fail('local fallback'))
+    assert not hasattr(backend, 'local')
     try:
         store = backend.open(ProfileScope(profile_dir=tmp_path, name='default'))
         with pytest.raises(AuthorityRefusal) as raised:

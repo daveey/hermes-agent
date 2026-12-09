@@ -11,16 +11,16 @@ from pathlib import Path
 import pytest
 
 from gateway.lifecycle_ledger import _state_db_journal_mode, check_state_db_integrity
-from persistence.sqlite._state.dbfile import collect_state_db_stats, count_db_holders, iter_deleted_sqlite_sidecar_holders
-from persistence.sqlite._state.holders import foreign_state_db_holders, held_store_refusal
-from persistence.sqlite._state.repair import (
+from tests._fixtures.persistence_sqlite._state.dbfile import collect_state_db_stats, count_db_holders, iter_deleted_sqlite_sidecar_holders
+from tests._fixtures.persistence_sqlite._state.holders import foreign_state_db_holders, held_store_refusal
+from tests._fixtures.persistence_sqlite._state.repair import (
     _db_opens_cleanly, _exclusive_repair_db_guard, _live_writer_holds_db, repair_state_db_schema,
     state_db_has_structural_damage,
 )
 from persistence import PermanentStoreError, ProfileScope, StoreContention
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite.admin import SQLiteStoreAdmin, _doctor
-from persistence.sqlite.admin._doctor import SQLiteRepairGuard
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin, _doctor
+from tests._fixtures.persistence_sqlite.admin._doctor import SQLiteRepairGuard
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.admin import _main_reference
 from tests.persistence_sqlite.admin._main_reference import _session_count, _write_health_reason
@@ -344,7 +344,7 @@ def test_repair_schema_on_a_read_only_handle_refuses(store_pair):
 
 def test_integrity_check_claims_and_renews_the_startup_lease_as_the_legacy_check(store_pair, monkeypatch):
     import hermes_startup_watchdog
-    from persistence.sqlite.admin import _doctor
+    from tests._fixtures.persistence_sqlite.admin import _doctor
 
     calls: list[tuple[float, str]] = []
     monkeypatch.setattr(

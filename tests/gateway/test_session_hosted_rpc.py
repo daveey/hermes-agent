@@ -371,7 +371,7 @@ def test_history_read_during_a_room_session_delete_is_not_found(hosted_owner, mo
         assert authority.persistence.sessions.get(sid) is None and sid in authority.sessions
         release.set()  # the commit has landed; the retirement runs once the loop gets to it
         return prepared
-    monkeypatch.setattr('persistence.sqlite.authority._mutation.mutate_runtime_session', write_then_hold)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._mutation.mutate_runtime_session', write_then_hold)
     monkeypatch.setattr(session_local_recovery, 'prepare_history', prepare_then_delete)
     try:
         with pytest.raises(AuthorityRefusal, match='not_found'):

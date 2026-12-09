@@ -23,7 +23,7 @@ SLOW_S = 2.0
 async def test_claim_pending_read_keeps_the_owner_loop_ticking(tmp_path, monkeypatch):
     from gateway.session_authority import LiveSession, SessionAuthority
     from gateway.session_contract import SessionRef
-    from persistence.sqlite.authority.admissions import SQLiteAdmissionRepository
+    from tests._fixtures.persistence_sqlite.authority.admissions import SQLiteAdmissionRepository
     db = storage_handle(tmp_path)
     seed_session(db, 's', 'cron')
     authority = SessionAuthority(SimpleNamespace(_draining=False, adapters={}), profile_id='p', instance_id='t',

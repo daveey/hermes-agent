@@ -10,7 +10,7 @@ from persistence.conversation.sessions import TitleConflict
 from persistence.gateway.hosted_rooms import (
     HostedMemberGuard, HostedOwnerClaim, HostedRoomError, HostedRoomRefusal, HostedTaskIdentity,
 )
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
 from tests.persistence_sqlite.hosted.conftest import NOW
 
 

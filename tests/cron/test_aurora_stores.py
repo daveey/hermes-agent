@@ -1,6 +1,8 @@
 """Cron primary selection never falls back to SQLite; fixtures stay local."""
 from __future__ import annotations
 
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
+
 import json
 import os
 import sqlite3
@@ -40,7 +42,7 @@ def test_primary_refusal_never_creates_sqlite(store, filename):
     path = get_hermes_home() / "cron" / filename
     conn = store._connect()
     try:
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(StoreUnavailable):
             conn.execute("SELECT 1")
     finally:
         conn.close()
@@ -53,20 +55,16 @@ def test_primary_refusal_never_creates_sqlite(store, filename):
     (notepad, "NOTEPAD_FILE", "notepad.db"),
     (delivery_queue, "DELIVERY_DB", "deliveries.db"),
 ])
-def test_explicit_fixture_path_stays_sqlite(store, override, filename, tmp_path, monkeypatch):
+def test_explicit_path_is_not_a_runtime_sqlite_escape(store, override, filename, tmp_path, monkeypatch):
     path = tmp_path / "fixture" / filename
     monkeypatch.setattr(store, override, path)
-    conn = store._connect()
-    try:
-        assert isinstance(conn, sqlite3.Connection)
-        assert conn.execute("SELECT 1").fetchone()[0] == 1
-    finally:
-        conn.close()
-    assert path.exists()
+    with pytest.raises(StoreUnavailable, match="active home"):
+        store._connect()
+    assert not path.exists()
 
 
 def test_notepad_clear_without_file_still_visits_primary():
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(StoreUnavailable):
         notepad.clear_notepad("gone-job")
 
 
@@ -86,7 +84,7 @@ def test_symlinked_live_store_never_falls_back(tmp_path, monkeypatch, link_kind)
         (cron_dir / "executions.db").symlink_to(target / "executions.db")
     conn = executions._connect()
     try:
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(StoreUnavailable):
             conn.execute("SELECT 1")
     finally:
         conn.close()
@@ -158,7 +156,7 @@ def test_connection_transactions_and_no_replay(monkeypatch):
             raise ValueError("rollback")
     assert calls[-1][0].endswith("/rollback")
     conn.close()
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(PermanentStoreError):
         conn.execute("SELECT 1")
 
 
@@ -171,14 +169,14 @@ def test_commit_uncertainty_poison_connection(monkeypatch):
         if path.endswith("/begin"):
             return {"tx_id": "test-tx"}
         if path.endswith("/commit"):
-            raise sqlite3.OperationalError("lost response")
+            raise StoreUnavailable("lost response")
         return {"columns": [], "rows": [], "rowcount": 1}
     monkeypatch.setattr(Connection, "_post", post)
     conn = executions._connect()
     conn.execute("UPDATE executions SET status='failed'")
-    with pytest.raises(sqlite3.OperationalError, match="lost response"):
+    with pytest.raises(StoreUnavailable, match="lost response"):
         conn.commit()
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(PermanentStoreError):
         conn.execute("SELECT 1")
     conn.close()
     assert sum(path.endswith("/commit") for path in calls) == 1
@@ -197,9 +195,9 @@ def test_transport_bad_response_is_closed_and_not_retried(monkeypatch, body):
             return io.BytesIO(body)
     monkeypatch.setattr("urllib.request.build_opener", lambda *handlers: Opener())
     conn = Connection(PrimaryConfig("http://127.0.0.1:1", "offline-token", "home-test"))
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(StoreUnavailable):
         conn.execute("SELECT 1")
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(PermanentStoreError):
         conn.execute("SELECT 1")
     assert len(requests) == 1
     request = requests[0]
@@ -208,7 +206,7 @@ def test_transport_bad_response_is_closed_and_not_retried(monkeypatch, body):
     assert request.get_header("Authorization") == "Bearer offline-token"
 
 
-@pytest.mark.parametrize("status,error", [(409, sqlite3.IntegrityError), (503, sqlite3.OperationalError)])
+@pytest.mark.parametrize("status,error", [(409, PermanentStoreError), (503, StoreUnavailable)])
 def test_transport_http_errors_are_sqlite_errors_without_private_body(monkeypatch, status, error):
     import io
     import urllib.error
@@ -247,7 +245,7 @@ def test_primary_environment_without_receipt_refuses_unmigrated_home(store, file
     from cron.storage.config import primary_config
     # The importer can prepare a remote connection BEFORE live activation.
     assert primary_config(home) is not None
-    with pytest.raises(sqlite3.OperationalError, match="activation receipt"):
+    with pytest.raises(StoreUnavailable, match="activation receipt"):
         store._connect()
     assert not (home / "cron" / filename).exists()
 
@@ -262,7 +260,7 @@ def test_invalid_activation_receipt_fails_closed_without_sqlite(receipt):
     assert config is not None
     receipt = receipt.replace("$scope", config.scope)
     (home / "cron-aurora-primary.json").write_text(receipt)
-    with pytest.raises(sqlite3.OperationalError, match="cron activation receipt"):
+    with pytest.raises(StoreUnavailable, match="cron activation receipt"):
         executions._connect()
     assert not (home / "cron" / "executions.db").exists()
 
@@ -273,11 +271,11 @@ def test_activation_receipt_cannot_be_copied_to_another_home(tmp_path):
     other = tmp_path / "other"
     other.mkdir()
     path = other / "cron" / "executions.db"
-    with pytest.raises(sqlite3.OperationalError, match="activation receipt"):
+    with pytest.raises(StoreUnavailable, match="activation receipt"):
         connect_primary(path, home=other)
     (other / "cron-aurora-primary.json").write_text(
         (home / "cron-aurora-primary.json").read_text())
-    with pytest.raises(sqlite3.OperationalError, match="cron activation receipt"):
+    with pytest.raises(StoreUnavailable, match="cron activation receipt"):
         connect_primary(path, home=other)
     _activate(other)
     assert connect_primary(path, home=other) is not None
@@ -297,7 +295,7 @@ def test_unreadable_activation_receipt_does_not_reopen_sqlite():
     receipt = home / "cron-aurora-primary.json"
     receipt.unlink()
     receipt.mkdir()
-    with pytest.raises(sqlite3.OperationalError, match="cannot read cron activation receipt"):
+    with pytest.raises(StoreUnavailable, match="cannot read cron activation receipt"):
         executions._connect()
     assert not (home / "cron" / "executions.db").exists()
 
@@ -356,3 +354,26 @@ def test_same_source_token_alias_order_is_preserved(tmp_path, monkeypatch):
         "HERMES_AURORA_CP_TOKEN=canonical\nHERMES_CP_API_TOKEN=alias\n"
         "HERMES_CONTROL_PLANE_TOKEN=legacy\n")
     assert primary_config(tmp_path).token == "canonical"
+
+@pytest.mark.parametrize("selection", [None, "0"])
+@pytest.mark.parametrize("store,filename", [
+    (executions, "executions.db"), (incidents, "executions.db"),
+    (notepad, "notepad.db"), (delivery_queue, "deliveries.db"),
+])
+def test_unselected_cron_refuses_even_with_retained_source(selection, store, filename, monkeypatch):
+    home = get_hermes_home()
+    path = home / "cron" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"retained legacy source")
+    if selection is None:
+        monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_AURORA_PRIMARY", selection)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("runtime cron attempted to open the retired local engine")
+
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    with pytest.raises(StoreUnavailable, match="Aurora activation"):
+        store._connect()
+    assert path.read_bytes() == b"retained legacy source"

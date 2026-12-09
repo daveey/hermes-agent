@@ -20,6 +20,7 @@ down:
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import json
 import os
 from pathlib import Path
@@ -27,11 +28,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_ops
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_notify as kbn
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
+from tests._fixtures.kanban_sqlite import kanban_ops
 
 
 @pytest.fixture

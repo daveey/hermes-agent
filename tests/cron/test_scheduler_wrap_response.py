@@ -1,8 +1,13 @@
 """Per-job ``wrap_response`` vs the global ``cron.wrap_response`` in cron delivery."""
 
+import pytest
+
+
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from cron.scheduler_delivery import _deliver_result
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _deliver(job, content, global_wrap):

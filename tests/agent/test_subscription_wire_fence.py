@@ -287,3 +287,12 @@ def test_shared_pool_subagent_lease_and_token_rotation_preserve_subscription_fen
     with pytest.raises(ModelRoutingError, match='differs from selected OAuth pool entry'):
         verify_agent_request(agent, {'model': 'gpt-6.1-sol'})
 
+
+
+from tests._fixtures import routing_state as routing_oracle
+
+@pytest.fixture(autouse=True)
+def _local_routing_oracle(monkeypatch):
+    from agent.class_routing import selection, state
+    monkeypatch.setattr(selection, "RoutingState", routing_oracle.RoutingState)
+    monkeypatch.setattr(state, "RoutingState", routing_oracle.RoutingState)

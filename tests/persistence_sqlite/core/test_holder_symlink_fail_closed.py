@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from persistence.conversation.sessions import NewSession
-from persistence.sqlite import _registry
-from persistence.sqlite._holder import StoreHolder, _secure_state_db_files
+from tests._fixtures.persistence_sqlite import _registry
+from tests._fixtures.persistence_sqlite._holder import StoreHolder, _secure_state_db_files
 from tests.persistence_sqlite.conftest import store_for
 
 pytestmark = pytest.mark.platforms("posix")  # POSIX symlinks and permission bits

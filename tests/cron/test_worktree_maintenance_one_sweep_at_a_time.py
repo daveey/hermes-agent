@@ -5,11 +5,16 @@ A multiplexed gateway ticks every served profile from one process and each due p
 watchdog gave up.
 """
 
+import pytest
+
+
 import threading
 import time
 
 from cron import scheduler
 from cron import scheduler_worktree_maintenance as maintenance
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _join_prune_threads(timeout: float = 30.0) -> None:

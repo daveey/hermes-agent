@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 from persistence.housekeeping.maintenance import PruneResult
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, delete_session, end_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, delete_session, end_session, get_session
 from session_retention import run_auto_prune_and_vacuum
 from tests.contracts._scopes import MEDIA_ROOT
 

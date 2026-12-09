@@ -7,10 +7,10 @@ import pytest
 import storage_limits
 from hermes_cli.session_export import to_legacy_export_dict
 from persistence.core.errors import ExportTooLarge
-from persistence.sqlite.conversation._store.api_content import set_latest_user_api_content
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.core import SessionResumeTooLargeError
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite.conversation._store.api_content import set_latest_user_api_content
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.core import SessionResumeTooLargeError
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     _resume_lineage_ids,
     append_message,
     append_messages_batch,
@@ -23,8 +23,8 @@ from persistence.sqlite.conversation._store.messages import (
     get_resume_conversations,
     replace_messages,
 )
-from persistence.sqlite.conversation._store.search import get_anchored_view
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite.conversation._store.search import get_anchored_view
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 
 
 @pytest.fixture

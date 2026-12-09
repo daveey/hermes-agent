@@ -7,8 +7,8 @@ import pytest
 from persistence.aurora.coordination_cp.receipt_retirement import AUDIT_PREFIX
 from persistence.core.errors import AuthorityRefusal, PersistenceError
 from persistence.core.canonical import canonical_json
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
-from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import RETIRED_PREFIX
 from tests.persistence.aurora import test_receipt_snapshots as snapshots
 from tests.persistence.aurora import worker_graph_helpers as helpers
 

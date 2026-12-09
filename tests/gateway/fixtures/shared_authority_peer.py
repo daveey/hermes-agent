@@ -247,6 +247,7 @@ async def probe():
 
 
 if __name__ == "__main__":
+    from tests.fixtures.pytest_process import call_fixture
     peer = ThreadingHTTPServer(("127.0.0.1", 0), ModelPeer)
     peer.requests = []
     peer.metadata_requests = []
@@ -263,7 +264,7 @@ if __name__ == "__main__":
         "display:\n  busy_input_mode: queue\n")
     status = 0
     try:
-        asyncio.run(probe())
+        call_fixture(lambda: asyncio.run(probe()))
     except BaseException:
         traceback.print_exc()
         status = 1

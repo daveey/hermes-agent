@@ -91,35 +91,21 @@ def _refuse_backend_writers(home: Path) -> None:
 
 def _cron_owner_rows(home: Path) -> list[dict]:
     from contextlib import closing
-    import sqlite3
-    from cron.storage.config import live_primary_config
-    from cron.storage.connection import Connection
+    from cron.storage import connect_primary
 
-    config = live_primary_config(home)
-    if config is not None:
-        with closing(Connection(config)) as conn:
-            return [dict(row) for row in conn.execute(
-                "SELECT * FROM executions WHERE status IN ('claimed','running')"
-            ).fetchall()]
-    path = home / "cron" / "executions.db"
-    try:
-        path.stat()
-    except FileNotFoundError:
-        return []
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(connect_primary(home / "cron" / "executions.db", home=home)) as conn:
         return [dict(row) for row in conn.execute(
             "SELECT * FROM executions WHERE status IN ('claimed','running')"
         ).fetchall()]
 
 
 def _refuse_cron_writers(home: Path) -> None:
-    import sqlite3
+    from persistence.core.errors import PersistenceError
     from gateway.status import get_process_start_time, _pid_exists
 
     try:
         rows = _cron_owner_rows(home)
-    except (sqlite3.Error, OSError) as exc:
+    except (PersistenceError, OSError) as exc:
         raise RuntimeError(f"cannot inspect cron owners in {home}: {exc}") from exc
     for raw in rows:
         row = dict(raw)

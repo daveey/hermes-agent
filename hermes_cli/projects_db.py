@@ -1,8 +1,4 @@
-"""Per-profile first-class Project store.
-
-The schema is small and additive: column additions go through ``add_column_if_missing`` so
-opening an old DB is always safe.
-"""
+"""Per-profile first-class Projects backed exclusively by the Aurora control plane."""
 
 from __future__ import annotations
 
@@ -10,14 +6,14 @@ import contextlib
 import os
 import re
 import secrets
-import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Iterable, List, Optional, Mapping, Any
 
 from hermes_cli.project_store.aurora import Connection as AuroraConnection, open_primary
-from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, open_db, write_txn
+from hermes_cli.project_store.transactions import write_txn
+from persistence.core.errors import StoreUnavailable
 from hermes_constants import get_hermes_home
 
 
@@ -26,56 +22,11 @@ def projects_db_path() -> Path:
     return get_hermes_home() / "projects.db"
 
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS projects (
-    id            TEXT PRIMARY KEY,
-    slug          TEXT NOT NULL UNIQUE,
-    name          TEXT NOT NULL,
-    description   TEXT,
-    icon          TEXT,
-    color         TEXT,
-    board_slug    TEXT,
-    primary_path  TEXT,
-    created_at    INTEGER NOT NULL,
-    archived      INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS project_folders (
-    project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    path        TEXT NOT NULL,
-    label       TEXT,
-    is_primary  INTEGER NOT NULL DEFAULT 0,
-    added_at    INTEGER NOT NULL,
-    PRIMARY KEY (project_id, path)
-);
-
-CREATE INDEX IF NOT EXISTS idx_project_folders_path
-    ON project_folders(path);
-
-CREATE TABLE IF NOT EXISTS project_meta (
-    key    TEXT PRIMARY KEY,
-    value  TEXT
-);
-
--- Git repos found by scanning the filesystem (desktop "repo-first" discovery).
--- Cached here so the overview is instant after the first scan instead of
--- re-walking the disk every time the Projects view opens.
-CREATE TABLE IF NOT EXISTS discovered_repos (
-    root          TEXT PRIMARY KEY,
-    label         TEXT,
-    last_seen     INTEGER NOT NULL
-);
-"""
-
 # Lowercase alphanumerics, hyphens, underscores; 1-64 chars; no leading separator. Strict enough to
 # stop traversal/path separators, loose enough for kebab-case. Display formatting lives in ``name``.
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9\-_]{0,63}$")
 # Deterministic branch slug: lowercase, separators collapsed, capped.
 _BRANCH_SAFE_RE = re.compile(r"[^a-z0-9._-]+")
-_INITIALIZED_PATHS: set[str] = set()
-# TEXT columns added to `projects` after v1; re-applied idempotently on every open so a legacy DB
-# upgrades in place.
-_OPTIONAL_PROJECT_COLUMNS = ("board_slug", "primary_path", "icon", "color")
 # Nullable TEXT columns that may be absent from a legacy row.
 _OPTIONAL_ROW_FIELDS = ("description", "icon", "color", "board_slug", "primary_path")
 _ACTIVE_META_KEY = "active_id"
@@ -112,36 +63,18 @@ def _normalize_path(path: str) -> str:
     return p.rstrip("/\\") or p
 
 
-def connect(db_path: Optional[Path] = None) -> sqlite3.Connection | AuroraConnection:
-    """Open the per-profile projects store.
-
-    Aurora primary selects the CP bridge only for the context-bound live path;
-    failures never open SQLite. Explicit fixture paths retain SQLite. SQLite
-    schema init is idempotent and cached per path per process.
-    """
+def connect(db_path: Optional[Path] = None) -> AuroraConnection:
+    """Open the context-bound Aurora store; local paths and disabled primaries refuse."""
     path = Path(db_path) if db_path is not None else projects_db_path()
     primary = open_primary(path)
-    if primary is not None:
-        return primary
-    resolved = str(path.resolve())
-
-    def _initialize(conn: sqlite3.Connection) -> None:
-        if resolved in _INITIALIZED_PATHS:
-            return
-        conn.executescript(SCHEMA_SQL)
-        cols = {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}
-        for col in _OPTIONAL_PROJECT_COLUMNS:
-            if col not in cols:
-                _add_column_if_missing(conn, "projects", col, f"{col} TEXT")
-        _INITIALIZED_PATHS.add(resolved)
-
-    return open_db(path, db_label="projects.db", foreign_keys=True, initialize=_initialize)
+    if primary is None:
+        raise StoreUnavailable("Local projects storage is retired; configure Aurora primary for this profile")
+    return primary
 
 
 @contextlib.contextmanager
 def connect_closing(db_path: Optional[Path] = None):
-    """Open a projects DB connection and close it on exit (sqlite3's own context manager only
-    commits/rollbacks, so long-lived gateway/dashboard processes would leak fds otherwise)."""
+    """Open a projects connection and always close it on exit."""
     conn = connect(db_path=db_path)
     try:
         yield conn
@@ -180,7 +113,7 @@ class Project:
         return {**d, "archived": bool(self.archived), "created_at": self.created_at, "folders": [f.to_dict() for f in self.folders]}
 
 
-def _load_project(conn: sqlite3.Connection, row: sqlite3.Row) -> Project:
+def _load_project(conn: AuroraConnection, row: Mapping[str, Any]) -> Project:
     """Materialize a ``projects`` row together with its folders."""
     folders = conn.execute(
         "SELECT path, label, is_primary, added_at FROM project_folders WHERE project_id = ? ORDER BY is_primary DESC, added_at ASC",
@@ -200,7 +133,7 @@ def project_from_rows(row, folders) -> Project:
     )
 
 
-def _unique_slug(conn: sqlite3.Connection, candidate: str) -> str:
+def _unique_slug(conn: AuroraConnection, candidate: str) -> str:
     """Return ``candidate`` or ``candidate-2``, ``-3`` ... if taken."""
     n, slug = 1, candidate
     while conn.execute("SELECT 1 FROM projects WHERE slug = ?", (slug,)).fetchone() is not None:
@@ -214,7 +147,7 @@ def _primary_path_key(path: str) -> str:
     return os.path.normcase(_normalize_path(path))
 
 
-def find_by_primary_path(conn: sqlite3.Connection, path: str, *, include_archived: bool = False) -> Optional[Project]:
+def find_by_primary_path(conn: AuroraConnection, path: str, *, include_archived: bool = False) -> Optional[Project]:
     """The first (oldest) project whose primary path matches ``path`` (separator/case normalized so
     equivalent Windows spellings don't slip past the dedup check), else None."""
     key = _primary_path_key(path)
@@ -228,7 +161,7 @@ def find_by_primary_path(conn: sqlite3.Connection, path: str, *, include_archive
 
 
 def create_project(
-    conn: sqlite3.Connection, *, name: str, slug: Optional[str] = None, folders: Optional[Iterable[str]] = None,
+    conn: AuroraConnection, *, name: str, slug: Optional[str] = None, folders: Optional[Iterable[str]] = None,
     primary_path: Optional[str] = None, description: Optional[str] = None, icon: Optional[str] = None,
     color: Optional[str] = None, board_slug: Optional[str] = None, allow_duplicate_path: bool = False,
 ) -> str:
@@ -266,12 +199,12 @@ def create_project(
     return pid
 
 
-def list_projects(conn: sqlite3.Connection, *, include_archived: bool = False) -> list[Project]:
+def list_projects(conn: AuroraConnection, *, include_archived: bool = False) -> list[Project]:
     sql = "SELECT * FROM projects" + ("" if include_archived else " WHERE archived = 0") + " ORDER BY created_at ASC"
     return [_load_project(conn, r) for r in conn.execute(sql).fetchall()]
 
 
-def get_project(conn: sqlite3.Connection, id_or_slug: str) -> Optional[Project]:
+def get_project(conn: AuroraConnection, id_or_slug: str) -> Optional[Project]:
     """Look up a project by id first, then by slug."""
     row = (
         conn.execute("SELECT * FROM projects WHERE id = ?", (id_or_slug,)).fetchone()
@@ -281,7 +214,7 @@ def get_project(conn: sqlite3.Connection, id_or_slug: str) -> Optional[Project]:
 
 
 def update_project(
-    conn: sqlite3.Connection, project_id: str, *, name: Optional[str] = None, description: Optional[str] = None,
+    conn: AuroraConnection, project_id: str, *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, board_slug: Optional[str] = None,
 ) -> bool:
     """Patch top-level project fields; only provided (non-None) fields change. ``icon``, ``color`` and
@@ -305,14 +238,14 @@ def update_project(
     return _execute_rowcount(conn, f"UPDATE projects SET {sets} WHERE id = ?", [f[2] for f in fields] + [project_id]) > 0
 
 
-def _execute_rowcount(conn: sqlite3.Connection, sql: str, params) -> int:
+def _execute_rowcount(conn: AuroraConnection, sql: str, params) -> int:
     """Run one write statement in its own txn and return the affected row count."""
     with write_txn(conn):
         cur = conn.execute(sql, params)
     return cur.rowcount
 
 
-def add_folder(conn: sqlite3.Connection, project_id: str, path: str, *, label: Optional[str] = None, is_primary: bool = False) -> str:
+def add_folder(conn: AuroraConnection, project_id: str, path: str, *, label: Optional[str] = None, is_primary: bool = False) -> str:
     """Add a folder to a project. Returns the normalized path."""
     norm = _normalize_path(path)
     if not norm:
@@ -334,7 +267,7 @@ def add_folder(conn: sqlite3.Connection, project_id: str, path: str, *, label: O
     return norm
 
 
-def remove_folder(conn: sqlite3.Connection, project_id: str, path: str) -> bool:
+def remove_folder(conn: AuroraConnection, project_id: str, path: str) -> bool:
     """Remove a folder from a project. Repoints primary if it was primary."""
     norm = _normalize_path(path)
     with write_txn(conn):
@@ -353,14 +286,14 @@ def remove_folder(conn: sqlite3.Connection, project_id: str, path: str) -> bool:
     return cur.rowcount > 0
 
 
-def _set_primary_locked(conn: sqlite3.Connection, project_id: str, path: str) -> None:
+def _set_primary_locked(conn: AuroraConnection, project_id: str, path: str) -> None:
     """Set the primary folder (caller already holds a write txn)."""
     conn.execute("UPDATE project_folders SET is_primary = 0 WHERE project_id = ?", (project_id,))
     conn.execute("UPDATE project_folders SET is_primary = 1 WHERE project_id = ? AND path = ?", (project_id, path))
     conn.execute("UPDATE projects SET primary_path = ? WHERE id = ?", (path, project_id))
 
 
-def set_primary(conn: sqlite3.Connection, project_id: str, path: str) -> bool:
+def set_primary(conn: AuroraConnection, project_id: str, path: str) -> bool:
     norm = _normalize_path(path)
     with write_txn(conn):
         if conn.execute("SELECT 1 FROM project_folders WHERE project_id = ? AND path = ?", (project_id, norm)).fetchone() is None:
@@ -369,22 +302,22 @@ def set_primary(conn: sqlite3.Connection, project_id: str, path: str) -> bool:
     return True
 
 
-def archive_project(conn: sqlite3.Connection, project_id: str) -> bool:
+def archive_project(conn: AuroraConnection, project_id: str) -> bool:
     return _execute_rowcount(conn, "UPDATE projects SET archived = 1 WHERE id = ?", (project_id,)) > 0
 
 
-def restore_project(conn: sqlite3.Connection, project_id: str) -> bool:
+def restore_project(conn: AuroraConnection, project_id: str) -> bool:
     return _execute_rowcount(conn, "UPDATE projects SET archived = 0 WHERE id = ?", (project_id,)) > 0
 
 
-def delete_project(conn: sqlite3.Connection, project_id: str) -> bool:
+def delete_project(conn: AuroraConnection, project_id: str) -> bool:
     """Hard-delete a project and its folders (cascade)."""
     return _execute_rowcount(conn, "DELETE FROM projects WHERE id = ?", (project_id,)) > 0
 
 
 # --- Active-project pointer + discovery policy (project_meta KV) --------------
 
-def _upsert_meta_locked(conn: sqlite3.Connection, key: str, value: str) -> None:
+def _upsert_meta_locked(conn: AuroraConnection, key: str, value: str) -> None:
     """Upsert a project_meta row (caller already holds a write txn)."""
     conn.execute(
         "INSERT INTO project_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -392,12 +325,12 @@ def _upsert_meta_locked(conn: sqlite3.Connection, key: str, value: str) -> None:
     )
 
 
-def _get_meta(conn: sqlite3.Connection, key: str) -> Optional[str]:
+def _get_meta(conn: AuroraConnection, key: str) -> Optional[str]:
     row = conn.execute("SELECT value FROM project_meta WHERE key = ?", (key,)).fetchone()
     return row["value"] if row else None
 
 
-def set_active(conn: sqlite3.Connection, project_id: Optional[str]) -> None:
+def set_active(conn: AuroraConnection, project_id: Optional[str]) -> None:
     """Set (or clear, when ``None``) the active project pointer."""
     with write_txn(conn):
         if project_id is None:
@@ -406,15 +339,15 @@ def set_active(conn: sqlite3.Connection, project_id: Optional[str]) -> None:
             _upsert_meta_locked(conn, _ACTIVE_META_KEY, project_id)
 
 
-def get_active_id(conn: sqlite3.Connection) -> Optional[str]:
+def get_active_id(conn: AuroraConnection) -> Optional[str]:
     return _get_meta(conn, _ACTIVE_META_KEY)
 
 
-def get_discovery_policy_key(conn: sqlite3.Connection) -> Optional[str]:
+def get_discovery_policy_key(conn: AuroraConnection) -> Optional[str]:
     return _get_meta(conn, _DISCOVERY_POLICY_META_KEY)
 
 
-def _clear_repos_locked(conn: sqlite3.Connection, clear: bool, policy_key: Optional[str]) -> None:
+def _clear_repos_locked(conn: AuroraConnection, clear: bool, policy_key: Optional[str]) -> None:
     """Optionally wipe the scan cache, then record the policy key when given (caller holds a write txn)."""
     if clear:
         conn.execute("DELETE FROM discovered_repos")
@@ -422,7 +355,7 @@ def _clear_repos_locked(conn: sqlite3.Connection, clear: bool, policy_key: Optio
         _upsert_meta_locked(conn, _DISCOVERY_POLICY_META_KEY, policy_key)
 
 
-def reconcile_discovered_repos_policy(conn: sqlite3.Connection, policy_key: str, *, preserve_unversioned: bool = False) -> bool:
+def reconcile_discovered_repos_policy(conn: AuroraConnection, policy_key: str, *, preserve_unversioned: bool = False) -> bool:
     """Clear cached scan rows when their discovery policy changes; pre-policy rows are retained only
     for the backward-compatible default policy. Returns whether rows were cleared."""
     current = get_discovery_policy_key(conn)
@@ -434,13 +367,13 @@ def reconcile_discovered_repos_policy(conn: sqlite3.Connection, policy_key: str,
     return cleared
 
 
-def clear_discovered_repos(conn: sqlite3.Connection, *, policy_key: Optional[str] = None) -> None:
+def clear_discovered_repos(conn: AuroraConnection, *, policy_key: Optional[str] = None) -> None:
     with write_txn(conn):
         _clear_repos_locked(conn, True, policy_key)
 
 
 def record_discovered_repos(
-    conn: sqlite3.Connection, repos: Iterable[tuple[str, Optional[str]]], *, replace: bool = False,
+    conn: AuroraConnection, repos: Iterable[tuple[str, Optional[str]]], *, replace: bool = False,
     policy_key: Optional[str] = None,
 ) -> int:
     """Persist scanned ``(root, label)`` repo roots (normalized; label falls back to basename) and
@@ -464,12 +397,12 @@ def record_discovered_repos(
     return len(rows)
 
 
-def list_discovered_repos(conn: sqlite3.Connection) -> list[dict]:
+def list_discovered_repos(conn: AuroraConnection) -> list[dict]:
     """All cached discovered repo roots, most-recently-seen first."""
     return [dict(r) for r in conn.execute("SELECT root, label, last_seen FROM discovered_repos ORDER BY last_seen DESC").fetchall()]
 
 
-def project_for_path(conn: sqlite3.Connection, path: str, *, include_archived: bool = False) -> Optional[Project]:
+def project_for_path(conn: AuroraConnection, path: str, *, include_archived: bool = False) -> Optional[Project]:
     """Return the project owning ``path``: a folder owns it when equal or an ancestor, and the longest
     folder wins so nested projects resolve to the innermost one."""
     if not str(path or "").strip():

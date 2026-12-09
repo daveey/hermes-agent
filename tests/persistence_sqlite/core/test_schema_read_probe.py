@@ -12,8 +12,8 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._schema import _parse_schema_columns, schema_read_probe_statements
-from persistence.sqlite._schema_ddl import DEFERRED_INDEX_SQL, SCHEMA_SQL
+from tests._fixtures.persistence_sqlite._schema import _parse_schema_columns, schema_read_probe_statements
+from tests._fixtures.persistence_sqlite._schema_ddl import DEFERRED_INDEX_SQL, SCHEMA_SQL
 
 
 def _fresh_schema_conn() -> sqlite3.Connection:

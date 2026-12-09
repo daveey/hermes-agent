@@ -124,7 +124,7 @@ print(json.dumps(boot_bootstrap.run_boot_bootstrap(root)))
     env = dict(os.environ, HOME=str(tmp_path), HERMES_HOME=str(home),
                HERMES_RUNTIME_DIR=str(tmp_path / "tools"),
                PYTHONPATH=str(Path(__file__).resolve().parents[2]))
-    command = [sys.executable, str(script), str(root), str(entered), str(release)]
+    command = [sys.executable, "-m", "tests.fixtures.pytest_script", str(script), str(root), str(entered), str(release)]
     first = subprocess.Popen([*command, "hold"], env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)
     try:

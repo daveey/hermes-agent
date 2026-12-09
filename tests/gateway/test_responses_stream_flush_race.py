@@ -20,6 +20,7 @@ class _Sink:
 @pytest.mark.asyncio
 async def test_end_of_stream_flush_waits_for_a_timer_flush_awaiting_its_output_index(api):
     store = api._current_response_store()
+    assert await store.off_loop(store.bind_request_key, "race-key", "fp", model="m")
     entered, release = threading.Event(), threading.Event()
     real_index = store.output_index
 

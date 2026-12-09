@@ -1,5 +1,5 @@
 """Compression's pre-publication flush uses the ordinary annotated append helper."""
-from persistence.sqlite.conversation._store.messages import get_messages, get_messages_as_conversation
+from tests._fixtures.persistence_sqlite.conversation._store.messages import get_messages, get_messages_as_conversation
 from tests.persistence_sqlite.workers._runtime_worker import worker as worker  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 
@@ -15,7 +15,7 @@ def test_compression_flush_returns_canonical_annotations_and_keeps_turn_guard(wo
     assert rows[0]['_row_id'] == get_messages_as_conversation(holder, 'owned', include_row_ids=True)[0]['_row_id']
     assert get_messages_as_conversation(holder, 'owned')[0]['api_content'] == ' original wire '
     import pytest
-    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
     with pytest.raises(Exception, match='lease'):
         mutate_worker_execution(holder, **store.scope, sequence=store.journal['next_sequence'],
             operation='compression.append', payload=dict(messages=[{'role': 'assistant', 'content': 'stale'}],

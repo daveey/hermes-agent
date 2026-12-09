@@ -7,7 +7,7 @@ from typing import Any
 from ...authority.runtime import ChatPickParams, SessionRuntimeState
 from ...core.canonical import canonical_json
 from ...core.errors import AuthorityRefusal, PermanentStoreError
-from ...sqlite.authority._runtime import _sqlite_text
+from persistence.authority.payloads import _sqlite_text
 from .._worker_graph_rows import DOMAINS, bad, clocks
 from .binding_rows import raw_has, raw_put
 from .deferred_acceptance import PickClient, PickGraph, prepare

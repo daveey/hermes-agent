@@ -5,6 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.fixtures import cron_sqlite as _cron_oracle
+
+local_cron_oracle = _cron_oracle.local_cron_oracle
+
 from hermes_cli import uninstall
 from tests.hermes_cli.test_data_uninstall import layout
 

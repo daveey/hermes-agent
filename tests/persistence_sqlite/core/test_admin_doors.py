@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 import persistence_assembly
-from persistence.sqlite import SQLiteBackend
-from persistence.sqlite.admin import SQLiteProfileRepairAdmin, SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite.admin import SQLiteProfileRepairAdmin, SQLiteStoreAdmin
 
 
 def test_both_doors_open_sqlite_handles_bound_to_their_target_and_touch_no_file(tmp_path):

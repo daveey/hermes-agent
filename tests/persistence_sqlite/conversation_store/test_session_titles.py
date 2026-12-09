@@ -5,17 +5,17 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite import _schema
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message, get_messages
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite import _schema
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session,
     end_session,
     get_session,
     list_sessions_rich,
     set_session_hidden,
 )
-from persistence.sqlite.conversation._store.titles import (
+from tests._fixtures.persistence_sqlite.conversation._store.titles import (
     get_next_title_in_lineage,
     resolve_session_by_title,
     sanitize_title,

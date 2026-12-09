@@ -31,7 +31,7 @@ async def _settling_behind_a_held_writer(tmp_path, monkeypatch):
     def contended_settle(*args, **kwargs):
         entered.set()
         return settle(*args, **kwargs)
-    monkeypatch.setattr('persistence.sqlite.authority._admission_store.settle_session_input', contended_settle)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_store.settle_session_input', contended_settle)
 
     async def execute(owner, ref, row):
         owner.pending_results[row['admission_id']] = {'result': {'final_response': 'done'}, 'usage': {}}
@@ -198,7 +198,7 @@ async def test_input_admitted_while_an_idle_claim_is_in_flight_still_runs(tmp_pa
             read_empty.set()
             admitted.wait(5)  # the submit commits and schedules while this claim reports idle
         return row
-    monkeypatch.setattr('persistence.sqlite.authority._admission_store.claim_session_input', racing_claim)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_store.claim_session_input', racing_claim)
 
     async def execute(owner, ref, row):
         ran.append(row['request_id'])

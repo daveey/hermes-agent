@@ -85,9 +85,11 @@ async def test_unknown_retry_recovers_admission_after_pointer_commit_loss(api, o
             assert (await first).status == 409
             # Crash after the ledger commit but before its response-store pointer was saved.
             store = api._current_response_store()
-            store._conn.execute('DELETE FROM response_admissions')
-            store._conn.commit()
-            path = store._db_path
+            def lose_pointers(state):
+                for identity in state['keys'].values():
+                    identity.pop('admission', None)
+            store._document.run(lose_pointers)
+            path = str(store._home / 'response_store.db')
             store.close()
             api._response_store = ResponseStore(db_path=path)
             api._response_store.put('different', {'session_id': 'different-target', 'conversation_history': []})
@@ -98,7 +100,8 @@ async def test_unknown_retry_recovers_admission_after_pointer_commit_loss(api, o
             assert calls == ['uncertain']
             with raw_holder(owner.persistence)._read_ctx() as conn:
                 assert conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0] == 1
-            assert api._response_store._conn.execute('SELECT admission_id FROM response_admissions').fetchone()[0] == row['admission_id']
+            assert api._response_store._document.run(lambda state: next(
+                r['admission'] for r in state['keys'].values() if r.get('admission')), write=False) == row['admission_id']
         finally:
             release.set()
             await asyncio.gather(first, return_exceptions=True)
@@ -119,7 +122,7 @@ async def test_validation_refusal_does_not_reserve_retry_key(api, owner):
     async with TestClient(TestServer(app)) as client:
         refused = await client.post('/v1/responses', json={'input': 42}, headers=headers)
         assert refused.status == 400
-        assert api._current_response_store()._conn.execute('SELECT COUNT(*) FROM response_keys').fetchone()[0] == 0
+        assert api._current_response_store()._document.run(lambda state: len(state['keys']), write=False) == 0
         accepted = await client.post('/v1/responses', json={'input': 'valid'}, headers=headers)
         assert accepted.status == 200
     assert calls == ['valid']

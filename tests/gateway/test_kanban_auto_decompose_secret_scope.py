@@ -55,7 +55,7 @@ def test_auto_decompose_board_pin_stays_inside_the_tick(monkeypatch, tmp_path):
     import threading
 
     import hermes_cli
-    from hermes_cli import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
@@ -80,3 +80,8 @@ def test_auto_decompose_board_pin_stays_inside_the_tick(monkeypatch, tmp_path):
     assert asyncio.run(_to_thread_process_service(_dispatcher().auto_decompose_tick, 5)) == 1
     assert seen["tick"] == "clientb"
     assert seen["other"] == "work"
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

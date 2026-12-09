@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from persistence.aurora._backend import AuroraBackend, _PROBE_OK_CACHE
-from persistence.aurora._local import AuroraStateMeta
+from persistence.core.errors import CapabilityUnsupported
 from persistence.aurora._transport import AuroraTransport
 from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
 from persistence.core.context import ProfileScope
@@ -33,10 +33,11 @@ class _StubTransport(AuroraTransport):
 
 
 @pytest.mark.parametrize("raw_flag", ["0", "false", "NO", " off "])
-def test_physical_owner_disabled_uses_legacy_cp_and_local_coordination(
+def test_physical_owner_disabled_never_falls_back_to_local_coordination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_flag: str
 ) -> None:
     monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", raw_flag)
+    # Remote label reads remain available, but retired local domains refuse.
     (tmp_path / "install_id").write_text("ef08405e74f648ff840c0d10a387843e\n", encoding="utf-8")
     scope = ProfileScope(profile_dir=tmp_path, name="default")
     transport = _StubTransport()
@@ -46,7 +47,8 @@ def test_physical_owner_disabled_uses_legacy_cp_and_local_coordination(
         assert backend.coordination_owner(scope) is None
         store = backend.open(scope)
         assert store._owner is None
-        assert isinstance(store.state_meta, AuroraStateMeta)
+        with pytest.raises(CapabilityUnsupported):
+            store.state_meta.get("key")
         assert store.sessions._ctx.coordination_owner is None
 
         store.ready()
@@ -61,7 +63,7 @@ def test_physical_owner_disabled_uses_legacy_cp_and_local_coordination(
         assert not any("/v1/coordination/" in path for _, path, _ in transport.calls)
     finally:
         backend.close()
-        assert backend._locals == {}
+        assert not (tmp_path / "aurora-coordination.db").exists()
 
 
 def test_physical_owner_enabled_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

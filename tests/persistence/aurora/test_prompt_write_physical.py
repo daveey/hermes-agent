@@ -19,8 +19,8 @@ from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.aurora.coordination_cp.transcript_edit import cell, digest
 from persistence.core.errors import PersistenceError
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation.sessions import SQLiteSessionRepository
 from tests.persistence.aurora import test_transcript_replace_physical as helpers
 
 loopback_only = helpers.loopback_only

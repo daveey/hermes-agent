@@ -13,6 +13,7 @@ side effect the next tick can retry. The scan still returns its due jobs; tick()
 dispatch (no durable advance) without raising or mutating the store.
 """
 
+
 import errno
 import json
 import asyncio
@@ -20,6 +21,7 @@ import logging
 import os
 import shutil
 import sqlite3
+from persistence.core.errors import StoreUnavailable
 from datetime import timedelta
 
 import pytest
@@ -28,6 +30,8 @@ from datetime import datetime, timezone, UTC
 from cron import jobs as cronjobs
 from cron import store_health
 from cron.jobs import get_due_jobs, load_jobs, save_jobs
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 FIXED_NOW = datetime(2026, 6, 22, 12, 0, 0, tzinfo=UTC)
 
@@ -152,7 +156,7 @@ def test_dispatch_failure_after_receipt_never_leaves_it_claimed(
         raise exc("boom")
 
     def ledger_full(*_a, **_k):
-        raise sqlite3.OperationalError("database or disk is full")
+        raise StoreUnavailable("database or disk is full")
 
     save_jobs([_due_job()])
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", cron_store / "cron" / "executions.db")

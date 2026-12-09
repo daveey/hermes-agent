@@ -7,6 +7,7 @@ Tests cover:
 - Path resolution (absolute, relative to HERMES_HOME/scripts/)
 """
 
+
 import json
 import os
 import re
@@ -19,6 +20,8 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 # Ensure project root is importable
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))

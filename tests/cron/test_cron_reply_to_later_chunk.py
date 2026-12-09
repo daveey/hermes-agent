@@ -6,6 +6,7 @@ sit) used to reach the model as a bare quote. Each delivered chunk id is tagged 
 the Telegram adapter already keeps, and the inbound pointer looks the replied-to id up there.
 """
 
+
 import asyncio
 import threading
 from concurrent.futures import Future
@@ -21,6 +22,8 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from tests.waiting import wait_until
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 CHAT_ID = "-1001234567890"
 LATER_CHUNK = "status line ok\nTODO: deploy prod now (2/2)"

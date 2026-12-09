@@ -8,14 +8,15 @@ decode and the reaper's exit capture have a Windows-independent path.
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import os
 import subprocess
 import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_dispatch as kbd
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 
 
 def _spawn_exit(code: int) -> subprocess.Popen:

@@ -243,7 +243,7 @@ def physical_control_plane(control_plane):
 def legacy_local_store(control_plane):
     """Explicit retained compatibility adapter, never public backend fallback."""
     from persistence.aurora import AuroraBackend
-    from persistence.aurora._local import LocalCoordination
+    from tests.persistence.aurora.legacy._local import LocalCoordination
     from tests.persistence.aurora.legacy_wire import label_store
 
     backend = AuroraBackend()

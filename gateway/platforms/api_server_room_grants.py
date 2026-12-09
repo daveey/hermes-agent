@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 import time
 import uuid
 from typing import Any, Optional
@@ -162,7 +161,7 @@ async def _handle_room_member_invitation(
     try:
         profile, _ = _local_target(None, _api_request_profile)
         invitation = _issue_invitation(self, body, profile)
-    except (OSError, RuntimeError, sqlite3.Error, *STORE_FAILURES, TypeError, ValueError) as exc:
+    except (OSError, RuntimeError, *STORE_FAILURES, TypeError, ValueError) as exc:
         return _json_error(_openai_error, str(exc), code="invalid_room_invitation", status=400)
     return web.json_response({"object": "hermes.room_member.invitation", **invitation}, status=201)
 
@@ -265,7 +264,7 @@ async def _handle_room_member_grant_revoke(
         with _room_store() as store:
             hosted_rooms.revoke_room_grant_scope(
                 store, placement="shared", claims=claims, expires_at=_hard_expiry(claims))
-    except (sqlite3.Error, OSError, *STORE_FAILURES):
+    except (OSError, *STORE_FAILURES):
         # This gateway's own store or secret failed: nothing was revoked and nothing is known about
         # the grant. "Invalid" here would tell a home it owes nothing, so answer a retryable fault.
         return _json_error(
@@ -301,7 +300,7 @@ async def _handle_room_member_run_close(self, request: web.Request) -> web.Respo
     try:
         outcome, record = await asyncio.to_thread(
             self._run_idempotency_store.find_or_close, room_run_scope(claims), f"room:{task_id}:{generation}")
-    except (sqlite3.Error, OSError):
+    except (OSError, *STORE_FAILURES):
         return _json_error(
             _openai_error, "Run store is unavailable.", err_type="server_error",
             code="run_store_unavailable", status=503)

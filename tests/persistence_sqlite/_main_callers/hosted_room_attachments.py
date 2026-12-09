@@ -408,7 +408,7 @@ class HostedRoomAttachmentStore:
         )
 
     def _connect(self) -> sqlite3.Connection:
-        from sqlite_support import apply_wal_with_fallback
+        from tests._fixtures.sqlite_support import apply_wal_with_fallback
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=10)

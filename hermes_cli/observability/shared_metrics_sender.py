@@ -7,11 +7,12 @@ mark sent; ``400`` permanently malformed, never retry; ``429`` keep, retry after
 
 from __future__ import annotations
 
+from hermes_cli.observability.metrics_store.aurora import Connection as AuroraConnection
+
 import gzip
 import json
 import logging
 import random
-import sqlite3
 import time
 import urllib.error
 import urllib.request
@@ -21,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, UTC
 
 from agent.retry_utils import parse_retry_after_seconds
-from hermes_cli.sqlite_util import write_txn
+from hermes_cli.project_store.transactions import write_txn
 
 from .shared_metrics import _isoformat, _utc_now
 
@@ -127,7 +128,7 @@ def _retry_after_seconds(value: str | None, default: int) -> int:
 
 
 def reconcile_send_consent(
-    connection: sqlite3.Connection,
+    connection: AuroraConnection,
     send_enabled: bool,
     *,
     now: datetime | None = None,
@@ -294,7 +295,7 @@ class SharedMetricsSender:
 
     @staticmethod
     def _freeze_identity(
-        connection: sqlite3.Connection, package_id: str, payload_json
+        connection: AuroraConnection, package_id: str, payload_json
     ) -> str | None:
         """Record the transmitted install_id on the row, or reject an unusable one.
 

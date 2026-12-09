@@ -19,7 +19,7 @@ def label_store(backend, scope, *, read_only=False, local=None):
     for name, cls in REMOTE_SERVED.items():
         setattr(store, name, cls(ctx))
     if local is not None:
-        from persistence.aurora._local_registry import LOCAL_SERVED
+        from tests.persistence.aurora.legacy._local_registry import LOCAL_SERVED
 
         for name, cls in LOCAL_SERVED.items():
             setattr(store, name, cls(local, ctx) if name in ("coordination", "bindings") else cls(local))
@@ -31,7 +31,7 @@ def label_store(backend, scope, *, read_only=False, local=None):
 def local_label_store(transport, scope):
     """Retained local-coordination compatibility test, never a public selector."""
     from persistence.aurora import AuroraBackend
-    from persistence.aurora._local import LocalCoordination
+    from tests.persistence.aurora.legacy._local import LocalCoordination
 
     backend = AuroraBackend(transport=transport)
     local = LocalCoordination(scope.profile_dir, read_only=False)

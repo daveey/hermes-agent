@@ -15,7 +15,7 @@ from copy import deepcopy
 
 from ...authority.bindings import local_session_id
 from ...core.errors import AuthorityRefusal
-from ...sqlite.conversation._store.rules import EPOCH_MAX, EPOCH_MIN
+from persistence.conversation.message_rules import EPOCH_MAX, EPOCH_MIN
 from .json_extract import extract
 
 _COLUMNS = frozenset({'id', 'parent_session_id', 'end_reason', 'model_config', 'source',

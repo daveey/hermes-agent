@@ -8,7 +8,6 @@ store's own methods. ``ContextCompressor`` takes ``DurableStateMixin`` as a base
 from __future__ import annotations
 
 import logging
-import sqlite3
 from typing import Any, Optional
 
 from persistence.core.errors import PersistenceError
@@ -73,7 +72,7 @@ class DurableStateMixin:
                 return True, max(default, coerce(stored))
             return True, None
         except Exception as exc:  # health: allow BLE001 -- a durable read is best-effort: any failure reads as no value
-            suffix = "" if isinstance(exc, (TypeError, ValueError, sqlite3.Error, PersistenceError)) else " (non-sqlite)"
+            suffix = "" if isinstance(exc, (TypeError, ValueError, PersistenceError)) else " (non-storage)"
             logger.debug("%s lookup failed%s: %s", label, suffix, exc)
         return False, default
 
@@ -88,7 +87,7 @@ class DurableStateMixin:
             setter(session_id, *args)
             return True
         except Exception as exc:  # health: allow BLE001 -- a durable write is best-effort: any failure reports False
-            suffix = "" if isinstance(exc, (sqlite3.Error, PersistenceError)) else " (non-sqlite)"
+            suffix = "" if isinstance(exc, PersistenceError) else " (non-storage)"
             logger.debug("%s persist failed%s: %s", label, suffix, exc)
         return False
 

@@ -1,132 +1,84 @@
-"""Regression: the verification-evidence ledger must close every connection.
-
-Sibling of the cron execution-ledger leak (#69567 / PR #69594). The evidence
-ledger used ``with _connect() as conn:`` where the connection context manager
-commits/rolls back but never closes, leaking the db/-wal/-shm file descriptors
-on every recorded terminal result, workspace edit, and status read. These tests
-fail if the deterministic ``close()`` is ever removed again.
-"""
-
+"""Evidence cache operations never acquire SQLite and release their file lock on failure."""
+import json
 import sqlite3
 
 import pytest
 
 from agent import verification_evidence as ve
 
+
 @pytest.fixture(autouse=True)
-def _ledger_on(monkeypatch):
-    """The ledger is inert unless verify-on-stop is enabled; these tests exercise the ledger."""
+def ledger(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_VERIFY_ON_STOP", "1")
-
-
-
-class _TrackingConnection:
-    """Delegates to a real sqlite3.Connection while recording close() calls.
-
-    sqlite3.Connection is a static C type: it has no per-instance __dict__ and
-    its methods can't be monkeypatched, so open/close tracking is done via a
-    delegating wrapper returned in place of the real connection.
-    """
-
-    def __init__(self, real, closed_ids):
-        object.__setattr__(self, "_real", real)
-        object.__setattr__(self, "_closed_ids", closed_ids)
-
-    def close(self):
-        self._closed_ids.append(id(self._real))
-        self._real.close()
-
-    def __enter__(self):
-        self._real.__enter__()
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return self._real.__exit__(exc_type, exc, tb)
-
-    def __getattr__(self, name):
-        return getattr(self._real, name)
-
-    def __setattr__(self, name, value):
-        setattr(self._real, name, value)
-
-
-def _point_ledger(monkeypatch, tmp_path):
-    monkeypatch.setattr(ve, "_db_path", lambda: tmp_path / "verification_evidence.db")
-    return ve
-
-
-def _track_connections(monkeypatch):
-    opened, closed = [], []
-    real_connect = sqlite3.connect
-
-    def tracking_connect(*args, **kwargs):
-        conn = real_connect(*args, **kwargs)
-        opened.append(id(conn))
-        return _TrackingConnection(conn, closed)
-
-    monkeypatch.setattr(ve.sqlite3, "connect", tracking_connect)
-    return opened, closed
-
-
-def _python_project(root):
-    (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
-
-
-def test_ledger_operations_close_every_connection(monkeypatch, tmp_path):
-    """Recording, editing, and status reads must close every connection opened."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    _point_ledger(monkeypatch, tmp_path)
-    _python_project(tmp_path)
-    opened, closed = _track_connections(monkeypatch)
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    def veto(*args, **kwargs):
+        pytest.fail("the evidence cache acquired SQLite")
+    monkeypatch.setattr(sqlite3, "connect", veto)
 
-    ve.record_terminal_result(
-        command="python -m pytest tests/test_calc.py::test_even -q",
-        cwd=tmp_path, session_id="s1", exit_code=0, output="1 passed",
-    )
-    ve.verification_status(session_id="s1", cwd=tmp_path)
+
+def test_ledger_operations_do_not_acquire_an_engine(tmp_path):
+    event = ve.record_terminal_result(command="python -m pytest", cwd=tmp_path,
+                                      session_id="s1", exit_code=0, output="1 passed")
+    assert event is not None
+    assert ve.verification_status(session_id="s1", cwd=tmp_path)["status"] == "passed"
     ve.mark_workspace_edited(session_id="s1", cwd=tmp_path, paths=["mod.py"])
-
-    assert opened, "expected at least one connection to be opened"
-    assert len(opened) == len(closed)
-    assert set(opened) == set(closed)
+    assert ve.verification_status(session_id="s1", cwd=tmp_path)["status"] == "stale"
+    assert not (ve.get_hermes_home() / "verification_evidence.db").exists()
 
 
-def test_exception_during_operation_still_closes_connection(monkeypatch, tmp_path):
-    """A failing statement inside the transaction must roll back and close."""
-    _point_ledger(monkeypatch, tmp_path)
-    opened, closed = _track_connections(monkeypatch)
-
-    with pytest.raises(sqlite3.IntegrityError):
-        with ve._transaction() as conn:
-            # Missing NOT NULL columns -> constraint failure inside the block.
-            conn.execute("INSERT INTO verification_events (id) VALUES (1)")
-
-    assert len(opened) == 1
-    assert len(closed) == 1
+def test_exception_rolls_back_and_releases_lock(tmp_path):
+    ve.record_verify_run(root=tmp_path, ok=True)
+    before = ve._db_path().read_bytes()
+    with pytest.raises(RuntimeError, match="injected"):
+        with ve._transaction() as data:
+            data["events"].clear()
+            raise RuntimeError("injected")
+    assert ve._db_path().read_bytes() == before
+    assert ve.verification_status(session_id=None, cwd=tmp_path)["status"] == "passed"
 
 
-def test_schema_init_failure_still_closes_connection(monkeypatch, tmp_path):
-    """A PRAGMA/DDL failure after connect() must still close the connection."""
-    _point_ledger(monkeypatch, tmp_path)
-    opened, closed = [], []
-    real_connect = sqlite3.connect
-
-    class _FailingSchemaConnection(_TrackingConnection):
-        def execute(self, sql, *args, **kwargs):
-            if "CREATE TABLE" in sql:
-                raise sqlite3.OperationalError("simulated schema init failure")
-            return self._real.execute(sql, *args, **kwargs)
-
-    def tracking_connect(*args, **kwargs):
-        conn = real_connect(*args, **kwargs)
-        opened.append(id(conn))
-        return _FailingSchemaConnection(conn, closed)
-
-    monkeypatch.setattr(ve.sqlite3, "connect", tracking_connect)
-
-    with pytest.raises(sqlite3.OperationalError):
+def test_bad_json_is_preserved_and_lock_released(tmp_path):
+    path = ve._db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{")
+    with pytest.raises(json.JSONDecodeError):
         with ve._transaction():
             pass
+    assert path.read_text() == "{"
+    path.unlink()
+    assert ve.record_verify_run(root=tmp_path, ok=True) is not None
 
-    assert len(opened) == 1
-    assert len(closed) == 1
+
+def test_cross_process_writers_keep_every_event_and_legacy_bytes(tmp_path):
+    import os
+    import subprocess
+    import sys
+    legacy = ve.get_hermes_home() / "verification_evidence.db"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"retained historical database bytes")
+    code = ("from agent.verification_evidence import record_verify_run; "
+            "import sys; assert record_verify_run(root=sys.argv[1], ok=True) is not None")
+    children = [subprocess.Popen([sys.executable, "-c", code, str(tmp_path)],
+                                env=dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for _ in range(4)]
+    try:
+        for child in children:
+            stdout, stderr = child.communicate(timeout=30)
+            assert child.returncode == 0, (stdout, stderr)
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=10)
+    data = json.loads(ve._db_path().read_text())
+    assert len(data["events"]) == 4
+    assert len({event["id"] for event in data["events"]}) == 4
+    assert legacy.read_bytes() == b"retained historical database bytes"
+
+
+def test_status_read_does_not_republish_cache(tmp_path):
+    ve.record_verify_run(root=tmp_path, ok=True)
+    before = ve._db_path().stat().st_mtime_ns
+    assert ve.verification_status(session_id=None, cwd=tmp_path)["status"] == "passed"
+    assert ve._db_path().stat().st_mtime_ns == before

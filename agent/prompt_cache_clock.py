@@ -56,7 +56,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import sqlite3
 import time
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable, Optional
@@ -354,7 +353,7 @@ def _storage_errors() -> tuple[type[BaseException], ...]:
     errors through a handle, the owner RPC in a worker."""
     from agent.runtime_session_store import WorkerPersistenceError
     from persistence.core.errors import PersistenceError
-    return sqlite3.Error, OSError, PersistenceError, WorkerPersistenceError
+    return OSError, PersistenceError, WorkerPersistenceError
 
 
 def _clock_store(agent: Any) -> Any:

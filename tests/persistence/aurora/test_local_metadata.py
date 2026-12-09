@@ -7,7 +7,7 @@ from threading import Barrier
 import pytest
 
 from persistence import PermanentStoreError, ProfileScope, StoreUnavailable
-from persistence.aurora._local import AuroraStateMeta, LocalCoordination
+from tests.persistence.aurora.legacy._local import AuroraStateMeta, LocalCoordination
 
 
 class LegacyLocalMetadata:

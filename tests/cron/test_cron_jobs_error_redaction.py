@@ -4,9 +4,12 @@ Provider / stderr error strings can carry credentials; jobs.json and executions.
 and get backed up or synced, so every write of raw failure text goes through the redactor.
 """
 
+
 import pytest
 
 from cron.jobs import create_job, get_job, mark_job_run, note_fire_forward_failure
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 # Built at runtime so no token-shaped literal sits in the tree.
 _KEY = "sk-" + "or-v1-" + "a1b2c3d4" * 8

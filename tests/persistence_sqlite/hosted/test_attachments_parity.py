@@ -14,8 +14,8 @@ import pytest
 
 from tests.persistence_sqlite._main_callers import hosted_room_attachments as m1
 from persistence.gateway.hosted_rooms import AttachmentNotFoundError
-from persistence.sqlite.gateway import hosted_room_attachments as backend_module
-from persistence.sqlite.gateway.hosted_room_attachments import SQLiteHostedRoomAttachmentRepository
+from tests._fixtures.persistence_sqlite.gateway import hosted_room_attachments as backend_module
+from tests._fixtures.persistence_sqlite.gateway.hosted_room_attachments import SQLiteHostedRoomAttachmentRepository
 from tests.persistence_sqlite.hosted._task_fixtures import (
     ATTACHMENT_TABLES, ROOM, Hosted, dump, make_hosted, outcome, schema, seed_room, status, twin,
 )

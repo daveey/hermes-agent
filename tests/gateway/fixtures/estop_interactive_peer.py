@@ -94,9 +94,10 @@ async def probe():
 
 
 if __name__ == '__main__':
+    from tests.fixtures.pytest_process import call_fixture
     status = 0
     try:
-        asyncio.run(probe())
+        call_fixture(lambda: asyncio.run(probe()))
     except BaseException:
         traceback.print_exc()
         status = 1

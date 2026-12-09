@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from persistence.aurora._worker_executions import AuroraWorkerExecutions
+from tests.persistence.aurora.legacy._worker_executions import AuroraWorkerExecutions
 from persistence.core.errors import PersistenceError
 from tests.persistence.aurora import worker_graph_helpers as helpers
 
@@ -14,7 +14,7 @@ SECRET = 'owned-adoption-secret'
 
 
 def adapter(remote, *, read_only=False):
-    from persistence.aurora._worker_graph_coordination import WorkerGraphCoordination
+    from tests.persistence.aurora.legacy._worker_graph_coordination import WorkerGraphCoordination
     return WorkerGraphCoordination(remote, read_only=read_only)
 
 
@@ -205,7 +205,7 @@ def observed(call):
 @pytest.mark.parametrize('write', [False, True])
 def test_supported_result_shapes_are_accepted(owned_graph, kind, write):
     from dataclasses import dataclass
-    from persistence.aurora._worker_executions import ensure_worker_tables
+    from tests.persistence.aurora.legacy._worker_executions import ensure_worker_tables
     @dataclass
     class Value:
         item: object

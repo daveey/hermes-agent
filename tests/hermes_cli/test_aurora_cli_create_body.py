@@ -13,6 +13,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests._fixtures.local_stores import local_projects
+
+pytestmark = pytest.mark.usefixtures("local_projects")
 
 from hermes_cli import aurora_kanban as ak
 from hermes_cli.aurora_kanban_dispatch import try_cli_dispatch

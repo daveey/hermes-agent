@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import os
 import stat
 from pathlib import Path
@@ -9,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_dispatch as kbd
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 
 pytestmark = pytest.mark.platforms("posix")
 

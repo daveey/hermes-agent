@@ -5,14 +5,10 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.local import (
-    LOCAL_LINEAGE_LEN_EXPR,
-    POLICY_PREFIX,
-    _cached_local_lineage_index,
-    local_lineage_index,
-)
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.local import LOCAL_LINEAGE_LEN_EXPR, _cached_local_lineage_index, local_lineage_index
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session,
     list_sessions_rich,
     session_count,

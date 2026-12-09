@@ -26,8 +26,8 @@ import time
 import pytest
 
 import session_retention
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session, end_session, get_session, set_session_pinned,
 )
 from tests.persistence_sqlite.conftest import store_for
@@ -630,7 +630,7 @@ class TestSweepOrphanedSessions:
     def test_real_recovery_placeholders_age_out_but_fresh_one_stays_open(self, store, db, maintain, scope_a):
         """Through the real `_reconstruct_missing_sessions` path: a stale placeholder is closed
         then deleted; a fresh one is left open (source survives as 'recovered')."""
-        from persistence.sqlite.admin._recovery import _reconstruct_missing_sessions
+        from tests._fixtures.persistence_sqlite.admin._recovery import _reconstruct_missing_sessions
 
         stale = time.time() - 200 * 86400
         for sid in ("lost-old", "lost-fresh"):

@@ -61,7 +61,7 @@ finally:
 ''')
 
     def chat(*args):
-        result = subprocess.run([sys.executable, str(wrapper), "--cli", "chat", *args, "-Q"], env=env,
+        result = subprocess.run([sys.executable, "-m", "tests.fixtures.pytest_script", str(wrapper), "--cli", "chat", *args, "-Q"], env=env,
                                 cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90, check=False)
         assert json.loads(witness.read_text(encoding="utf-8")) == [], witness.read_text(encoding="utf-8")
         # Main's -Q prints `session_id: <id>` on stderr.
@@ -72,7 +72,7 @@ finally:
     title = "wave36 titled thread"
     log_path = tmp_path / "gateway.log"
     with log_path.open("w") as log:
-        daemon = subprocess.Popen([sys.executable, "-m", "gateway.run"], cwd=root, env=env,
+        daemon = subprocess.Popen([sys.executable, "-m", "tests.fixtures.pytest_gateway"], cwd=root, env=env,
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 40

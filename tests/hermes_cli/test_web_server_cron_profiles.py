@@ -7,11 +7,11 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from tests.fixtures.cron_sqlite import local_cron_oracle
 from fastapi import HTTPException
 import hermes_cli.web_models as _web_models
 import hermes_cli.web_routers.cron as _rt_cron
 import hermes_cli.web_server_cron as _web_server_cron
-
 
 def _as_store(fake):
     """``fake``'s job-runs listing as a storage handle's ``sessions.list_cron_job_runs`` (rows as the backend's

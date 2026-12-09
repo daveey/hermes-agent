@@ -79,7 +79,7 @@ def test_malformed_absence_is_not_safe_absence(completion_server, reply):
 def test_local_structural_apis_never_acquire_authority(tmp_path, kind):
     from persistence import ProfileScope
     from persistence.core.errors import CapabilityUnsupported
-    from persistence.sqlite import SQLiteBackend
+    from tests._fixtures.persistence_sqlite import SQLiteBackend
     from tests.contracts._reference import InMemoryBackend
     from persistence.authority.completions import StructuralAskWitness
     backend = SQLiteBackend({str(tmp_path): tmp_path/'state.db'}) if kind == 'sqlite' else InMemoryBackend()

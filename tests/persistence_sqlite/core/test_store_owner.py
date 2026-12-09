@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import hermes_constants
 from hermes_constants import get_default_hermes_root
-from persistence.sqlite.conversation._store.sessions import _own_profile_name
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import _own_profile_name
 from persistence_assembly import store_owner_name
 
 

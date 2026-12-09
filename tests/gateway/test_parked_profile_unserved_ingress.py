@@ -97,7 +97,8 @@ async def test_api_and_shared_listener_requests_to_a_parked_profile_are_retryabl
     from persistence.core.errors import AuthorityRefusal
     homes = _homes(tmp_path, monkeypatch)
     runner = await _runner_with_beta_parked(tmp_path, monkeypatch, homes)
-    api = SimpleNamespace(gateway_runner=runner)
+    api = SimpleNamespace(gateway_runner=runner,
+        _current_response_store=lambda: pytest.fail("parked profile acquired API state"))
     refusals = []
     try:
         with _profile_runtime_scope(homes[1][1].resolve(), hydrate_secrets=False):

@@ -107,7 +107,7 @@ def _admissions_db(statuses):
 
 
 def _vm_steps(conn, db, marker):
-    from persistence.sqlite.authority._admission_store import latest_session_admission
+    from tests._fixtures.persistence_sqlite.authority._admission_store import latest_session_admission
 
     steps = [0]
 
@@ -123,7 +123,7 @@ def _vm_steps(conn, db, marker):
 def test_latest_session_admission_reads_only_the_newest_rows():
     """A restored lane reads its newest native envelope with work that does not grow with the
     session's history, across every admission status, and closes its cursors."""
-    from persistence.sqlite.authority._admission_store import latest_session_admission
+    from tests._fixtures.persistence_sqlite.authority._admission_store import latest_session_admission
 
     native = 'native_text_v1'
     work = []

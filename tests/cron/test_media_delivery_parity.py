@@ -25,6 +25,7 @@ Three defects, each pinned here:
    MEDIA paths under different policy than the gateway's scheduled tick.
 """
 
+
 import os
 from pathlib import Path
 
@@ -32,6 +33,8 @@ import pytest
 
 from cron.scheduler import _deliver_result
 from cron.scheduler_delivery import _send_media_via_adapter
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture()

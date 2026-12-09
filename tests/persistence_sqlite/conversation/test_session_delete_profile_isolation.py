@@ -11,9 +11,9 @@ temp HERMES_HOME (two profile databases, no mocks) and shows:
 
 from __future__ import annotations
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, delete_session, resolve_session_id
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, delete_session, resolve_session_id
 
 MEDIA_ROOT = "/nonexistent/native-inputs"
 

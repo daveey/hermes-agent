@@ -2,6 +2,7 @@
 (ownership lost, shutdown interrupt, crashed tail) but leaves the admission journal behind;
 receipt recovery then replays the owner's result: a second output save, delivery and run mark.
 """
+
 from contextlib import asynccontextmanager
 import json
 
@@ -10,6 +11,8 @@ import pytest
 from cron import executions, jobs, scheduler, scheduler_authority
 from cron.scheduler_bookkeeping import finish_interrupted_run
 from hermes_cli import gateway_client
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _ownership_lost(job, fire, journal):

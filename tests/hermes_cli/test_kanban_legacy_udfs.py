@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 
 def test_kanban_connect_handles_legacy_usage_protocol2_triggers(tmp_path):

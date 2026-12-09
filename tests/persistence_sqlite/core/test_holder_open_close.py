@@ -6,11 +6,11 @@ from unittest import mock
 
 import pytest
 
-from persistence.sqlite import _holder
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite import _holder
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 # =========================================================================
@@ -76,7 +76,7 @@ class TestConnectionLifecycle:
         import subprocess
         import sys
 
-        from persistence.sqlite._state.dbfile import iter_deleted_sqlite_sidecar_holders
+        from tests._fixtures.persistence_sqlite._state.dbfile import iter_deleted_sqlite_sidecar_holders
 
         db_path = tmp_path / "state.db"
         first = StoreHolder(db_path=db_path)

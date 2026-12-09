@@ -29,9 +29,8 @@ def _seeded(home: Path) -> Path:
 
 
 def _count_opens(monkeypatch, db_path: Path) -> list:
-    import hermes_cli.sqlite_safe_read as ssr
-
-    original, target, opens = ssr.connect_tracked, db_path.resolve(), []
+    import persistence.migrations.sqlite_connections as offline_sqlite
+    original, target, opens = offline_sqlite.connect_tracked, db_path.resolve(), []
 
     def counting(path, *args, **kwargs):
         tracked = kwargs.get("tracking_path")
@@ -39,7 +38,7 @@ def _count_opens(monkeypatch, db_path: Path) -> list:
             opens.append(str(path))
         return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(ssr, "connect_tracked", counting)
+    monkeypatch.setattr(offline_sqlite, "connect_tracked", counting)
     return opens
 
 
@@ -103,7 +102,7 @@ def test_store_still_behind_after_the_catch_up_is_refused_by_name(tmp_path, monk
     home = tmp_path / "profiles" / "scribe"
     home.mkdir(parents=True)
     path = _lagging(home)
-    monkeypatch.setattr("persistence.sqlite.admin._reconcile.reconcile_drift_for_browse", lambda _path: True)
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.admin._reconcile.reconcile_drift_for_browse", lambda _path: True)
     with pytest.raises(HTTPException) as caught:
         _open_session_db_at_path(path, read_only=True)
     assert caught.value.status_code == 503

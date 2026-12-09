@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import SCHEMA_VERSION
-from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import rebuild_fts, search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_VERSION
+from tests._fixtures.persistence_sqlite.admin._maintenance import _FtsStorageOptimizer
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import rebuild_fts, search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 @pytest.fixture
 def db(tmp_path):

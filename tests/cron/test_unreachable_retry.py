@@ -6,6 +6,7 @@ bounded ladder (5/15/30 min); a run that reaches the model resets the ladder, an
 ladder never fires past its last rung.
 """
 
+
 from datetime import datetime, timedelta, timezone, UTC
 
 import pytest
@@ -14,6 +15,8 @@ import cron.scheduler as sched
 from cron import unreachable_retry as ur
 from cron.scheduler_bookkeeping import finish_completed_run
 from cron.jobs import create_job, get_due_jobs, get_job, load_jobs, mark_job_run, save_jobs
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

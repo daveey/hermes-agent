@@ -20,8 +20,8 @@ from pathlib import Path
 import pytest
 
 from agent.message_metadata import RESTORED_FROM_STORE
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     append_messages_batch,
     archive_and_compact,
@@ -29,8 +29,8 @@ from persistence.sqlite.conversation._store.messages import (
     get_messages,
     get_messages_as_conversation,
 )
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 SID = "sess1"
 SUMMARY_TEXT = "[CONTEXT COMPACTION] summary of the earlier turns"

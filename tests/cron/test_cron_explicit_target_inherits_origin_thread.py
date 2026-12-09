@@ -19,9 +19,12 @@ not addressed to, and the platform's General sentinel (``telegram:<chat>:1``) st
 the top-level lane deliberately.
 """
 
+
 import pytest
 
 from cron import scheduler_delivery as sd
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _job(deliver, origin):

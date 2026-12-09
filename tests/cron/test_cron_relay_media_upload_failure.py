@@ -13,6 +13,7 @@ fake, at its network boundary.
 
 from __future__ import annotations
 
+
 import asyncio
 import threading
 from unittest.mock import MagicMock, patch
@@ -23,6 +24,8 @@ from gateway import relay
 from gateway.config import Platform, PlatformConfig
 from gateway.platform_registry import platform_registry
 from tests.gateway.relay.fake_connector import FakeConnector, proxy_403
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 CHAT = "C0REPORTS"
 

@@ -10,8 +10,8 @@ from datetime import datetime
 from typing import Any
 
 from ..core.errors import AuthorityRefusal, PermanentStoreError
+from persistence.authority.receipt_codec import _row_cwd
 from ..core.canonical import canonical_json
-from ..sqlite.authority._local import _row_cwd
 from ._base import Context
 from ._transport import quote
 from .coordination_cp.materialization import put_session

@@ -289,7 +289,7 @@ def _xp_race(static_args):
 def _xp_root(backend) -> str:
     require_capability(backend, "cross_process")
     require_capability(backend, "transactional_claims")
-    if not isinstance(backend, pytest.importorskip("persistence.sqlite").SQLiteBackend):
+    if not isinstance(backend, pytest.importorskip("tests._fixtures.persistence_sqlite").SQLiteBackend):
         pytest.skip("the multiprocess re-proof binds to the SQLite assembly (children re-assemble it by import)")
     return str(backend.root)
 

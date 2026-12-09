@@ -113,6 +113,7 @@ async def probe(mode, peer):
 
 
 if __name__ == '__main__':
+    from tests.fixtures.pytest_process import call_fixture
     class SecretPeer(ModelPeer):
         def do_POST(self):
             self.server.auth_headers.append(self.headers.get('Authorization'))
@@ -134,7 +135,7 @@ if __name__ == '__main__':
         + ('display:\n  busy_input_mode: queue\n' if sys.argv[1] == 'multiplex' else ''))
     status = 0
     try:
-        asyncio.run(probe(sys.argv[1], peer))
+        call_fixture(lambda: asyncio.run(probe(sys.argv[1], peer)))
     except BaseException:
         traceback.print_exc()
         status = 1

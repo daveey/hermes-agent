@@ -28,4 +28,4 @@ def die_before_commit(db, *, row, **kwargs):
 
 BasePlatformAdapter._record_delivery_obligation = die_before_ledger
 session_results.finish_result = die_before_commit
-runpy.run_module('gateway.run', run_name='__main__')
+runpy.run_module('tests.fixtures.pytest_gateway', run_name='__main__')

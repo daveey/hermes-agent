@@ -17,11 +17,11 @@ import time
 
 import pytest
 
-from persistence.sqlite._state.errors import classify_persistence_error
-from persistence.sqlite._state.write import WriterMutexTimeout
-from storage_errors import is_sqlite_lock_error
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session, get_session, touch_session_activity
+from tests._fixtures.persistence_sqlite._state.errors import classify_persistence_error
+from tests._fixtures.persistence_sqlite._state.write import WriterMutexTimeout
+from tests._fixtures.sqlite_errors import is_sqlite_lock_error
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session, touch_session_activity
 from tests.waiting import wait_until
 
 

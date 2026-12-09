@@ -13,10 +13,10 @@ from agent.context_compressor import (
     _MERGED_SUMMARY_DELIMITER,
     _SUMMARY_END_MARKER,
 )
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_messages_batch, archive_and_compact, get_messages, get_messages_as_conversation,
 )
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def test_summary_carrier_does_not_show_its_message_twice(backend, scope_a):

@@ -1,4 +1,5 @@
 """Synthetic ID-only composed proof-read -> canonical adapter -> public receipt."""
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import copy
 import importlib
 import json

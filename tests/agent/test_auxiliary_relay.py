@@ -2,11 +2,19 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from tests._fixtures.local_stores import install_metrics
+
+
+@pytest.fixture(autouse=True)
+def _metrics_oracle(monkeypatch):
+    install_metrics(monkeypatch)
+
+
 
 pytest.importorskip("nemo_relay")
 
 from agent import auxiliary_client, relay_llm, relay_runtime
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_contract import MODEL_ROUTE_METRIC
 from hermes_cli.observability.shared_metrics_subscriber import SharedMetricsSubscriber
 

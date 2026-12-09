@@ -11,6 +11,7 @@ blocked before any LLM call (#97476). The guard: when the primary home's
 delivery is the primary gateway's to make — pass it through.
 """
 
+
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +23,8 @@ from cron.scheduler_preflight import (
     _preflight_check_delivery,
 )
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 PRIMARY_YAML = {

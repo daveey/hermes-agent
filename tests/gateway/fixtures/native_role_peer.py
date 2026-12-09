@@ -165,6 +165,7 @@ async def probe(peer):
 
 
 if __name__ == '__main__':
+    from tests.fixtures.pytest_process import call_fixture
     peer = ThreadingHTTPServer(('127.0.0.1', 0), ModelPeer)
     peer.requests, peer.metadata_requests = [], []
     peer.blocked, peer.release = threading.Event(), threading.Event()
@@ -177,7 +178,7 @@ if __name__ == '__main__':
         f'auxiliary:\n  title_generation:\n    enabled: false\nterminal:\n  cwd: {os.environ["HERMES_HOME"]}\n')
     status = 0
     try:
-        asyncio.run(probe(peer))
+        call_fixture(lambda: asyncio.run(probe(peer)))
     except BaseException:
         traceback.print_exc()
         status = 1

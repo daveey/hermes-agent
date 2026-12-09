@@ -1,5 +1,4 @@
 import json
-import sqlite3
 import tempfile
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
@@ -533,11 +532,9 @@ def test_failed_verify_does_not_erase_other_session_edit_record(tmp_path, monkey
 
     record_verify_run(root=tmp_path, session_id=None, ok=False)
 
-    row = sqlite3.connect(home / "verification_evidence.db").execute(
-        "SELECT last_edit_at, changed_paths_json FROM verification_state WHERE session_id='s-edit'"
-    ).fetchone()
-    assert row is not None
-    assert row[0] is not None
+    data = json.loads((home / "verification_evidence.json").read_text())
+    row = next(state for state in data["states"] if state["session_id"] == "s-edit")
+    assert row["last_edit_at"] is not None
     assert verification_status(session_id="s-edit", cwd=tmp_path)["status"] != "passed"
 
 
@@ -564,9 +561,10 @@ def test_recording_expires_old_edit_only_state(tmp_path, monkeypatch):
         paths=[str(tmp_path / "src" / "app.ts")],
     )
     cutoff = (datetime.now(UTC) - timedelta(days=31)).isoformat()
-    with sqlite3.connect(home / "verification_evidence.db") as conn:
-        conn.execute("UPDATE verification_state SET last_edit_at = ?", (cutoff,))
-        conn.commit()
+    from agent.verification_evidence import _transaction
+    with _transaction() as data:
+        for state in data["states"]:
+            state["last_edit_at"] = cutoff
 
     record_terminal_result(
         command="pnpm test",

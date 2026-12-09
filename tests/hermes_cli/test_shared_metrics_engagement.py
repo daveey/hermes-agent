@@ -12,7 +12,6 @@ from agent.portal_tags import reset_conversation_context, set_conversation_conte
 from hermes_cli import lifecycle
 from hermes_cli.observability import relay_shared_metrics
 from hermes_cli.observability import shared_metrics_engagement as engagement
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from tests.hermes_cli.test_relay_shared_metrics_runtime import (
     _join_export_workers,
     _stored_values,
@@ -327,3 +326,11 @@ def test_long_conversations_bucket_past_251(count, bucket):
 
     assert contract.long_size_bucket(count) == bucket
     assert bucket in contract.LONG_SIZE_BUCKETS
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

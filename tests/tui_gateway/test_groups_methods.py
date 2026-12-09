@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tests._fixtures import hosted_rooms as room_path_oracle
+
 from types import SimpleNamespace
 
 import pytest
@@ -93,7 +95,7 @@ def test_capabilities_and_invitation_advertise_scoped_roomlink(home, monkeypatch
     assert "." in invitation["grant"]
     from gateway import hosted_rooms
 
-    assert hosted_rooms.peer_room_is_reserved(
+    assert room_path_oracle.peer_room_is_reserved(
         hosted_rooms.default_db_path(),
         room_id="room-1",
         target_profile="reviewer",
@@ -564,14 +566,13 @@ def test_send_refusals_say_only_a_refusal_before_commit_admitted_nothing(home, m
 
 def test_foreign_authority_cannot_send_or_disband(home):
     from gateway.hosted_rooms import (
-        claim_authority,
         default_db_path,
         list_rooms,
         read_events,
     )
 
     _create_room()
-    claim_authority(
+    room_path_oracle.claim_authority(
         default_db_path(),
         room_id="room-1",
         expected_gateway_id=_server_authority(),
@@ -897,7 +898,7 @@ def test_pruned_room_send_and_log_report_expired_history(home, monkeypatch):
     ]
     _create_room()
     # The store prunes tombstones past the bound it reads from its own module.
-    monkeypatch.setattr("persistence.sqlite.gateway.hosted_rooms.MAX_DISBANDED_ROOM_TOMBSTONES", 0)
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.gateway.hosted_rooms.MAX_DISBANDED_ROOM_TOMBSTONES", 0)
     _result(srv._methods["groups.disband"](2, {"room_id": "room-1"}))
     repeated = _result(
         srv._methods["groups.disband"](3, {"room_id": "room-1"})

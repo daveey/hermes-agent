@@ -44,10 +44,15 @@ module pins the OFF direction and the "no per-job knob" rule.
 
 from __future__ import annotations
 
+import pytest
+
+
 import contextlib
 from unittest.mock import MagicMock, patch
 
 from tests.cron.test_scheduler import _run_owned_job, close_storage_handles
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 @contextlib.contextmanager
 def _run_job_patches(tmp_path):

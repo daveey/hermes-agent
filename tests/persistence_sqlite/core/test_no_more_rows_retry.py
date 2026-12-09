@@ -18,7 +18,7 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
 
 
 @pytest.fixture

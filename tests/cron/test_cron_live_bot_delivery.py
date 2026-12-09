@@ -1,10 +1,15 @@
 """Cron admission must not become a second writer or a completed-delivery claim."""
+
+import pytest
+
 from pathlib import Path
 import subprocess
 from unittest.mock import Mock
 
 from cron import scheduler_delivery as delivery
 from bots import live_delivery as mailbox
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class _FakeAuthority:

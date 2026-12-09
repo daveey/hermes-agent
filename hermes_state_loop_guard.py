@@ -1,16 +1,8 @@
-"""Debug guard: flag ``SessionDB`` storage calls made on a thread that is running an asyncio loop.
+"""Flag blocking Aurora persistence calls made on an asyncio event-loop thread.
 
-A synchronous SQLite read or write inside a coroutine blocks its whole event loop for as long as the
-storage takes: on slow storage (a network filesystem holding WAL ``-shm`` locks) one call stops every
-socket, timer, Stop and liveness probe the gateway serves. Async code reaches the store through a
-worker (``asyncio.to_thread``, ``gateway.session_runtime_workers.tracked_write``) instead.
-
-Off by default and free when off: nothing is wrapped until :func:`install` runs. The gateway installs
-it at startup when config.yaml sets ``gateway.sessiondb_loop_guard`` (``warn`` logs each call site once with its
-stack; ``raise`` raises :class:`LoopSessionDBCall` at the call). Tests call ``install('record')`` and
-read :func:`recorded`. Only the store holder's two storage choke points are wrapped
-(``StoreHolder._read_ctx`` and ``_execute_write``); every read and write, through ``SessionDB`` or a
-backend repository, goes through one of them.
+Off by default. Wrap the transport's real synchronous HTTP request only when the
+existing gateway.sessiondb_loop_guard option enables warning, record or raise.
+The guard never installs or imports a local storage backend.
 """
 import asyncio
 import logging
@@ -47,7 +39,7 @@ def _caller(stack):
     """The innermost frame outside the store and this guard: the code that made the call."""
     from hermes_cli._startup_fast import project_root_str
     here = os.path.normcase(project_root_str())
-    backend = os.path.join(here, 'persistence', 'sqlite')
+    backend = os.path.join(here, 'persistence')
     for frame in reversed(stack):
         name = os.path.basename(frame.filename)
         folder = os.path.normcase(os.path.realpath(os.path.dirname(frame.filename)))
@@ -84,36 +76,31 @@ def _check(kind):
 
 
 def install(mode):
-    """Wrap ``StoreHolder``'s storage choke points in ``mode``. Idempotent: a second call only
-    changes the mode. Returns the active mode (None: not installed)."""
+    """Guard the actual blocking Aurora transport request, preserving off-loop use."""
     if mode not in _MODES:
         logger.warning('%s=%r is not one of %s; guard not installed', CONFIG_KEY, mode, '/'.join(_MODES))
         return _state['mode']
-    from persistence.sqlite._holder import StoreHolder
-    if not getattr(StoreHolder, '_loop_guard_installed', False):
-        read, write = StoreHolder._read_ctx, StoreHolder._execute_write
+    from persistence.aurora._transport import AuroraTransport
+    if not getattr(AuroraTransport, '_loop_guard_installed', False):
+        request = AuroraTransport._request
 
-        def _read_ctx(self, *args, **kwargs):
-            _check('read')
-            return read(self, *args, **kwargs)
+        def guarded_request(self, method, *args, **kwargs):
+            _check('read' if method.upper() == 'GET' else 'request')
+            return request(self, method, *args, **kwargs)
 
-        def _execute_write(self, *args, **kwargs):
-            _check('write')
-            return write(self, *args, **kwargs)
-        _read_ctx.__wrapped__, _execute_write.__wrapped__ = read, write
-        StoreHolder._read_ctx, StoreHolder._execute_write = _read_ctx, _execute_write
-        StoreHolder._loop_guard_installed = True
+        guarded_request.__wrapped__ = request
+        AuroraTransport._request = guarded_request
+        AuroraTransport._loop_guard_installed = True
     _state['mode'] = mode
     return mode
 
 
 def uninstall():
-    """Restore the unwrapped methods (tests)."""
-    from persistence.sqlite._holder import StoreHolder
-    if getattr(StoreHolder, '_loop_guard_installed', False):
-        StoreHolder._read_ctx = StoreHolder._read_ctx.__wrapped__
-        StoreHolder._execute_write = StoreHolder._execute_write.__wrapped__
-        StoreHolder._loop_guard_installed = False
+    """Restore the Aurora request method and reset diagnostic state (tests)."""
+    from persistence.aurora._transport import AuroraTransport
+    if getattr(AuroraTransport, '_loop_guard_installed', False):
+        AuroraTransport._request = AuroraTransport._request.__wrapped__
+        AuroraTransport._loop_guard_installed = False
     _state['mode'] = None
     clear()
 

@@ -45,7 +45,7 @@ def test_sweep_removes_only_unreferenced_files_past_the_old_row_cap(busy_home):
 @pytest.mark.parametrize("error", [TransientStoreError, OSError])
 def test_mid_iteration_error_keeps_every_archive(busy_home, monkeypatch, error):
     """A read that fails part-way answers "unknown": the sweep fails closed and keeps every file."""
-    from persistence.sqlite.conversation.messages import SQLiteMessageRepository
+    from tests._fixtures.persistence_sqlite.conversation.messages import SQLiteMessageRepository
 
     def failing_rows(self):
         yield ("cache/pruned/0.json", None)

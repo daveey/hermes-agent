@@ -9,8 +9,8 @@ import time
 import pytest
 
 from persistence import StoreContention
-from persistence.sqlite.gateway import _hosted_store
-from persistence.sqlite.gateway._hosted_store import HostedFiles
+from tests._fixtures.persistence_sqlite.gateway import _hosted_store
+from tests._fixtures.persistence_sqlite.gateway._hosted_store import HostedFiles
 from tests.persistence_sqlite.hosted._task_fixtures import Hosted, make_hosted
 
 PATIENCE_S = 0.2

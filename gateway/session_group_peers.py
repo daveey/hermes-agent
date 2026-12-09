@@ -5,7 +5,6 @@ scope (``groups.peer.revoke``). The room's home binds the grant to the room's pi
 (``groups.peer.register``). Dispatch, Stop, recovery and Disband then run on the canonical hosted
 service like any other member (``CanonicalHostedRoomService`` inherits the peer transport).
 """
-import sqlite3
 from pathlib import Path
 
 from persistence.core.errors import AuthorityRefusal
@@ -37,7 +36,7 @@ def room_link(authority):
         return {'enabled': False, 'reason': 'gateway_roomlink_secret_unavailable'}
     try:
         _, catalog = _local_room_catalog(adapter, profile, hosted_rooms.local_authority_gateway_id())
-    except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError):
+    except (OSError, RuntimeError, TypeError, ValueError):
         # For example approvals off: a remote turn must never run without approval prompts.
         return {'enabled': False, 'reason': 'execution_policy_unsupported'}
     if not catalog['endpoint'].get('available'):

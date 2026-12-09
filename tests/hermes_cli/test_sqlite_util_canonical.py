@@ -11,7 +11,7 @@ import sqlite3
 
 import pytest
 
-from hermes_cli import sqlite_util
+from tests._fixtures import sqlite_util
 
 
 def test_transaction_closes_the_connection_even_when_the_body_raises(tmp_path):
@@ -60,72 +60,15 @@ def test_open_db_closes_the_half_open_connection_when_initialize_raises(monkeypa
         opened[0].execute("SELECT 1")
 
 
-# Every store that opens its own SQLite file (path -> module attribute holding the opener).
-_STORE_OPENERS = (
-    ("agent.verification_evidence", "_connect"),
-    ("cron.executions", "_connect"),
-    ("cron.incidents", "_connect"),
-    ("cron.notepad", "_connect"),
-    ("cron.delivery_queue", "_connect"),
-    ("hermes_cli.projects_db", "connect"),
-)
+def test_runtime_raw_sql_api_refuses_without_opening_an_engine(monkeypatch, tmp_path):
+    from hermes_cli import sqlite_util as retired
+    from persistence.core.errors import CapabilityUnsupported
 
-
-@pytest.mark.parametrize("module_name, attr", _STORE_OPENERS)
-def test_every_store_opens_through_the_canonical_open_db(monkeypatch, tmp_path, module_name, attr):
-    import importlib
-
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    module = importlib.import_module(module_name)
-    for name in ("EXECUTIONS_FILE", "NOTEPAD_FILE", "DELIVERY_DB"):
-        if hasattr(module, name):
-            monkeypatch.setattr(module, name, tmp_path / f"{name.lower()}.db")
-    if module_name == "cron.incidents":
-        monkeypatch.setattr(module._executions, "EXECUTIONS_FILE", tmp_path / "executions.db")
-    if module_name == "agent.verification_evidence":
-        monkeypatch.setattr(module, "_db_path", lambda: tmp_path / "ve.db")
-
-    calls = []
-    real_open_db = sqlite_util.open_db
-
-    def spy(path, **kwargs):
-        calls.append(kwargs)
-        return real_open_db(path, **kwargs)
-
-    # Patch where production reads: a module-level ``from sqlite_util import open_db`` binds its own name.
-    monkeypatch.setattr(sqlite_util, "open_db", spy)
-    if getattr(module, "open_db", None) is real_open_db:
-        monkeypatch.setattr(module, "open_db", spy)
-    opener = getattr(module, attr)
-    args = ()
-    if module_name == "hermes_cli.projects_db":
-        args = (tmp_path / "projects.db",)
-    conn = opener(*args)
-    try:
-        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] > 0
-    finally:
-        conn.close()
-    assert len(calls) == 1 and calls[0]["db_label"], module_name
-
-
-def test_plugin_db_wal_goes_through_the_shared_fallback(monkeypatch, tmp_path):
-    """A raw ``PRAGMA journal_mode=WAL`` bypasses the network-FS fallback and the WAL-reset-bug gate;
-    plugin databases must obey the same rules as every core store."""
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    import sqlite_support
-    from plugins import plugin_storage
-
-    seen = []
-    real = sqlite_support.apply_wal_with_fallback
-
-    def spy(conn, **kwargs):
-        seen.append(kwargs["db_label"])
-        return real(conn, **kwargs)
-
-    monkeypatch.setattr(sqlite_support, "apply_wal_with_fallback", spy)
-    conn = plugin_storage.plugin_db("board")
-    try:
-        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-    finally:
-        conn.close()
-    assert seen == ["plugin-data/board/data.db"]
+    def veto(*args, **kwargs):
+        pytest.fail("retired helper acquired an engine")
+    monkeypatch.setattr(sqlite3, "connect", veto)
+    with pytest.raises(CapabilityUnsupported):
+        retired.open_db(tmp_path / "x.db", db_label="x.db")
+    with pytest.raises(CapabilityUnsupported):
+        retired.add_column_if_missing(None, "table", "column", "column TEXT")
+    assert not (tmp_path / "x.db").exists()

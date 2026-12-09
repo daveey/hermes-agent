@@ -11,9 +11,9 @@ import time
 
 import pytest
 
-from persistence.sqlite.conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
-from persistence.sqlite.conversation._store.sessions import create_session
-from persistence.sqlite.gateway._delivery_ledger import _ensure_obligations_table
+from persistence.authority.metadata_keys import API_BINDING_PREFIX, POLICY_PREFIX
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.gateway._delivery_ledger import _ensure_obligations_table
 
 
 def _session_receipt(name, sid, platform, **extra):
@@ -278,8 +278,8 @@ class TestRekeyProfileState:
     def test_rekeys_local_policy_receipts(self, db, store):
         """The renamed profile's local-chat receipts move to the new name (route, entry key, origin);
         the minting home, the id and the lineage stay, and no legacy marker is written."""
-        from persistence.sqlite.authority._local import local_receipt
-        from persistence.sqlite.conversation._store.local_migration import LEGACY_PREFIX
+        from tests._fixtures.persistence_sqlite.authority._local import local_receipt
+        from persistence.authority.metadata_keys import LEGACY_PREFIX
 
         moved = _session_receipt("oldname", "local-a", "local", lineage=["local-a", "local-a-tip"])
         bystander = _session_receipt("oldname2", "local-b", "local")

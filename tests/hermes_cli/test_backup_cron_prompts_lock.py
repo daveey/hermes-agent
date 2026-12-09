@@ -3,6 +3,7 @@ the canonical cron lock and publishes via the locked, merge-aware save path, so 
 committed while recovery runs are never erased by a stale whole-document write."""
 
 import json
+from tests.fixtures.cron_sqlite import local_cron_oracle
 from pathlib import Path
 
 

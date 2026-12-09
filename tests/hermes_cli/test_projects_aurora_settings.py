@@ -3,6 +3,7 @@ import os
 import sqlite3
 
 import pytest
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
 
 from hermes_cli import projects_db
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -36,7 +37,7 @@ def test_dotenv_comment_never_selects_legacy_store(settings_home, primary):
     )
     before = {key: os.environ.get(key) for key in KEYS}
     with projects_db.connect_closing() as conn:
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(StoreUnavailable):
             projects_db.create_project(conn, name="must-not-write")
         assert conn.url == "http://127.0.0.1:1"
         assert conn.token == "fixture#token"
@@ -69,7 +70,7 @@ def test_aliases_override_lower_source_canonical(settings_home, monkeypatch, tok
         with projects_db.connect_closing() as conn:
             assert conn.profile == ("reviewer" if layer == "profile" else "default")
             assert (conn.url, conn.token) == ("http://127.0.0.1:1", "override-fixture")
-            with pytest.raises(sqlite3.OperationalError):
+            with pytest.raises(StoreUnavailable):
                 projects_db.create_project(conn, name="must-not-write")
         assert not list(profile.glob("projects.db*"))
     finally:

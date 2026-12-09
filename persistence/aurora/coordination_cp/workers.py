@@ -21,7 +21,7 @@ from ...workers.delegations import WorkerDelegationPayload
 from ...workers.executions import ChildExecution, ChildReservation, WorkerExecutionId, WorkerKind
 from ...workers.vocabulary import CHILD_SEPARATOR
 from .._base import refuse
-from .._worker_executions import AuroraWorkerExecutions, _number, _REMOTE_ONLY_OPS, _shape, _text, _validate_lease_payload
+from .._worker_api import AuroraWorkerExecutions, _number, _REMOTE_ONLY_OPS, _shape, _text, _validate_lease_payload
 from . import worker_state as ws
 from .delegations import clear_claim, find
 from .hygiene import turn_key

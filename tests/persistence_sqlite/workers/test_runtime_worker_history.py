@@ -4,14 +4,14 @@ from types import SimpleNamespace
 import pytest
 
 from agent.prompt_cache_scope import resolve_prompt_cache_scope
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.compression import get_compression_lineage, get_compression_tip
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.compression import get_compression_lineage, get_compression_tip
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_messages_batch, get_messages_as_conversation, latest_conversation_boundary, resolve_resume_session_id,
 )
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
-from persistence.sqlite.workers._executions import register_worker_execution
-from persistence.sqlite.workers._receipt import mutate_worker_execution
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite.workers._executions import register_worker_execution
+from tests._fixtures.persistence_sqlite.workers._receipt import mutate_worker_execution
 from tests.persistence_sqlite.workers._runtime_worker import worker_store
 
 

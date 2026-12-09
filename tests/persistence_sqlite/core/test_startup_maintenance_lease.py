@@ -11,9 +11,9 @@ import time
 
 import hermes_startup_watchdog as sw
 from persistence.housekeeping.maintenance import PruneResult
-from persistence.sqlite import _registry
-from persistence.sqlite.admin import SQLiteStoreAdmin
-from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
+from tests._fixtures.persistence_sqlite import _registry
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
 from session_retention import run_auto_archive, run_auto_prune_and_vacuum
 from tests.persistence_sqlite.core._lent_store import lent_store
 

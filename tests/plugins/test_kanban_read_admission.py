@@ -9,10 +9,11 @@ from pathlib import Path
 import anyio
 import httpx
 import pytest
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 from fastapi import FastAPI
 from starlette.concurrency import run_in_threadpool
 
-from hermes_cli import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db as kb
 
 OK = 200
 BOARD_PATH = "/api/plugins/kanban/board"
@@ -34,7 +35,7 @@ async def test_board_burst_preserves_http_worker_capacity(tmp_path, monkeypatch)
     kb.init_db()
     plugin_path = Path(os.environ.get(
         "HERMES_TEST_KANBAN_PLUGIN",
-        str(Path(__file__).resolve().parents[2] / "plugins/kanban/dashboard/plugin_api.py"),
+        str(Path(__file__).resolve().parents[2] / "tests/_fixtures/kanban_sqlite/plugin_api.py"),
     ))
     spec = importlib.util.spec_from_file_location("kanban_admission_test", plugin_path)
     plugin = importlib.util.module_from_spec(spec)

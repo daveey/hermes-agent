@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from tests.fixtures import cron_sqlite as cron_sqlite_oracle
+
 import sqlite3
 
 import pytest
 
-import sqlite_support
+from tests._fixtures import sqlite_support
 import hermes_yaml as yaml
 from persistence_assembly import store_location
 
@@ -27,7 +29,7 @@ def _configure_mode(monkeypatch: pytest.MonkeyPatch, tmp_path, mode: object) -> 
 
 def _disable_vulnerable_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "sqlite_support.is_sqlite_wal_reset_vulnerable",
+        "tests._fixtures.sqlite_support.is_sqlite_wal_reset_vulnerable",
         lambda **kwargs: False,
     )
 
@@ -49,7 +51,7 @@ def test_wal_probe_unknown_never_emits_set_pragma(monkeypatch, tmp_path, caplog)
     and ``require_wal=True`` must raise instead of reporting an unverified "wal"."""
     import logging
 
-    from sqlite_support import WalUnsupportedError, apply_wal_with_fallback
+    from tests._fixtures.sqlite_support import WalUnsupportedError, apply_wal_with_fallback
 
     _configure_mode(monkeypatch, tmp_path, "wal")
     _disable_vulnerable_gate(monkeypatch)
@@ -69,10 +71,10 @@ def test_wal_probe_unknown_never_emits_set_pragma(monkeypatch, tmp_path, caplog)
     sibling = sqlite3.connect(str(db_path))
     try:
         assert sibling.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
-        monkeypatch.setattr("sqlite_support._on_disk_journal_mode", lambda _conn: None)
+        monkeypatch.setattr("tests._fixtures.sqlite_support._on_disk_journal_mode", lambda _conn: None)
         conn = sqlite3.connect(str(db_path), factory=_SpyConnection)
         try:
-            with caplog.at_level(logging.WARNING, logger="sqlite_support"):
+            with caplog.at_level(logging.WARNING, logger="tests._fixtures.sqlite_support"):
                 assert apply_wal_with_fallback(conn, db_label="probe-unknown.db") == "wal"
             assert conn.pragmas == []  # nothing touched while ownership is unproven
             assert sibling.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -89,14 +91,14 @@ def test_wal_probe_unknown_never_emits_set_pragma(monkeypatch, tmp_path, caplog)
 
 
 def test_resolve_journal_mode_uses_real_database_config(monkeypatch, tmp_path):
-    from sqlite_support import resolve_journal_mode
+    from tests._fixtures.sqlite_support import resolve_journal_mode
 
     _configure_mode(monkeypatch, tmp_path, "DELETE")
     assert resolve_journal_mode() == "delete"
 
 
 def test_new_nonsecret_hermes_env_override_is_not_exposed(monkeypatch, tmp_path):
-    from sqlite_support import resolve_journal_mode
+    from tests._fixtures.sqlite_support import resolve_journal_mode
 
     _configure_mode(monkeypatch, tmp_path, "wal")
     monkeypatch.setenv("HERMES_JOURNAL_MODE", "delete")
@@ -105,7 +107,7 @@ def test_new_nonsecret_hermes_env_override_is_not_exposed(monkeypatch, tmp_path)
 
 @pytest.mark.parametrize("value", ["bogus", "truncate", None, 42, {"bad": "shape"}])
 def test_invalid_config_value_falls_back_to_wal(monkeypatch, tmp_path, value):
-    from sqlite_support import resolve_journal_mode
+    from tests._fixtures.sqlite_support import resolve_journal_mode
 
     _configure_mode(monkeypatch, tmp_path, value)
     assert resolve_journal_mode() == "wal"
@@ -115,14 +117,14 @@ def test_invalid_config_value_falls_back_to_wal(monkeypatch, tmp_path, value):
 def test_malformed_database_section_falls_back_to_wal(
     monkeypatch, tmp_path, database
 ):
-    from sqlite_support import resolve_journal_mode
+    from tests._fixtures.sqlite_support import resolve_journal_mode
 
     _write_config(monkeypatch, tmp_path, {"database": database})
     assert resolve_journal_mode() == "wal"
 
 
 def test_apply_wal_with_fallback_honors_delete_config(monkeypatch, tmp_path):
-    from sqlite_support import apply_wal_with_fallback
+    from tests._fixtures.sqlite_support import apply_wal_with_fallback
 
     _configure_mode(monkeypatch, tmp_path, "delete")
     _disable_vulnerable_gate(monkeypatch)
@@ -135,7 +137,7 @@ def test_apply_wal_with_fallback_honors_delete_config(monkeypatch, tmp_path):
 
 
 def test_apply_wal_with_fallback_defaults_to_wal(monkeypatch, tmp_path):
-    from sqlite_support import apply_wal_with_fallback
+    from tests._fixtures.sqlite_support import apply_wal_with_fallback
 
     _configure_mode(monkeypatch, tmp_path, "wal")
     _disable_vulnerable_gate(monkeypatch)
@@ -149,11 +151,11 @@ def test_apply_wal_with_fallback_defaults_to_wal(monkeypatch, tmp_path):
 
 def test_configured_delete_validates_vulnerable_sqlite_result(monkeypatch, tmp_path):
     """The safety gate must not report DELETE when SQLite returns MEMORY."""
-    from sqlite_support import apply_wal_with_fallback
+    from tests._fixtures.sqlite_support import apply_wal_with_fallback
 
     _configure_mode(monkeypatch, tmp_path, "delete")
     monkeypatch.setattr(
-        "sqlite_support.is_sqlite_wal_reset_vulnerable",
+        "tests._fixtures.sqlite_support.is_sqlite_wal_reset_vulnerable",
         lambda **kwargs: True,
     )
     conn = sqlite3.connect(":memory:")
@@ -169,7 +171,7 @@ def test_configured_delete_never_live_downgrades_existing_wal(monkeypatch, tmp_p
     """Keeping WAL is correct, but the operator must be told their configured
     delete had no effect (otherwise the DB silently stays WAL and the protection
     they configured never applies)."""
-    from sqlite_support import apply_wal_with_fallback
+    from tests._fixtures.sqlite_support import apply_wal_with_fallback
 
     _configure_mode(monkeypatch, tmp_path, "delete")
     db_path = tmp_path / "existing-wal.db"
@@ -177,7 +179,7 @@ def test_configured_delete_never_live_downgrades_existing_wal(monkeypatch, tmp_p
     try:
         assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
         monkeypatch.setattr(
-            "sqlite_support.is_sqlite_wal_reset_vulnerable",
+            "tests._fixtures.sqlite_support.is_sqlite_wal_reset_vulnerable",
             lambda **kwargs: True,
         )
         with caplog.at_level("ERROR", logger="hermes_state"):
@@ -197,7 +199,7 @@ def test_configured_delete_overridden_warns_on_non_vulnerable_runtime_too(monkey
     3.51.3+ upgrade), the on-disk WAL + configured-delete case reaches the
     read-only probe path instead of the vulnerability path. That path used to
     return WAL with no signal at all; it must emit the same override warning."""
-    from sqlite_support import apply_wal_with_fallback
+    from tests._fixtures.sqlite_support import apply_wal_with_fallback
 
     _configure_mode(monkeypatch, tmp_path, "delete")
     _disable_vulnerable_gate(monkeypatch)
@@ -224,11 +226,11 @@ def test_configured_delete_overridden_warns_on_non_vulnerable_runtime_too(monkey
 def test_configured_delete_overridden_warning_fires_once_per_db(monkeypatch, tmp_path, caplog):
     """The override warning is deduped per process per db_label (same discipline
     as the WAL-fallback warning), so repeated connections don't flood the log."""
-    from sqlite_support import apply_wal_with_fallback
+    from tests._fixtures.sqlite_support import apply_wal_with_fallback
 
     _configure_mode(monkeypatch, tmp_path, "delete")
     monkeypatch.setattr(
-        "sqlite_support.is_sqlite_wal_reset_vulnerable",
+        "tests._fixtures.sqlite_support.is_sqlite_wal_reset_vulnerable",
         lambda **kwargs: True,
     )
     db_path = tmp_path / "existing-wal.db"
@@ -253,7 +255,7 @@ def test_configured_delete_with_require_wal_and_existing_wal_returns_wal(monkeyp
     existing-WAL probe branch returns "wal" unconditionally (require_wal only
     governs the WAL-refusal fallback paths), so the override warning fires and no
     WalUnsupportedError is raised."""
-    from sqlite_support import apply_wal_with_fallback
+    from tests._fixtures.sqlite_support import apply_wal_with_fallback
 
     _configure_mode(monkeypatch, tmp_path, "delete")
     _disable_vulnerable_gate(monkeypatch)
@@ -274,104 +276,25 @@ def test_configured_delete_with_require_wal_and_existing_wal_returns_wal(monkeyp
         conn.close()
 
 
-def test_real_db_openers_honor_configured_delete(monkeypatch, tmp_path):
-    """All helper-routed file-backed openers must behaviorally use DELETE."""
+def test_retained_oracle_openers_honor_configured_delete(monkeypatch, tmp_path):
+    """Journal configuration belongs only to the explicit historical engine oracles."""
     _configure_mode(monkeypatch, tmp_path, "delete")
     _disable_vulnerable_gate(monkeypatch)
+    from tests._fixtures.persistence_sqlite._holder import StoreHolder
+    from tests._fixtures.sqlite_util import open_db
+    from tests._fixtures.kanban_sqlite.kanban_db_connect import connect
 
-    from agent import verification_evidence
-    from cron import executions
-    from gateway import delivery_ledger
-    from gateway.platforms.api_server import ResponseStore
-    from hermes_cli import projects_db
-    from hermes_cli import kanban_db_connect as kbc
-    from persistence.sqlite._holder import StoreHolder
-    from persistence_assembly import open_persistence_reader
-    from plugins.platforms.discord.recovery import DiscordRecoveryStore
-    from tests.fixtures.storage_holder import raw_holder
-    from agent.subagents import background as async_delegation
-
-    observed: dict[str, str] = {}
-
-    for name, connect in (
-        ("verification_evidence", verification_evidence._connect),
-    ):
-        conn = connect()
+    holder = StoreHolder(db_path=tmp_path / "state.db")
+    try:
+        assert holder._conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+    finally:
+        holder.close()
+    for connection in (open_db(tmp_path / "utility.db", db_label="oracle"),
+                       connect(db_path=tmp_path / "kanban.db")):
         try:
-            observed[name] = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+            assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
         finally:
-            conn.close()
-
-    monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
-    executions.EXECUTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    cron_conn = executions._connect()
-    try:
-        executions._initialize_schema(cron_conn)
-        observed["cron_executions"] = cron_conn.execute(
-            "PRAGMA journal_mode"
-        ).fetchone()[0].lower()
-    finally:
-        cron_conn.close()
-
-    discord = DiscordRecoveryStore(hermes_home=tmp_path)
-    observed["discord_recovery"] = discord.call(
-        lambda conn: conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
-    )
-
-    session_db = StoreHolder(db_path=tmp_path / "state.db")
-    try:
-        observed["session_db"] = session_db._conn.execute(
-            "PRAGMA journal_mode"
-        ).fetchone()[0].lower()
-    finally:
-        session_db.close()
-
-    async_delegation.claim_completion_delivery("journal-mode-probe", "journal-mode-claim")
-    ledger_conn = sqlite3.connect(store_location(async_delegation._scope()))
-    try:
-        observed["async_delegation"] = ledger_conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
-    finally:
-        ledger_conn.close()
-
-    delivery_ledger.mark_attempting("journal-mode-probe")
-    with open_persistence_reader(store_location(delivery_ledger._scope())) as reader, raw_holder(reader)._read_ctx() as conn:
-        observed["delivery_ledger"] = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
-
-    kanban_conn = kbc.connect(db_path=tmp_path / "kanban.db")
-    try:
-        observed["kanban"] = kanban_conn.execute(
-            "PRAGMA journal_mode"
-        ).fetchone()[0].lower()
-    finally:
-        kanban_conn.close()
-
-    projects_conn = projects_db.connect(db_path=tmp_path / "projects.db")
-    try:
-        observed["projects"] = projects_conn.execute(
-            "PRAGMA journal_mode"
-        ).fetchone()[0].lower()
-    finally:
-        projects_conn.close()
-
-    response_store = ResponseStore(db_path=str(tmp_path / "response_store.db"))
-    try:
-        observed["response_store"] = response_store._conn.execute(
-            "PRAGMA journal_mode"
-        ).fetchone()[0].lower()
-    finally:
-        response_store.close()
-
-    assert observed == {
-        "async_delegation": "delete",
-        "delivery_ledger": "delete",
-        "verification_evidence": "delete",
-        "cron_executions": "delete",
-        "discord_recovery": "delete",
-        "session_db": "delete",
-        "kanban": "delete",
-        "projects": "delete",
-        "response_store": "delete",
-    }
+            connection.close()
 
 
 @pytest.mark.parametrize("move", ("delete", "rename"))

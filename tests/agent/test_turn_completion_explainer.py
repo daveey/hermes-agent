@@ -141,7 +141,7 @@ def test_explanation_persistence_disk_cause_keeps_disk_wording():
 @pytest.mark.parametrize('error_kind', ['timeout', 'authority', 'rpc'])
 def test_store_timeout_explains_unknown_write_outcome_not_sqlite_repair(error_kind):
     from persistence.core.errors import AuthorityRefusal, StoreUnavailable
-    from storage_errors import classify_persistence_error
+    from tests._fixtures.sqlite_errors import classify_persistence_error
 
     errors = {
         'timeout': StoreUnavailable("POST /v1/sessions/s1/messages failed: timed out"),
@@ -224,7 +224,7 @@ def test_explanation_persistence_replaced_cause_forbids_inplace_repair():
 def test_deleted_wal_cause_is_plain_first_steps_not_a_forensic_runbook():
     """The WAL-generation runbook lives in the store's logger.error; the chat reply
     gives the two steps a user can take (stop, doctor) and points at the log."""
-    from persistence.sqlite._state.errors import PERSISTENCE_ERROR_CAUSES
+    from tests._fixtures.persistence_sqlite._state.errors import PERSISTENCE_ERROR_CAUSES
 
     out = AIAgent._format_turn_completion_explanation(
         "session_persistence_failed", "deleted_wal"
@@ -294,7 +294,7 @@ def test_explanation_cause_ignored_for_other_reasons():
 def test_classify_persistence_error_categories():
     import sqlite3
 
-    from persistence.sqlite._state.errors import classify_persistence_error
+    from tests._fixtures.persistence_sqlite._state.errors import classify_persistence_error
 
     assert classify_persistence_error(
         sqlite3.OperationalError("database is locked")
@@ -319,7 +319,7 @@ def test_classify_persistence_error_corruption_beats_disk_bucket():
     comment thread, v0.20.0 malformed-DB incident)."""
     import sqlite3
 
-    from persistence.sqlite._state.errors import classify_persistence_error
+    from tests._fixtures.persistence_sqlite._state.errors import classify_persistence_error
 
     assert classify_persistence_error(
         sqlite3.DatabaseError("database disk image is malformed")
@@ -342,7 +342,7 @@ def test_classify_persistence_error_reuses_disk_full_markers():
     must classify as 'disk' — the two classifiers can never drift apart."""
     import errno
 
-    from persistence.sqlite._state.errors import classify_persistence_error
+    from tests._fixtures.persistence_sqlite._state.errors import classify_persistence_error
 
     assert classify_persistence_error("ENOSPC writing state.db") == "disk"
     assert classify_persistence_error(
@@ -358,7 +358,7 @@ def test_classify_persistence_error_compression_busy_is_distinct():
     storage damage — but its message contains neither 'locked' nor 'busy',
     so it must classify by exception type (and by phrase for RPC-wrapped
     strings). This is the exact failure mode of issue #81227."""
-    from persistence.sqlite._state.errors import (
+    from tests._fixtures.persistence_sqlite._state.errors import (
         CompressionSessionBusyError, SessionCompressionInProgressError, classify_persistence_error,
     )
 
@@ -380,7 +380,7 @@ def test_classify_persistence_error_compression_busy_is_distinct():
 
 
 def test_classify_persistence_error_turn_lease_lost_is_distinct():
-    from persistence.sqlite._state.errors import SessionTurnLeaseLostError, classify_persistence_error
+    from tests._fixtures.persistence_sqlite._state.errors import SessionTurnLeaseLostError, classify_persistence_error
 
     assert classify_persistence_error(
         SessionTurnLeaseLostError(
@@ -395,7 +395,7 @@ def test_classify_persistence_error_turn_lease_lost_is_distinct():
 def test_persistence_error_causes_tuple_matches_classifier():
     """PERSISTENCE_ERROR_CAUSES must cover every value the classifier can
     return (consumers like cron suppression iterate it)."""
-    from persistence.sqlite._state.errors import PERSISTENCE_ERROR_CAUSES, classify_persistence_error
+    from tests._fixtures.persistence_sqlite._state.errors import PERSISTENCE_ERROR_CAUSES, classify_persistence_error
 
     probes = (
         "database is locked",
@@ -419,8 +419,8 @@ def test_classify_persistence_error_fts_provenance_order():
     "provably FTS-only" (#97794 review)."""
     import sqlite3
 
-    from persistence.sqlite._state.errors import classify_persistence_error
-    from storage_errors import SQLITE_CORRUPT_VTAB, is_fts_scoped_corruption_error
+    from tests._fixtures.persistence_sqlite._state.errors import classify_persistence_error
+    from tests._fixtures.sqlite_errors import SQLITE_CORRUPT_VTAB, is_fts_scoped_corruption_error
     from tests.fixtures.storage_holder import is_fts_write_corruption
 
     def _err(text, code=None, cls=sqlite3.DatabaseError):
@@ -553,7 +553,7 @@ def test_run_conversation_partial_stream_recovery_surfaces_explanation():
 
 def test_classify_persistence_error_quarantined_handle_is_corrupt() -> None:
     """A quarantined store raises the typed error; it stays in the corrupt bucket."""
-    from persistence.sqlite._state.errors import StateDbCorruptError, classify_persistence_error
+    from tests._fixtures.persistence_sqlite._state.errors import StateDbCorruptError, classify_persistence_error
 
     assert classify_persistence_error(StateDbCorruptError("quarantined")) == "corrupt"
 

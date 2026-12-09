@@ -10,9 +10,12 @@ The first test characterizes the sequence as driven through `tick()` (proving
 the extraction didn't change `tick`'s behavior); the rest unit-test the
 extracted helper directly.
 """
+
 import pytest
 
 import cron.scheduler as s
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _patch_pipeline(monkeypatch, *, success=True, output="out", final="final response",

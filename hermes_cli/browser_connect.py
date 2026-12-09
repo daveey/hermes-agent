@@ -18,7 +18,6 @@ import re
 import shlex
 import shutil
 import socket
-import sqlite3
 import subprocess
 import time
 import urllib.parse
@@ -441,40 +440,16 @@ _OPTIONAL_AUTH_BACKUP_DEADLINE_S = 0.5
 
 
 def _copy_auth_file(src_file: str, dst_file: str, *, deadline_s: float | None = None) -> str | None:
-    """Copy auth state; returns None on success, else WHY the file could not be snapshotted.
-    A DB that cannot be backed up consistently within the deadline is refused, never raw-copied."""
-    os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+    """Copy non-database auth artifacts; database snapshotting is retired."""
+    if os.path.basename(src_file) in _SQLITE_AUTH_DBS:
+        return ('SQLite browser-profile snapshots are retired in this build. '
+                'Use browser connect with an existing CDP browser instead.')
     try:
-        if os.path.basename(src_file) in _SQLITE_AUTH_DBS:
-            deadline = time.monotonic() + (_AUTH_BACKUP_DEADLINE_S if deadline_s is None else deadline_s)
-            last_remaining: list[int | None] = [None]
-
-            def check_deadline(_status: int, remaining: int, total: int) -> None:
-                # A held write lock makes every step fail with ``remaining`` unchanged; a
-                # large DB on a slow disk keeps shrinking it. Only the former is "locked" —
-                # the all-locked message tells the user to quit the browser.
-                before = total if last_remaining[0] is None else last_remaining[0]
-                last_remaining[0] = remaining
-                if _status != sqlite3.SQLITE_DONE and time.monotonic() >= deadline:
-                    if remaining < before:
-                        raise TimeoutError(f"SQLite backup exceeded {_AUTH_BACKUP_DEADLINE_S:g}s "
-                                           "while still making progress")
-                    raise TimeoutError(_AUTH_DB_LOCKED)
-
-            # SQLite must coordinate both ends: immutable ignores committed source WAL,
-            # while replacing only the destination file can replay its abandoned WAL.
-            # Connection busy timeouts do not bound backup's retry loop; its callback does.
-            with contextlib.closing(sqlite3.connect(
-                    Path(src_file).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.0)) as source:
-                with contextlib.closing(sqlite3.connect(dst_file, timeout=0.0)) as out:
-                    source.backup(out, pages=256, progress=check_deadline, sleep=0.1)
-        else:
-            shutil.copy2(src_file, dst_file)
+        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+        shutil.copy2(src_file, dst_file)
         return None
-    except (OSError, sqlite3.Error) as e:
-        # A raw DB copy can lose committed WAL or overwrite a locked destination.
-        logger.debug("real-profile: could not copy %s: %s", src_file, e)
-        return str(e) or type(e).__name__
+    except OSError as exc:
+        return str(exc) or type(exc).__name__
 
 
 def _mirror_profile_auth(src: str, dst: str, source_profile: str) -> dict[str, str]:

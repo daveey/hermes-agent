@@ -7,9 +7,9 @@ from __future__ import annotations
 
 from ...conversation.sessions import PickerFacts, PickerRoot, PickerSegment, SkillScaffoldedSession
 from ...core.identity import SessionId
-from ...sqlite.conversation._store.messages import _decode_content
-from ...sqlite.conversation._store.stored_reads import _last_reply
-from ...sqlite.conversation._store.rules import SKILL_SCAFFOLD_SQL_LIKE, AUTO_LOAD_SCAFFOLD_SQL_LIKE
+from persistence.conversation.transcript.rows import _decode_content
+from persistence.conversation.previews import _last_reply
+from persistence.conversation.message_rules import SKILL_SCAFFOLD_SQL_LIKE, AUTO_LOAD_SCAFFOLD_SQL_LIKE
 from .catalog_counts import _cwd, _like_chars
 from .catalog_selectors import _lower
 from .original_compression import _order

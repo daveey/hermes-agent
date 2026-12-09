@@ -1,5 +1,6 @@
 """Regression coverage for one-shot claims during blocking cron scripts."""
 
+
 from datetime import datetime, timedelta, timezone
 import contextlib
 import threading
@@ -7,6 +8,8 @@ import time
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.mark.platforms("posix")

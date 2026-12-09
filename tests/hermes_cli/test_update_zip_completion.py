@@ -89,7 +89,6 @@ def zip_update(tmp_path, monkeypatch, isolated_source_completion):
     monkeypatch.setattr(maint, "_print_bundled_skills_sync_report", lambda: None)
     monkeypatch.setattr("hermes_cli.profiles.seed_profile_skills", lambda *a, **kw: {})
     monkeypatch.setattr(update_cmd, "_reload_config_modules", lambda: None)
-    monkeypatch.setattr(update_cmd, "_post_update_sqlite_runtime_status", lambda: (True, None))
     monkeypatch.setattr(fleet_verify, "_print_legacy_units_warning", lambda: None)
     monkeypatch.setattr(maint, "_refresh_dashboard_after_update", lambda **kwargs: None)
     monkeypatch.setattr(update_cmd, "_surviving_pre_update_serve_runtimes", lambda plan: [])
@@ -161,29 +160,26 @@ def test_zip_command_migrates_profiles_recovers_snapshot_and_verifies_fleet(
     assert not _swap_leftovers(state.root)
 
 
-@pytest.mark.parametrize("verdict", ["healthy", "unsafe-sqlite", "stale-fleet"])
+@pytest.mark.parametrize("verdict", ["healthy", "stale-fleet"])
 def test_zip_helper_propagates_completion_status_after_real_verification(zip_update, monkeypatch, verdict):
     state = zip_update
     args = SimpleNamespace(branch="main", yes=True, gateway=True)
     plan = update_cmd._begin_update_receipt_and_plan(args)
     snapshot = main._run_pre_update_backup(args)
-    if verdict == "unsafe-sqlite":
-        monkeypatch.setattr(update_cmd, "_post_update_sqlite_runtime_status", lambda: (
-            False, SimpleNamespace(sqlite_version_string="unsafe test runtime")))
-    elif verdict == "stale-fleet":
+    if verdict == "stale-fleet":
         monkeypatch.setattr(update_cmd, "_surviving_pre_update_serve_runtimes", lambda plan: [
             {"pid": plan.runtimes[0].pid, "profile": "default"}])
     request = update_cmd._source_completion_request(
         update_cmd._resolve_update_options(args, True), plan, snapshot, state.token, False, True)
     # Contract C3: the swapped code is committed, so neither verdict fails the update (was SystemExit(1)).
     assert update_cmd_zip._update_via_zip(args, completion_request=request) is True
-    # The gateway watcher hears success for every verdict (was False for unsafe SQLite).
+    # The gateway watcher hears that the code swap was committed.
     assert state.events == ["prepare", ("marker", True), "restart", "resume", "finalize"]
     receipt = json.loads((state.active / "logs/update_receipts/latest.json").read_text())
     # Was "partial": a success that names what is still owed.
     assert receipt["outcome"] == "success"
     assert [f["step"] for f in receipt.get("followups", [])] == {
-        "healthy": [], "unsafe-sqlite": ["sqlite_runtime"], "stale-fleet": ["gateway_restart"]}[verdict]
+        "healthy": [], "stale-fleet": ["gateway_restart"]}[verdict]
     assert receipt["runtime_outcomes"][0]["outcome"] == (
         "unaccounted" if verdict == "stale-fleet" else "restarted")
     assert json.loads(state.jobs.read_text()) == state.original_jobs

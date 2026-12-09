@@ -5,6 +5,9 @@ after the job had been green for weeks, so ``hermes cron incidents`` listed 32 "
 install whose every job was healthy. ``resolved`` is auto and re-openable; ``closed`` is the operator's
 ack and stays silent.
 """
+
+import pytest
+
 import sys
 from pathlib import Path
 
@@ -12,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from cron import incidents
 import cron.scheduler as sched
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _point_db(monkeypatch, tmp_path):

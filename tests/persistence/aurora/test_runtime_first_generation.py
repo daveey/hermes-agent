@@ -13,8 +13,8 @@ from persistence.aurora._runtime import AuroraRuntime, _derive
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
-from persistence.sqlite.conversation._store.terminal import identity_key
+from persistence.authority.metadata_keys import RETIRED_PREFIX
+from persistence.authority.terminal import identity_key
 from tests.persistence.aurora import test_runtime_deferred_acceptance as acceptance
 
 owned_graph = acceptance.owned_graph
@@ -140,7 +140,7 @@ def test_readonly_and_exhausted_revisions_allocate_nothing(cp):
 @pytest.mark.parametrize('retired,pinned,start', [(0, False, 0), (3, False, 0), (4, True, 2), (1, True, 0)])
 def test_original_sqlite_generation_oracle(cp, retired, pinned, start):
     from contextlib import contextmanager
-    from persistence.sqlite.authority._runtime_retirement import first_generation
+    from tests._fixtures.persistence_sqlite.authority._runtime_retirement import first_generation
 
     conn = acceptance._SQLITE(':memory:')
     conn.executescript('CREATE TABLE state_meta(key TEXT PRIMARY KEY,value TEXT);'

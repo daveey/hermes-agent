@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from ...sqlite.conversation._store.local import POLICY_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
 from .binding_rows import raw_get, raw_rows
 from .json_extract import extract
 

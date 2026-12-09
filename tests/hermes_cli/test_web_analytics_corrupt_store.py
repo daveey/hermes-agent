@@ -70,7 +70,7 @@ def test_corrupt_store_as_status_maps_replaced_store_errors_to_503_without_fix_n
     from types import SimpleNamespace
 
     from fastapi import HTTPException
-    from persistence.sqlite._state.errors import _DELETED_WAL_GENERATION_MSG, DeletedWalGenerationError
+    from tests._fixtures.persistence_sqlite._state.errors import _DELETED_WAL_GENERATION_MSG, DeletedWalGenerationError
     from persistence.core.errors import DeletedWalGeneration, StoreReplaced
     from persistence_assembly import profile_scope
 

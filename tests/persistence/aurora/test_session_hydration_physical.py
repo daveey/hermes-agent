@@ -7,8 +7,8 @@ import pytest
 
 from persistence.aurora._sessions import AuroraSessions
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation._store.core import _session_row_dict
-from persistence.sqlite.conversation.sessions import session_record
+from tests._fixtures.persistence_sqlite.conversation._store.core import _session_row_dict
+from persistence.conversation.session_records import session_record
 from tests.persistence.aurora import test_session_records_physical as original
 from tests.persistence.aurora.test_binding_original_cells import tagged
 

@@ -33,9 +33,9 @@ def test_doctor_write_probe_never_touches_a_store_a_live_writer_holds(monkeypatc
     """The write probe runs against a read-only snapshot when a gateway holds state.db, in place otherwise."""
     import sqlite3
 
-    from persistence.sqlite._state import holders
+    from tests._fixtures.persistence_sqlite._state import holders
     from hermes_cli import doctor_state
-    from persistence.sqlite.admin import _doctor
+    from tests._fixtures.persistence_sqlite.admin import _doctor
 
     state_db = tmp_path / "state.db"
     sqlite3.connect(state_db).execute("CREATE TABLE sessions (id TEXT)").connection.close()

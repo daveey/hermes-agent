@@ -1,13 +1,14 @@
 """block_task() classifies an untyped breaker block in place (#117363)."""
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import os
 import time
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 
 
 @pytest.fixture

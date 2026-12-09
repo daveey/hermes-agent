@@ -16,7 +16,7 @@ owner = cold.owner
 
 @pytest.fixture
 def prepared(retained, owner):
-    from persistence.aurora._local import LocalCoordination
+    from tests.persistence.aurora.legacy._local import LocalCoordination
     cut = cold.prepared.__wrapped__(retained, owner)
     owner.source = LocalCoordination(retained.local.home, read_only=True)
     yield cut

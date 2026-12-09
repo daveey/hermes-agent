@@ -8,6 +8,7 @@ still re-arm to now — an immediate catch-up is always legal for intervals.
 """
 from __future__ import annotations
 
+
 import sys
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
@@ -20,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 pytest.importorskip("croniter")
 
 import cron.jobs as J
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

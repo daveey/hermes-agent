@@ -94,7 +94,7 @@ def classic_session(tmp_path):
         return [line.split("Session ID: ", 1)[1].strip() for line in shown.splitlines() if "Session ID: " in line][-1]
 
     with (home / "gw.log").open("w") as log:
-        daemon = subprocess.Popen([sys.executable, "-m", "gateway.run"], cwd=root, env=env,
+        daemon = subprocess.Popen([sys.executable, "-m", "tests.fixtures.pytest_gateway"], cwd=root, env=env,
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline, desc = time.monotonic() + 60, {}
@@ -104,7 +104,7 @@ def classic_session(tmp_path):
                 except (OSError, ValueError):
                     time.sleep(.1)
             assert desc.get("state") == "ready", (home / "gw.log").read_text()
-            command = shlex.join([sys.executable, "-m", "hermes_cli.main", "--cli", "chat"])
+            command = shlex.join([sys.executable, "-m", "tests.fixtures.pytest_module", "hermes_cli.main", "--cli", "chat"])
             tmux("new-session", "-d", "-s", "chat", "-x", "200", "-y", "50", "-c", str(cwd),
                  command + '; printf "\\nCLI_RC=%s\\n" "$?"; sleep 120')
             deadline = time.monotonic() + 60

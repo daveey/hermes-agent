@@ -5,7 +5,7 @@ import pytest
 
 from persistence import ProfileScope
 from persistence.core.errors import PersistenceError
-from persistence.sqlite import SQLiteBackend
+from tests._fixtures.persistence_sqlite import SQLiteBackend
 from persistence.conversation.sessions import NewSession
 
 

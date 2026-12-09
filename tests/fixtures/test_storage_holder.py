@@ -44,7 +44,7 @@ def test_retirement_helpers_write_list_and_reclaim_markers(tmp_path):
 
 
 def test_browse_helpers_reach_the_names_the_browse_reads():
-    reconcile = importlib.import_module("persistence.sqlite.admin._reconcile")
+    reconcile = importlib.import_module("tests._fixtures.persistence_sqlite.admin._reconcile")
     assert h.browse_integrity_scan() is reconcile._integrity_problem
     assert h.browse_budgets() == (reconcile.BROWSE_INTEGRITY_BUDGET_S, reconcile.BROWSE_RECONCILE_BUDGET_S)
     reconcile._scan_too_slow["probe"] = (0, 0)

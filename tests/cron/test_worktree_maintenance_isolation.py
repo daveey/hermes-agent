@@ -1,9 +1,14 @@
 """Background worktree maintenance must not initialize the interactive CLI."""
 
+import pytest
+
+
 import os
 from pathlib import Path
 import subprocess
 import sys
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def test_cold_worktree_maintenance_preserves_terminal_cwd(tmp_path):

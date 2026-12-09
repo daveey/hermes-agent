@@ -6,16 +6,16 @@ import time
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store import compression
-from persistence.sqlite.conversation._store.compression import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store import compression
+from tests._fixtures.persistence_sqlite.conversation._store.compression import (
     find_live_compression_child,
     get_compression_lineage,
     publish_compression_child,
     reopen_orphaned_compression_session,
 )
-from persistence.sqlite.conversation._store.messages import append_message, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session, get_session
 
 
 @pytest.fixture()

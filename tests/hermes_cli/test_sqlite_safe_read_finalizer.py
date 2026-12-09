@@ -21,12 +21,9 @@ from pathlib import Path
 import pytest
 
 import hermes_cli.sqlite_safe_read as sr
-from hermes_cli.sqlite_safe_read import (
-    LiveConnectionError,
-    connect_tracked,
-    has_live_connection,
-    offline_file_access,
-)
+import persistence.migrations.sqlite_connections as offline_sqlite
+from persistence.migrations.sqlite_connections import connect_tracked
+from hermes_cli.sqlite_safe_read import LiveConnectionError, has_live_connection, offline_file_access
 
 
 @pytest.fixture
@@ -145,13 +142,13 @@ fd_listing = pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason=
 def test_release_object_dies_only_after_the_files_close(db, monkeypatch, how):
     _wal_db(db)
     seen = []
-    original = sr._ReleaseOnClose.__del__
+    original = offline_sqlite._ReleaseOnClose.__del__
 
     def spy(self):
         seen.append(_db_fds(db))
         original(self)
 
-    monkeypatch.setattr(sr._ReleaseOnClose, "__del__", spy)
+    monkeypatch.setattr(offline_sqlite._ReleaseOnClose, "__del__", spy)
     if how == "closed":
         _open_writer(db).close()
     elif how == "collected":
@@ -340,10 +337,11 @@ def test_exit_with_a_leaked_connection_is_clean(tmp_path):
     script = textwrap.dedent("""
         import gc, sqlite3, sys, threading, time
         import hermes_cli.sqlite_safe_read as sr
+        import persistence.migrations.sqlite_connections as offline_sqlite
         gc.disable()
         db, other = sys.argv[1], sys.argv[2]
         class Holder: pass
-        h = Holder(); h.conn = sr.connect_tracked(db, tracking_path=db); h.me = h
+        h = Holder(); h.conn = offline_sqlite.connect_tracked(db, tracking_path=db); h.me = h
         del h
         held = threading.Event()
         def worker():

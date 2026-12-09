@@ -79,7 +79,7 @@ The filesystem is canonical. Load-bearing entry points:
 hermes-agent/
 ├── run_agent.py          # AIAgent facade; the turn loop lives in agent/turn_*.py
 ├── cli.py                # HermesCLI (REPL, slash dispatch) + hermes_cli/cli_*_mixin.py
-├── persistence/          # storage interface and its sqlite/ backend
+├── persistence/          # storage contracts and Aurora backend (SQLite parity fixture lives under tests/_fixtures/)
 ├── hermes_constants.py   # get_hermes_home(), display_hermes_home() — profile-aware paths
 ├── scripts/              # check, run_tests.sh, code_health/, ci/
 ├── evals/                # live-model A/B and probe harnesses

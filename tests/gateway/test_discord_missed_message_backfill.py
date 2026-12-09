@@ -11,6 +11,10 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from persistence import CapabilityUnsupported
+import tests.gateway.test_api_aurora_stores as _api_store_fixtures
+
+documents = _api_store_fixtures.documents
 
 
 def _ensure_discord_mock():
@@ -73,7 +77,7 @@ class FakeChannel:
 
 
 @pytest.fixture
-def adapter(monkeypatch, tmp_path):
+def adapter(monkeypatch, tmp_path, documents):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     config = PlatformConfig(enabled=True, token="fake-token")
     adapter = DiscordAdapter(config)
@@ -336,36 +340,34 @@ def test_explicit_empty_backfill_channel_list_disables_the_scan(monkeypatch):
     assert "555" in default._missed_message_backfill_channels()
 
 
-def test_recovery_ledger_prunes_expired_rows(adapter):
+def test_recovery_ledger_prunes_expired_rows(adapter, documents):
+    _, create = documents
     old = (datetime.now(dt.UTC) - dt.timedelta(days=31)).isoformat()
+    document = create("discord.recovery.v1", {"messages": {}, "scans": {}, "cursors": {}})
 
-    def insert_old_rows(conn):
-        conn.execute(
-            "INSERT INTO discord_messages "
-            "(message_id, status, updated_at) VALUES ('old-message', 'responded', ?)",
-            (old,),
-        )
-        conn.execute(
-            "INSERT INTO discord_recovery_scans "
-            "(scan_id, started_at, completed_at, status, channels, window_seconds, limit_count) "
-            "VALUES ('old-scan', ?, ?, 'success', '[]', 3600, 10)",
-            (old, old),
-        )
+    def insert_old_rows(state):
+        state["messages"]["old"] = {"status": "responded", "updated_at": old}
+        state["scans"]["old"] = {"started_at": old, "completed_at": old}
+        state["cursors"]["old"] = {"last_message_id": "msg", "updated_at": old}
 
-    adapter._with_discord_recovery_db(insert_old_rows)
-    adapter._discord_recovery_store._initialized = False
-    adapter._with_discord_recovery_db(lambda _conn: None)
+    document.run(insert_old_rows)
+    assert adapter._discord_recovery_cursor("old") is None
+    assert document.run(dict, write=False) == {"messages": {}, "scans": {}, "cursors": {}}
 
-    def count_old(conn):
-        messages = conn.execute(
-            "SELECT COUNT(*) FROM discord_messages WHERE message_id='old-message'"
-        ).fetchone()[0]
-        scans = conn.execute(
-            "SELECT COUNT(*) FROM discord_recovery_scans WHERE scan_id='old-scan'"
-        ).fetchone()[0]
-        return messages, scans
 
-    assert adapter._with_discord_recovery_db(count_old) == (0, 0)
+def test_recovery_refuses_unmigrated_ledger(adapter, documents, tmp_path):
+    legacy = tmp_path / "gateway" / "discord_message_recovery.db"
+    legacy.parent.mkdir(exist_ok=True)
+    legacy.write_bytes(b"legacy recovery data")
+
+    assert adapter._with_discord_recovery_db(lambda conn: conn.execute("SELECT 1"), False) is False
+    assert legacy.read_bytes() == b"legacy recovery data"
+    assert documents[0].entries == {}
+
+
+def test_recovery_refuses_arbitrary_sql(adapter):
+    with pytest.raises(CapabilityUnsupported, match="arbitrary Discord recovery SQL"):
+        adapter._with_discord_recovery_db(lambda conn: conn.execute("DROP TABLE discord_messages"))
 
 
 @pytest.mark.asyncio
@@ -528,14 +530,13 @@ async def test_redispatch_of_one_message_is_bounded(adapter, monkeypatch):
     assert adapter._handle_message.await_count == 1  # active claim survives the scan's 'discovered' write
 
     # Claim expired (turn died): the lifetime cap still bounds total re-dispatch.
-    def _expire(conn):
-        conn.execute("UPDATE discord_messages SET status='failed' WHERE message_id='95'")
-    adapter._with_discord_recovery_db(_expire)
+    event = MessageEvent(text=message.content, message_type=MessageType.TEXT, raw_message=message, message_id="95")
+    adapter._record_discord_processing_complete(event, ProcessingOutcome.FAILURE)
     adapter._handle_message = AsyncMock(return_value=True)
     for _ in range(4):
         adapter._dedup.discard("95")
         await adapter._run_missed_message_backfill()
-        adapter._with_discord_recovery_db(_expire)
+        adapter._record_discord_processing_complete(event, ProcessingOutcome.FAILURE)
     assert adapter._handle_message.await_count == 1  # attempts: 1 (above) + 1 == max_attempts
 
 

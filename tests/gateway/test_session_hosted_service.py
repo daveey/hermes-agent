@@ -185,9 +185,9 @@ def test_rejected_create_never_leaves_owner_only_reservation(tmp_path, monkeypat
             real_reload = hosted_room_reload()
             def storage_failure(*args):
                 raise sqlite3.OperationalError('disk I/O error')
-            monkeypatch.setattr('persistence.sqlite.gateway.hosted_rooms._reload', storage_failure)
+            monkeypatch.setattr('tests._fixtures.persistence_sqlite.gateway.hosted_rooms._reload', storage_failure)
             assert await create(alice, 'bad-3') == 'storage_unavailable'
-            monkeypatch.setattr('persistence.sqlite.gateway.hosted_rooms._reload', real_reload)
+            monkeypatch.setattr('tests._fixtures.persistence_sqlite.gateway.hosted_rooms._reload', real_reload)
             assert counts() == (0, 0)
             # Every rejected ID stays claimable by any actor; an exact retry stays idempotent.
             for index in range(4):

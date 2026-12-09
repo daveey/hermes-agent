@@ -25,11 +25,11 @@ from ...gateway.routing import (
     NeverActiveSession, OrphanReport, RecoveredPeerSession, TopicAlreadyLinked,
     TopicBinding, normalize_topic_profile_name, route_namespace,
 )
-from ...sqlite.conversation._store.local import POLICY_PREFIX
-from ...sqlite.conversation._store.local_migration import LEGACY_PREFIX
-from ...sqlite.conversation._store.retirement import RETIRED_PREFIX
-from ...sqlite.gateway._routes import ROUTE_FENCE_PREFIX, route_fence_key
-from .._routing import _peer_to_recovered
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import LEGACY_PREFIX
+from persistence.authority.metadata_keys import RETIRED_PREFIX
+from persistence.gateway.route_fences import ROUTE_FENCE_PREFIX, route_fence_key
+from .._coordination_payloads import _peer_to_recovered
 from .json_extract import extract
 from .json_numeric import real_text
 from .profile_graph import ProfileSnapshot, ProfileTransaction

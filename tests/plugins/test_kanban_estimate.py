@@ -13,15 +13,16 @@ import types
 from pathlib import Path
 
 import pytest
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from hermes_cli import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db as kb
 
 
 def _load_plugin_router():
     repo_root = Path(__file__).resolve().parents[2]
-    plugin_file = repo_root / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
+    plugin_file = repo_root / "tests" / "_fixtures" / "kanban_sqlite" / "plugin_api.py"
     spec = importlib.util.spec_from_file_location("hermes_kanban_plugin_est_test", plugin_file)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod

@@ -170,3 +170,29 @@ def holder_process_is_dead(holder: str) -> bool:
     except (OSError, OverflowError):  # PermissionError is an OSError: alive but foreign
         return False
     return False
+
+
+def _read_proc_argv(pid: int) -> Optional[list[str]]:
+    """Read /proc/<pid>/cmdline without losing argv boundaries."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            raw = handle.read()
+        if not raw:
+            return None
+        argv = raw.decode("utf-8", "replace").split("\x00")
+        if argv[-1] == "":
+            argv.pop()
+        return argv or None
+    except OSError:
+        return None
+
+def describe_holder_pid(pid: int) -> str:
+    """``PID 123 (hermes gateway run)`` for operator-facing holder lists; /proc argv first, psutil elsewhere."""
+    argv = _read_proc_argv(pid)
+    if argv is None and psutil is not None:
+        try:
+            argv = psutil.Process(pid).cmdline() or None
+        except Exception:  # health: allow BLE001 -- a process that vanished or hides its argv is described without it
+            argv = None
+    who = " ".join(" ".join([os.path.basename(argv[0]), *argv[1:]]).split())[:80] if argv else "command line unavailable"
+    return f"PID {pid} ({who})"

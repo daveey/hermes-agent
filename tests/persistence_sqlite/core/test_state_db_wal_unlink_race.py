@@ -11,8 +11,8 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._state import repair as repair_module
-from persistence.sqlite._state.repair import repair_state_db_schema
+from tests._fixtures.persistence_sqlite._state import repair as repair_module
+from tests._fixtures.persistence_sqlite._state.repair import repair_state_db_schema
 
 
 def _make_db(path):

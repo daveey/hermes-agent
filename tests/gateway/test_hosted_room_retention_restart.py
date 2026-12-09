@@ -1,5 +1,4 @@
 """Real process reopen and SQL failures preserve the accepted file boundary."""
-import json
 import os
 import sqlite3
 import subprocess
@@ -37,15 +36,23 @@ def test_accepted_file_survives_fresh_process_after_staging_expiry(tmp_path):
     with pytest.raises(EventCursorConflictError):
         hosted_rooms.append_event(handle, **{**args, 'expected_latest_seq':1})
     hosted_rooms.append_event(handle, **args)
-    script = '''import json,sys
+    script = '''import sys
 from pathlib import Path
 from gateway.hosted_room_attachments import HostedRoomAttachmentStore
 from gateway import hosted_rooms
 from persistence_assembly import open_persistence, profile_scope
-handle=open_persistence(profile_scope(home=Path(sys.argv[1]).parent))
-store=HostedRoomAttachmentStore(handle,clock=lambda:float(sys.argv[3]))
-data=store.read(room_id='room',attachment_id=sys.argv[2],recipient_member_id='member').data
-print(json.dumps({'data':data.decode(),'events':len(hosted_rooms.read_events(handle,placement='profile',room_id='room')['events']),'pruned':store._repository._prune('profile',float(sys.argv[3]))}))
+from tests.fixtures.pytest_process import run_fixture
+
+def probe():
+    with open_persistence(profile_scope(home=Path(sys.argv[1]).parent)) as handle:
+        store = HostedRoomAttachmentStore(handle, clock=lambda:float(sys.argv[3]))
+        data = store.read(room_id='room', attachment_id=sys.argv[2], recipient_member_id='member').data
+        events = hosted_rooms.read_events(handle, placement='profile', room_id='room')['events']
+        pruned = store._repository._prune('profile', float(sys.argv[3]))
+        assert {'data': data.decode(), 'events': len(events), 'pruned': pruned} == {
+            'data': 'accepted bytes', 'events': 1, 'pruned': 0}
+
+raise SystemExit(run_fixture(probe))
 '''
-    result = subprocess.run([sys.executable, '-c', script, str(db), item['attachment_id'], str(100 + UNCOMMITTED_TTL_SECONDS + 1)], env={**os.environ, 'HERMES_HOME':str(tmp_path)}, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
-    assert json.loads(result.stdout) == {'data':'accepted bytes', 'events':1, 'pruned':0}
+    result = subprocess.run([sys.executable, '-c', script, str(db), item['attachment_id'], str(100 + UNCOMMITTED_TTL_SECONDS + 1)], env={**os.environ, 'HERMES_HOME':str(tmp_path)}, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=90)
+    assert result.returncode == 0, result.stdout + result.stderr

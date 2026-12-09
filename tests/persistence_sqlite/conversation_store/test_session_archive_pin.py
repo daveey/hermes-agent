@@ -4,9 +4,9 @@ import time
 
 import pytest
 
-from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session,
     get_session,
     list_sessions_rich,
@@ -15,7 +15,7 @@ from persistence.sqlite.conversation._store.sessions import (
     set_session_hidden,
     set_session_pinned,
 )
-from persistence.sqlite.conversation._store.titles import set_session_title
+from tests._fixtures.persistence_sqlite.conversation._store.titles import set_session_title
 from session_retention import run_auto_archive
 
 

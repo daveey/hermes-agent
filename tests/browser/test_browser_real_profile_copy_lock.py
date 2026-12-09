@@ -17,9 +17,15 @@ from pathlib import Path
 
 import pytest
 
+from tests._fixtures import external_sqlite as _external_oracles
+external_sqlite_oracles = _external_oracles.external_sqlite_oracles
+
+# Explicit legacy contract only; production engine refusal has separate coverage.
+pytestmark = pytest.mark.usefixtures("external_sqlite_oracles")
+
 from tests.browser.browser_launcher_fakes import kill_fake, pids, write_fake_chromium
 
-pytestmark = pytest.mark.platforms("linux")
+pytestmark = [pytest.mark.platforms("linux"), pytest.mark.usefixtures("external_sqlite_oracles")]
 
 _REPO = Path(__file__).resolve().parents[2]
 
@@ -32,6 +38,9 @@ _SESSION = textwrap.dedent("""\
     from browser import lightpanda as browser_lightpanda, session as browser_session, session_cloud as browser_session_cloud
     from browser import session_real_profile as rp
     chrome, src, log, gate = sys.argv[1:5]
+    from tests._fixtures import external_sqlite as historical
+    bc._copy_auth_file = historical._copy_auth_file
+    rp._snapshot_cookie_rows = historical._snapshot_cookie_rows
     real_snapshot = bc.snapshot_real_profile
 
     def note(event):

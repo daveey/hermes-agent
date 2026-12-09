@@ -34,7 +34,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None
 
-pytestmark = pytest.mark.skipif(fcntl is None, reason="flock semantics are POSIX-only")
+pytestmark = [pytest.mark.skipif(fcntl is None, reason="flock semantics are POSIX-only"), pytest.mark.usefixtures("cron_sqlite")]
 
 def _wait_until(predicate, timeout=10.0, interval=0.005):
     """Block until ``predicate()`` is truthy or ``timeout`` elapses."""

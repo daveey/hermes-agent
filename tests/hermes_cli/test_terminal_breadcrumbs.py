@@ -149,7 +149,7 @@ def test_resolve_projects_through_compression_chain(hermes_home, monkeypatch, no
     _make_session(hermes_home, "20260815_100000_parent")
     tb.write_breadcrumb("20260815_100000_parent")
 
-    from persistence.sqlite.conversation.lineage import SQLiteLineageRepository
+    from tests._fixtures.persistence_sqlite.conversation.lineage import SQLiteLineageRepository
 
     monkeypatch.setattr(
         SQLiteLineageRepository,

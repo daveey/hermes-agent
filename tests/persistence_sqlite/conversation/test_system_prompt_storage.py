@@ -11,11 +11,11 @@ import pytest
 
 from hermes_cli.session_export import to_legacy_export_dict
 from persistence.housekeeping.maintenance import PruneCriteria
-from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store.gateway import list_gateway_sessions
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.portability import _get_session_rich_row
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.compression import publish_compression_child
+from tests._fixtures.persistence_sqlite.conversation._store.gateway import list_gateway_sessions
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.portability import _get_session_rich_row
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session,
     end_session,
     get_session,
@@ -25,7 +25,7 @@ from persistence.sqlite.conversation._store.sessions import (
     update_session_tool_names,
     update_system_prompt,
 )
-from persistence.sqlite.conversation._store.usage import update_session_billing_route
+from tests._fixtures.persistence_sqlite.conversation._store.usage import update_session_billing_route
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder, schema_version
 

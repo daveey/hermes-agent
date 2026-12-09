@@ -19,6 +19,7 @@ ticks must surface as failed ticks (``record_ticker_error`` + heartbeat
 
 from __future__ import annotations
 
+
 import threading
 import time
 from unittest.mock import patch
@@ -26,6 +27,8 @@ from unittest.mock import patch
 import pytest
 
 import cron.scheduler as scheduler_mod
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 BOOT_SHA = "a" * 40

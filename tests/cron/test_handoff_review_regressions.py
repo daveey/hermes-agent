@@ -17,7 +17,9 @@ sources = helpers.sources
 
 @pytest.mark.parametrize("missing", ["file", "table"])
 def test_constructor_inflight_prevents_ready_and_preserves_optional_absence(sources, monkeypatch, missing):
-    from hermes_cli import sqlite_util
+    from tests.fixtures import cron_sqlite as sqlite_util
+    from tests.fixtures.cron_sqlite import install_cron_sqlite
+    install_cron_sqlite(monkeypatch)
     home, _remote = sources
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_AURORA_CRON", "0")
@@ -83,6 +85,8 @@ def test_pending_retry_accepts_real_checkpoint_only_if_logically_identical(sourc
 
 
 def test_real_drain_cannot_freeze_between_finish_and_outcome_writeback(sources, monkeypatch):
+    from tests.fixtures.cron_sqlite import install_cron_sqlite
+    install_cron_sqlite(monkeypatch)
     home, remote = sources
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_AURORA_CRON", "0")
@@ -118,6 +122,8 @@ def test_real_drain_cannot_freeze_between_finish_and_outcome_writeback(sources, 
 
 @pytest.mark.parametrize("failure", ["ledger", "job"])
 def test_failed_postsend_bookkeeping_remains_draining_until_idempotent_repair(sources, monkeypatch, failure):
+    from tests.fixtures.cron_sqlite import install_cron_sqlite
+    install_cron_sqlite(monkeypatch)
     home, _remote = sources
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_AURORA_CRON", "0")

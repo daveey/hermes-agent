@@ -6,12 +6,12 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import FTS_TRIGRAM_SQL, SCHEMA_VERSION
-from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema_ddl import FTS_TRIGRAM_SQL, SCHEMA_VERSION
+from tests._fixtures.persistence_sqlite.admin._maintenance import _FtsStorageOptimizer
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 # The trigram cron-exclusion rebuild is the v30 data migration: a store one version behind IT, not one
 # behind the current SCHEMA_VERSION (later migrations do not re-run it).

@@ -1,6 +1,6 @@
 """Worker read receipts leave the session CAS fence where a client last saw it."""
-from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.conversation._store.sessions import get_session
+from tests._fixtures.persistence_sqlite.authority._mutation import mutate_runtime_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import get_session
 from tests.persistence_sqlite.workers._runtime_worker import setup_store
 
 

@@ -6,7 +6,6 @@ separate full importer; it must never be discarded by this empty-store path.
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -35,19 +34,7 @@ def empty_snapshot(path: Path) -> dict[str, list]:
     """Read-only, all-table validation before copying the small consent-clock state."""
     if not path.exists():
         return {"telemetry_state": [], "consent_marks": []}
-    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-    try:
-        connection.execute("BEGIN")
-        for table in ("counter_aggregates", "package_outbox", "send_consent_windows"):
-            if connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
-                raise ValueError(f"nonempty {table}; full-history import required")
-        states = connection.execute("SELECT key,value FROM telemetry_state").fetchall()
-        if any(row != ("schema_version", "2") for row in states):
-            raise ValueError("nonempty telemetry identity/latches; full-history import required")
-        return {"telemetry_state": states,
-                "consent_marks": connection.execute("SELECT name,stamp FROM consent_marks").fetchall()}
-    finally:
-        connection.close()
+    raise ValueError("Local metrics files are retired; an offline full-history migration is required")
 
 
 def copy_empty_state(path: Path, config) -> None:

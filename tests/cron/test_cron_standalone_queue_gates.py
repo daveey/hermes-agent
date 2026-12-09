@@ -10,6 +10,7 @@
    duplicate it. Possible loss is surfaced loudly instead of certain duplication.
 """
 
+
 import asyncio
 import threading
 import time
@@ -22,6 +23,8 @@ from gateway.config import GatewayConfig, Platform
 from gateway.delivery import DeliveryRouter, DeliverySendError, DeliveryTarget
 from gateway.platforms.base import SendResult
 from persistence_assembly import profile_scope
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture(autouse=True)

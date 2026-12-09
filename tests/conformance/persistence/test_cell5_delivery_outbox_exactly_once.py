@@ -291,7 +291,7 @@ class Cell:
         env.pop("CELL5_HANG_AFTER_SEND", None)
         env.update(extra or {})
         return subprocess.Popen(
-            [sys.executable, "-c", script], cwd=str(REPO_ROOT), env=env,
+            [sys.executable, "-m", "tests.fixtures.pytest_script", "-c", script], cwd=str(REPO_ROOT), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
 

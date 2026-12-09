@@ -42,9 +42,10 @@ def test_cleanup_uses_target_home_not_launch_home(tmp_path, monkeypatch):
     assert seen == [primary_config(target).scope]
 
 
-def test_cleanup_sqlite_without_file_does_not_create_store(tmp_path, monkeypatch):
+def test_cleanup_unselected_store_fails_closed_without_creating_local_store(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
-    _refuse_cron_writers(tmp_path)
+    with pytest.raises(RuntimeError, match="cannot inspect cron owners"):
+        _refuse_cron_writers(tmp_path)
     assert not (tmp_path / "cron").exists()
 
 

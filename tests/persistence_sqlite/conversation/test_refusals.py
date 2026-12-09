@@ -6,8 +6,8 @@ from __future__ import annotations
 import pytest
 
 from persistence import AuthorityRefusal, RetiredSessionError, UnknownExecution
-from persistence.sqlite.conversation._errors import refusals
-from persistence.sqlite.conversation._store import retirement
+from tests._fixtures.persistence_sqlite.conversation._errors import refusals
+from tests._fixtures.persistence_sqlite.conversation._store import retirement
 
 
 def test_the_store_refusal_is_the_contract_class():

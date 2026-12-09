@@ -111,6 +111,9 @@ def test_code_uninstall_still_accepts_a_home_whose_data_was_removed(user_tree, m
     root, _user_home, hermes_home, _project = user_tree
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     monkeypatch.setattr("hermes_cli.gui_uninstall.desktop_userdata_dir", lambda: root / "desktop-userdata")
+    # This ownership-marker test has no remote cron owner; owner refusal has its
+    # own integration suite. Do not infer remote absence from a missing local DB.
+    monkeypatch.setattr("hermes_cli.data_cleanup_holders._cron_owner_rows", lambda home: [])
 
     uninstall.run_data_uninstall(SimpleNamespace(yes=True, dry_run=False, desktop_userdata=None))
     assert not (hermes_home / "config.yaml").exists()
@@ -143,3 +146,21 @@ def test_guard_refuses_the_filesystem_root(user_tree):
     for guard in (guard_data_removal_home, guard_whole_home_removal):
         with pytest.raises(ValueError, match="filesystem root"):
             guard(Path(root.anchor), project)
+
+
+def test_legacy_session_database_alone_does_not_authorize_home_removal(user_tree):
+    from hermes_cli.data_cleanup import guard_data_removal_home
+
+    root, _user_home, _hermes_home, project = user_tree
+    retained_home = root / "retained"
+    retained_home.mkdir()
+    state = retained_home / "state.db"
+    with closing(sqlite3.connect(state)) as db:
+        db.executescript(
+            "CREATE TABLE schema_version (version INTEGER);"
+            "CREATE TABLE sessions (id TEXT);"
+            "CREATE TABLE messages (content TEXT);"
+        )
+
+    with pytest.raises(ValueError, match="no recognized local Hermes ownership marker"):
+        guard_data_removal_home(retained_home, project)

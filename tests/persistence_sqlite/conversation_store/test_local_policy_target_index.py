@@ -13,16 +13,12 @@ import pytest
 
 from persistence import SessionId
 from types import SimpleNamespace
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.local import (
-    LOCAL_POLICY_GLOB_LITERAL,
-    POLICY_PREFIX,
-    local_policy_target_expr,
-    retire_local_receipts,
-)
-from persistence.sqlite.conversation._store.sessions import create_session
-from persistence.sqlite.conversation._store.stored_reads import session_current_segments
-from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.local import LOCAL_POLICY_GLOB_LITERAL, local_policy_target_expr, retire_local_receipts
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.stored_reads import session_current_segments
+from tests._fixtures.persistence_sqlite.conversation.sessions import SQLiteSessionRepository
 
 
 @pytest.fixture

@@ -10,7 +10,7 @@ developer's production state.db.
 ``HERMES_TEST_ISOLATION`` is Hermes's own marker: the hermetic conftest
 exports it (value = the isolation root) before any test module imports, it
 inherits into children by default, and the backend's state guard
-(``persistence.sqlite._state.guard``) honors it as a test-context signal. These tests pin all three properties.
+(``tests._fixtures.persistence_sqlite._state.guard``) honors it as a test-context signal. These tests pin all three properties.
 """
 
 import json
@@ -19,22 +19,22 @@ import subprocess
 import sys
 from pathlib import Path
 
-from persistence.sqlite._state import guard as state_guard
+from tests._fixtures.persistence_sqlite._state import guard as state_guard
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 _CHILD_PROBE = r"""
 import json, os, sys
 sys.path.insert(0, {repo!r})
-import persistence.sqlite._state.guard
-from persistence.sqlite import _holder
+import tests._fixtures.persistence_sqlite._state.guard
+from tests._fixtures.persistence_sqlite import _holder
 fired = False
 try:
-    _holder._ensure_test_isolation(persistence.sqlite._state.guard._real_platform_state_root() / "state.db")
+    _holder._ensure_test_isolation(tests._fixtures.persistence_sqlite._state.guard._real_platform_state_root() / "state.db")
 except RuntimeError:
     fired = True
 print(json.dumps({{
-    "armed": persistence.sqlite._state.guard._running_under_pytest(),
+    "armed": tests._fixtures.persistence_sqlite._state.guard._running_under_pytest(),
     "fired": fired,
 }}))
 """

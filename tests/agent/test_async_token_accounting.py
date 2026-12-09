@@ -18,10 +18,10 @@ import time
 import pytest
 
 from persistence.conversation.usage import TokenCounts, UsageDelta
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation import usage as sqlite_usage
-from persistence.sqlite.conversation._store.sessions import create_session, get_session, update_session_model
-from persistence.sqlite.conversation._store.usage import update_session_billing_route, update_token_counts
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation import usage as sqlite_usage
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session, update_session_model
+from tests._fixtures.persistence_sqlite.conversation._store.usage import update_session_billing_route, update_token_counts
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 

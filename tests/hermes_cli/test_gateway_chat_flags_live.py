@@ -41,7 +41,7 @@ def test_continue_latest_footer_and_tool_listing(tmp_path):
                PYTHONUNBUFFERED="1", OPENAI_API_KEY="loopback-only", OPENAI_BASE_URL=url)
 
     def hermes(*args, cwd, module="hermes_cli.main"):
-        result = subprocess.run([sys.executable, "-m", module, *args], cwd=cwd, env=env,
+        result = subprocess.run([sys.executable, "-m", "tests.fixtures.pytest_module", module, *args], cwd=cwd, env=env,
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False)
         # Main's channels: -Q prints `session_id: <id>` on stderr, -q its exit summary's `Session:` row.
         sid = next((line.split(":", 1)[1].strip() for line in result.stderr.splitlines()
@@ -51,7 +51,7 @@ def test_continue_latest_footer_and_tool_listing(tmp_path):
         return result, sid
 
     with (home / "gw.log").open("w") as log:
-        daemon = subprocess.Popen([sys.executable, "-m", "gateway.run"], cwd=root, env=env,
+        daemon = subprocess.Popen([sys.executable, "-m", "tests.fixtures.pytest_gateway"], cwd=root, env=env,
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline, desc = time.monotonic() + 60, {}

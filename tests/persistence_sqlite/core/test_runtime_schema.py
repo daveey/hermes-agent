@@ -3,12 +3,12 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import SCHEMA_VERSION
-from persistence.sqlite.authority._admission_store import admit_session_input, list_session_admissions
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-from persistence.sqlite.conversation._store.messages import append_message, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_VERSION
+from tests._fixtures.persistence_sqlite.authority._admission_store import admit_session_input, list_session_admissions
+from tests._fixtures.persistence_sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 def test_schema_reconciles_existing_sessions_without_losing_history(tmp_path):

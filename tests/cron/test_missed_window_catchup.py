@@ -13,6 +13,7 @@ restarted scan sees a provably dead owner exactly as a gateway restart does.
 """
 from __future__ import annotations
 
+
 import os
 import subprocess
 import sys
@@ -20,6 +21,8 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 REPO = Path(__file__).resolve().parents[2]
 

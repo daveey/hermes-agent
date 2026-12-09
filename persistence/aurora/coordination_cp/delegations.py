@@ -20,7 +20,7 @@ from ...authority.coordination import (
 from ...authority.subagents import SubagentLimits, SubagentRecovery
 from ...core.errors import AuthorityRefusal
 from ...core.identity import DelegationId, JsonValue, SessionId
-from ...sqlite.authority.coordination import _json_object, _past_replay_age
+from persistence.authority.coordination_rules import _json_object, _past_replay_age
 from . import subagent_rows
 from .json_extract import extract
 from .json_numeric import real_text

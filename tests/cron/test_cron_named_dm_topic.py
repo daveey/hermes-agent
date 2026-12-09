@@ -5,6 +5,9 @@ adapter: the name must reach ``ensure_dm_topic`` and every send (text and media)
 resolved thread id, never the raw name or the General lane; a vanished topic is recreated once.
 """
 
+import pytest
+
+
 import asyncio
 import threading
 from unittest.mock import MagicMock, patch
@@ -12,6 +15,8 @@ from unittest.mock import MagicMock, patch
 from cron.scheduler import _deliver_result
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import SendResult
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class _RecordingTelegram:

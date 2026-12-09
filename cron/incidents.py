@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import hashlib
 import re
-import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Iterator, Optional
 
 from cron import executions as _executions
+from cron.storage import connect_primary, transaction
+from cron.storage.connection import Connection
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 
@@ -60,61 +61,12 @@ def _db_path() -> Path:
     return get_hermes_home().resolve() / "cron" / "executions.db"
 
 
-def _connect() -> sqlite3.Connection:
-    # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
-    # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
-    # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
-    from cron.jobs import _ensure_cron_dir
-    from hermes_cli.sqlite_util import open_db
-
-    path = _db_path()
-    from cron.storage import connect_primary
-
-    from cron.storage.fence import constructor
-
-    with constructor(path):
-        primary = connect_primary(path)
-        if primary is not None:
-            return primary
-        _ensure_cron_dir(path.parent)
-        return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
-
-
-def _initialize_schema(conn: sqlite3.Connection) -> None:
-    from hermes_cli.sqlite_util import add_column_if_missing
-
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS cron_incidents (
-             id            TEXT PRIMARY KEY,
-             job_id        TEXT NOT NULL,
-             error_sig     TEXT NOT NULL,
-             state         TEXT NOT NULL,
-             failure_type  TEXT NOT NULL DEFAULT 'unknown',
-             first_seen_at TEXT NOT NULL,
-             last_seen_at  TEXT NOT NULL,
-             acked_at      TEXT,
-             alerted_at    TEXT,
-             closed_at     TEXT,
-             error         TEXT NOT NULL,
-             output_file   TEXT
-           )"""
-    )
-    # Ledgers created before the alert-once gate lack ``alerted_at``; add it in place.
-    add_column_if_missing(conn, "cron_incidents", "alerted_at", "alerted_at TEXT")
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_cron_incidents_job "
-        "ON cron_incidents(job_id)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_cron_incidents_state "
-        "ON cron_incidents(state)"
-    )
+def _connect() -> Connection:
+    return connect_primary(_db_path())
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
-    from hermes_cli.sqlite_util import transaction
-
+def _transaction() -> Iterator[Connection]:
     with _lock, transaction(_connect()) as conn:
         yield conn
 
@@ -247,7 +199,7 @@ def ack_incident(incident_id: str) -> bool:
     return set_incident_state(incident_id, "closed")
 
 
-def _run_one(conn: sqlite3.Connection, sql: str, parameters=(), *, read_only: bool = False):
+def _run_one(conn: Connection, sql: str, parameters=(), *, read_only: bool = False):
     from cron.storage import run_one
 
     return run_one(conn, sql, parameters, read_only=read_only)

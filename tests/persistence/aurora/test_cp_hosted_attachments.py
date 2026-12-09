@@ -20,7 +20,7 @@ from persistence.aurora.coordination_cp.hosted_attachment_bytes import HostedAtt
 from persistence.aurora.coordination_cp.hosted_attachments import CPHostedRoomAttachments
 from persistence.core.errors import PersistenceError
 from persistence.gateway.hosted_rooms import AttachmentIntegrityError, AttachmentNotFoundError, HostedRoomAttachmentRepository
-from persistence.sqlite.gateway.hosted_room_attachments import SQLiteHostedRoomAttachmentRepository
+from tests._fixtures.persistence_sqlite.gateway.hosted_room_attachments import SQLiteHostedRoomAttachmentRepository
 from tests.contracts.gateway import test_hosted_room_attachments_contract as writes
 from tests.contracts.gateway import test_hosted_room_attachments_reads_contract as reads
 from tests.contracts.gateway import test_hosted_room_log_contract as log

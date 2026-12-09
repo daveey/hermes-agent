@@ -9,8 +9,8 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from gateway.wake import deliver_wake
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 
 class WakeAdapter(BasePlatformAdapter):
@@ -91,3 +91,8 @@ async def test_identityless_external_input_is_still_rejected():
     assert key not in adapter._pending_messages
     assert not runner._overflow_queue(key)
     assert not adapter.sent
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

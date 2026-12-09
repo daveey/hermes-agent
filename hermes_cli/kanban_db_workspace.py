@@ -1,32 +1,33 @@
-"""Task workspace lifecycle: scratch/dir/worktree resolution (incl. git worktree creation), post-completion cleanup with containment guards, worker tmux teardown and the first-use scratch-workspace tip.
-
-Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
-late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
-``kanban_db.<name>`` keeps working.
-"""
+"""Kanban helpers; local persistence and dispatch are retired in favor of Aurora."""
 
 from __future__ import annotations
+
+from typing import Any
 
 import os
 import hashlib
 import shutil
-import sqlite3
+
 import subprocess
+
 import time
+
 import unicodedata
+
 from pathlib import Path
+
 from typing import Optional
+
 from typing import TYPE_CHECKING
+
 import contextlib
 
 from hermes_cli.worktree_ops import release_lsp_clients
+
 from utils.git import run_git
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
-
-_REMOVABLE_KINDS = ("scratch", "worktree")
-
 
 def _path_key(path: Path | str | None) -> str:
     """Unicode-form-insensitive identity for a filesystem path.
@@ -40,20 +41,6 @@ def _path_key(path: Path | str | None) -> str:
     """
     return unicodedata.normalize("NFC", str(path)) if path is not None else ""
 
-# Statuses after which a task no longer needs a workspace: a child stops
-# needing its parent's handoff artifacts, and a sharer stops holding a dir.
-_TERMINAL_STATUSES_SQL = "('done', 'archived', 'failed', 'cancelled')"
-
-_ACTIVE_CHILDREN_SQL = (
-    "SELECT 1 FROM task_links l "
-    "JOIN tasks t ON t.id = l.child_id "
-    f"WHERE l.parent_id = ? AND t.status NOT IN {_TERMINAL_STATUSES_SQL} "
-    "LIMIT 1"
-)
-
-_WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?"
-
-
 def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
     """``git -C repo_root args``; never raises on a non-zero exit.
 
@@ -66,190 +53,33 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
         return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
     return run_git(["-C", str(repo_root), *args], cwd=None, env=env, timeout=timeout)
 
+def _has_active_children(conn: Any, task_id: str) -> bool:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
-def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
-    return conn.execute(_ACTIVE_CHILDREN_SQL, (task_id,)).fetchone() is not None
+def _is_terminal_task(conn: Any, task_id: str) -> bool:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
+def _conn_uses_path(conn: Any, task_id: str, key: str, *, exclude_task_id: bool=True) -> bool:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
-_TERMINAL_TASK_SQL = (
-    f"SELECT 1 FROM tasks WHERE id = ? AND status IN {_TERMINAL_STATUSES_SQL}"
-)
-
-
-def _is_terminal_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    return conn.execute(_TERMINAL_TASK_SQL, (task_id,)).fetchone() is not None
-
-
-_OTHER_LIVE_PATHS_SQL = (
-    "SELECT workspace_path FROM tasks "
-    "WHERE id != ? AND workspace_path IS NOT NULL "
-    f"AND status NOT IN {_TERMINAL_STATUSES_SQL}"
-)
-# Sibling boards mint their own ids, so the id being cleaned up here can
-# name a different live task there. Do not exclude it.
-_ANY_LIVE_PATHS_SQL = (
-    "SELECT workspace_path FROM tasks "
-    "WHERE workspace_path IS NOT NULL "
-    f"AND status NOT IN {_TERMINAL_STATUSES_SQL}"
-)
-
-
-def _conn_uses_path(
-    conn: sqlite3.Connection, task_id: str, key: str, *, exclude_task_id: bool = True
-) -> bool:
-    if exclude_task_id:
-        rows = conn.execute(_OTHER_LIVE_PATHS_SQL, (task_id,)).fetchall()
-    else:
-        rows = conn.execute(_ANY_LIVE_PATHS_SQL).fetchall()
-    for row in rows:
-        other = row["workspace_path"]
-        if not other:
-            continue
-        try:
-            other_key = _path_key(Path(other).expanduser().resolve(strict=False))
-        except OSError:
-            continue
-        if other_key == key:
-            return True
-    return False
-
-
-def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
-    """Every other board's ``kanban.db``. Raises ``OSError`` when the set is unknown.
-
-    ``kanban_db_path`` follows ``HERMES_KANBAN_DB`` and would collapse every
-    slug onto the pinned file, so the scan uses the on-disk layout: the
-    default board at ``<home>/kanban.db`` and named boards at
-    ``<home>/kanban/boards/<slug>/kanban.db``.
-    """
-    from hermes_cli.kanban_db_connect import _main_db_file  # late: import cycle
-
-    current_file = _main_db_file(conn)
-    current = Path(current_file).resolve() if current_file else None
-    candidates = [_kb.kanban_home() / "kanban.db"]
-    root = _kb.boards_root()
-    if root.is_dir():
-        for child in root.iterdir():
-            if child.is_dir():
-                candidates.append(child / "kanban.db")
-    found: list[Path] = []
-    seen: set[Path] = set()
-    for path in candidates:
-        if not path.is_file():
-            continue
-        resolved = path.resolve()
-        if current is not None and resolved == current:
-            continue
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        found.append(resolved)
-    return found
-
+def _sibling_board_db_files(conn: Any) -> list[Path]:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
 def _other_board_uses_path(db_file: Path, task_id: str, key: str) -> bool:
-    uri = db_file.as_uri() + "?mode=ro"
-    other = sqlite3.connect(uri, uri=True, timeout=1.0)
-    try:
-        other.row_factory = sqlite3.Row
-        return _conn_uses_path(other, task_id, key, exclude_task_id=False)
-    finally:
-        other.close()
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
+def _workspace_in_use_by_other(conn: Any, task_id: str, path: Path | str) -> Optional[str]:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
-def _workspace_in_use_by_other(
-    conn: sqlite3.Connection, task_id: str, path: Path | str
-) -> Optional[str]:
-    """Why *path* must be kept: ``"shared"``, ``"unknown"``, or None when free.
+def _defer_shared_workspace_cleanup(conn: Any, task_id: str, path: Path | str) -> bool:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
-    ``gc``, completion and deferred parent cleanup used to ``rmtree`` a shared
-    ``workspace_path`` as soon as one of its tasks went terminal. Compare the
-    resolved path: a row may store ``~`` or a symlinked spelling.
-
-    The connection covers one board. A ready task on a named board can point
-    at the same directory. If that set of databases cannot be read, refuse
-    the delete (``"unknown"``) and log the board DB that failed, so one broken
-    sibling DB is not reported as a live sharer.
-    """
-    try:
-        key = _path_key(Path(path).expanduser().resolve(strict=False))
-    except OSError as exc:
-        _kb._log.warning("Cannot resolve workspace %s for task %s: %s", path, task_id, exc)
-        return "unknown"
-    if not key:
-        return None
-    try:
-        if _conn_uses_path(conn, task_id, key):
-            return "shared"
-    except sqlite3.Error as exc:
-        _kb._log.warning("Cannot read live workspaces for task %s: %s", task_id, exc)
-        return "unknown"
-    try:
-        siblings = _sibling_board_db_files(conn)
-    except OSError as exc:
-        _kb._log.warning("Cannot list kanban boards for task %s: %s", task_id, exc)
-        return "unknown"
-    for db_file in siblings:
-        try:
-            if _other_board_uses_path(db_file, task_id, key):
-                return "shared"
-        except (OSError, sqlite3.Error) as exc:
-            _kb._log.warning(
-                "Cannot read board db %s for task %s: %s", db_file, task_id, exc,
-            )
-            return "unknown"
-    return None
-
-
-def _defer_shared_workspace_cleanup(
-    conn: sqlite3.Connection, task_id: str, path: Path | str
-) -> bool:
-    """Skip removal and record why, when *path* may still be used by a live task."""
-    reason = _workspace_in_use_by_other(conn, task_id, path)
-    if reason is None:
-        return False
-    if reason == "shared":
-        _kb._log.warning(
-            "Deferring workspace cleanup for task %s: %s is still used by "
-            "another non-terminal task",
-            task_id, path,
-        )
-    else:
-        _kb._log.warning(
-            "Deferring workspace cleanup for task %s: cannot tell whether "
-            "another task still uses %s",
-            task_id, path,
-        )
-    try:
-        _kb._append_event(
-            conn, task_id, "workspace_cleanup_deferred_shared",
-            {"path": str(path), "reason": reason},
-        )
-    except sqlite3.Error:
-        pass
-    return True
-
-
-def _defer_shared_worktree_cleanup(
-    conn: sqlite3.Connection, task_id: str, path: Path | str
-) -> bool:
-    """Defer removing a linked worktree another live task may still use.
-
-    Only a real linked worktree is ever removed, so the sharing scan runs just
-    for those.
-    """
-    wt = Path(path).expanduser()
-    return (
-        wt.is_dir()
-        and _is_linked_worktree_checkout(wt)
-        and _defer_shared_workspace_cleanup(conn, task_id, path)
-    )
-
+def _defer_shared_worktree_cleanup(conn: Any, task_id: str, path: Path | str) -> bool:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
 def _lexical_path(path: Path | str) -> Path:
     """Absolute, ``..``-collapsed, NFC form of *path* WITHOUT following symlinks."""
     return Path(_path_key(os.path.abspath(path)))
-
 
 def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
     """Return whether *p* is managed scratch storage and the matching board.
@@ -325,17 +155,8 @@ def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
             continue
     return False, None
 
-
-def _scratch_workspace(conn: sqlite3.Connection, task_id: str) -> Optional[Path]:
-    """Expanded ``workspace_path`` when the task uses a scratch workspace, else ``None``."""
-    row = conn.execute(
-        "SELECT workspace_kind, workspace_path FROM tasks WHERE id = ?",
-        (task_id,),
-    ).fetchone()
-    if not row or row["workspace_kind"] != "scratch" or not row["workspace_path"]:
-        return None
-    return Path(row["workspace_path"]).expanduser()
-
+def _scratch_workspace(conn: Any, task_id: str) -> Optional[Path]:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
 def _is_managed_scratch_path(p: Path) -> bool:
     """True iff *p* is a STRICT descendant of a kanban-managed ``workspaces/``
@@ -352,70 +173,8 @@ def _is_managed_scratch_path(p: Path) -> bool:
     """
     return _managed_scratch_path_info(p)[0]
 
-
-def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
-    """Remove a task's scratch workspace dir and kill its stale tmux session.
-    Called from :func:`complete_task` after the transaction commits; best-effort
-    so cleanup never blocks completion. ``scratch`` is removed; ``worktree``
-    only when provably free of work (clean tree, every commit reachable from a
-    remote-tracking ref); ``dir`` is intentionally preserved."""
-    try:
-        row = conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone()
-        if not row:
-            return
-        kind: Optional[str] = row["workspace_kind"]
-        path: Optional[str] = row["workspace_path"]
-        if kind not in _REMOVABLE_KINDS or not path:
-            # Not removable itself, but completing may still unblock a deferred
-            # parent scratch cleanup (e.g. a 'dir' child of a scratch parent).
-            # See #33774.
-            _try_cleanup_parent_workspaces(conn, task_id)
-            return
-        # Defer while any child is not yet terminal so it can still read
-        # handoff artifacts from this workspace.
-        if _has_active_children(conn, task_id):
-            _kb._log.debug(
-                "Deferring %s workspace cleanup for task %s: "
-                "active children still need workspace at %s",
-                kind, task_id, path,
-            )
-            return
-        # Kill the (dead) tmux worker session BEFORE removing a worktree so a
-        # lingering worker never has its cwd deleted from under it.
-        if kind == "worktree":
-            _cleanup_worker_tmux(conn, task_id)
-            if not _defer_shared_worktree_cleanup(conn, task_id, path):
-                _cleanup_worktree_workspace(task_id, path, row["branch_name"])
-            _try_cleanup_parent_workspaces(conn, task_id)
-            return
-        wp = Path(path)
-        if wp.is_dir():
-            # Containment guard: a board's ``default_workdir`` can pair
-            # ``workspace_kind='scratch'`` with a user path pointing at a real
-            # source tree; without this, completion would rmtree the user's data.
-            # See #28818. Containment runs first so an unmanaged dir that is
-            # never removed does not pay for (or log) the shared-use scan.
-            if _is_managed_scratch_path(wp):
-                if not _defer_shared_workspace_cleanup(conn, task_id, path):
-                    release_lsp_clients(str(wp))
-                    shutil.rmtree(wp, ignore_errors=True)
-                    _kb._log.debug("Removed scratch workspace: %s", wp)
-            else:
-                _kb._log.warning(
-                    "Refusing to remove out-of-scratch workspace for task %s: %s "
-                    "(workspace_kind='scratch' but path is outside any "
-                    "kanban-managed workspaces root)",
-                    task_id, wp,
-                )
-        # Kill the owning worker's tmux session if it is now dead, then let any
-        # parent whose children are all done run its deferred cleanup.
-        _cleanup_worker_tmux(conn, task_id)
-        # After cleaning up this task's workspace, check if any parent tasks now have all children done —
-        # their deferred cleanup can proceed (#33774).
-        _try_cleanup_parent_workspaces(conn, task_id)
-    except Exception:
-        pass  # best-effort — never block completion
-
+def _cleanup_workspace(conn: Any, task_id: str) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
 def _cleanup_worktree_workspace(
     task_id: str, path: str, branch_name: Optional[str] = None
@@ -489,84 +248,17 @@ def _cleanup_worktree_workspace(
     except Exception:
         pass  # best-effort — never block completion
 
+def _try_cleanup_parent_workspaces(conn: Any, task_id: str) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
-def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> None:
-    """Run the deferred cleanup of any parent scratch/worktree workspace whose
-    children are now all done/archived/failed/cancelled (called after each
-    child completes).
-
-    See #33774.
-    """
-    try:
-        parents = conn.execute(
-            "SELECT parent_id FROM task_links WHERE child_id = ?",
-            (task_id,),
-        ).fetchall()
-        for (parent_id,) in parents:
-            row = conn.execute(_WORKSPACE_ROW_SQL, (parent_id,)).fetchone()
-            if (
-                not row
-                or row["workspace_kind"] not in _REMOVABLE_KINDS
-                or not row["workspace_path"]
-                or not _is_terminal_task(conn, parent_id)
-                or _has_active_children(conn, parent_id)
-            ):
-                continue
-            ws_path = row["workspace_path"]
-            if row["workspace_kind"] == "worktree":
-                if _defer_shared_worktree_cleanup(conn, parent_id, ws_path):
-                    continue
-                _cleanup_worktree_workspace(parent_id, ws_path, row["branch_name"])
-                continue
-            wp = Path(ws_path)
-            if not wp.is_dir():
-                continue
-            if _is_managed_scratch_path(wp):
-                if _defer_shared_workspace_cleanup(conn, parent_id, ws_path):
-                    continue
-                release_lsp_clients(str(wp))
-                shutil.rmtree(wp, ignore_errors=True)
-                _kb._log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
-    except Exception:
-        pass  # best-effort
-
-
-def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
-    """Kill the tmux session associated with a task's assignee, if dead."""
-    try:
-        row = conn.execute(
-            "SELECT assignee FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-        if not row or not row["assignee"]:
-            return
-        # Workers named swarm1-12 use tmux sessions named swarm-swarm1 etc.
-        session = f"swarm-{row['assignee']}"
-        out = subprocess.run(
-            ["tmux", "list-panes", "-t", session, "-F", "#{pane_dead}"],
-            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
-            check=False,
-        )
-        if out.stdout.strip() == "1":
-            subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True, timeout=5, check=False)
-            _kb._log.debug("Killed stale tmux session: %s", session)
-    except Exception:
-        pass  # best-effort — never block completion
-
+def _cleanup_worker_tmux(conn: Any, task_id: str) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
 _SCRATCH_TIP_SENTINEL_NAME = ".scratch_tip_shown"
-
-
-_SCRATCH_TIP_MESSAGE = (
-    "scratch workspaces are ephemeral — they're deleted when the task "
-    "completes. Use --workspace worktree: (git worktree) or "
-    "--workspace dir:/abs/path (existing dir) to preserve worker output."
-)
-
 
 def _scratch_tip_sentinel_path() -> Path:
     """Path to the per-install scratch-workspace-tip sentinel file."""
     return _kb.kanban_home() / _SCRATCH_TIP_SENTINEL_NAME
-
 
 def _scratch_tip_shown() -> bool:
     """True iff the scratch-workspace tip was already emitted on this install.
@@ -575,7 +267,6 @@ def _scratch_tip_shown() -> bool:
         return _scratch_tip_sentinel_path().exists()
     except OSError:
         return False
-
 
 def _mark_scratch_tip_shown() -> None:
     """Touch the sentinel so future scratch workspaces stay silent. Best-effort:
@@ -587,34 +278,8 @@ def _mark_scratch_tip_shown() -> None:
     except OSError:
         pass
 
-
-def _maybe_emit_scratch_tip(
-    conn: sqlite3.Connection,
-    task_id: str,
-    workspace_kind: Optional[str],
-) -> None:
-    """Emit the first-use scratch-workspace tip once per install, right after a
-    scratch workspace is materialized. No-op for ``worktree``/``dir`` (preserved
-    by design) and once the sentinel exists."""
-    if (workspace_kind or "scratch") != "scratch" or _scratch_tip_shown():
-        return
-    try:
-        _kb._log.warning("kanban: %s (task %s)", _SCRATCH_TIP_MESSAGE, task_id)
-        with _kb.write_txn(conn):
-            _kb._append_event(
-                conn, task_id, "tip_scratch_workspace",
-                {"message": _SCRATCH_TIP_MESSAGE},
-            )
-    except Exception:
-        # Best-effort — never block the spawn loop over a help message.
-        pass
-    finally:
-        _mark_scratch_tip_shown()
-
-
-# ---------------------------------------------------------------------------
-# Workspace resolution
-# ---------------------------------------------------------------------------
+def _maybe_emit_scratch_tip(conn: Any, task_id: str, workspace_kind: Optional[str]) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
 def _git_toplevel(path: Path) -> Optional[Path]:
     """Return the git toplevel containing ``path``, or ``None`` if not in a repo."""
@@ -626,7 +291,6 @@ def _git_toplevel(path: Path) -> Optional[Path]:
     except Exception:
         return Path(out).expanduser()
 
-
 def _git_branch_exists(repo_root: Path, branch_name: str) -> bool:
     try:
         result = _git(repo_root, "show-ref", "--verify", f"refs/heads/{branch_name}", timeout=30)
@@ -634,19 +298,15 @@ def _git_branch_exists(repo_root: Path, branch_name: str) -> bool:
         return False
     return result.returncode == 0
 
-
 def _git_abs_path(path: Path, flag: str) -> Optional[Path]:
     out = _kb._git_out(path, "rev-parse", "--path-format=absolute", flag)
     return Path(out).expanduser().resolve(strict=False) if out else None
 
-
 def _git_common_dir(path: Path) -> Optional[Path]:
     return _git_abs_path(path, "--git-common-dir")
 
-
 def _git_current_branch(path: Path) -> Optional[str]:
     return _kb._git_out(path, "branch", "--show-current")
-
 
 def _is_linked_worktree_checkout(path: Path) -> bool:
     """True when *path* is a linked worktree (git-dir differs from common-dir).
@@ -661,13 +321,11 @@ def _is_linked_worktree_checkout(path: Path) -> bool:
         Path(lines[0]).resolve(strict=False) != Path(lines[1]).resolve(strict=False)
     )
 
-
 def _nearest_existing_path(path: Path) -> Path:
     current = path
     while not current.exists() and current != current.parent:
         current = current.parent
     return current
-
 
 def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
     current = _nearest_existing_path(path).resolve(strict=False)
@@ -678,7 +336,6 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         if current == current.parent:
             return None
         current = current.parent
-
 
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
@@ -697,7 +354,6 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
         raise RuntimeError(
             f"git worktree add failed for {target} on branch {branch_name}: {stderr}"
         )
-
 
 def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple[Path, str]:
     """Materialize the canonical ``<repo>/.worktrees/<task-id>`` worktree."""
@@ -892,20 +548,13 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None,
     p.mkdir(parents=True, exist_ok=True)
     return p
 
+def _set_task_column(conn: Any, task_id: str, column: str, value: str) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
-def _set_task_column(conn: sqlite3.Connection, task_id: str, column: str, value: str) -> None:
-    with _kb.write_txn(conn):
-        conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (value, task_id))
+def set_workspace_path(conn: Any, task_id: str, path: Path | str) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
+def set_branch_name(conn: Any, task_id: str, branch_name: str) -> None:
+    raise RuntimeError('Local Kanban storage has been retired; use AuroraKanbanClient or hermes kanban.')
 
-def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str) -> None:
-    _set_task_column(conn, task_id, "workspace_path", str(path))
-
-
-def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) -> None:
-    _set_task_column(conn, task_id, "branch_name", str(branch_name))
-
-
-# Late-bound origin namespace (see module docstring); imported LAST so this
-# module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb

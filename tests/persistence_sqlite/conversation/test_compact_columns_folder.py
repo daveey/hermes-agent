@@ -6,8 +6,8 @@ import json
 
 from hermes_constants import get_hermes_home
 from persistence.conversation.sessions import NewSession
-from persistence.sqlite._schema_ddl import SCHEMA_SQL
-from persistence.sqlite.conversation._store import portability
+from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_SQL
+from tests._fixtures.persistence_sqlite.conversation._store import portability
 
 
 def test_compact_rows_take_the_columns_from_the_stores_own_folder(backend, scope_a, scope_b, monkeypatch):

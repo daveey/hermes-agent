@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone, UTC
 
 import pytest
 
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_sender import (
     MAX_ATTEMPTS,
     MAX_PACKAGES_PER_PASS,
@@ -22,7 +21,7 @@ from hermes_cli.observability.shared_metrics_sender import (
     SharedMetricsSender,
     reconcile_send_consent,
 )
-from hermes_cli.sqlite_util import write_txn
+from tests._fixtures.sqlite_util import write_txn
 
 INSTALL_ID = "12a73e97-4de9-4766-830d-9ca1192c0420"
 NOW = datetime(2026, 8, 26, 12, 0, tzinfo=UTC)
@@ -1011,3 +1010,12 @@ class TestCompression:
         captured = self._captured_request(payload)
         assert captured["data"] == payload
         assert "content-encoding" not in captured["headers"]
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

@@ -8,14 +8,14 @@ transcript on every rewind/edit with nothing pruning it.  Invariants pinned:
 - the kept prefix keeps its row ids across rounds (stable ids prove no re-insert).
 """
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message,
     get_messages,
     get_messages_as_conversation,
     replace_messages,
 )
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 def _turn(i: int, tag: str) -> dict:

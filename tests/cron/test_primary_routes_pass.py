@@ -5,6 +5,7 @@ Each ask re-read the primary config and resolved both sides of every route's pro
 cycle's cost grew with profiles x routes.
 """
 
+
 import os
 import threading
 from unittest.mock import patch
@@ -15,6 +16,8 @@ import pytest
 from cron import scheduler_preflight as preflight
 from hermes_cli import managed_scope
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 SATELLITES = ("sat-a", "sat-b", "sat-c")
 

@@ -18,7 +18,7 @@ from hermes_cli.session_recovery import (
     inspect_session_database,
     recover_session_database,
 )
-from persistence.sqlite.admin import _recovery
+from tests._fixtures.persistence_sqlite.admin import _recovery
 from persistence_assembly import close_stores_under, open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation
@@ -351,8 +351,8 @@ def test_snapshot_blocks_connections_opened_during_the_copy(
     """
     import threading
 
-    from persistence.sqlite.admin import _recovery as recovery_module
-    from hermes_cli.sqlite_safe_read import connect_tracked
+    from tests._fixtures.persistence_sqlite.admin import _recovery as recovery_module
+    from persistence.migrations.sqlite_connections import connect_tracked
 
     source = tmp_path / "racy" / "state.db"
     snapshot_dir = tmp_path / "snapshot"
@@ -557,6 +557,7 @@ def test_cli_allow_partial_salvages_rows_across_a_corrupt_leaf(
         [
             sys.executable,
             "-m",
+            "tests.fixtures.pytest_module",
             "hermes_cli.main",
             "sessions",
             "recover",
@@ -852,7 +853,7 @@ def test_recovery_flags_delivery_obligation_count_mismatch_as_loss(
 def test_lost_and_found_direct_copy_creates_lazy_delivery_ledger(tmp_path: Path) -> None:
     """The .recover lane copies the ledger even though the store never made it."""
 
-    from persistence.sqlite.admin._lost_and_found import _copy_direct_tables
+    from tests._fixtures.persistence_sqlite.admin._lost_and_found import _copy_direct_tables
 
     recovered_source = tmp_path / "lost_and_found.db"
     now = 1_720_000_000.0

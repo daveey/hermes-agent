@@ -9,9 +9,9 @@ import sqlite3
 
 import pytest
 
-import sqlite_support
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures import sqlite_support
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture()

@@ -6,15 +6,16 @@ and a NULL ``user_id`` keys ``…:group:<chat>`` instead of the participant's
 ``…:group:<chat>:<user>``: a second session (#147522). The calling session's sender fills the
 gap only when the subscription targets that same chat.
 """
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import argparse
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban as kc
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from tests._fixtures.kanban_sqlite import kanban as kc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_notify as kbn
 
 GROUP = "-1003333333333"
 

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from persistence.sqlite._state import holders as holders_module
+from tests._fixtures.persistence_sqlite._state import holders as holders_module
 
 
 @pytest.mark.platforms("linux")

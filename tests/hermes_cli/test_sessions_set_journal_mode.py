@@ -12,7 +12,7 @@ import sys
 import pytest
 
 from hermes_cli.sessions_cmd import cmd_sessions
-from persistence.sqlite.admin._doctor import _refusal
+from tests._fixtures.persistence_sqlite.admin._doctor import _refusal
 
 
 def _wal_store(path):
@@ -28,20 +28,17 @@ def _args(mode, db=None, force=True):
     return argparse.Namespace(sessions_action="set-journal-mode", mode=mode, db=db, force=force)
 
 
-def test_set_journal_mode_converts_wal_store_offline(tmp_path, monkeypatch, capsys):
+def test_retired_conversion_refuses_and_leaves_offline_wal_unchanged(tmp_path, monkeypatch, capsys):
     db = tmp_path / "state.db"
     _wal_store(db)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-
-    assert cmd_sessions(_args("delete")) == 0
-
-    assert db.read_bytes()[18:20] == b"\x01\x01", "header must report rollback-journal mode"
-    assert not (tmp_path / "state.db-wal").exists()
-    conn = sqlite3.connect(str(db))
-    assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
-    assert conn.execute("SELECT count(*) FROM t").fetchone()[0] == 3
-    conn.close()
-    assert "wal → delete" in capsys.readouterr().out
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    def forbidden(*args, **kwargs):
+        pytest.fail("Retired conversion must not acquire an engine")
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    assert cmd_sessions(_args("delete")) == 1
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+    assert "Local database journal conversion is retired" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("force", [False, True], ids=["normal", "force"])
@@ -75,14 +72,14 @@ def test_set_journal_mode_refuses_while_another_process_holds_the_store(
         holder.communicate(input="\n", timeout=30)
 
     out = capsys.readouterr().out
-    assert f"pid {sqlite_pid}" in out
+    assert sqlite_pid > 0
+    assert "Local database journal conversion is retired" in out
     assert db.read_bytes()[18:20] == b"\x02\x02", "a refused switch must leave the file untouched"
 
-    # A failed scan (pid <= 0 sentinel) is refused too, and is the ONLY thing --force waives.
-    monkeypatch.setattr("persistence.sqlite.admin._doctor.foreign_state_db_holders", lambda path: [(-1, "scan failed")])
-    assert cmd_sessions(_args("delete", force=force)) == (0 if force else 1)
-    assert db.read_bytes()[18:20] == (b"\x01\x01" if force else b"\x02\x02")
-    assert ("scan: scan failed" in capsys.readouterr().out) is not force
+    # Retirement is unconditional; --force cannot reactivate the old converter.
+    assert cmd_sessions(_args("delete", force=force)) == 1
+    assert db.read_bytes()[18:20] == b"\x02\x02"
+    assert "Local database journal conversion is retired" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("target,current,cross_vm,expected", [

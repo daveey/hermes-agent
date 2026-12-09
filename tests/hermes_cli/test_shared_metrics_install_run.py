@@ -175,7 +175,7 @@ def test_receipt_is_recorded_only_on_a_day_the_sender_can_ever_send(marks, monke
     whose package CONSENT_GATE_SQL never passes (period_start < opened_at). The receipt waits for the
     first start on a later day, and the package carrying it then passes the real gate."""
     from hermes_cli.observability.shared_metrics_sender import CONSENT_GATE_SQL, reconcile_send_consent
-    from hermes_cli.sqlite_util import write_txn
+    from tests._fixtures.sqlite_util import write_txn
 
     t0 = datetime(2026, 10, 6, tzinfo=UTC)
     clock = {"now": t0 + timedelta(hours=9)}
@@ -336,3 +336,12 @@ def test_a_user_abort_the_child_turns_into_exit_1_is_recorded_as_interrupted(tmp
     assert rc != 0 and "stage complete ok" not in out
     assert [(r["outcome"], r["failed_stage"], r["failure_class"]) for r in receipts] == [
         ("failed", "python_deps", "interrupted")]
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

@@ -20,7 +20,7 @@ def _settle_child(path: str, profile_dir: str, name: str, admission_id: str, gen
     """Hold the settle transaction open at its terminal admission UPDATE (after the worker retirement ran in it),
     signal the parent, and wait to be killed."""
     from persistence import ProfileScope
-    from persistence.sqlite import SQLiteBackend
+    from tests._fixtures.persistence_sqlite import SQLiteBackend
 
     scope = ProfileScope(profile_dir=Path(profile_dir), name=name)
     store = SQLiteBackend({scope.hermes_home_key: Path(path)}).open(scope)

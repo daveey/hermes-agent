@@ -13,9 +13,9 @@ from gateway.config import Platform
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
 from gateway.platforms.event import MessageEvent
 from gateway.wake import WakeNotAccepted, deliver_wake
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_notify as kbn
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
@@ -160,3 +160,8 @@ async def test_wake_is_refused_when_drain_starts_after_the_busy_handler_queued_i
         {"final_response": "done"}, adapter, source, key
     )
     assert (event, text) == (None, None)  # discarded by the drain, so it runs only on the retry
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

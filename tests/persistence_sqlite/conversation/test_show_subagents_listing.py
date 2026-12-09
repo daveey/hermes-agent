@@ -2,7 +2,7 @@
 
 import pytest
 
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session, end_session, list_sessions_rich, session_count,
 )
 

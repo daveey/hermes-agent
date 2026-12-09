@@ -1,8 +1,8 @@
 """Session export timing evidence, over the SQLite store's export verbs and the export dict the CLI writes."""
 
 from hermes_cli.session_export import to_legacy_export_dict
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
 
 
 def test_export_session_includes_text_free_timing_evidence(backend, scope_a):

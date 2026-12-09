@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from persistence.aurora._sessions import AuroraSessions
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+from tests._fixtures.persistence_sqlite.conversation.sessions import SQLiteSessionRepository
 from tests.persistence.aurora import test_transcript_replace_physical as helpers
 
 cp = helpers.cp

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+
 import argparse
 import sys
 from datetime import timedelta
@@ -14,6 +17,8 @@ from cron import incidents
 import cron.jobs as cron_jobs
 import cron.scheduler as sched
 from hermes_time import now as _hermes_now
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _point_db(monkeypatch, tmp_path):
@@ -158,7 +163,7 @@ def test_redaction_applied_to_incident_error(monkeypatch, tmp_path):
     # Pin the flag explicitly, matching the repo-wide pattern.
     monkeypatch.setattr("agent.redact._REDACT_ENABLED", True, raising=False)
     inc = _point_db(monkeypatch, tmp_path)
-    secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"
+    secret = "ghp_" + "x" * 36
 
     inc_id, _ = inc.upsert_incident("job-1", f"failed: {secret} boom")
 

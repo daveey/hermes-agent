@@ -4,6 +4,7 @@ The owner lends its existing store; timeout/failure must not fall through to a
 local writer or an agent without persistence. Late borrows are still released.
 """
 
+
 import concurrent.futures
 import threading
 import time
@@ -14,6 +15,8 @@ import pytest
 
 from cron import scheduler
 from gateway import session_cron
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture
@@ -124,7 +127,7 @@ def test_a_store_replaced_under_the_owner_refuses_the_run(owner_run, tmp_path, m
     the owner's accepted-work record, so cron refuses it; an unreplaced store serves the run."""
     import os
 
-    from persistence.sqlite._holder import StoreHolder
+    from tests._fixtures.persistence_sqlite._holder import StoreHolder
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_holder import raw_holder
     owner, job, _execution_id, _agent_cls = owner_run

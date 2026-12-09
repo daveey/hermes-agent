@@ -10,9 +10,9 @@ import logging
 
 import pytest
 
-from persistence.sqlite._state import readpool as hermes_state_readpool
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite._state import readpool as hermes_state_readpool
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 @pytest.fixture()

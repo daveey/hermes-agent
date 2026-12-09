@@ -5,12 +5,12 @@ key to the unmarked child and saved the card's subscription under the child's id
 session row but never touches kanban.db, so those cards kept notifying the subagent.
 """
 
-import sqlite3
+from persistence.core.errors import StoreUnavailable
 from unittest.mock import patch
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_notify as kbn
 from persistence import SessionId
 from persistence.conversation.lineage import CompressionChild
 from persistence.conversation.messages import NewMessage
@@ -77,7 +77,7 @@ def test_a_transient_db_error_does_not_end_the_reclaim(tmp_path):
 
         def locked(*args, **kwargs):
             if kwargs.get("chat_id") == "child":
-                raise sqlite3.OperationalError("database is locked")
+                raise StoreUnavailable("transient storage outage")
             return real_count(*args, **kwargs)
 
         with patch.object(server, "_get_db", lambda: db):
@@ -113,3 +113,8 @@ def test_reclaims_a_subscription_bound_to_a_misrouted_childs_continuation(tmp_pa
         assert _chat_ids(tid) == ["parent"]
     finally:
         db.close()
+
+
+# Explicit historical local-board consumer; never a production fallback.
+from tests._fixtures import kanban_sqlite as _kanban_oracles
+local_kanban_oracle = _kanban_oracles.local_kanban_oracle

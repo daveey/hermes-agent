@@ -13,6 +13,7 @@ calling the internal predicates, so the tests fail on the real symptom rather th
 hand-built intermediate value.
 """
 
+
 import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -23,6 +24,8 @@ pytest.importorskip("croniter")
 
 import hermes_time
 from cron import jobs
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 LA = ZoneInfo("America/Los_Angeles")
 NY = ZoneInfo("America/New_York")

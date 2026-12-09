@@ -211,7 +211,7 @@ def test_a_target_whose_ledger_is_only_in_the_backend_schema_is_not_refused(repo
 
 
 def test_the_runtime_schema_marker_is_still_in_this_trees_state_schema():
-    from persistence.sqlite._schema_ddl import SCHEMA_SQL
+    from tests._fixtures.persistence_sqlite._schema_ddl import SCHEMA_SQL
 
     assert guard.defines_runtime([SCHEMA_SQL])
 

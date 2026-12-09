@@ -6,12 +6,15 @@ budget, so head-truncation amputated the ``## Response`` section and
 self-continuity silently became a no-op.
 """
 
+
 import sys
 from pathlib import Path
 
 import pytest
 import cron.scheduler
 import run_agent
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 

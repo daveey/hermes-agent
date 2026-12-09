@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import sqlite3
 import time
 from pathlib import Path
 
@@ -106,8 +105,6 @@ def _cron_busy(homes) -> str | None:
     if get_running_job_ids():
         return "cron job running"
     for home in homes:
-        if not (home / "cron" / "jobs.json").exists():
-            continue
         with use_cron_store(home):
             jobs = load_jobs()
         if any(is_job_runnable(job) and not is_terminal_job(job) for job in jobs):
@@ -116,19 +113,7 @@ def _cron_busy(homes) -> str | None:
 
 
 def _kanban_busy() -> str | None:
-    from hermes_cli import aurora_kanban, control_plane, kanban_db
-    if aurora_kanban.is_enabled() or control_plane.configured_url():
-        return None
-    marks = ",".join("?" * len(_KANBAN_DUE_STATUSES))
-    for meta in kanban_db.list_boards(include_archived=False):
-        path = kanban_db.kanban_db_path(board=meta.get("slug"))
-        if not path.exists():
-            continue
-        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)) as conn:
-            conn.execute("PRAGMA query_only=ON")
-            if conn.execute(f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1",
-                            _KANBAN_DUE_STATUSES).fetchone():
-                return f"kanban work on board {meta.get('slug')}"
+    # Aurora's dispatcher is external to this gateway; local boards cannot run.
     return None
 
 

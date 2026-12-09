@@ -112,7 +112,7 @@ def test_append_validates_after_entering_its_sql_write_transaction(
     tmp_path, monkeypatch
 ):
     db, store, manifest, args = _staged(tmp_path)
-    from persistence.sqlite.gateway._hosted_store import HostedFiles
+    from tests._fixtures.persistence_sqlite.gateway._hosted_store import HostedFiles
     transaction = HostedFiles._hosted_write
     aborted = []
 
@@ -180,7 +180,7 @@ def test_failed_event_insert_rolls_back_attachment_retention(tmp_path, monkeypat
         )
         raise RuntimeError("event capacity failed")
 
-    monkeypatch.setattr("persistence.sqlite.gateway.hosted_rooms._prepare_event", fail)
+    monkeypatch.setattr("tests._fixtures.persistence_sqlite.gateway.hosted_rooms._prepare_event", fail)
     with pytest.raises(RuntimeError, match="event capacity failed"):
         hosted_rooms.append_event(db, **args)
     assert _abort(store, manifest) == 1
@@ -243,6 +243,6 @@ def test_append_does_not_read_blob_bytes_inside_its_write_fence(tmp_path, monkey
         raise AssertionError("canonical append must do metadata-only SQL work")
 
     with monkeypatch.context() as fence:
-        fence.setattr("persistence.sqlite.gateway.hosted_room_attachments._read_blob", unexpected_io)
+        fence.setattr("tests._fixtures.persistence_sqlite.gateway.hosted_room_attachments._read_blob", unexpected_io)
         hosted_rooms.append_event(db, **args)
     assert _read(store, manifest) == b"exact output"

@@ -8,6 +8,12 @@ import threading
 
 import pytest
 
+from tests._fixtures import external_sqlite as _external_oracles
+external_sqlite_oracles = _external_oracles.external_sqlite_oracles
+
+# Explicit legacy contract only; production engine refusal has separate coverage.
+pytestmark = pytest.mark.usefixtures("external_sqlite_oracles")
+
 from agent import secret_scope
 from gateway.run import _profile_runtime_scope
 from hermes_constants import get_hermes_home, hermes_home_key

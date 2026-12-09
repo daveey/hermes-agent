@@ -1,6 +1,10 @@
 """HTTP-batching and PostgreSQL-compatibility tests for Aurora-backed cron stores."""
 from __future__ import annotations
 
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
+
+from tests.fixtures import cron_sqlite as cron_sqlite_oracle
+
 import json
 import re
 import sqlite3
@@ -33,10 +37,10 @@ class _MockCronBridge:
     def __init__(self):
         self.db = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        executions._initialize_schema(self.db)
-        incidents._initialize_schema(self.db)
-        delivery_queue._initialize_schema(self.db)
-        notepad._initialize_schema(self.db)
+        cron_sqlite_oracle.executions_schema(self.db)
+        cron_sqlite_oracle.incidents_schema(self.db)
+        cron_sqlite_oracle.delivery_queue_schema(self.db)
+        cron_sqlite_oracle.notepad_schema(self.db)
         self.lock = threading.RLock()
         self.calls: list[tuple[str, dict]] = []
 
@@ -327,8 +331,8 @@ def test_incidents_and_notepad_single_exec_batching(cron_bridge):
 def test_connection_exec_batch_guards(monkeypatch):
     conn = Connection(PrimaryConfig("http://127.0.0.1:1", "tok", "scope-1"))
     monkeypatch.setattr(conn, "_post", lambda *a, **kw: {"results": []})
-    with pytest.raises(sqlite3.OperationalError, match="invalid cron control plane batch result"):
+    with pytest.raises(StoreUnavailable, match="invalid cron control plane batch result"):
         conn.exec_one("SELECT 1", read_only=True)
     conn.close()
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(PermanentStoreError):
         conn.exec_one("SELECT 1", read_only=True)

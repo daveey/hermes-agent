@@ -5,10 +5,18 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from tests._fixtures.local_stores import install_metrics
+
+
+@pytest.fixture(autouse=True)
+def _metrics_oracle(monkeypatch):
+    install_metrics(monkeypatch)
+
+
 
 from gateway import status
 from hermes_cli.observability import shared_metrics_contract as contract
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_update import update_receipt_fields
 from scripts import smoke_nemo_relay_shared_metrics as smoke
 

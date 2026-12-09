@@ -27,7 +27,7 @@ class RollBack(Exception):
 def readers(conn):
     conn.execute("UPDATE sessions SET title='UNCOMMITTED_SENTINEL' WHERE id='committed-fixture'")
     for command in (['sessions','list'], ['sessions','stats'], ['sessions','pinned','--json'], ['insights']):
-        result = subprocess.run([sys.executable, '-m', 'hermes_cli.main', *command],
+        result = subprocess.run([sys.executable, '-m', 'tests.fixtures.pytest_module', 'hermes_cli.main', *command],
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stdout + result.stderr
         assert 'Error:' not in result.stdout and 'Error generating' not in result.stdout, result.stdout
@@ -54,6 +54,6 @@ with open_persistence(profile_scope(home=Path(os.environ['HERMES_HOME']))) as ow
         pass
     assert owner.sessions.get_title('committed-fixture') == 'Committed title'
 '''
-    result = subprocess.run([sys.executable, '-c', code], cwd=repo, env=env, stdin=subprocess.DEVNULL,
+    result = subprocess.run([sys.executable, '-m', 'tests.fixtures.pytest_script', '-c', code], cwd=repo, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

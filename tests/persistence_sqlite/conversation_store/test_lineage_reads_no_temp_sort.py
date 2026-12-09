@@ -12,8 +12,8 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     _resume_lineage_ids,
     append_messages_batch,
     get_ancestor_display_prefix,
@@ -21,8 +21,8 @@ from persistence.sqlite.conversation._store.messages import (
     get_messages_as_conversation,
     get_resume_conversations,
 )
-from persistence.sqlite.conversation._store.sessions import create_session, end_session
-from persistence.sqlite.conversation._store.stored_reads import display_generations
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session
+from tests._fixtures.persistence_sqlite.conversation._store.stored_reads import display_generations
 
 _TIP = "seg2"
 

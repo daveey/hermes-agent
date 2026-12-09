@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._state import dbfile as dbfile_module
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._state import dbfile as dbfile_module
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def test_is_zeroed_state_db_and_quarantine(tmp_path):
@@ -23,12 +23,16 @@ def test_is_zeroed_state_db_and_quarantine(tmp_path):
     assert q.read_bytes() == bytes(1024)
 
 
-def test_the_backend_and_the_backup_share_one_zeroed_file_detector():
+def test_the_backend_and_backup_detectors_agree_on_zeroed_bytes(tmp_path):
     import hermes_cli.backup
-    import sqlite_support
+    from tests._fixtures import sqlite_support
 
-    assert dbfile_module.is_zeroed_sqlite_file is hermes_cli.backup.is_zeroed_sqlite_file
-    assert hermes_cli.backup.is_zeroed_sqlite_file is sqlite_support.is_zeroed_sqlite_file
+    target = tmp_path / 'state.db'
+    for content, expected in ((bytes(1024), True), (b'not a zeroed database', False)):
+        target.write_bytes(content)
+        assert dbfile_module.is_zeroed_sqlite_file(target) is expected
+        assert hermes_cli.backup.is_zeroed_sqlite_file(target) is expected
+        assert sqlite_support.is_zeroed_sqlite_file(target) is expected
 
 
 @pytest.mark.skipif(not hasattr(__import__("os"), "mkfifo"), reason="POSIX only")
@@ -310,7 +314,7 @@ def test_live_connection_0_byte_not_quarantined_in_process(tmp_path, monkeypatch
     """#97580: A live 0-byte connection tracked in this process must not be
     quarantined by is_zeroed_state_db / a store holder open.
     """
-    from hermes_cli.sqlite_safe_read import connect_tracked
+    from persistence.migrations.sqlite_connections import connect_tracked
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db = tmp_path / "state.db"

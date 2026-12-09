@@ -19,8 +19,8 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import _dedupe_legacy_system_prompts
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema import _dedupe_legacy_system_prompts
 
 
 def _make_legacy_db(tmp_path, n_rows=5):

@@ -93,4 +93,4 @@ def test_unconfigured_entry_refuses_before_local_board_init(monkeypatch, capsys)
     monkeypatch.setattr(kanban.kb, 'init_db', lambda: pytest.fail('created a noncanonical board'))
     monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('SQLite access'))
     assert kanban.kanban_command(args()) == 2
-    assert 'no SQLite fallback' in capsys.readouterr().err
+    assert 'local Kanban storage has been retired' in capsys.readouterr().err

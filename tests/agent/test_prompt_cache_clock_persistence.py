@@ -149,7 +149,7 @@ def test_a_failed_store_read_never_loses_the_reply_and_reports_unknown(tmp_path,
     import sqlite3
 
     from agent import turn_usage
-    from persistence.sqlite.conversation import usage as sqlite_usage
+    from tests._fixtures.persistence_sqlite.conversation import usage as sqlite_usage
     from run_agent import AIAgent
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

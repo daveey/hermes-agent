@@ -1,11 +1,14 @@
 """Post-adoption failure visibility (#128509, #129254), not the unknown crash cause."""
 
+
 import json
 import sys
 import subprocess
 import time
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.mark.parametrize("manual", [False, True])
@@ -60,6 +63,7 @@ def test_adopted_worker_failure_is_visible(tmp_path, monkeypatch, manual, death)
         """
 import json, os, sys, time
 from pathlib import Path
+from tests.fixtures.cron_sqlite import install_cron_sqlite; install_cron_sqlite();
 import cron.scheduler as scheduler
 import cron.executions as executions
 args = sys.argv
@@ -148,7 +152,7 @@ def test_terminalizer_refuses_an_attempt_whose_worker_is_still_alive(
     script = (
         "import sys, time\n"
         "from pathlib import Path\n"
-        "import cron.executions as executions\n"
+        "from tests.fixtures.cron_sqlite import install_cron_sqlite; install_cron_sqlite(); import cron.executions as executions\n"
         f"executions.EXECUTIONS_FILE = Path({str(executions.EXECUTIONS_FILE)!r})\n"
         "assert executions.adopt_claimed_execution(sys.argv[1]) is not None\n"
         "sys.stdout.write('adopted\\n')\n"

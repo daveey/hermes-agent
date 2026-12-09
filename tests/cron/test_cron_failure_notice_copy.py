@@ -5,10 +5,15 @@ The classifier is `agent.error_classifier.classify_api_error`; these tests pin w
 does with its verdict, not the verdict itself.
 """
 
+import pytest
+
+
 import re
 
 from cron import scheduler
 from cron.scheduler import _compose_run_delivery, _summarize_cron_failure_for_delivery
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 JOB = {"name": "Morning brief", "id": "ab12cd34"}
 _HTTP_LEAD = re.compile(r"failed: (HTTP|Error code:|provider )")

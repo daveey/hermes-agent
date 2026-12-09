@@ -1,0 +1,24 @@
+{
+  "test_patterns": [
+    "tests/*",
+    "evals/*",
+    "apps/desktop/e2e/*",
+    "*.test.ts",
+    "*.test.tsx",
+    "*.test.js",
+    "scripts/update-test/*"
+  ],
+  "files": {
+    "persistence/migrations/retained_coordination.py": "Explicit read-only sealed migration-source inspection; never assembled as a runtime backend",
+    "optional-skills/mcp/fastmcp/templates/database_server.py": "Unexecuted example for an external MCP database server",
+    "scripts/ci/smoke_aurora_tools.py": "Disposable CP tool smoke/prohibition fixture; not a production backend",
+    "cron/storage/migrate_cron.py": "Explicit one-shot offline retained-source import; no runtime backend assembly",
+    "cron/storage/handoff.py": "Explicit operator-only legacy source fencing/cutover; never runtime fallback",
+    "hermes_cli/backup_sqlite.py": "Explicit retained legacy SQLite snapshot/export utility; read-only source, no operational backend assembly",
+    "hermes_cli/backup_integrity.py": "Explicit legacy backup artifact integrity inspection; live store administration remains behind Aurora-only assembly",
+    "hermes_cli/backup_restore.py": "Explicit legacy backup/restore migration command; runtime store targets require assembly admin and refuse Aurora in-place restore",
+    "scripts/smoke_nemo_relay_shared_metrics.py": "Explicit disposable shared-metrics smoke test and SQLite oracle; never packaged runtime",
+    "persistence/migrations/api_state.py": "Explicit operator-only sealed API source import; never loaded by runtime constructors",
+    "persistence/migrations/sqlite_connections.py": "Explicit offline retained-source connection tracking for backup/migration utilities; never imported by runtime raw-file consumers"
+  }
+}

@@ -7,6 +7,7 @@ import threading
 import urllib.error
 
 import pytest
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
 
 from hermes_cli.project_store.aurora import Connection
 
@@ -42,10 +43,10 @@ def test_failed_transaction_reply_discards_connection(operation, failure):
     conn = Connection(f"http://127.0.0.1:{server.server_port}", "fixture-only", "default")
     try:
         conn.execute("BEGIN IMMEDIATE")
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(StoreUnavailable):
             getattr(conn, operation)()
         assert not conn.in_transaction
-        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        with pytest.raises(PermanentStoreError, match="closed database"):
             conn.execute("SELECT 1 AS value")
         conn.close()
         assert requests == [
@@ -71,7 +72,7 @@ def test_transaction_cancellation_discards_connection(monkeypatch, operation):
         patch.setattr(conn, "_post", cancel)
         with pytest.raises(KeyboardInterrupt):
             getattr(conn, operation)()
-    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+    with pytest.raises(PermanentStoreError, match="closed database"):
         conn.execute("SELECT 1")
     conn.close()
 
@@ -97,7 +98,7 @@ def test_display_revision_falls_back_only_when_route_absent(monkeypatch, status)
         assert conn.observed_revision() == 7
         assert len(requests) == 2
     else:
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(StoreUnavailable):
             conn.observed_revision()
         assert len(requests) == 1
     assert not conn.in_transaction

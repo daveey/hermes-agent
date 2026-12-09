@@ -15,8 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._state import dbfile
-from persistence.sqlite import _registry as registry
+from tests._fixtures.persistence_sqlite._state import dbfile
+from tests._fixtures.persistence_sqlite import _registry as registry
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +140,7 @@ def test_hard_link_alias_opened_after_scan_keeps_probe(tmp_path, monkeypatch):
     os.link(db_path, alias)
     _probe(db_path)
     entry = dbfile._HEADER_PROBE_FDS[str(db_path)]
-    from hermes_cli.sqlite_safe_read import connect_tracked
+    from persistence.migrations.sqlite_connections import connect_tracked
 
     writers: list = []
     scan = dbfile.inodes_with_other_descriptors

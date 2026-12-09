@@ -3,6 +3,7 @@
 Regression test for: cron jobs computing next_run_at from _hermes_now()
 instead of from last_run_at, making them inconsistent with interval jobs.
 """
+
 import pytest
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -10,6 +11,8 @@ from zoneinfo import ZoneInfo
 pytest.importorskip("croniter")
 
 from cron.jobs import compute_next_run
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class TestCronComputeNextRunUsesLastRunAt:

@@ -39,7 +39,7 @@ def test_old_import_paths_resolve_through_the_compat_finder(old, monkeypatch):
 def test_the_plugin_title_constants_are_the_values_the_store_writes():
     """Honcho compares a session's stored ``title_source`` with them, so they must stay the store's values."""
     import hermes_state_common
-    from persistence.sqlite._state import common as store
+    from tests._fixtures.persistence_sqlite._state import common as store
 
     assert (hermes_state_common.TITLE_SOURCE_DERIVED, hermes_state_common.TITLE_SOURCE_LLM) == (
         store.TITLE_SOURCE_DERIVED, store.TITLE_SOURCE_LLM)

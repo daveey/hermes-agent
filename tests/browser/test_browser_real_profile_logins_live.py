@@ -350,6 +350,10 @@ def test_whitespace_username_resolves_through_the_backend(tmp_path, _schema, mon
     origin = f"http://127.0.0.1:{port}"
     root = _seed_profile(tmp_path, "ws-user", _schema, origin, [(" bob ", "BOB-PW", 10)])
 
+    # Enumeration of browser SQLite is retired. Supply the saved non-secret metadata
+    # explicitly; still exercise backend handle/username formatting and real Chrome autofill.
+    monkeypatch.setattr("browser.real_profile_logins.read_login_metadata",
+                        lambda _copy: [{"origin_url": origin, "username": " bob "}])
     # Consent on; the snapshot copy dir IS the seeded Chrome profile (Default/Login Data present).
     monkeypatch.setattr("agent.vault_backends.base._browser_profile_enabled", lambda: True)
     monkeypatch.setattr("hermes_cli.browser_connect.detect_default_chromium", lambda: "chrome")

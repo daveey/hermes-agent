@@ -1,10 +1,13 @@
 """Tests for the cron inactivity watchdog loop (runs on its own daemon thread)."""
 
+
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class TestInactivityWatchdogLoop:

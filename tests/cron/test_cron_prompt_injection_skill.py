@@ -12,10 +12,13 @@ prompt + cron hint + skill content) through the same scanner and raises
 surfaces a clean "job blocked" delivery instead of running the agent.
 """
 
+
 import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 

@@ -19,6 +19,10 @@ requires_env:
     prompt: "Matrix access token"
     password: true
 optional_env:
+  - name: MATRIX_CRYPTO_DATABASE_URL
+    description: "External PostgreSQL database URL for E2EE keys; retained local crypto files require explicit migration"
+    prompt: "Matrix E2EE PostgreSQL database URL"
+    password: true
   - name: MATRIX_PASSWORD
     description: "Matrix account password (alternative to MATRIX_ACCESS_TOKEN)"
     prompt: "Matrix password"

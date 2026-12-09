@@ -6,7 +6,10 @@ provider (Chronos) re-provisions/cancels. The built-in's no-op default means
 the default path is unchanged.
 """
 
+
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _fail_registration(job):

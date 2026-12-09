@@ -16,6 +16,7 @@ These tests pin the due-scan grace gate:
   - re-triggered  -> due again (the Run button still works)
 """
 
+
 import pytest
 from datetime import datetime, timedelta, timezone, UTC
 
@@ -25,6 +26,8 @@ from cron.jobs import (
     save_jobs,
     trigger_job,
 )
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 FIXED_NOW = datetime(2026, 6, 22, 12, 0, 0, tzinfo=UTC)
 

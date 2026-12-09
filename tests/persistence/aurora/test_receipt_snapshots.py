@@ -18,8 +18,8 @@ from persistence.aurora.coordination_cp.transaction import CoordinationClient, G
 from persistence.aurora.coordination_cp.transport import PhysicalTransport
 from persistence.core.context import ProfileScope
 from persistence.core.errors import CapabilityUnsupported, PersistenceError, StoreUnavailable
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
-from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.terminal import RESULT_PREFIX
 from tests.persistence.aurora import test_cp_bindings as contracts
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers

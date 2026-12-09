@@ -12,10 +12,13 @@ Covers two salvaged fixes:
   HERMES_CRON_MEDIA_SEND_TIMEOUT → cron.media_send_timeout_seconds → 300s.
 """
 
+
 import pytest
 
 from cron.scheduler_script import _DEFAULT_MEDIA_SEND_TIMEOUT, _get_media_send_timeout
 from cron.scheduler_delivery import _send_media_via_adapter
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 class TestMediaSendTimeoutResolution:

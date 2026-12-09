@@ -28,12 +28,12 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._state import repair as repair_module
-from persistence.sqlite._state import holders as holders_module
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.repair import repair_state_db_schema
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite._state import repair as repair_module
+from tests._fixtures.persistence_sqlite._state import holders as holders_module
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._state.repair import repair_state_db_schema
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def _make_wal_db(tmp_path: Path) -> Path:
@@ -276,7 +276,7 @@ def test_uninspectable_watched_identity_blocks_alias_before_sqlite(
         # swallow the error and report the database missing).
         frame = sys._getframe(1)
         if (str(path) == str(db) and not args and not kwargs
-                and frame.f_globals.get("__name__") == "persistence.sqlite._state.holders"):
+                and frame.f_globals.get("__name__") == "tests._fixtures.persistence_sqlite._state.holders"):
             raise PermissionError(errno.EACCES, "watched identity denied", path)
         if path == "/proc/4242/fd/7":
             return real_stat(db)

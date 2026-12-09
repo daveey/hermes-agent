@@ -17,7 +17,7 @@ def test_authority_stream_has_one_order_and_rejects_retired_callbacks(tmp_path, 
     state.mkdir()
     env = hermes_child_env(('PATH', 'SYSTEMROOT', 'LANG', 'TZ'))
     env.update(HOME=str(home), USERPROFILE=str(home), HERMES_HOME=str(state), PYTHONPATH=str(repo), STREAM_PROBE_MODE=mode)
-    result = subprocess.run([sys.executable, str(Path(__file__).parent / 'fixtures' / 'authority_stream_peer.py')],
+    result = subprocess.run([sys.executable, '-m', 'tests.fixtures.pytest_script', str(Path(__file__).parent / 'fixtures' / 'authority_stream_peer.py')],
                             cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=100, check=False)
     assert result.returncode == 0, result.stdout + '\n' + result.stderr
     receipt = json.loads((state / 'receipt.json').read_text())

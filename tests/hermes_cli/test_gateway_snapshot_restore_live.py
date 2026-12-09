@@ -53,7 +53,7 @@ def local_gateway(tmp_path, monkeypatch):
                    HERMES_STATE_DB_GUARD_BYPASS="1")
         log = (home / f"fixture-gateway-{len(children)}.log").open("w+", encoding="utf-8")
         logs.append(log)
-        process = subprocess.Popen([sys.executable, "-m", "gateway.run"], cwd=root, env=env,
+        process = subprocess.Popen([sys.executable, "-m", "tests.fixtures.pytest_gateway"], cwd=root, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         children.append(process)
         return process

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import pytest
 
-from hermes_cli import kanban_db
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 # These probe the kanban guard against the real root on purpose.
 pytestmark = pytest.mark.allow_real_home_io

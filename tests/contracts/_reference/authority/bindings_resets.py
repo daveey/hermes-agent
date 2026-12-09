@@ -190,7 +190,7 @@ class LineageWriteVerbs:
             return hand_off_conversations(meta, sessions, moved)
 
     def quarantine_receipt(self, *, epoch: int, session_id: SessionId, reason: str = "") -> bool:
-        from persistence.sqlite.authority._local import QUARANTINED_POLICY_PREFIX
+        from tests._fixtures.persistence_sqlite.authority._local import QUARANTINED_POLICY_PREFIX
         from .mutation_commands import VIEWER_CLOSE_PREFIX
         sid = str(session_id)
         state = self._state()

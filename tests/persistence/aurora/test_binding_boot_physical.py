@@ -11,10 +11,10 @@ from persistence.aurora._base import Context
 from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.authority._local import _BOOT_RECEIPTS_SQL
-from persistence.sqlite._schema_ddl import local_policy_target_expr
-from persistence.sqlite.conversation._store.local import POLICY_PREFIX
-from persistence.sqlite.conversation._store.retirement import VIEWER_CLOSE_PREFIX
+from tests._fixtures.persistence_sqlite.authority._local import _BOOT_RECEIPTS_SQL
+from tests._fixtures.persistence_sqlite._schema_ddl import local_policy_target_expr
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import VIEWER_CLOSE_PREFIX
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
 

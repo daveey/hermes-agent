@@ -94,7 +94,7 @@ async def test_a_cleanup_failure_after_the_delete_committed_is_not_a_500(api, ow
     files stay for the next sweep, but the finished delete answers 200."""
     _settle_text(api, owner, 'chat')
     planted = _plant(1)
-    monkeypatch.setattr('persistence.sqlite.authority._admission_media._history_mentions', _exploding(error))
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_media._history_mentions', _exploding(error))
     status, body = await _delete(api, 'chat')
     assert status == 200, body
     assert owner.persistence.sessions.get('chat') is None
@@ -125,7 +125,7 @@ def test_startup_recovery_continues_when_image_collection_fails(api, owner, monk
         api, session_id='queued', request_id='queued-turn',
         user_message='pending', conversation_history=[])
     _plant(1)
-    monkeypatch.setattr('persistence.sqlite.authority._admission_media._history_mentions', _exploding(error))
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_media._history_mentions', _exploding(error))
     scheduled = []
     monkeypatch.setattr(owner, '_schedule', lambda ref: scheduled.append(ref.session_id))
     recover_api_turns(api)
@@ -144,7 +144,7 @@ def test_startup_image_collection_never_blocks_recovery(api, owner, monkeypatch)
                    user_message='pending', conversation_history=[])
     planted = _plant(3)
     release, entered = threading.Event(), threading.Event()
-    from persistence.sqlite.authority import _admission_media
+    from tests._fixtures.persistence_sqlite.authority import _admission_media
     real = _admission_media._history_mentions
 
     def slow_scan(conn, references, after_id=0):
@@ -178,7 +178,7 @@ async def test_profile_retirement_waits_for_its_startup_image_sweep(api, owner, 
     from gateway.session_api_turn import recover_authority_api_turns
     planted = _plant(2)
     release, entered = threading.Event(), threading.Event()
-    from persistence.sqlite.authority import _admission_media
+    from tests._fixtures.persistence_sqlite.authority import _admission_media
     real = _admission_media._history_mentions
 
     def slow_scan(conn, references, after_id=0):

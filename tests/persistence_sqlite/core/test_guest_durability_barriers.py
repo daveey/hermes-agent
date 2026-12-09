@@ -11,7 +11,7 @@ import sqlite3
 
 import pytest
 
-from sqlite_support import apply_durability_barriers
+from tests._fixtures.sqlite_support import apply_durability_barriers
 
 
 def _config(monkeypatch, database_section):

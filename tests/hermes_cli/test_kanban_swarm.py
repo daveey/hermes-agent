@@ -1,8 +1,9 @@
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli.kanban_swarm import (
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite.kanban_swarm import (
     SwarmWorkerSpec,
     create_swarm,
     latest_blackboard,
@@ -88,7 +89,7 @@ def test_create_swarm_graph_is_atomic_and_rolls_back_partial_build(
         assert reader.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
 
         monkeypatch.setattr(kb, "create_task", original_create)
-        import hermes_cli.kanban_swarm as ks
+        import tests._fixtures.kanban_sqlite.kanban_swarm as ks
 
         original_activate = ks._activate_root_inline
         monkeypatch.setattr(

@@ -47,11 +47,11 @@ def frozen(monkeypatch):
     import time
 
     import agent.message_metadata
-    from persistence.sqlite.conversation._store import messages, rules
+    from persistence.conversation import message_rules as rules
 
     monkeypatch.setattr(time, "time", lambda: NOW)
     UIDS.next = 1
-    for module in (agent.message_metadata, rules, messages):
+    for module in (agent.message_metadata, rules):
         monkeypatch.setattr(module, "mint_uid", UIDS)
     return NOW
 
@@ -135,7 +135,7 @@ def crash_child(path: str, scope_name: str, epoch: int, operation: str, signal: 
     receipt insert, after signalling the parent."""
     import threading
 
-    from persistence.sqlite import SQLiteBackend
+    from tests._fixtures.persistence_sqlite import SQLiteBackend
     from tests.contracts._scopes import profile_scope
 
     scope = profile_scope(scope_name)

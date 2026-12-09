@@ -11,7 +11,7 @@ import base64
 import math
 import re
 
-from ...sqlite.authority._local import receipt_of
+from persistence.authority.receipt_codec import receipt_of
 from .._worker_graph_rows import bad
 from .original_compression import CompressionCut
 

@@ -14,7 +14,7 @@ from gateway.control_socket import GatewayControlServer
 from storage_user_copy import error_type_name
 from gateway.parked_route_refusal import ParkedProfileRefusal
 from persistence.core.errors import AuthorityRefusal, FenceStale, StaleFenceKind, UnknownExecution
-from persistence.sqlite._backend import translated
+from tests._fixtures.persistence_sqlite._backend import translated
 
 
 def _translated(error):

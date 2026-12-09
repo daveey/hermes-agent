@@ -1,4 +1,5 @@
 """A cron run whose every tool call was refused is booked as a failure (#135544)."""
+
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -6,6 +7,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from cron import scheduler as s
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 _TERMINAL_DENIED = json.dumps({"output": "", "exit_code": -1, "status": "blocked",
                                "error": "BLOCKED: Command flagged as dangerous"})

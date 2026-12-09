@@ -6,9 +6,9 @@ from contextlib import contextmanager
 
 import pytest
 
-from persistence.sqlite.conversation._store import portability as store_portability
-from persistence.sqlite.conversation._store import session_list as store_session_list
-from persistence.sqlite.conversation._store.compression import (
+from tests._fixtures.persistence_sqlite.conversation._store import portability as store_portability
+from tests._fixtures.persistence_sqlite.conversation._store import session_list as store_session_list
+from tests._fixtures.persistence_sqlite.conversation._store.compression import (
     _is_compression_child_row,
     _publish_child_session_row,
     publish_compression_child,
@@ -16,8 +16,8 @@ from persistence.sqlite.conversation._store.compression import (
     get_compression_tip,
     stamp_legacy_compression_chains,
 )
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session,
     get_session,
     list_sessions_rich,
@@ -312,7 +312,7 @@ class TestCompressionChainProjection:
         ``_COMPRESSION_LINEAGE_CTE``. Resuming a reset fork of a compression-ended parent must
         re-key only the fork: the CTE has to stop at the reset child exactly like
         ``get_compression_lineage`` does, or the real lineage's ancestors land on the fork's peer."""
-        from persistence.sqlite.gateway import _routes as gateway_mod
+        from tests._fixtures.persistence_sqlite.gateway import _routes as gateway_mod
 
         t0 = time.time() - 3600
         create_session(db, "root", "cli")

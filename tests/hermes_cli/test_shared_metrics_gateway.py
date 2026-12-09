@@ -121,7 +121,6 @@ def test_every_gateway_adapter_platform_is_named_and_accepted_by_contract_and_sc
 def test_a_platform_that_left_core_is_named_by_its_catalog_entry(tmp_path, monkeypatch, platform):
     """A moved platform's catalog entry is published before core drops it: the migrated plugin is then named by
     that entry, and a row an older release saved naming the platform still packages unchanged."""
-    from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
     home = tmp_path / ".hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -138,3 +137,11 @@ def test_a_platform_that_left_core_is_named_by_its_catalog_entry(tmp_path, monke
     finally:
         undo()
         catalog._catalog_platform_owner.cache_clear()
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

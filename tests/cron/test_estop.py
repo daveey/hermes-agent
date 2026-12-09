@@ -12,12 +12,15 @@ Ported from: gastownhall/gastown estop.go (MIT); related prior art: #26778
 
 from __future__ import annotations
 
+
 import argparse
 import json
 
 import pytest
 
 from agent import estop
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

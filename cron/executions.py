@@ -10,18 +10,20 @@ from __future__ import annotations
 import logging
 import math
 import os
-import sqlite3
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Iterator, Optional
 
+from cron.storage import connect_primary, transaction
+from cron.storage.connection import Connection
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM
+from persistence.core.errors import PersistenceError
 from hermes_cli.observability.shared_metrics_gateway import record_cron_finish
 
 logger = logging.getLogger(__name__)
@@ -37,136 +39,36 @@ LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
 # ``cancelled``: an operator stopped the run (``hermes cron cancel``, removing the job mid-run).
 # ``missed``: never started — one row books every occurrence the scheduler skipped past.
 _TERMINAL_STATES = ("completed", "failed", "unknown", "cancelled", "missed")
-_STATUS_CHECK = "('claimed','running','completed','failed','unknown','cancelled','missed')"
 # Outcomes the attempt's own firer booked: receipt recovery, the external-worker waiter and the
 # dead-owner sweep must treat these as final, never replay or re-book them.
 FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled"})
-# Every write on this file waits out another writer this long before raising ``database is
-# locked``. The gateway and each restart-safe worker share the file, and a burst of synchronous
-# commits can hold the lock past ``open_db``'s 5 s default: the dispatch receipt then failed (the
-# occurrence was not run that tick) and a finished run's receipt was booked ``failed``. One
-# adoption grace, so gateway writes get the same budget as the worker's adoption retry.
-LEDGER_BUSY_TIMEOUT_MS = int(HANDOFF_ADOPTION_GRACE_SECONDS * 1000)
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
 
 
 # --- executions ledger --------------------------------------------------------------------------
 
-def _connect() -> sqlite3.Connection:
-    # Late imports: a scheduler daemon that outlives an on-disk upgrade already has the OLD
-    # ``hermes_cli.sqlite_util`` / ``cron.jobs`` cached, so new names must be resolved at call time,
-    # not at import time (the guarantee cron/ledger.py used to carry, see e24c8499).
-    from cron.jobs import _ensure_cron_dir
-    from hermes_cli.sqlite_util import open_db
-
-    path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
-    from cron.storage import connect_primary
-
-    from cron.storage.fence import constructor
-
-    with constructor(path):
-        primary = connect_primary(path)
-        if primary is not None:
-            return primary
-        _ensure_cron_dir(path.parent)
-        return open_db(path, db_label="cron/executions.db", busy_timeout_ms=LEDGER_BUSY_TIMEOUT_MS,
-                       synchronous_full=True, initialize=_initialize_schema)
-
-
-def _initialize_schema(conn: sqlite3.Connection) -> None:
-    from hermes_cli.sqlite_util import add_column_if_missing
-
-    conn.execute(
-        f"""CREATE TABLE IF NOT EXISTS executions (
-             id TEXT PRIMARY KEY,
-             job_id TEXT NOT NULL,
-             source TEXT NOT NULL,
-             process_id TEXT NOT NULL,
-             pid INTEGER NOT NULL,
-             process_started_at INTEGER,
-             status TEXT NOT NULL CHECK(status IN
-               {_STATUS_CHECK}),
-             handoff_pending INTEGER NOT NULL DEFAULT 0,
-             handoff_started_at REAL,
-             claimed_at TEXT NOT NULL,
-             started_at TEXT,
-             finished_at TEXT,
-             error TEXT
-           )"""
-    )
-    _widen_status_check(conn)
-    add_column_if_missing(
-        conn, "executions", "handoff_pending",
-        "handoff_pending INTEGER NOT NULL DEFAULT 0",
-    )
-    add_column_if_missing(
-        conn, "executions", "handoff_started_at", "handoff_started_at REAL"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_executions_job_claimed "
-        "ON executions(job_id, claimed_at DESC, id DESC)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_executions_status_claimed "
-        "ON executions(status, claimed_at DESC, id DESC)"
-    )
-    add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
-    add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
-    add_column_if_missing(conn, "executions", "progress_at", "progress_at TEXT")
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_executions_occurrence "
-        "ON executions(job_id, scheduled_instant) WHERE status='completed'"
-    )
-
-
-def _widen_status_check(conn: sqlite3.Connection) -> None:
-    """Rebuild a ledger created before ``cancelled``/``missed`` existed: SQLite cannot alter a
-    CHECK constraint in place. Copies every column the old table has; runs once per file, and
-    re-reads the schema under the write lock so two processes opening it together rebuild once."""
-    def current_sql() -> Optional[str]:
-        row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='executions'").fetchone()
-        return row[0] if row is not None else None
-
-    if "'missed'" in (current_sql() or "'missed'"):
-        return
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        old_sql = current_sql() or "'missed'"
-        if "'missed'" not in old_sql:
-            columns = ", ".join(r[1] for r in conn.execute("PRAGMA table_info(executions)"))
-            conn.execute("ALTER TABLE executions RENAME TO executions_pre_widen")
-            conn.execute(old_sql.replace("'unknown')", "'unknown','cancelled','missed')", 1))
-            conn.execute(
-                f"INSERT INTO executions ({columns}) SELECT {columns} FROM executions_pre_widen")
-            conn.execute("DROP TABLE executions_pre_widen")
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
+def _connect() -> Connection:
+    return connect_primary(EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db"))
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
-    from hermes_cli.sqlite_util import transaction
-
+def _transaction() -> Iterator[Connection]:
     with _lock, transaction(_connect()) as conn:
         yield conn
 
 
-def _run_batch(conn: sqlite3.Connection, statements, *, read_only: bool = False):
+def _run_batch(conn: Connection, statements, *, read_only: bool = False):
     from cron.storage import run_batch
 
     return run_batch(conn, statements, read_only=read_only)
 
 
-def _run_one(conn: sqlite3.Connection, sql: str, parameters=(), *, read_only: bool = False):
+def _run_one(conn: Connection, sql: str, parameters=(), *, read_only: bool = False):
     return _run_batch(conn, [(sql, parameters)], read_only=read_only)[0]
 
 
-def _fetch(conn: sqlite3.Connection, execution_id: str) -> Optional[dict[str, Any]]:
+def _fetch(conn: Connection, execution_id: str) -> Optional[dict[str, Any]]:
     row = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
     return dict(row) if row is not None else None
 
@@ -272,7 +174,7 @@ def _prune_statement() -> tuple[str, tuple[int]]:
     )
 
 
-def _prune_unlocked(conn: sqlite3.Connection) -> None:
+def _prune_unlocked(conn: Connection) -> None:
     sql, params = _prune_statement()
     conn.execute(sql, params)
 
@@ -577,7 +479,7 @@ def settle_unstarted_execution(execution_id: str, job_id: str, error: str) -> No
     so a ledger write cannot mask the failure the caller logs or re-raises."""
     try:
         finish_execution(execution_id, success=False, error=error)
-    except (sqlite3.Error, OSError) as record_err:
+    except (PersistenceError, OSError) as record_err:
         logger.error("Job '%s': failed to close execution receipt %s (%s): %s",
                      job_id, execution_id, error, record_err)
 

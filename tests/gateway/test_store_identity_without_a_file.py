@@ -52,7 +52,7 @@ def test_setting_the_journal_mode_refuses_a_store_without_a_file(no_store_file, 
     from types import SimpleNamespace
     from hermes_cli.sessions_cmd_journal_mode import cmd_set_journal_mode
     assert cmd_set_journal_mode(SimpleNamespace(mode="wal", db=None, force=False)) == 1
-    assert "needs a file-backed session store" in capsys.readouterr().out
+    assert "journal conversion is retired" in capsys.readouterr().out
 
 
 def test_the_runner_keeps_one_handle_per_profile_without_a_store_file(tmp_path, monkeypatch, no_store_file):

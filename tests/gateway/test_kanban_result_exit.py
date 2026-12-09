@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway import session_kanban
-from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import connect_closing
+from tests._fixtures.kanban_sqlite import session_kanban
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite.kanban_db_connect import connect_closing
 
 
 def _bound_claim(tmp_path, monkeypatch):
@@ -95,7 +95,10 @@ def test_managed_result_redacts_the_reply_the_worker_log_quotes(tmp_path, monkey
 
 
 _PEM_LINE = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7Zq1W3e"
-_PEM = "-----BEGIN PRIVATE KEY-----\n" + "\n".join([_PEM_LINE] * 12) + "\n-----END PRIVATE KEY-----"
+# Synthetic repeated body, not a usable private key. Build delimiters at runtime
+# so source transport redaction cannot replace the fixture with its expected output.
+_PEM = ("-----" + "BEGIN PRIVATE KEY" + "-----\n" + (_PEM_LINE + "\n") * 12
+        + "-----" + "END PRIVATE KEY" + "-----")
 _TOKEN_TAIL = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 
@@ -119,3 +122,7 @@ def test_managed_result_redacts_secrets_straddling_the_tail_cut(tmp_path, monkey
     output = session_kanban.worker_result(path, context)["last_output"]
     assert len(output) <= 500
     assert leaked not in output
+
+
+from tests._fixtures import kanban_sqlite as kanban_oracle
+local_kanban_oracle = kanban_oracle.local_kanban_oracle

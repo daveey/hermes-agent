@@ -2,6 +2,7 @@
 read (#116213): "No Codex credentials stored" from a gateway whose home differs from the shell that
 works is otherwise indistinguishable from a genuine login gap."""
 
+
 import json
 import re
 
@@ -9,6 +10,8 @@ import pytest
 
 from cron.scheduler_preflight import _preflight_check_provider_key
 from cron.scheduler_provider import _profile_cron_scope
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 JOB = {"id": "7a6ae427c1d8", "name": "radar", "provider": "openai-codex", "model": "gpt-5.6-sol"}
 

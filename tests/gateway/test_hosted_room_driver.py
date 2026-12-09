@@ -111,8 +111,11 @@ def _admit(db, identity, clock, *, payload=None):
 
 
 def _open_driver_schema(home: str) -> int:
-    with open_persistence(profile_scope(home=Path(home))) as store:
-        return len(driver.list_tasks(store, room_id="room-1", placement="profile"))
+    from tests.fixtures.pytest_process import call_fixture
+    def read():
+        with open_persistence(profile_scope(home=Path(home))) as store:
+            return len(driver.list_tasks(store, room_id="room-1", placement="profile"))
+    return call_fixture(read)
 
 
 def test_two_contenders_have_one_winner(db):

@@ -11,8 +11,8 @@ import time
 
 import pytest
 
-from persistence.sqlite.conversation._store.sessions import create_session
-from persistence.sqlite.gateway._delivery_ledger import _ensure_obligations_table
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.gateway._delivery_ledger import _ensure_obligations_table
 
 
 @pytest.fixture

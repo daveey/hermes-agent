@@ -5,6 +5,7 @@ the run. Another process (a restart-safe worker, a second profile's ticker) hold
 write lock past SQLite's 5 s default used to fail those writes: the due occurrence was not run
 that tick, and a run that had succeeded was booked ``failed: database is locked``.
 """
+
 import shlex
 import sqlite3
 import threading
@@ -16,6 +17,8 @@ import cron.executions as E
 import cron.jobs as J
 import cron.scheduler as S
 from cron import scheduler_authority
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 # Past open_db's 5 s default busy timeout even after the run's own wrap-up, inside the ledger's 30 s.
 _HOLD_SECONDS = 12.0

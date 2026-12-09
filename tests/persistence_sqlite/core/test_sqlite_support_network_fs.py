@@ -17,8 +17,8 @@ import sqlite3
 import pytest
 
 import hermes_yaml as yaml
-import sqlite_support
-from sqlite_support import apply_wal_with_fallback
+from tests._fixtures import sqlite_support
+from tests._fixtures.sqlite_support import apply_wal_with_fallback
 
 
 def _detect_network_fs(directory, mountinfo_path):

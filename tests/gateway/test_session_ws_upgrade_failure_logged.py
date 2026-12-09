@@ -30,8 +30,8 @@ _BROKEN_OWNER = textwrap.dedent('''
             raise NameError("name 'Path' is not defined")
         raise AttributeError(name)
     ws.__getattr__ = __getattr__
-    sys.argv = ['gateway.run']
-    runpy.run_module('gateway.run', run_name='__main__', alter_sys=True)
+    sys.argv = ['tests.fixtures.pytest_gateway']
+    runpy.run_module('tests.fixtures.pytest_gateway', run_name='__main__', alter_sys=True)
 ''')
 
 # An external cron worker's agent turn (no owner in-process), then a managed worker's persistence call.

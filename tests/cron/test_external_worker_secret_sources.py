@@ -8,9 +8,12 @@ worker loads the OWNING profile's plugins, not the launch profile's.
 """
 from __future__ import annotations
 
+
 import json
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 STUB_PLUGIN_INIT = '''
 from agent.secret_sources.base import SECRET_SOURCE_API_VERSION, FetchResult, SecretSource

@@ -5,11 +5,14 @@ Both ticker loops (single-profile and multiplex) must schedule tick k at
 overruns the interval must re-baseline rather than fire a burst of zero-length waits.
 Behaviour contract per ``cron/AGENTS.md``: loose bounds on a virtual clock, no sleeping.
 """
+
 from unittest.mock import patch
 
 import pytest
 
 import cron.scheduler_provider as sp
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 INTERVAL = 60.0
 

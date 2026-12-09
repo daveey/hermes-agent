@@ -5,8 +5,8 @@ import json
 
 from agent.context_compressor import SUMMARY_PREFIX
 from persistence_assembly import open_persistence, profile_scope
-from persistence.sqlite.conversation._store.messages import _row_to_message_dict
-from persistence.sqlite.conversation._store.stored_reads import transcript_handoff_rows
+from persistence.conversation.transcript.rows import _row_to_message_dict
+from tests._fixtures.persistence_sqlite.conversation._store.stored_reads import transcript_handoff_rows
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 

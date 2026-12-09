@@ -4,6 +4,7 @@ never holds a lock the owner loop takes, a replacement is bound to the admission
 only interactive local producers are offered (or served) either verb."""
 import asyncio
 import sqlite3
+from persistence.core.errors import StoreUnavailable
 import threading
 import time
 
@@ -308,7 +309,7 @@ async def test_a_steer_write_that_committed_but_reported_failure_is_still_settle
 
     def committed_then_failed(*args, **kwargs):
         original(*args, **kwargs)
-        raise sqlite3.OperationalError('disk I/O error')
+        raise StoreUnavailable('disk I/O error')
     monkeypatch.setattr(authority.persistence.admissions, 'steer', committed_then_failed)
     with db:
         await _submit(authority, 'running')

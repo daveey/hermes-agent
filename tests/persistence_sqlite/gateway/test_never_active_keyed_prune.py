@@ -15,7 +15,7 @@ import time
 
 import pytest
 
-from persistence.sqlite.conversation._store.sessions import get_session
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import get_session
 from tests.contracts._scopes import MEDIA_ROOT
 
 DAY = 86400.0

@@ -7,7 +7,7 @@ pin/archive/rename got ``permission_denied`` and the read-only mount ``not_found
 import json
 
 from persistence.authority import runtime as rt
-from persistence.sqlite.authority._binding_history import BINDING_PREFIX
+from persistence.authority.metadata_keys import BINDING_PREFIX
 from session_rules.legacy_local import bindings_agree, binding_names
 from tests.fixtures.storage_seed import seed_session
 

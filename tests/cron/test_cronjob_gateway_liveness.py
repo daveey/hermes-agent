@@ -18,6 +18,7 @@ Contract pinned here:
 
 from __future__ import annotations
 
+
 import json
 
 import pytest
@@ -144,6 +145,8 @@ class TestListSurfacesGatewayLiveness:
 # ---------------------------------------------------------------------------
 
 from contextlib import ExitStack
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 class _LivenessPatches:
     """Context manager patching the provider/gateway-pid probes.

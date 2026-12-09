@@ -27,6 +27,7 @@ from cron.jobs import (
     _hermes_now,
 )
 
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 # =========================================================================
 # parse_duration
@@ -39,7 +40,6 @@ class TestParseDuration:
         assert parse_duration("5mins") == 5
         assert parse_duration("10minute") == 10
         assert parse_duration("120minutes") == 120
-
 
     def test_bare_units_default_to_one(self):
         assert parse_duration("hour") == 60

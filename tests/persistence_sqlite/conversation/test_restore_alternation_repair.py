@@ -13,8 +13,8 @@ export consumers (trace upload, context guard) read the transcript as-is.
 
 import pytest
 
-from persistence.sqlite.conversation._store.messages import append_message, get_messages_as_conversation
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages_as_conversation
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 @pytest.fixture()

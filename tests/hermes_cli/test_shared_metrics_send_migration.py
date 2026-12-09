@@ -13,7 +13,6 @@ import sqlite3
 
 import pytest
 
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
 SEND_COLUMNS = {
     "sent_at",
@@ -211,3 +210,12 @@ class TestUpgradeFromPreSendDatabase:
         finally:
             connection.close()
         assert rows == []
+
+import pytest
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

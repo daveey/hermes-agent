@@ -16,6 +16,7 @@ from pathlib import Path
 from tests.gateway.fixtures.local_recovery_probe import child_env
 from tests.gateway.test_normal_runtime_boot import control
 from tests.waiting import wait_until
+from tests.nix.test_packaged_startup_cp import fixture_module
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -105,7 +106,15 @@ def live_gateway(tmp_path: Path, *, webapp: bool = True, webapp_host: str | None
     if prepare is not None:
         prepare(home, env)
     log_path = tmp_path / "gateway.log"
-    with log_path.open("w+") as log:
+    with fixture_module().startup_cp(home) as cp, log_path.open("w+") as log:
+        env.update(cp.env)
+        profiles = sorted(path for path in (home / 'profiles').glob('*') if path.is_dir())
+        for index, target in enumerate((home, *profiles)):
+            initialized = subprocess.run([sys.executable, '-m', 'hermes_cli.direct_cutover', 'initialize',
+                '--home', str(target), '--root-home', str(home),
+                '--evidence', str(tmp_path / f'cp-evidence-{index}')],
+                cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=30, check=False)
+            assert initialized.returncode == 0, initialized.stdout + initialized.stderr
         process = subprocess.Popen([sys.executable, "-m", "gateway.run"], cwd=REPO_ROOT, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:

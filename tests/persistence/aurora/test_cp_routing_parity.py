@@ -5,7 +5,7 @@ These nominal cases are now GREEN. Boundary/depth and complete constructor
 acceptance remain separate gates; this file is not whole-primary acceptance.
 """
 import pytest
-from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
+from persistence.authority.metadata_keys import RETIRED_PREFIX
 from tests.persistence.aurora import test_cp_routing as routing
 
 isolated_cp = routing.isolated_cp

@@ -160,6 +160,12 @@ async def _revoked(url, grant, timeout=60):
     await asyncio.to_thread(wait_until, revoked, timeout=timeout, interval=.25, what="grant revocation")
 
 
+def _run_rows(home):
+    from tests.gateway.durable_api_fixture import FileDocument
+    assert not (home / 'runs_idempotency.db').exists()
+    return FileDocument(home, 'api.runs.v1', {'rows': []}).run(lambda state: state['rows'], write=False)
+
+
 def _owed(home):
     with sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True) as db:
         return db.execute('SELECT room_id, member_id FROM hosted_room_owed_revokes').fetchall()
@@ -245,8 +251,8 @@ def test_peer_member_on_another_gateway_joins_replies_stops_recovers_and_is_revo
             assert len(g.target_model.requests) == 1 and 'PEER_PROOF' in _last_user_text(g.target_model.requests[0])
             # The member's gateway ran it as a room run: POST /v1/runs under the room's idempotency
             # key, kept in its Runs store and admitted as an ordinary API turn there.
-            with sqlite3.connect(f'file:{g.target / "runs_idempotency.db"}?mode=ro', uri=True) as db:
-                (key, run_id), = db.execute('SELECT idempotency_key, run_id FROM run_idempotency').fetchall()
+            [row] = _run_rows(g.target)
+            key, run_id = row['key'], row['run_id']
             assert key.startswith('room:dtask:') and key.endswith(':1'), key
             with sqlite3.connect(f'file:{g.target / "state.db"}?mode=ro', uri=True) as db:
                 assert db.execute("SELECT status FROM session_admissions WHERE principal_id='api' "
@@ -411,8 +417,8 @@ def test_a_lost_admission_reply_never_runs_the_peer_turn_twice(gateways):
             assert g.relay.admissions == 1 and g.relay.replay_refused.is_set()
             assert not await _events(home_ws, 'turn.failed', count=0)
             assert sum('LOST_REPLY_PROOF' in _last_user_text(r) for r in g.target_model.requests) == 1
-            with sqlite3.connect(f'file:{g.target / "runs_idempotency.db"}?mode=ro', uri=True) as db:
-                (key,), = db.execute('SELECT idempotency_key FROM run_idempotency').fetchall()
+            [row] = _run_rows(g.target)
+            key = row['key']
             assert key.startswith('room:dtask:') and key.endswith(':1'), key
 
     with daemon(g.root, g.target, g.target_env, barrier=False) as (_, target_desc):

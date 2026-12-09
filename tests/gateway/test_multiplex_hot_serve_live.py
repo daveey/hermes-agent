@@ -104,7 +104,7 @@ def start_daemon(mux, timeout=90, *, extra_args=()):
     matcher (``gateway.status.looks_like_gateway_command_line``) is what the CLI's liveness probes
     apply to the recorded PID, so the fixture must spawn a recognisable launcher."""
     log = mux['log'].open('a+', encoding='utf-8', errors='replace')
-    proc = subprocess.Popen([sys.executable, '-m', 'hermes_cli.main', 'gateway', 'run', '--quiet', *extra_args], cwd=ROOT,
+    proc = subprocess.Popen([sys.executable, '-m', 'tests.fixtures.pytest_module', 'hermes_cli.main', 'gateway', 'run', '--quiet', *extra_args], cwd=ROOT,
                             env=mux['env'], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     desc = {}
     deadline = time.monotonic() + timeout
@@ -239,7 +239,7 @@ def test_named_profile_ensure_during_multiplexer_downtime_starts_the_multiplexer
     stop(proc)
     assert recorded_served(root) == ['default', 'boot']
     try:
-        ensured = subprocess.run([sys.executable, '-m', 'hermes_cli.main', '-p', 'boot', 'gateway', 'ensure',
+        ensured = subprocess.run([sys.executable, '-m', 'tests.fixtures.pytest_gateway_client', 'hermes_cli.main', '-p', 'boot', 'gateway', 'ensure',
                                   '--json', '--timeout', '90'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False)
         payload = json.loads(ensured.stdout.strip().splitlines()[-1])
         assert payload['state'] == 'ready', (payload, ensured.stderr)

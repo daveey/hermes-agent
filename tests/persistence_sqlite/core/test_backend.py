@@ -17,10 +17,10 @@ from persistence import (
     CorruptStoreError, MalformedSchema, PermanentStoreError, ProfileScope, SearchIndexCorrupt, StoreContention,
     StoreQuarantined, StoreReplaced, StoreUnavailable, TransientStoreError,
 )
-from persistence.sqlite import SQLiteBackend, translated
-from persistence.sqlite import _registry
+from tests._fixtures.persistence_sqlite import SQLiteBackend, translated
+from tests._fixtures.persistence_sqlite import _registry
 from hermes_constants import get_hermes_home
-from persistence.sqlite._state.errors import StateDbCorruptError, StateDbReplacedError
+from tests._fixtures.persistence_sqlite._state.errors import StateDbCorruptError, StateDbReplacedError
 from tests.persistence_sqlite.conftest import store_for
 
 

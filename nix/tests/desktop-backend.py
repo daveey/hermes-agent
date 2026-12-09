@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 
+from aurora_cp import startup_cp
+
 
 def _processes_under(home: Path) -> list[int]:
     """PIDs whose environment or cwd binds them to this throwaway HOME (Linux /proc)."""
@@ -27,7 +29,7 @@ def _processes_under(home: Path) -> list[int]:
 
 
 desktop, expected = sys.argv[1:]
-with tempfile.TemporaryDirectory(prefix="hermes-desktop-backend-") as temporary:
+with tempfile.TemporaryDirectory(prefix="hermes-desktop-backend-") as temporary, contextlib.ExitStack() as stack:
     home = Path(temporary)
     hermes_home = home / ".hermes"
     legacy = hermes_home / "hermes-agent"
@@ -53,6 +55,7 @@ with tempfile.TemporaryDirectory(prefix="hermes-desktop-backend-") as temporary:
         "PATH": os.environ["PATH"],
         "HOME": str(home),
         "HERMES_HOME": str(hermes_home),
+        "HERMES_DISABLE_LAZY_INSTALLS": "1",
         "HERMES_DESKTOP_USER_DATA_DIR": str(home / "electron"),
         "XDG_RUNTIME_DIR": str(runtime),
         "XDG_CONFIG_HOME": str(home / ".config"),
@@ -63,6 +66,17 @@ with tempfile.TemporaryDirectory(prefix="hermes-desktop-backend-") as temporary:
         "LANG": "C.UTF-8",
         "TZ": "UTC",
     }
+    cp = stack.enter_context(startup_cp(hermes_home))
+    # The transport consumes explicit process settings; the file also enrolls
+    # home-scoped clients. Both point only at this owned loopback test server.
+    env.update(cp.env)
+    initialized = subprocess.run(
+        [sys.executable, "-m", "hermes_cli.direct_cutover", "initialize",
+         "--home", str(hermes_home), "--root-home", str(hermes_home),
+         "--evidence", str(home / "enrollment-evidence")],
+        cwd=home, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert initialized.returncode == 0, initialized.stdout + initialized.stderr
     log_path = home / "desktop-output.log"
     with log_path.open("w") as log:
         child = subprocess.Popen(
@@ -83,6 +97,8 @@ with tempfile.TemporaryDirectory(prefix="hermes-desktop-backend-") as temporary:
                 # readiness is Desktop's own attach line, not a spawned `hermes serve` sentinel.
                 if "[backend] Hermes gateway is ready" in output:
                     assert f"[backend] using existing Hermes CLI at {expected}" in output, output
+                    assert cp.calls, "Packaged gateway did not contact its test control plane"
+                    assert not cp.unhandled, cp.unhandled
                     print("PASS: packaged desktop selected its pinned backend over the mutable install")
                     break
                 time.sleep(0.1)

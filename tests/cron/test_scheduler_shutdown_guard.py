@@ -15,7 +15,12 @@ sites so they skip gracefully with a warning instead of raising.
 
 from __future__ import annotations
 
+import pytest
+
+
 from unittest.mock import AsyncMock, MagicMock, patch
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 class TestInterpreterShuttingDownHelper:
 

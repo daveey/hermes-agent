@@ -435,7 +435,7 @@ def _multiplexing_daemon(tmp_path, names):
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(REPO),
                PYTHONUNBUFFERED="1")
     with (tmp_path / "gateway.log").open("w+") as log:
-        process = subprocess.Popen([sys.executable, "-m", "gateway.run"], cwd=REPO, env=env,
+        process = subprocess.Popen([sys.executable, "-m", "tests.fixtures.pytest_gateway"], cwd=REPO, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline, descriptor = time.monotonic() + 60, {}

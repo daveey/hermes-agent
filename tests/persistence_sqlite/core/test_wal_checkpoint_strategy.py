@@ -12,10 +12,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from persistence.sqlite import _registry
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.admin import SQLiteStoreAdmin
-from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
+from tests._fixtures.persistence_sqlite import _registry
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite.admin._maintenance import _FtsStorageOptimizer
 
 
 class TrackingConnection:

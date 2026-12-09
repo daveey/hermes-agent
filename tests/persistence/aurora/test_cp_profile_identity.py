@@ -17,7 +17,7 @@ from persistence.aurora.coordination_cp.profile_identity import CPProfileIdentit
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, Owner
 from persistence.core.errors import PermanentStoreError, PersistenceError
 from persistence.housekeeping.profile_identity import ProfileIdentityCollision, ProfilePurgeCounts, ProfileRekeyCounts
-from persistence.sqlite.conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
+from persistence.authority.metadata_keys import API_BINDING_PREFIX, POLICY_PREFIX
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
 

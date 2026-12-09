@@ -8,6 +8,7 @@ connector declined it ("target is not an approved destination for this connectio
 origin already holds the user, exactly as it holds ``scope_id`` for scoped chats.
 """
 
+
 import asyncio
 import threading
 
@@ -16,6 +17,8 @@ import pytest
 import cron.scheduler_delivery as sd
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.base import SendResult
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 DM_USER = "861704526"
 

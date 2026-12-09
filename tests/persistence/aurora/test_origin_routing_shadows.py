@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from persistence.aurora._routing import AuroraRouting
+from tests.persistence.aurora.legacy._routing import AuroraRouting
 from persistence.core.errors import PersistenceError
 from tests.persistence.aurora import test_origin_source as helpers
 

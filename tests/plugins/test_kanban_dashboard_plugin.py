@@ -18,11 +18,12 @@ import time
 from pathlib import Path
 
 import pytest
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -31,7 +32,7 @@ from hermes_cli import kanban_db_connect as kbc
 def _load_plugin_router():
     """Dynamically load plugins/kanban/dashboard/plugin_api.py and return its router."""
     repo_root = Path(__file__).resolve().parents[2]
-    plugin_file = repo_root / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
+    plugin_file = repo_root / "tests" / "_fixtures" / "kanban_sqlite" / "plugin_api.py"
     assert plugin_file.exists(), f"plugin file missing: {plugin_file}"
 
     spec = importlib.util.spec_from_file_location(
@@ -670,7 +671,7 @@ def test_bulk_status_done_forwards_completion_summary(client):
             assert task.status == "done"
             assert task.result == "DECIDED: ship it"
             assert run.summary == "DECIDED: ship it"
-            assert run.metadata == {"source": "dashboard", "held_out": kb._held_out_for_card(tid)}
+            assert run.metadata == {"source": "dashboard"}
     finally:
         conn.close()
 
@@ -838,8 +839,8 @@ def test_event_dict_includes_run_id(client):
     """GET /tasks/:id returns events with run_id populated."""
     r = client.post("/api/plugins/kanban/tasks", json={"title": "e", "assignee": "worker"})
     tid = r.json()["task"]["id"]
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
+    from tests._fixtures.kanban_sqlite import kanban_db as kb
+    from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
     conn = kbc.connect()
     try:
         kb.claim_task(conn, tid)

@@ -13,6 +13,7 @@ the chain at both points. Drives the real ``run_job`` with AIAgent and
 ``resolve_runtime_provider`` mocked.
 """
 
+
 import asyncio
 import json
 from types import SimpleNamespace
@@ -24,6 +25,8 @@ from cron import scheduler
 from cron.scheduler import _CronJobConfig, _resolve_job_runtime
 from hermes_cli.auth import AuthError
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _run_owned_job(job, tmp_path):

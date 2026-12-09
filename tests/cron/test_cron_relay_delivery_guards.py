@@ -16,6 +16,7 @@ Two related defects on relay-fronted Slack deployments:
    would have delivered it. Preflight must consult the relay's fronted set.
 """
 
+
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,6 +25,8 @@ from cron import scheduler as sched
 from cron import scheduler_delivery as sched_delivery
 from cron.scheduler_preflight import _preflight_check_delivery
 from cron.scheduler_delivery import _resolve_single_delivery_target, cron_delivery_targets
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _slack_home(monkeypatch, chat_id="D0BJTDCSR7C", thread_id=None):

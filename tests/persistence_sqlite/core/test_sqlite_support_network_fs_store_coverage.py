@@ -8,7 +8,7 @@ import sqlite3
 
 import pytest
 
-import sqlite_support
+from tests._fixtures import sqlite_support
 
 
 @pytest.fixture()
@@ -37,7 +37,7 @@ def test_open_db_stores_on_network_fs_start_in_delete(network_home, store):
 
 
 def test_hosted_room_shared_state_on_network_fs_starts_in_delete(network_home):
-    from persistence.sqlite.gateway._hosted_store import _connect_shared
+    from tests._fixtures.persistence_sqlite.gateway._hosted_store import _connect_shared
     path = network_home / "shared-state.db"
     _connect_shared(path, ()).close()
     assert _header_mode(path) == "delete"

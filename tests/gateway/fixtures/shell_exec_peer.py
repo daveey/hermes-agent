@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import sys
-import traceback
 
 
 async def probe():
@@ -46,12 +45,9 @@ async def probe():
 
 
 if __name__ == '__main__':
-    status = 0
-    try:
-        asyncio.run(probe())
-    except BaseException:
-        traceback.print_exc()
-        status = 1
+    from tests.fixtures.pytest_process import run_fixture
+
+    status = run_fixture(lambda: asyncio.run(probe()))
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(status)

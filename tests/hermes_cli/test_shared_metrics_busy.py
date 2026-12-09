@@ -18,7 +18,6 @@ from hermes_cli.observability import shared_metrics_busy as busy
 from hermes_cli.observability import shared_metrics_contract as contract
 from hermes_cli.observability import shared_metrics_engagement as engagement
 from hermes_cli.observability import shared_metrics_gateway as smg
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
 KEY = "agent:main:telegram:dm:42"
 RESOURCE = {"architecture": "x86_64", "hermes_version": "0.0.0", "install_method": "git", "os_family": "linux"}
@@ -424,3 +423,11 @@ async def test_a_busy_message_cancelled_before_admission_reads_its_row_counts_as
         assert await admit_message(authority, follow_up) is None
     busy.settle_busy_arrival(follow_up)
     assert _busy_rows(rows) == [("dropped", "never")]
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

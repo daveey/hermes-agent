@@ -9,9 +9,14 @@ orphan sweep that main intentionally runs even when nothing is due.
 
 from __future__ import annotations
 
+import pytest
+
+
 from unittest.mock import patch
 
 import cron.scheduler as scheduler_mod
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _run_idle_tick(**kwargs):

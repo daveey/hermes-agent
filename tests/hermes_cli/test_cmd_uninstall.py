@@ -4,6 +4,10 @@ from __future__ import annotations
 import argparse
 import pytest
 
+from tests.fixtures import cron_sqlite as _cron_oracle
+
+local_cron_oracle = _cron_oracle.local_cron_oracle
+
 from hermes_cli import main, uninstall
 from hermes_cli.subcommands.uninstall import build_uninstall_parser
 from tests.hermes_cli.test_data_uninstall import layout
@@ -53,7 +57,7 @@ def test_module_subprocess_removes_only_the_disposable_home(layout, tmp_path):
     env.update(HERMES_HOME=str(home), HERMES_RUNTIME_DIR=str(home / "machine" / "tool-store"),
                HOME=str(tmp_path), USERPROFILE=str(tmp_path), APPDATA=str(tmp_path),
                LOCALAPPDATA=str(tmp_path), PYTHONPATH=str(root), PYTHONUTF8="1")
-    result = subprocess.run([sys.executable, "-m", "hermes_cli.uninstall", "--mode", "data"],
+    result = subprocess.run([sys.executable, "-m", "tests.fixtures.pytest_module", "hermes_cli.uninstall", "--mode", "data"],
                             cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

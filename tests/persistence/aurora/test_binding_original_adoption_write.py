@@ -19,7 +19,8 @@ from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
 from persistence.authority.bindings import local_session_id
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from persistence.sqlite.authority._local import adopt_untracked_compression, binding_record, receipt_of
+from tests._fixtures.persistence_sqlite.authority._local import adopt_untracked_compression
+from persistence.authority.receipt_codec import binding_record, receipt_of
 from tests.persistence.aurora.test_binding_original_cells import tagged
 from tests.persistence.aurora.test_session_records_physical import row, COLUMNS
 from tests.persistence.aurora.worker_graph_helpers import empty

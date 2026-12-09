@@ -14,9 +14,12 @@ default off) makes that denial opt-out-able:
     (per-job enabled_toolsets can never widen past the config denylist).
 """
 
+
 import pytest
 
 from cron.scheduler import _resolve_cron_disabled_toolsets
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 # The toolsets that must be denied in cron context no matter what the

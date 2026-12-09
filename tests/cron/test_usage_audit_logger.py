@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+
 import json
 import re
 from pathlib import Path
@@ -19,6 +20,8 @@ from unittest.mock import patch
 import pytest
 
 from cron import scheduler
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 @pytest.fixture

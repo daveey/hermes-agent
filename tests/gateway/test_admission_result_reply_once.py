@@ -133,8 +133,8 @@ def test_every_raw_result_row_read_goes_through_the_decoder(owner, monkeypatch):
     def spy(text):
         seen.append(text)
         return decode(text)
-    monkeypatch.setattr('persistence.sqlite.conversation._store.terminal.load_result', spy)
-    monkeypatch.setattr('persistence.sqlite.authority._admission_owner.load_result', spy)
+    monkeypatch.setattr('persistence.authority.terminal.load_result', spy)
+    monkeypatch.setattr('tests._fixtures.persistence_sqlite.authority._admission_owner.load_result', spy)
     seed_session(owner.persistence, 'gone', 'api_server')
     row, _expected = _turn(owner, 'gone', 1, [])
     assert finish_result(authority_persistence(owner), epoch=owner.epoch, row=row, response='other', outcome='completed')[1] == REPLY

@@ -10,8 +10,8 @@ from dataclasses import dataclass
 
 from ...authority.bindings import BindingMarks
 from ...core.identity import SessionId
-from ...sqlite.conversation._store.local import POLICY_PREFIX
-from ...sqlite.conversation._store.local_migration import LEGACY_PREFIX
+from persistence.authority.metadata_keys import POLICY_PREFIX
+from persistence.authority.metadata_keys import LEGACY_PREFIX
 from .._worker_graph_rows import bad
 from .transaction import CoordinationClient
 

@@ -8,7 +8,7 @@ the singleton lock and the health telemetry; everything that only needs the
 from __future__ import annotations
 
 import contextlib
-import sqlite3
+from persistence.core.errors import CorruptStoreError
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -251,7 +251,7 @@ class _KanbanDispatcher:
     def is_corrupt_board_db_error(self, exc: Exception) -> bool:
         if isinstance(exc, _kbc().KanbanDbCorruptError):
             return True
-        return isinstance(exc, sqlite3.DatabaseError) and any(m in str(exc).lower() for m in _CORRUPT_DB_MARKERS)
+        return isinstance(exc, CorruptStoreError)
 
     def _quarantine_lifted(self, slug: str, fingerprint: tuple) -> bool:
         """Return False while *slug* stays quarantined; lift (and log) otherwise."""

@@ -15,9 +15,9 @@ from hermes_cli.session_export import iter_user_prompt_records, to_legacy_export
 from hermes_cli.session_export_html import generate_multi_session_html_export
 from hermes_cli.session_export_md import _iso_timestamp
 from hermes_cli.sessions_cmd import _cmd_list
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.messages import append_message, append_messages_batch, get_messages
-from persistence.sqlite.conversation._store.sessions import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, append_messages_batch, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import (
     create_session,
     delete_sessions,
     list_sessions_rich,

@@ -1,5 +1,6 @@
 """The worker client's environment is an allowlist of host plumbing (``kanban_worker_env``)."""
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 from hermes_cli.kanban_worker_env import worker_client_env
 
 

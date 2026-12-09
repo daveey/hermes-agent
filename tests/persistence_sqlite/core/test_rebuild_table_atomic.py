@@ -12,7 +12,7 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._schema import _rebuild_table
+from tests._fixtures.persistence_sqlite._schema import _rebuild_table
 
 DDL = "CREATE TABLE t (a INTEGER, b TEXT, c INTEGER NOT NULL DEFAULT 0)"
 COPY = "INSERT INTO t (a, b) SELECT a, b FROM t_legacy"

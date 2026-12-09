@@ -15,9 +15,10 @@ import json
 
 import pytest
 
-from persistence.sqlite.conversation._store.core import _CONTENT_JSON_PREFIX
-from persistence.sqlite.conversation._store.messages import _decode_content, _encode_content, append_message, get_messages
-from persistence.sqlite.conversation._store.sessions import create_session, end_session, get_session
+from persistence.conversation.transcript.codec import _CONTENT_JSON_PREFIX
+from persistence.conversation.transcript.rows import _decode_content, _encode_content
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, end_session, get_session
 
 
 @pytest.fixture()

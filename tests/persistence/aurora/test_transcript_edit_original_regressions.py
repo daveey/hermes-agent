@@ -5,7 +5,7 @@ import pytest
 
 from persistence.conversation.messages import DelegationDelivery
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation._store import messages,api_content,detached_results
+from tests._fixtures.persistence_sqlite.conversation._store import messages,api_content,detached_results
 from tests.persistence.aurora import test_transcript_addressed_edits as helpers
 
 cp=helpers.cp

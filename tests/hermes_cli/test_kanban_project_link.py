@@ -3,12 +3,13 @@ worktree path + branch instead of the random ``wt/<task-id>`` fallback."""
 
 from __future__ import annotations
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import os
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
 from hermes_cli import projects_db as pdb
 
 
@@ -94,3 +95,10 @@ def test_dir_source_task_links_only_a_dir_child_in_the_same_directory(
             None, child_kind, path, None)
     finally:
         conn.close()
+
+import tests._fixtures.local_stores as _local_projects_fixtures
+local_projects = _local_projects_fixtures.local_projects
+
+@pytest.fixture(autouse=True)
+def _local_projects_oracle(local_projects):
+    pass

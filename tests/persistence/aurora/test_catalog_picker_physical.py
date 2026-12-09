@@ -7,7 +7,7 @@ import pytest
 
 from persistence.aurora._sessions import AuroraSessions
 from persistence.core.errors import PersistenceError
-from persistence.sqlite.conversation._store.messages import _encode_content
+from persistence.conversation.transcript.rows import _encode_content
 from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY, SUMMARY_PREFIX, _SUMMARY_END_MARKER
 from tests.persistence.aurora import test_catalog_listing_physical as listing
 

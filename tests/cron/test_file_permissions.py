@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
-pytestmark = pytest.mark.platforms("posix")
+pytestmark = [pytest.mark.platforms("posix"), pytest.mark.usefixtures("cron_sqlite")]
 
 
 class TestCronFilePermissions(unittest.TestCase):

@@ -345,14 +345,14 @@ Session storage sits behind a storage interface: typed contracts in `persistence
 | `SessionCompressionInProgressError`, `DeletedWalGenerationError` | `persistence.CompressionInProgress`, `persistence.DeletedWalGeneration` |
 | `SessionResumeTooLargeError`, `SessionExportTooLargeError` | `persistence.conversation.messages.ResumeTooLarge`, `persistence.ExportTooLarge` |
 | `classify_persistence_error`, `is_sqlite_lock_error`, `is_malformed_db_error` | the same names in `storage_errors` |
-| `apply_wal_with_fallback`, `apply_database_pragmas` | the same names in `sqlite_support`, for a plugin's own SQLite file |
+| `apply_wal_with_fallback`, `apply_database_pragmas` | removed at the Aurora-only cutover; no runtime SQLite helper is carried |
 | `storage_state`, `storage_corrupt_reason` | `persistence_assembly.storage_health(profile_scope()).storage_state()` |
 | `get_hermes_home`, `mkdir_under_hermes_home` | the same names in `hermes_constants` |
 | `format_session_db_unavailable`, `get_last_init_error` | the same names in `storage_user_copy` |
 | `resolved_max_resume_messages`, `resolved_max_export_messages` | the same names in `storage_limits` |
-| `preflight_db_writability`, `read_only_db_uri` | the same names in `sqlite_support`, for a plugin's own SQLite file |
+| `preflight_db_writability`, `read_only_db_uri` | removed at the Aurora-only cutover; use the storage interface |
 | `holder_pid_checkable`, `make_user_dir` | `process_identity.holder_pid_checkable`, `hermes_dir_acl.make_user_dir` |
-| `WriterMutexTimeout`, `maintain_after_commit`, `write_site`, `writer_mutex_until`, `note_read_pool_exhausted` | none: the SQLite backend's own writer and read-pool helpers, carried unchanged for the stand-in's life; a store's verbs do their own writes and reads |
+| `WriterMutexTimeout`, `maintain_after_commit`, `write_site`, `writer_mutex_until`, `note_read_pool_exhausted` | removed: these were private helpers for the retired local backend; storage-interface verbs own their reads and writes |
 | `divert_session_transcript_jsonl(session_id, messages)` | `session_rescue.divert_session_transcript_jsonl(session_id, messages, sessions_dir=get_hermes_home() / "sessions")` |
 | `session_db`, the `SessionDB` a context engine's `bind_session_state` and `on_session_start` receive | `persistence`, the agent's store handle, passed beside it to a hook that accepts that keyword ([Context engine plugins](../context-engine-plugin.md#session-storage)) |
 
@@ -389,7 +389,7 @@ The same refactor moved a few turn helpers into `session_rules.turns` and folded
 | `agent.message_content.flatten_message_text`, `_text_from_part` | `session_rules.turns` |
 | `agent.skill_commands.extract_user_instruction_from_skill_message` | `session_rules.turns` |
 | `hermes_state_common.TITLE_SOURCE_DERIVED`, `TITLE_SOURCE_LLM` | the values stored in `sessions.title_source` |
-| `hermes_state_wal` (the whole module, e.g. `apply_wal_with_fallback`) | `sqlite_support` |
+| `hermes_state_wal` (the whole module, e.g. `apply_wal_with_fallback`) | removed at the Aurora-only cutover; use the storage interface |
 
 They follow the `hermes_state` window: supported through v0.26 and removed no earlier than v0.27.0. A plugin should import from `session_rules.turns` and `sqlite_support` now.
 

@@ -16,6 +16,7 @@ These tests pin the confirmation contract: positive evidence, honest logging,
 and fail-closed on nothing-to-send.
 """
 
+
 import asyncio
 import logging
 import time
@@ -28,6 +29,8 @@ from cron import scheduler_delivery as sched_delivery
 from cron.scheduler import _deliver_result
 from cron.scheduler_delivery import _confirm_adapter_delivery
 from gateway.config import Platform, PlatformConfig
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 # ---------------------------------------------------------------------------

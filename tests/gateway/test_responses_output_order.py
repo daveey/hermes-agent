@@ -68,7 +68,7 @@ async def test_output_indices_survive_completion_order_and_eviction(api, owner):
 
 
 @pytest.mark.asyncio
-async def test_late_stream_observer_receives_defined_output_indices(api, owner):
+async def test_late_stream_observer_receives_defined_output_indices(api, owner, monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
     async def handle(event):
         from gateway.session_api_turn import publish_api_tool_event
@@ -86,6 +86,16 @@ async def test_late_stream_observer_receives_defined_output_indices(api, owner):
             {'role': 'assistant', 'content': 'answer'}]}
         return 'answer'
     owner.runner._handle_message = handle
+    store = api._current_response_store()
+    allocate_index = store.output_index
+    published_indices = set()
+
+    def output_index(key, item_id):
+        index = allocate_index(key, item_id)
+        published_indices.add(index)
+        return index
+
+    monkeypatch.setattr(store, 'output_index', output_index)
     app = web.Application()
     app.router.add_post('/v1/responses', api._handle_responses)
     headers, body = {'Idempotency-Key': 'late-stream-observer'}, {'input': 'work', 'stream': True}
@@ -96,7 +106,7 @@ async def test_late_stream_observer_receives_defined_output_indices(api, owner):
             await asyncio.wait_for(entered.wait(), 5)
             # Ensure the first stream actually published the tool items before the retry joins.
             await async_wait_until(
-                lambda: api._current_response_store()._conn.execute('SELECT COUNT(*) FROM response_output_order').fetchone()[0] >= 2,
+                lambda: len(published_indices) >= 2,
                 timeout=5, what='the first stream to publish its tool items')
             pending.append(asyncio.create_task(client.post('/v1/responses', json=body, headers=headers)))
             await async_wait_until(lambda: sum(map(len, owner.api_observers.values())) >= 2, timeout=5,

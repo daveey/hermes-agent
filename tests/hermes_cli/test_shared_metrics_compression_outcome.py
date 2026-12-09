@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 from hermes_cli.observability import shared_metrics_events as events
-from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_fields import compression_fields
 
 SCHEMA_PATH = (
@@ -71,3 +70,11 @@ def test_committed_fallback_row_validates_against_the_package_schema(tmp_path):
     jsonschema.Draft202012Validator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))).validate(package)
     [row] = [m for m in package["metrics"] if m["name"] == "hermes.compression.count"]
     assert row["dimensions"]["failure_class"] == "summary_generation_failed"
+
+import tests._fixtures.local_stores as _local_metrics_fixtures
+local_metrics = _local_metrics_fixtures.local_metrics
+from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+@pytest.fixture(autouse=True)
+def _local_metrics_oracle(local_metrics):
+    pass

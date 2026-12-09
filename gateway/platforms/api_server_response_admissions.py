@@ -63,17 +63,22 @@ def _restore_admitted(found):
     return found
 
 
-def _lookup_call(adapter, durable_key, request_id):
+def _lookup_call(adapter, durable_key, request_id, store):
     """-> ``(store, call)``: ``store.atomically(*call)`` is one ``_lookup_admission`` unit."""
     from gateway.session_authorities import require_active_authority
     authority = require_active_authority(adapter.gateway_runner, lambda: adapter._ensure_store())
-    store = adapter._current_response_store()
     return store, (_lookup_admission, authority, store, durable_key, request_id)
 
 
 async def find_admission(adapter, durable_key, request_id):
     """``_lookup_admission`` off the loop, then the session restore on it."""
-    store, call = _lookup_call(adapter, durable_key, request_id)
+    import asyncio
+    from gateway.session_authorities import require_active_authority
+    # Reject unserved profiles before acquiring or initializing remote API state.
+    # _lookup_call revalidates after the off-loop acquisition can yield.
+    require_active_authority(adapter.gateway_runner, lambda: adapter._ensure_store())
+    store = await asyncio.to_thread(adapter._current_response_store)
+    store, call = _lookup_call(adapter, durable_key, request_id, store)
     return _restore_admitted(await store.off_loop(*call))
 
 
@@ -95,7 +100,8 @@ def _admit_steps(adapter, durable_key, request_id, binding, run_kwargs, model):
     serializes them per authority): simultaneous observers converge on one admission. Every
     store call is a yielded step, so a worker runs it: only the session restore stays on the loop."""
     from gateway.session_api_turn import admit_api_steps
-    store, lookup = _lookup_call(adapter, durable_key, request_id)
+    store = yield partial(adapter._current_response_store)
+    store, lookup = _lookup_call(adapter, durable_key, request_id, store)
     if not (yield partial(store.bind_request_key, durable_key[0], binding, model=model)):
         raise AuthorityRefusal('admission_conflict')
     admitted = _restore_admitted((yield partial(store.atomically, *lookup)))
@@ -165,7 +171,7 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
         if admitted is not None:
             return admitted_context(admitted, replay=True), None
     previous = body.get('previous_response_id')
-    response_store = adapter._current_response_store()
+    response_store = await asyncio.to_thread(adapter._current_response_store)
     if body.get('conversation'):
         previous = await response_store.off_loop(response_store.get_conversation, body['conversation'])
     messages, error = _parse_responses_input(body['input'])

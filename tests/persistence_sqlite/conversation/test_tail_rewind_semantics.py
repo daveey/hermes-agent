@@ -26,11 +26,11 @@ from __future__ import annotations
 
 import pytest
 
-from persistence.sqlite.conversation._store.messages import (
+from tests._fixtures.persistence_sqlite.conversation._store.messages import (
     append_message, archive_and_compact, get_messages, get_messages_as_conversation,
 )
-from persistence.sqlite.conversation._store.search import search_messages
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.search import search_messages
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 @pytest.fixture

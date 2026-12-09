@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
 
 from cron.storage.config import PrimaryConfig
 from hermes_cli.observability import shared_metrics
@@ -30,14 +31,14 @@ def test_live_selection_and_explicit_fixture_exclusion(activated):
 @pytest.mark.parametrize("receipt", [{}, {"version": True, "scope": "metrics-home-test"}, {"version": 1, "scope": "wrong"}, []])
 def test_bad_activation_never_falls_back(activated, receipt):
     aurora.receipt_path(activated).write_text(json.dumps(receipt))
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(StoreUnavailable):
         shared_metrics.SharedMetricsStore()
     assert not (activated / "telemetry/shared_metrics/metrics.sqlite3").exists()
 
 
 def test_activated_home_missing_config_fails_closed(activated, monkeypatch):
     monkeypatch.setattr(aurora, "primary_config", lambda home: None)
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(StoreUnavailable):
         shared_metrics.SharedMetricsStore()
 
 
@@ -74,11 +75,11 @@ def test_unavailable_primary_leaves_existing_file_unchanged(activated, monkeypat
     before = path.stat().st_mtime_ns, path.stat().st_size
 
     def unavailable(*args, **kwargs):
-        raise sqlite3.OperationalError("control plane unavailable")
+        raise StoreUnavailable("control plane unavailable")
 
     monkeypatch.setattr(aurora.Connection, "_post", unavailable)
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("SQLite fallback"))
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(StoreUnavailable):
         shared_metrics.SharedMetricsStore()
     assert (path.stat().st_mtime_ns, path.stat().st_size) == before
 
@@ -92,13 +93,13 @@ def test_commit_failure_poisoned_connection_is_not_replayed():
         if path == "/tx/begin":
             return {"tx_id": "test-tx"}
         if path.endswith("/commit"):
-            raise sqlite3.OperationalError("lost commit reply")
+            raise StoreUnavailable("lost commit reply")
         return {"columns": [], "rows": [], "rowcount": 0}
 
     conn._post = post
     conn.execute("BEGIN IMMEDIATE")
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(StoreUnavailable):
         conn.execute("COMMIT")
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(PermanentStoreError):
         conn.execute("SELECT 1")
     assert calls.count("/tx/begin") == 1

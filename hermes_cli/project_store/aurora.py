@@ -1,16 +1,16 @@
-"""SQLite-shaped CP connection for the per-profile projects store.
+"""SQL-shaped CP connection for the per-profile projects store.
 
-Explicit non-live DB paths remain SQLite. Primary Aurora failures never fall back.
+Only the context-bound live path is supported. Aurora failures never fall back.
 """
 from __future__ import annotations
 
 import os
 import re
-import sqlite3
 from pathlib import Path
 
 from cron.storage.config import PrimaryConfig
 from cron.storage.connection import Connection as ScopedConnection, Cursor
+from persistence.core.errors import StoreUnavailable, PermanentStoreError
 from hermes_cli import aurora_env
 from hermes_constants import get_hermes_home
 
@@ -40,7 +40,7 @@ def open_primary(path: Path):
     url = aurora_env.resolve_cp_url(sources=sources, keys=aurora_env.AURORA_URL_ENV_KEYS, default=aurora_env.DEFAULT_CP_URL)
     token = aurora_env.resolve_cp_token(sources=sources, keys=aurora_env.PRIMARY_TOKEN_ENV_KEYS) or ""
     if not token:
-        raise sqlite3.OperationalError("Aurora projects primary requires a control-plane token")
+        raise StoreUnavailable("Aurora projects primary requires a control-plane token")
     return Connection(url, token, profile)
 
 
@@ -54,13 +54,12 @@ class Connection(ScopedConnection):
         self.url = url.rstrip("/")
         self.token = token
         self.profile = profile
-        self.row_factory = sqlite3.Row
         self.isolation_level = None
         super().__init__(PrimaryConfig(self.url, self.token, self.profile))
 
     def _check_open(self):
         if self._closed:
-            raise sqlite3.ProgrammingError("Cannot operate on a closed database")
+            raise PermanentStoreError("Cannot operate on a closed database")
 
     def _post(self, suffix, body, *, timeout: float = 15):
         self._check_open()
@@ -95,12 +94,12 @@ class Connection(ScopedConnection):
         command = sql.strip().rstrip(";").upper()
         if self._BEGIN_CMD.fullmatch(command):
             if self.in_transaction:
-                raise sqlite3.OperationalError("cannot start a transaction within a transaction")
+                raise StoreUnavailable("cannot start a transaction within a transaction")
             self._tx_id = self._post("tx/begin", {"read_only": False})["tx_id"]
-            return Cursor({"columns": (), "rows": (), "rowcount": -1}, row_factory=self.row_factory)
+            return Cursor({"columns": (), "rows": (), "rowcount": -1})
         if command in {"COMMIT", "ROLLBACK"}:
             self._finish(command.lower())
-            return Cursor({"columns": (), "rows": (), "rowcount": -1}, row_factory=self.row_factory)
+            return Cursor({"columns": (), "rows": (), "rowcount": -1})
         return self._execute({"sql": sql, "params": list(parameters)})
 
     def _execute(self, statement):
@@ -108,12 +107,12 @@ class Connection(ScopedConnection):
             result = self._post(f"tx/{self._tx_id}/exec", statement)
         else:
             result = self._post("exec", {"read_only": False, "statements": [statement]})["results"][0]
-        return Cursor(result, row_factory=self.row_factory)
+        return Cursor(result)
 
     def executemany(self, sql, parameters):
         rows = [list(row) for row in parameters]
         if not rows:
-            return Cursor({"columns": (), "rows": (), "rowcount": 0}, row_factory=self.row_factory)
+            return Cursor({"columns": (), "rows": (), "rowcount": 0})
         return self._execute({"sql": sql, "params_list": rows})
 
     def _finish(self, operation):

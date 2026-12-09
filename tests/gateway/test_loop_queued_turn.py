@@ -154,7 +154,7 @@ def test_a_stopped_or_replaced_loop_drops_its_unstarted_tick_turn(home):
 def test_worker_compression_keeps_the_tick_claim(home):
     """P1-c: the compression migration's codec round-trips the claim (and the heartbeat form's quiet flag)."""
     from hermes_cli.loops import LoopManager, dispatch_loop_command
-    from persistence.sqlite.workers._compression import _migrate_worker_automation
+    from tests._fixtures.persistence_sqlite.workers._compression import _migrate_worker_automation
 
     dispatch_loop_command(LoopManager("parent-1"), "1m check CI --later --forever")
     mgr = LoopManager("parent-1")

@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from persistence.conversation.sessions import NewSession
-from persistence.sqlite.conversation._store.compression import (
+from tests._fixtures.persistence_sqlite.conversation._store.compression import (
     get_compression_recovery_deadline, set_compression_recovery_deadline,
 )
 

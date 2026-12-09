@@ -1,27 +1,8 @@
-"""Read the real-profile browser's saved logins for the vault's read-only ``browser:`` backend.
+"""Browser autofill resolution over CDP; raw login database listing is retired.
 
-NO decryption happens here. Two decryption-free reads, both from the already-running real-profile
-browser Hermes owns (``browser.session_real_profile.real_profile_cdp``), the same mechanism
-PR #150283 used for cookies:
-
-- **list metadata** — ``origin_url`` and ``username_value`` are PLAINTEXT columns in the profile's
-  ``Login Data`` SQLite (only ``password_value`` is encrypted); reading them is not decryption, the
-  same category as reading a cookie's name/domain. They come from the Hermes-owned snapshot copy the
-  real-profile consent already makes (``real_profile_copy_dir``), opened read-only.
-- **resolve a password** — Chrome's DevTools protocol exposes NO command that reads a saved password
-  (``Autofill.trigger`` is cards/addresses only). The reachable mechanism is the browser's own
-  autofill: over CDP we open the item's saved login URL in the real-profile browser, dispatch a click
-  gesture on the sign-in form, and Chrome's own PasswordAutofillAgent fills the password into the DOM
-  (the browser decrypts its OWN store with the OS keychain). We read that value back over
-  ``Runtime.evaluate``. The agent never sees it: the fill tool registers it with the redaction
-  boundary before it touches a page, exactly like every other backend's ``resolve_password``.
-
-Chrome autofills only on an EXACT-origin page and only after a user-style gesture, so the password is
-resolved against the real-profile browser on the credential's true origin, never a page we fabricate.
-Two safety checks happen in the same read that pulls the value back, before the caller ever sees it:
-the final page's origin must equal the handle's saved origin (a root that redirects to another site
-with a saved login must not leak THAT site's password), and, when the handle carries a username, the
-autofilled username must match it (a site with several saved accounts autofills its preferred one).
+Saved-login enumeration is unavailable in this Aurora-only build. Configure a
+supported vault backend instead. The CDP resolver retains its exact-origin and
+account-match guards for an explicitly supplied trusted credential identity.
 """
 
 from __future__ import annotations
@@ -30,7 +11,6 @@ import contextlib
 import itertools
 import json
 import logging
-import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -64,44 +44,9 @@ def login_data_present(copy_dir: str) -> bool:
 
 
 def read_login_metadata(copy_dir: str) -> list[dict[str, str]]:
-    """``[{origin_url, username}, …]`` for every non-blocklisted saved login, deduped on (origin_url,
-    username). ``origin_url`` is the full saved sign-in URL (path preserved — a login saved at
-    ``https://example.com/account/login`` resolves there, not at the bare root). Reads plaintext
-    columns only; never the encrypted ``password_value``."""
-    seen: set[tuple[str, str]] = set()
-    out: list[dict[str, str]] = []
-    for db in _login_data_paths(copy_dir):
-        try:
-            # mode=ro WITHOUT immutable=1: the real browser mutating its own store commits changes
-            # into a WAL file first, and immutable=1 tells SQLite to ignore the WAL, so logins saved
-            # or changed this session would read back stale/missing. Read-only still prevents writes.
-            # Build the file: URI from the path with pathlib so a '#', '?' or space in any directory
-            # component is percent-escaped — a bare f"file:{db}" truncates at the first '#' and the
-            # query string, silently opening the wrong (or an empty) database.
-            # ``as_uri()`` raises ValueError on a RELATIVE path, and ``HERMES_HOME=./root`` (a
-            # supported setting) makes the copy dir relative — resolve to absolute first so the
-            # picker still lists instead of the ValueError escaping the sqlite3.Error handler.
-            con = sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)
-        except sqlite3.Error as exc:
-            logger.debug("real-profile logins: cannot open %s: %s", db, exc)
-            continue
-        try:
-            rows = con.execute(
-                "SELECT origin_url, username_value FROM logins "
-                "WHERE blacklisted_by_user = 0 AND origin_url <> ''"
-            ).fetchall()
-        except sqlite3.Error as exc:
-            logger.debug("real-profile logins: cannot query %s: %s", db, exc)
-            rows = []
-        finally:
-            con.close()
-        for origin_url, username in rows:
-            url, user = str(origin_url or ""), str(username or "")
-            key = (url, user)
-            if url and key not in seen:
-                seen.add(key)
-                out.append({"origin_url": url, "username": user})
-    return out
+    """Saved-login enumeration through raw browser databases is retired."""
+    from agent.vault_store import VaultError
+    raise VaultError('Browser database login enumeration is retired; use a configured vault backend')
 
 
 # ── resolve: the browser autofills its own password; we read it over CDP (no decryption) ──────────

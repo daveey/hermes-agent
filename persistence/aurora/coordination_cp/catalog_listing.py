@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 from ...conversation.sessions import SessionCountQuery, SessionOrder
 from ...core.errors import PersistenceError
-from ...sqlite.conversation.sessions import _list_entry
-from ...sqlite._state.common import _shape_preview
+from persistence.conversation.session_records import _list_entry
+from persistence.conversation.previews import _shape_preview
 from .._worker_graph_rows import TABLES, bad, revision, rows as validate_rows
 from .catalog_counts import CatalogCounts, _cwd, _marker, _like_chars
 from .catalog_selectors import CatalogSelectors, _lower
@@ -22,7 +22,7 @@ from .transaction import CoordinationClient
 from .transcript import prepare
 from session_rules.turns import (LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX, SKILL_EXCERPT_JOINT,
     _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER)
-from ...sqlite.conversation._store.rules import SKILL_SCAFFOLD_SQL_LIKE, AUTO_LOAD_SCAFFOLD_SQL_LIKE
+from persistence.conversation.message_rules import SKILL_SCAFFOLD_SQL_LIKE, AUTO_LOAD_SCAFFOLD_SQL_LIKE
 
 
 def _digest(source):

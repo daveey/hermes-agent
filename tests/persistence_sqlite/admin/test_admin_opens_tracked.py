@@ -8,9 +8,10 @@ from pathlib import Path
 import pytest
 
 import hermes_cli.sqlite_safe_read as safe_read
-import persistence.sqlite.admin._doctor as doctor
-from persistence.sqlite.admin import SQLiteStoreAdmin
-from persistence.sqlite.services import probe_state_db
+import persistence.migrations.sqlite_connections as offline_sqlite
+import tests._fixtures.persistence_sqlite.admin._doctor as doctor
+from tests._fixtures.persistence_sqlite.admin import SQLiteStoreAdmin
+from tests._fixtures.persistence_sqlite.services import probe_state_db
 
 
 @pytest.fixture
@@ -96,7 +97,7 @@ def test_readiness_probe_opens_the_tracked_file_with_reserved_home_characters(
     state_db.parent.rename(home)
     db_path = home / "state.db"
     opened_paths: list[str] = []
-    real_connect = safe_read.connect_tracked
+    real_connect = offline_sqlite.connect_tracked
 
     def _observe_open(*args, **kwargs):
         conn = real_connect(*args, **kwargs)
@@ -104,7 +105,7 @@ def test_readiness_probe_opens_the_tracked_file_with_reserved_home_characters(
         opened_paths.append(_key(Path(row[2])))
         return conn
 
-    monkeypatch.setattr(safe_read, "connect_tracked", _observe_open)
+    monkeypatch.setattr(offline_sqlite, "connect_tracked", _observe_open)
     assert probe_state_db(db_path).status == "ok"
     assert opened_paths == [_key(db_path)]
     assert _key(db_path) in tracked

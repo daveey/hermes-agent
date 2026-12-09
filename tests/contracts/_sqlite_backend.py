@@ -1,4 +1,4 @@
-"""The SQLite backend of the contract suites, registered as ``sqlite`` when the ``persistence.sqlite`` package is importable in this tree."""
+"""The SQLite backend of the contract suites, registered as ``sqlite`` when the ``tests._fixtures.persistence_sqlite`` package is importable in this tree."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 def _sqlite_backend_available() -> bool:
     """Whether the SQLite backend package is importable in this tree."""
     try:
-        return importlib.util.find_spec("persistence.sqlite") is not None
+        return importlib.util.find_spec("tests._fixtures.persistence_sqlite") is not None
     except ImportError:
         return False
 
@@ -28,7 +28,7 @@ def _sqlite_backend_available() -> bool:
 def _open_sqlite_backend(scopes: Sequence[ProfileScope]) -> Iterator[ContractSQLiteBackend]:
     """The SQLite backend over the test scopes, each a profile home under a folder of its own inside the test's HERMES_HOME, so every factory call starts from empty stores; that folder is HERMES_HOME while the backend is open; a profile a suite names beyond the two is served on first open under the same folder, and every handle carries the seeding seams of ``tests/contracts/_sqlite_seams.py``."""
     from hermes_constants import get_hermes_home
-    from persistence.sqlite import _registry
+    from tests._fixtures.persistence_sqlite import _registry
     from tests.contracts._sqlite_seams import ContractSQLiteBackend
 
     root = Path(tempfile.mkdtemp(prefix="sqlite-backend-", dir=get_hermes_home()))

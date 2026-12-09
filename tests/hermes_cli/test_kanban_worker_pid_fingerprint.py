@@ -5,15 +5,16 @@ liveness decision (extend/defer the claim) and every kill (SIGTERM/SIGKILL on ti
 must require the spawn-time start fingerprint to match, never bare PID existence.
 """
 
+from tests._fixtures.kanban_sqlite import local_kanban_oracle
 import os
 import signal
 import time
 
 import pytest
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_dispatch as kbd
+from tests._fixtures.kanban_sqlite import kanban_db as kb
+from tests._fixtures.kanban_sqlite import kanban_db_connect as kbc
+from tests._fixtures.kanban_sqlite import kanban_db_dispatch as kbd
 
 
 @pytest.fixture

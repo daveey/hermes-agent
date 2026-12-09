@@ -9,6 +9,7 @@ configures it (``HERMES_TIMEZONE``) instead of by patching ``get_timezone``, so
 unfixed code with the real symptom. Filed from the 09:00 America/Toronto morning routine.
 """
 
+
 import pytest
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -17,6 +18,8 @@ pytest.importorskip("croniter")
 
 import hermes_time
 from cron.jobs import compute_next_run
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 TORONTO = ZoneInfo("America/Toronto")
 MORNING = {"kind": "cron", "expr": "0 9 * * *"}

@@ -25,8 +25,8 @@ import time
 
 import pytest
 
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session, get_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session, get_session
 
 
 IDLE_S = 6 * 3600  # mirror the TUI gateway's default session TTL

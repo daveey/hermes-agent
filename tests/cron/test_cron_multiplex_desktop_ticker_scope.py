@@ -11,11 +11,14 @@ Two halves:
    gateway is running — that gateway ticks it with live adapters, and racing it
    on the tick lock lets the adapter-less desktop ticker deliver standalone.
 """
+
 import asyncio
 import threading
 from unittest.mock import patch
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 

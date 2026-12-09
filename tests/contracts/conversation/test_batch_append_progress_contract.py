@@ -20,7 +20,7 @@ class _Injected(RuntimeError):
 def _fail_chunk(backend_name: str, monkeypatch, chunk: int) -> None:
     """Make the row insert of the ``chunk``-th write (1-based) raise ``_Injected`` after its rows went in, inside that write, so the backend must undo the chunk."""
     if backend_name == "sqlite":
-        from persistence.sqlite.conversation._store import messages as module
+        from tests._fixtures.persistence_sqlite.conversation._store import messages as module
 
         name = "_insert_message_rows"
     else:

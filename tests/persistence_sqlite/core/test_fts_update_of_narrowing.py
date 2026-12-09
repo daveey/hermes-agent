@@ -1,4 +1,4 @@
-"""FTS UPDATE OF narrowing + migration (#73639) in the SQLite backend's schema setup (``persistence.sqlite._schema``)."""
+"""FTS UPDATE OF narrowing + migration (#73639) in the SQLite backend's schema setup (``tests._fixtures.persistence_sqlite._schema``)."""
 
 from __future__ import annotations
 
@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import (
+from tests._fixtures.persistence_sqlite._holder import StoreHolder
+from tests._fixtures.persistence_sqlite._schema import (
     _db_has_legacy_inline_fts,
     _drop_fts_triggers,
     _migrate_broad_fts_update_triggers,
 )
-from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.sessions import create_session
+from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
 
 def _trigger_sql(conn: sqlite3.Connection, name: str) -> str | None:

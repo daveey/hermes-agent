@@ -13,7 +13,7 @@ from persistence.aurora._runtime import AuroraRuntime
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from persistence.sqlite.authority import _runtime_picks as legacy
+from tests._fixtures.persistence_sqlite.authority import _runtime_picks as legacy
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
 

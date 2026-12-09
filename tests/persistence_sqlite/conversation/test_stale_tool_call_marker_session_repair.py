@@ -13,10 +13,7 @@ fix, so resuming a polluted session doesn't re-teach the model to keep
 emitting the marker. Unaffected sessions pass through unchanged.
 """
 
-from persistence.sqlite.conversation._store.core import (
-    _is_stale_tool_call_marker_message,
-    _strip_stale_tool_call_markers,
-)
+from persistence.conversation.transcript.cleanup import _is_stale_tool_call_marker_message, _strip_stale_tool_call_markers
 
 
 class TestIsStaleToolCallMarkerMessage:
@@ -93,9 +90,9 @@ class TestGetMessagesAsConversationStripsStaleMarkers:
     def test_polluted_session_resumes_without_marker(self):
         import tempfile
         from pathlib import Path
-        from persistence.sqlite._holder import StoreHolder
-        from persistence.sqlite.conversation._store.messages import append_message, get_messages_as_conversation
-        from persistence.sqlite.conversation._store.sessions import create_session
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages_as_conversation
+        from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
         with tempfile.TemporaryDirectory() as tmp:
             db = StoreHolder(Path(tmp) / "t.db")
@@ -121,9 +118,9 @@ class TestGetMessagesAsConversationStripsStaleMarkers:
     def test_clean_session_resumes_unaffected(self):
         import tempfile
         from pathlib import Path
-        from persistence.sqlite._holder import StoreHolder
-        from persistence.sqlite.conversation._store.messages import append_message, get_messages_as_conversation
-        from persistence.sqlite.conversation._store.sessions import create_session
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, get_messages_as_conversation
+        from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
         with tempfile.TemporaryDirectory() as tmp:
             db = StoreHolder(Path(tmp) / "t.db")
@@ -147,8 +144,8 @@ class TestPurgeStaleToolCallMarkers:
     the same contaminated rows on every resume."""
 
     def _seed_polluted_db(self, db):
-        from persistence.sqlite.conversation._store.messages import append_message
-        from persistence.sqlite.conversation._store.sessions import create_session
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message
+        from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
         create_session(db, session_id="s1", source="cli")
         append_message(db, "s1", role="user", content="do the full task")
@@ -162,8 +159,8 @@ class TestPurgeStaleToolCallMarkers:
     def test_dry_run_reports_without_writing(self):
         import tempfile
         from pathlib import Path
-        from persistence.sqlite._holder import StoreHolder
-        from persistence.sqlite.conversation._store.messages import purge_stale_tool_call_markers
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import purge_stale_tool_call_markers
 
         with tempfile.TemporaryDirectory() as tmp:
             db = StoreHolder(Path(tmp) / "t.db")
@@ -186,8 +183,8 @@ class TestPurgeStaleToolCallMarkers:
     def test_purge_clears_content_keeps_tool_calls(self):
         import tempfile
         from pathlib import Path
-        from persistence.sqlite._holder import StoreHolder
-        from persistence.sqlite.conversation._store.messages import purge_stale_tool_call_markers
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import purge_stale_tool_call_markers
 
         with tempfile.TemporaryDirectory() as tmp:
             db = StoreHolder(Path(tmp) / "t.db")
@@ -219,8 +216,8 @@ class TestPurgeStaleToolCallMarkers:
     def test_no_backup_when_flag_false(self):
         import tempfile
         from pathlib import Path
-        from persistence.sqlite._holder import StoreHolder
-        from persistence.sqlite.conversation._store.messages import purge_stale_tool_call_markers
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import purge_stale_tool_call_markers
 
         with tempfile.TemporaryDirectory() as tmp:
             db = StoreHolder(Path(tmp) / "t.db")
@@ -239,8 +236,8 @@ class TestPurgeStaleToolCallMarkers:
     def test_dry_run_never_backs_up(self):
         import tempfile
         from pathlib import Path
-        from persistence.sqlite._holder import StoreHolder
-        from persistence.sqlite.conversation._store.messages import purge_stale_tool_call_markers
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import purge_stale_tool_call_markers
 
         with tempfile.TemporaryDirectory() as tmp:
             db = StoreHolder(Path(tmp) / "t.db")
@@ -257,9 +254,9 @@ class TestPurgeStaleToolCallMarkers:
     def test_no_affected_rows_on_clean_db(self):
         import tempfile
         from pathlib import Path
-        from persistence.sqlite._holder import StoreHolder
-        from persistence.sqlite.conversation._store.messages import append_message, purge_stale_tool_call_markers
-        from persistence.sqlite.conversation._store.sessions import create_session
+        from tests._fixtures.persistence_sqlite._holder import StoreHolder
+        from tests._fixtures.persistence_sqlite.conversation._store.messages import append_message, purge_stale_tool_call_markers
+        from tests._fixtures.persistence_sqlite.conversation._store.sessions import create_session
 
         with tempfile.TemporaryDirectory() as tmp:
             db = StoreHolder(Path(tmp) / "t.db")

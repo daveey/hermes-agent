@@ -15,11 +15,16 @@ user's in-thread reply will build. Asserting on build_session_key output —
 not on SessionSource field shapes — pins the end-to-end contract.
 """
 
+import pytest
+
+
 from unittest.mock import MagicMock, patch
 
 from cron.scheduler_delivery import _seed_cron_channel_session, _seed_cron_thread_session
 from gateway.config import Platform
 from gateway.session import SessionSource, build_session_key
+
+pytestmark = pytest.mark.usefixtures("cron_sqlite")
 
 
 def _seeded_source(store):
