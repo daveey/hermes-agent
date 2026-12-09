@@ -34,10 +34,10 @@ class Transport:
             raise StoreUnavailable('owned CP refusal')
         if path == '/v1/coordination/runtime/latest':
             return dict(epoch=self.epoch, revision=9, instance_id='owner')
-        if path == helpers.PATH+'read':
-            source=helpers.wire(self.state)
-            return dict(source=source,revisions=copy.deepcopy(self.state.revisions),cut=helpers.old.digest(source))
-        if path == helpers.PATH+'replace':
+        if path == helpers.PATH+'session/read':
+            session = helpers.wire(self.state)['transcript']['original']['sessions'][0]
+            return dict(session=session, revisions=copy.deepcopy(self.state.revisions), cut=helpers.old.digest(session))
+        if path == helpers.PATH+'session/patch':
             return dict(revisions=self.state.revisions | dict(authority=self.state.revisions['authority']+1))
         return copy.deepcopy(self.reply)
 
@@ -68,7 +68,7 @@ def test_public_lifecycle_fences_physical_owner_not_profile_label(caller, operat
     result = invoke(sessions,operation)
     assert result == {'end':None,'cwd':3,'git_metadata':True}[operation]
     if operation!='end':
-        assert [path for _,path,_ in transport.calls]==['/v1/coordination/runtime/latest',helpers.PATH+'read',helpers.PATH+'replace']
+        assert [path for _,path,_ in transport.calls]==['/v1/coordination/runtime/latest',helpers.PATH+'session/read',helpers.PATH+'session/patch']
         body=transport.calls[-1][2]['body']
         assert body['install_id']=='a'*32 and body['profile_home']=='/fixture' and body['epoch']==7
         assert body['operation']=='session_observation' and 'profile_name' not in body
@@ -87,9 +87,9 @@ def test_unknown_http_outcome_is_not_replayed_or_downgraded(caller, operation, s
     sessions, transport = caller
     if operation=='git_metadata':transport.state.sessions[0]['git_metadata_generation']=3
     if operation!='end' and stage!='latest':
-        transport.failure=helpers.PATH+'replace'
+        transport.failure=helpers.PATH+'session/patch'
         with pytest.raises(StoreUnavailable):invoke(sessions,operation)
-        assert [path for _,path,_ in transport.calls]==['/v1/coordination/runtime/latest',helpers.PATH+'read',helpers.PATH+'replace']
+        assert [path for _,path,_ in transport.calls]==['/v1/coordination/runtime/latest',helpers.PATH+'session/read',helpers.PATH+'session/patch']
         return
     transport.failure = '/v1/coordination/runtime/latest' if stage == 'latest' else '/v1/sessions/session/lifecycle-state'
     with pytest.raises(StoreUnavailable):
