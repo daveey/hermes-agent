@@ -75,7 +75,7 @@ def test_cwd_claim_keeps_original_generation_and_metadata(cp,old_cwd,replace_git
     actual=AuroraSessions(cp.ctx).update_cwd('root','/same',branch,root,replace_git_meta=replace_git_meta)
     assert (cp.sessions,cp.messages)==expected and actual==result
     assert cp.commits==1 and cp.sequence==19
-    writes=[b for p,b in cp.requests if p==helpers.PATH+'replace']
+    writes=[b for p,b in cp.requests if p==helpers.PATH+'session/patch']
     assert writes[0]['operation']=='session_observation'
 
 
@@ -102,7 +102,7 @@ def test_refusals_touch_no_sqlite_and_never_become_absence(cp,operation,reason):
     try:actions[operation](AuroraSessions(cp.ctx))
     except PersistenceError:refused=True
     assert refused
-    assert cp.commits==0 and len([p for p,b in cp.requests if p==helpers.PATH+'read'])==1
+    assert cp.commits==0 and len([p for p,b in cp.requests if p==helpers.PATH+'session/read'])==1
 
 
 @pytest.mark.parametrize('reply',[(0,{}),(500,{}),(200,b'bad'),(200,{'revisions':{}})])
@@ -110,8 +110,8 @@ def test_committed_unknown_never_replays_or_rereads(cp,reply):
     cp.reply=reply
     with pytest.raises(PersistenceError):AuroraSessions(cp.ctx).update_cwd('root','/new')
     assert cp.commits==1
-    assert len([p for p,b in cp.requests if p==helpers.PATH+'read'])==1
-    assert len([p for p,b in cp.requests if p==helpers.PATH+'replace'])==1
+    assert len([p for p,b in cp.requests if p==helpers.PATH+'session/read'])==1
+    assert len([p for p,b in cp.requests if p==helpers.PATH+'session/patch'])==1
 
 
 def test_conflict_recomputes_and_readonly_does_not_observe(cp):
@@ -119,7 +119,7 @@ def test_conflict_recomputes_and_readonly_does_not_observe(cp):
     assert not cp.requests
     cp.conflicts=1
     assert AuroraSessions(cp.ctx).update_cwd('root','/next')==1
-    assert cp.commits==1 and len([p for p,b in cp.requests if p==helpers.PATH+'read'])==2
+    assert cp.commits==1 and len([p for p,b in cp.requests if p==helpers.PATH+'session/read'])==2
 
 
 def test_missing_rows_are_noop_without_publish(cp):

@@ -152,14 +152,14 @@ def test_unknown_commit_never_rereads_or_replays(cp, reply):
     cp.reply = reply
     with pytest.raises(PersistenceError):
         AuroraLineage(cp.ctx).increment_compression_overload_streak("root")
-    assert sum(p == helpers.PATH + "read" for p, b in cp.requests) == 1
-    assert sum(p == helpers.PATH + "replace" for p, b in cp.requests) == 1
+    assert sum(p == helpers.PATH + "session/read" for p, b in cp.requests) == 1
+    assert sum(p == helpers.PATH + "session/patch" for p, b in cp.requests) == 1
 
 
 def test_only_proven_conflict_recomputes(cp):
     cp.conflicts = 1
     assert AuroraLineage(cp.ctx).increment_compression_overload_streak("root") == 1
-    assert sum(p == helpers.PATH + "read" for p, b in cp.requests) == 2
+    assert sum(p == helpers.PATH + "session/read" for p, b in cp.requests) == 2
     assert cp.commits == 1
 
 

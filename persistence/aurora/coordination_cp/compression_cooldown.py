@@ -9,7 +9,7 @@ from ...core.errors import CooldownRestoreRefused
 from .original_compression import _order
 from .session_records import SessionRecords
 from .subagent_rows import real_affinity, text_affinity
-from .transcript_edit import run
+from .session_delta import run
 
 DEADLINE = "compression_failure_cooldown_until"
 ERROR = "compression_failure_error"

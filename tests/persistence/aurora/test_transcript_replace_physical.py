@@ -96,6 +96,20 @@ def cp(tmp_path,monkeypatch):
                 value=wire(state)['transcript']
                 self.respond(*(state.read_reply or (200,dict(source=value,revisions=copy.deepcopy(state.revisions),cut=old.digest(value)))))
                 return
+            if self.path==PATH+'session/read':
+                value=next((r for r in wire(state)['transcript']['original']['sessions'] if r['id']==['text',body['session_id']]),None)
+                self.respond(*(state.read_reply or (200,dict(session=value,revisions=copy.deepcopy(state.revisions),cut=old.digest(value)))))
+                return
+            if self.path==PATH+'session/patch':
+                if state.conflicts:
+                    state.conflicts-=1;state.revisions['authority']+=1
+                    self.respond(409,dict(detail=dict(reason='revision_conflict')));return
+                from persistence.aurora.coordination_cp.original_cells import scalar
+                for row in state.sessions:
+                    if row['id']==body['session_id']:
+                        row.update({k:scalar(v) for k,v in body['changes'].items()})
+                state.revisions['authority']+=1;state.commits+=1
+                self.respond(*(state.reply or (200,dict(revisions=copy.deepcopy(state.revisions)))));return
             if self.path==PATH+'read':
                 value=wire(state);self.respond(*(state.read_reply or (200,dict(source=value,revisions=copy.deepcopy(state.revisions),cut=old.digest(value)))));return
             if self.path==PATH+'replace':

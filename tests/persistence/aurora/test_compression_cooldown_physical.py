@@ -160,8 +160,8 @@ def test_unknown_publication_raises_without_reread_or_replay(cp, method, args, r
         except PersistenceError as exc:
             failure = exc
         assert isinstance(failure, PersistenceError)
-        assert sum(p == helpers.PATH + "read" for p, _ in cp.requests) == 1
-        assert sum(p == helpers.PATH + "replace" for p, _ in cp.requests) == 1
+        assert sum(p == helpers.PATH + "session/read" for p, _ in cp.requests) == 1
+        assert sum(p == helpers.PATH + "session/patch" for p, _ in cp.requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -189,7 +189,7 @@ def test_proven_conflict_recomputes_only_once(cp):
     cp.conflicts = 1
     cp.repo.record_compression_cooldown("root", 90.0, "latest")
     assert cp.commits == 1
-    assert sum(p == helpers.PATH + "read" for p, _ in cp.requests) == 2
+    assert sum(p == helpers.PATH + "session/read" for p, _ in cp.requests) == 2
     assert cp.repo.read_compression_cooldown_snapshot("root") == CooldownSnapshot(
         present=True, until=90.0, error="latest"
     )
@@ -201,7 +201,7 @@ def test_compensation_verifies_real_postcommit_cut(cp, monkeypatch, vanished):
 
     def interleaved(method, path, **kwargs):
         result = request(method, path, **kwargs)
-        if path.endswith("/transcript/edit/replace"):
+        if path.endswith("/transcript/edit/session/patch"):
             if vanished:
                 cp.sessions[:] = [row for row in cp.sessions if row["id"] != "root"]
             else:

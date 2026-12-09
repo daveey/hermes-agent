@@ -10,7 +10,7 @@ import math
 from ...conversation.sessions import bound_activity_description, normalize_activity_provenance
 from .._worker_graph_rows import bad
 from .original_compression import _order
-from .transcript_edit import run
+from .session_delta import run
 from .transcript_rows import increment
 
 

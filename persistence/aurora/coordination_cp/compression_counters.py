@@ -6,7 +6,7 @@ record. No lease, transcript, generation or sibling record may change.
 
 from __future__ import annotations
 
-from .transcript_edit import run
+from .session_delta import run
 from .transcript_rows import increment
 from .session_records import SessionRecords
 
