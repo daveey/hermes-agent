@@ -28,7 +28,11 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-    open-pull-requests-limit: 5
+    # [daveey] Disable scheduled version-update PRs on this fork (0 limit):
+    # upstream GitHub Actions bumps already arrive via the biweekly upstream/main
+    # sync, and unowned Dependabot PRs otherwise pile up in the merge queue.
+    # CVE-only Dependabot security updates remain controlled via repo Settings.
+    open-pull-requests-limit: 0
     labels:
       - "dependencies"
       - "github-actions"
