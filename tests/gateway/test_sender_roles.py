@@ -47,6 +47,7 @@ def test_group_admins_and_transport_profile_are_independent(tmp_path):
     runner._profile_configs = {"bot": GatewayConfig(platforms={Platform.DISCORD: PlatformConfig(
         enabled=True, extra={"allow_owner_from": ["bot-owner"], "allow_admin_from": ["dm-admin"],
                              "group_allow_admin_from": ["group-admin"]})})}
+    assert for_source(runner, source_for(uid="primary-owner")).role == "owner"
     source = source_for(uid="bot-owner", profile="routed")
     source._identity = RoutingIdentity("bot", "routed", tmp_path, tmp_path)
     assert for_source(runner, source).role == "owner"
