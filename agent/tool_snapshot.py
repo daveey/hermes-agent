@@ -8,6 +8,8 @@ import threading
 from collections import OrderedDict
 from typing import Optional
 from tools.mcp.common import _core
+from agent.agent_init_session import configure_harness_toolsets
+from agent.system_prompt import _harness_profile
 
 logger = logging.getLogger("tools.mcp.client")
 
@@ -42,7 +44,7 @@ def _resolve_refresh_toolsets(agent, enabled_override, disabled_override):
     """Explicit reloads pass freshly-resolved toolsets (so a server just ENABLED in config is
     picked up) and the agent's selection is updated to match; automatic paths pass nothing
     and reuse the build-time selection."""
-    enabled = getattr(agent, "enabled_toolsets", None)
+    enabled = getattr(agent, "_harness_enabled_toolsets", getattr(agent, "enabled_toolsets", None))
     disabled = getattr(agent, "disabled_toolsets", None)
     if enabled_override is not None or disabled_override is not None:
         enabled = enabled_override if enabled_override is not None else enabled
@@ -52,8 +54,17 @@ def _resolve_refresh_toolsets(agent, enabled_override, disabled_override):
             agent._configured_disabled_toolsets = disabled_override
             disabled = session_disabled_toolsets(
                 disabled_override, getattr(agent, "platform", None), oneshot=agent_is_oneshot(agent))
-        agent.enabled_toolsets, agent.disabled_toolsets = enabled, disabled
+    enabled = configure_harness_toolsets(agent, enabled, None)
+    agent.enabled_toolsets, agent.disabled_toolsets = enabled, disabled
     return enabled, disabled
+
+
+def refresh_harness_toolsets_at_boundary(agent) -> None:
+    """A reused CLI agent adopts the target session's profile, not the previous one's tools[]."""
+    if not hasattr(agent, "_harness_enabled_toolsets"):
+        return
+    if getattr(agent, "_harness_toolset_profile", "standard") != _harness_profile(agent):
+        refresh_agent_mcp_tools(agent)
 
 
 def _tool_defs_content_changed(agent, new_defs: list) -> bool:

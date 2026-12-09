@@ -2303,7 +2303,7 @@ words. `auto` selects that base for recognized full GPT-5/6+, Claude Opus/Sonnet
 4+, Claude Fable/Mythos, o3+ and Gemini Pro 2+ model families. Fast variants
 (mini, nano, flash, haiku, fast, lite, luna and spark) and unknown models retain
 `standard`. Provider-qualified IDs and dated model snapshots are supported.
-This is prompt selection only, not a change to model routing or service tiers.
+This does not change model routing or service tiers.
 
 ```yaml
 agent:
@@ -2319,6 +2319,23 @@ approvals or permissions. SOUL.md, trusted AGENTS.md/project context, skills
 (including pinned skills), memory and task/surface protocols remain loaded
 through their existing gates. Their content is additional to the base word
 budget; a large project context is not truncated merely to meet that budget.
+
+Minimal mode also replaces stock toolsets with the `frontier_minimal` preset:
+`terminal` and `context_prune`. Redundant file, search and edit wrappers are
+omitted. Explicitly selected MCP/plugin/custom toolsets and Kanban hooks remain
+available, with their normal availability, platform and permission gates.
+Disabled toolsets still win (including `context_prune`). Dedicated non-shell
+selections (such as internal memory-only flush agents) are left intact and
+never gain terminal access. Standard mode's toolsets are unchanged. Switching
+to another session on a reused agent adopts that session's frozen profile and
+reconciles the tool surface at the session boundary.
+
+Local session `model_config` records the resolved `harness_profile`,
+`system_prompt_tokens` and `tool_schema_tokens`. These counts cover the complete
+assembled system prompt (including trusted context) and tool schemas, not the
+conversation history; `prompt_token_count_method: estimate_tokens_rough` marks
+them as offline estimates, not provider usage. They refresh after a prompt or
+session change, retain unrelated metadata, and do not send telemetry externally.
 
 ### When to turn it on
 

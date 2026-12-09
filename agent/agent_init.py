@@ -38,7 +38,7 @@ from agent.primary_runtime_snapshot import _snapshot_primary_runtime
 from agent.process_bootstrap import _install_safe_stdio
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.agent_init_memory_provider import _memory_provider_init_kwargs, resolve_memory_provider
-from agent.agent_init_session import _publish_session_id, stand_in_interface
+from agent.agent_init_session import _publish_session_id, stand_in_interface, configure_harness_toolsets
 from agent.think_scrubber import StreamingThinkScrubber
 from agent.tool_guardrails import (
     ToolCallGuardrailConfig, ToolCallGuardrailController
@@ -972,7 +972,8 @@ def _client_kwargs_from_routed(client, timeout) -> dict[str, Any]:
     return kwargs
 
 
-def _load_tools(agent, enabled_toolsets, disabled_toolsets):
+def _load_tools(agent, enabled_toolsets, disabled_toolsets, config=None):
+    agent.enabled_toolsets = enabled_toolsets = configure_harness_toolsets(agent, enabled_toolsets, config or {})
     # A feature that left core (Home Assistant) is installed once per process before discovery, so its tools
     # are in this snapshot; outcomes wait for a turn someone sees (deliver_kept_startup_notices), maybe not ours.
     from hermes_cli.left_core_migration import recover_at_startup
@@ -1063,9 +1064,7 @@ def _init_session_state(agent, session_id, session_db, parent_session_id, reason
     agent._session_db, agent.persistence = session_db, persistence  # optional store and its storage interface
     agent._parent_session_id = parent_session_id
     agent._session_init_model_config = {
-        "max_iterations": agent.max_iterations,
-        "reasoning_config": reasoning_config,
-        "max_tokens": max_tokens,
+        "max_iterations": agent.max_iterations, "reasoning_config": reasoning_config, "max_tokens": max_tokens,
     }
     # Process-scoped --yolo is persisted so `hermes --resume` restores the bypass
     # (SessionDB.session_yolo_enabled); session-scoped /yolo toggles persist separately.
@@ -2134,7 +2133,6 @@ def init_agent(
     _set_defaults(agent, _STREAM_STATE)
     _build_client(agent, api_key, base_url, fallback_model)
     _init_fallback_chain(agent, fallback_model)
-    _load_tools(agent, enabled_toolsets, disabled_toolsets)
     persistence = persistence if persistence is not None else stand_in_interface(session_db)
     _init_session_state(
         agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
@@ -2158,8 +2156,9 @@ def init_agent(
     from agent.calltrace_hooks.recorder import configure as configure_calltrace
     configure_calltrace(agent, _agent_cfg)
     _apply_display_config(agent, _agent_cfg, platform)
-    _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=memory_manager)
     _apply_agent_section(agent, _agent_cfg)
+    _load_tools(agent, enabled_toolsets, disabled_toolsets, _agent_cfg)
+    _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=memory_manager)
     cs = _parse_compression_config(agent, _agent_cfg)
     _config_context_length, _custom_providers, _effective_context_length, _model_cfg = _resolve_context_length(
         agent, _agent_cfg, base_url

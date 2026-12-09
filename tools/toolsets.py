@@ -186,6 +186,11 @@ TOOLSETS = {
     "discord_admin": _ts("Discord server management (list channels/roles, pin messages, assign roles)", ["discord_admin"]),
 
     # Scenario-specific toolsets
+    "frontier_minimal": _ts(
+        "Shell-first frontier harness; availability and disabled toolsets still apply",
+        ["terminal", "context_prune"],
+        posture=True,
+    ),
     "debugging": _ts("Debugging and troubleshooting toolkit", ["terminal", "process_manage", "run_guarded_chain"], includes=["web", "file"]),
     "safe": _ts("Safe toolkit without terminal access", [], includes=["web", "vision", "image_gen"]),
 
@@ -498,6 +503,28 @@ def tool_selection_key(enabled: Optional[list[str]], disabled: Optional[list[str
     """The toolset selection a tools[] snapshot was built from, order-free. Recorded next to the registry
     generation: the tools[] freeze (``agent.tool_snapshot``) holds new tools back only while neither moved."""
     return frozenset(enabled) if enabled is not None else None, frozenset(disabled or ())
+
+
+def harness_toolsets(profile: str, enabled: Optional[list[str]], config: dict, platform: Optional[str]) -> Optional[list[str]]:
+    """Slim the stock surface, retaining selected plugin/MCP and Kanban capabilities.
+
+    Resolve implicit defaults through the platform resolver so MCP opt-outs and
+    control-plane opt-ins keep their meaning. Never add shell access to an
+    explicitly non-executing selection (including an empty list).
+    """
+    if profile != "frontier_minimal":
+        return enabled
+    selected = list(enabled) if enabled is not None else sorted(_get_platform_tools(config, platform or "cli"))
+    if any(name in {"all", "*"} for name in selected):
+        selected = [name for name in selected if name not in {"all", "*"}] + sorted(get_all_toolsets())
+    stock_tools = {tool for name in selected if name in BUILTIN_TOOLSET_NAMES for tool in resolve_toolset(name)}
+    # Dedicated non-shell agents (notably memory-only compression/flush workers)
+    # have an explicit capability contract, not the default coding surface.
+    if "terminal" not in stock_tools:
+        return selected
+    result = [name for name in selected if name not in BUILTIN_TOOLSET_NAMES or name == "kanban"]
+    result.append("frontier_minimal")
+    return list(dict.fromkeys(result))
 
 
 def agent_tool_drops(agent: Any) -> frozenset:

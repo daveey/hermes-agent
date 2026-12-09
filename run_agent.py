@@ -137,6 +137,7 @@ from agent.codex_responses_adapter import (
 )
 from agent.tool_guardrails import (
     ToolGuardrailDecision, append_tool_result_note, append_toolguard_guidance, toolguard_synthetic_result)
+from agent.tool_snapshot import refresh_harness_toolsets_at_boundary
 from hermes_cli.observability.shared_metrics_harness import record_guardrail_decision, record_guardrail_warnings
 from utils import base_url_host_matches, base_url_hostname, env_float
 
@@ -327,7 +328,11 @@ class AIAgent(
 
     def _ensure_db_session(self) -> None:
         """Create the session DB row on first use; a transient failure leaves it to retry next turn."""
-        if getattr(self, "_persist_disabled", False) or self._session_db_created or not self._session_db:
+        if getattr(self, "_persist_disabled", False) or not self._session_db:
+            return
+        from agent.harness_telemetry import record_harness_telemetry
+        if self._session_db_created:
+            record_harness_telemetry(self)
             return
         source = session_source_for(self.platform)
         try:
@@ -373,6 +378,7 @@ class AIAgent(
                     else:
                         self._session_db.patch_session_model_config(self.session_id, patch)
             self._session_db_created = True
+            record_harness_telemetry(self)
         except Exception as e:
             # Transient failure (e.g. SQLite lock): _session_db_created stays False so the next turn retries.
             logger.warning("Session DB creation failed (will retry next turn): %s", e)
@@ -429,6 +435,7 @@ class AIAgent(
             self.session_estimated_cost_usd = 0.0
         self.session_cost_status = "unknown"
         self.session_cost_source = "none"
+        refresh_harness_toolsets_at_boundary(self)
 
         # Session boundary: the usage anchor describes the OLD transcript; fall back to full estimation.
         self._usage_anchor = None

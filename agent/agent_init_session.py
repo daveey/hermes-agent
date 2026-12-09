@@ -4,6 +4,20 @@ interface handle it writes its own store through."""
 import os
 import sys
 
+from agent.system_prompt import _harness_profile
+from tools.toolsets import harness_toolsets
+
+
+def configure_harness_toolsets(agent, enabled, config):
+    """Resolve session provenance before taking the first tool schema snapshot."""
+    if config is not None:
+        agent._harness_toolset_config = config
+    agent._harness_enabled_toolsets = enabled
+    agent._harness_toolset_profile = _harness_profile(agent)
+    return harness_toolsets(
+        agent._harness_toolset_profile, enabled, getattr(agent, "_harness_toolset_config", {}),
+        getattr(agent, "platform", None))
+
 
 def _publish_session_id(session_id: str) -> None:
     """Expose the session ID to tools via ContextVar (+ legacy os.environ fallback).
