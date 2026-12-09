@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import time
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -30,6 +31,8 @@ LOOP_FIELDS = (
     "_turn_exit_reason", "_pending_verification_response", "_pending_verification_response_previewed",
 )
 ROUTE_FIELDS = ("model", "provider", "requested_provider", "base_url", "api_mode")
+ROUTING_FIELDS = ("providers_allowed", "providers_ignored", "providers_order", "provider_sort",
+                  "provider_require_parameters", "provider_data_collection", "openrouter_min_coding_score", "_ollama_num_ctx")
 AGENT_FIELDS = (
     "max_iterations", "max_tokens", "reasoning_config", "runtime_capabilities", "request_overrides", "compression_enabled",
     "_reasoning_echo_flag", "_use_prompt_caching", "_use_native_cache_layout", "_cache_disabled",
@@ -67,6 +70,13 @@ _KEYS = {"version", "phase", "session_id", "route", "loop", "agent", "history", 
 
 def _selected(obj: Any, names: tuple[str, ...]) -> dict[str, Any]:
     return {name: getattr(obj, name) for name in names if hasattr(obj, name)}
+
+
+def _route(agent: Any) -> dict[str, Any]:
+    from agent.chat_completion_helpers import _provider_preferences_for_agent
+    routing = {key: getattr(agent, key, None) for key in ROUTING_FIELDS}
+    effective = _provider_preferences_for_agent(SimpleNamespace(model=agent.model, **routing))
+    return {**_selected(agent, ROUTE_FIELDS), "routing": routing, "effective_preferences": effective}
 
 
 def _credential_free_route(agent: Any) -> None:
@@ -138,6 +148,8 @@ def capture(agent: Any, state: Any) -> dict[str, Any]:
     validate_guard(_selected(agent._tool_guardrails, GUARD_FIELDS))
     _check_boundary(agent, state)
     compressor = _selected(agent.context_compressor, COMPRESSOR_FIELDS)
+    if set(compressor) != set(COMPRESSOR_FIELDS):
+        raise ValueError("incomplete compressor state")
     _credential_free_route(decoded_view(compressor, {}))
     # Shared historical dictionaries must stay shared after decoding.
     indices = {id(row): i for i, row in enumerate(state.messages)}
@@ -146,7 +158,7 @@ def capture(agent: Any, state: Any) -> dict[str, Any]:
         history.append(["ref", indices[id(row)]] if id(row) in indices else ["row", encode(row)])
     result = {
         "version": 2, "phase": "next_iteration", "session_id": agent.session_id,
-        "route": encode(_selected(agent, ROUTE_FIELDS)),
+        "route": encode(_route(agent)),
         "loop": encode(loop), "agent": encode(saved),
         "history": history, "budget": agent.iteration_budget.snapshot(),
         "guard": encode(_selected(agent._tool_guardrails, GUARD_FIELDS)),
@@ -175,9 +187,9 @@ def restore(agent: Any, payload: dict[str, Any], state_type: type) -> Any:
     compressor = decode(payload["compressor"])
     if any(type(value) is not dict for value in (route, saved, loop, guard, compressor)):
         raise ValueError("invalid checkpoint records")
-    if (route != _selected(agent, ROUTE_FIELDS) or set(saved) - set(AGENT_FIELDS)
+    if (route != _route(agent) or set(saved) - set(AGENT_FIELDS)
             or set(loop) != set(LOOP_FIELDS) or set(guard) != set(GUARD_FIELDS)
-            or set(compressor) - set(COMPRESSOR_FIELDS)):
+            or set(compressor) != set(COMPRESSOR_FIELDS)):
         raise ValueError("incompatible runtime state")
     budget = IterationBudget.from_snapshot(payload["budget"])
     todo = restore_todo(payload["todo"])

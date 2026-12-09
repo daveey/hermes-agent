@@ -27,7 +27,9 @@ def fixture():
                             base_url="http://127.0.0.1", api_mode="chat_completions", api_key="must-not-persist",
                             tools=[{"type": "function", "function": {"name": "read_file", "description": "original schema"}}],
                             valid_tool_names={"read_file"}, max_iterations=10, iteration_budget=IterationBudget(10),
-                            _tool_guardrails=ToolCallGuardrailController(), context_compressor=SimpleNamespace(context_length=10000),
+                            _tool_guardrails=ToolCallGuardrailController(), context_compressor=SimpleNamespace(
+                                model="model", provider="provider", base_url="http://127.0.0.1", api_mode="chat_completions",
+                                context_length=10000, threshold_tokens=9000),
                             _run_budget_started_at=123.0, _turn_meter_request_id="original-turn:api:1",
                             session_api_calls=1, _cached_system_prompt="exact system", _delivered_interim_texts={"already shown"})
     # Complete explicit runtime: nullable cells are present, never inherited

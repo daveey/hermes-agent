@@ -99,3 +99,28 @@ def test_storage_error_at_last_iteration_does_not_end_original_turn():
     assert result["final_response"] == "Finished."
     assert agent.client.chat.completions.create.call_count == 2
     assert tool.call_count == 1
+
+
+def test_missing_compressor_record_refuses_without_installation():
+    source, state = fixture()
+    target, _ = fixture()
+    payload = capture(source, state)
+    payload["compressor"] = encode({})
+    before = vars(target).copy()
+    compressor_before = vars(target.context_compressor).copy()
+    with pytest.raises(ValueError):
+        restore(target, payload, _LoopState)
+    assert all(vars(target)[key] is value for key, value in before.items())
+    assert vars(target.context_compressor) == compressor_before
+
+
+def test_changed_provider_routing_refuses_without_installation():
+    source, state = fixture()
+    target, _ = fixture()
+    source.providers_allowed = ["Anthropic"]
+    target.providers_allowed = []
+    payload = capture(source, state)
+    before = vars(target).copy()
+    with pytest.raises(ValueError):
+        restore(target, payload, _LoopState)
+    assert all(vars(target)[key] is value for key, value in before.items())
