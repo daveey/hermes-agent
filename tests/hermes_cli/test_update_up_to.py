@@ -123,3 +123,21 @@ def test_zip_cannot_claim_channel_ancestry(update_tree):
     from hermes_cli.update_targets.pin import select_pin
     with pytest.raises(ValueError, match="Git"):
         select_pin(update_tree.wanted, None, update_tree.clone, "origin/main")
+
+@pytest.mark.parametrize("managed", ["npm", "eol"])
+def test_rejected_pin_preserves_managed_dirt_before_git_preparation(update_tree, managed):
+    t = update_tree
+    path = t.clone / ("package-lock.json" if managed == "npm" else "content.txt")
+    path.write_bytes(b"baseline\n")
+    git(t.clone, "add", ".")
+    git(t.clone, "-c", "commit.gpgsign=false", "commit", "-qm", "managed baseline")
+    path.write_bytes(b"local lockfile change\n" if managed == "npm" else b"baseline\r\n")
+    git(t.clone, "config", "core.autocrlf", "true")
+    before = (git(t.clone, "rev-parse", "HEAD"), git(t.clone, "status", "--porcelain"), path.read_bytes())
+    args = arguments(t)
+    args.up_to = "f" * 40
+    with pytest.raises(SystemExit):
+        main.cmd_update(args)
+    assert (git(t.clone, "rev-parse", "HEAD"), git(t.clone, "status", "--porcelain"), path.read_bytes()) == before
+    assert git(t.clone, "config", "--get", "core.autocrlf") == "true"
+    assert not t.requests
