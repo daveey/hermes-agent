@@ -46,6 +46,7 @@ from hermes_cli.version_info import get_version_info
 try:
     from fastapi import FastAPI, HTTPException, Request
     from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.middleware.gzip import GZipMiddleware
     from fastapi.responses import JSONResponse
 except ImportError:
     # First try lazy-installing the dashboard extras. Only the user actually
@@ -58,6 +59,7 @@ except ImportError:
             FastAPI, HTTPException, Request,
         )
         from fastapi.middleware.cors import CORSMiddleware
+        from fastapi.middleware.gzip import GZipMiddleware
         from fastapi.responses import JSONResponse
     except Exception:
         raise SystemExit(
@@ -397,6 +399,16 @@ from hermes_cli.web_upload_limit import ChatFileUploadLimitMiddleware
 # Inside every auth/Host middleware: those checks run before body ingestion,
 # and the receive limit runs before FastAPI can spool a multipart attachment.
 app.add_middleware(ChatFileUploadLimitMiddleware)
+
+# Compress large JSON/text responses (>= 1 KiB) when the client advertises
+# ``Accept-Encoding: gzip``. Registered inside the ``@app.middleware("http")``
+# (BaseHTTPMiddleware) stack so non-streaming responses keep their exact
+# ``Content-Length`` and small (< 1 KiB) responses are not forced into chunked
+# gzip. Starlette's GZipMiddleware skips WebSockets, 206 partial responses,
+# responses that already carry ``Content-Encoding``, and ``text/event-stream``
+# (SSE) / already-compressed media types, while offloading >= 128 KiB bodies to
+# a worker thread so compression never blocks the event loop.
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 
 # Endpoints that do NOT require the session token; everything else under /api/
 # is gated below. Shared with the OAuth gate so the two allowlists cannot
