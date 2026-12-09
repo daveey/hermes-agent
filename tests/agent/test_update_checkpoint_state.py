@@ -68,7 +68,7 @@ def test_restore_refuses_without_partial_agent_mutation(mutation):
     {
         "route": lambda: setattr(replacement, "model", "different"),
         "session": lambda: payload.update(session_id="foreign"),
-        "version": lambda: payload.update(version=2),
+        "version": lambda: payload.update(version=99),
         "tool": lambda: setattr(replacement, "valid_tool_names", set()),
         "budget": lambda: payload["budget"].update(used=-1),
     }[mutation]()

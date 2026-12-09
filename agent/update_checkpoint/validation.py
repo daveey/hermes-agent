@@ -29,6 +29,8 @@ def validate_loop(loop: dict[str, Any]) -> None:
         raise ValueError("invalid original request position")
     if any(row.get("role") not in {"user", "assistant", "tool", "system"} for row in messages):
         raise ValueError("invalid message role")
+    if messages[index].get("content") not in (loop["user_message"], loop["original_user_message"]):
+        raise ValueError("original request anchor mismatch")
     pressure = loop["_last_preflight_pressure"]
     if pressure is not None and not count(pressure):
         raise ValueError("invalid preflight pressure")
@@ -57,6 +59,9 @@ def validate_agent(saved: dict[str, Any], loop: dict[str, Any]) -> set[str]:
         raise ValueError("duplicate saved tools")
     # These values directly select branches or replenish/relabel live bookkeeping.
     for key, value in saved.items():
+        if key in {"_cached_system_prompt", "_cached_system_prompt_static", "ephemeral_system_prompt"}:
+            if value is not None and type(value) is not str:
+                raise ValueError("invalid saved system prompt")
         if key in {"compression_enabled", "_budget_exhausted_injected", "_budget_grace_call", "_turn_meter_enabled",
                    "_turn_user_intervened", "_iteration_budget_warning_injected", "_run_budget_wrapup_injected",
                    "_cache_disabled", "_cache_ttl_auto", "_use_prompt_caching", "_use_native_cache_layout",
@@ -68,6 +73,8 @@ def validate_agent(saved: dict[str, Any], loop: dict[str, Any]) -> set[str]:
                 raise ValueError(f"invalid saved counter: {key}")
     if "_current_turn_id" in saved and saved["_current_turn_id"] != loop["turn_id"]:
         raise ValueError("original turn identity mismatch")
+    if "_persist_user_message_idx" in saved and saved["_persist_user_message_idx"] != loop["current_turn_user_idx"]:
+        raise ValueError("original request position mismatch")
     return set(names)
 
 

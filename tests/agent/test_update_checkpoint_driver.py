@@ -7,6 +7,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from run_agent import AIAgent
 from agent import conversation_loop as loop
 from agent.update_checkpoint.state import capture, restore
@@ -43,8 +45,10 @@ def make_agent():
     return agent
 
 
-def test_real_driver_restores_original_turn_without_second_user_or_tool(monkeypatch):
+@pytest.mark.parametrize("meter_enabled", [False, True])
+def test_real_driver_restores_original_turn_without_second_user_or_tool(monkeypatch, meter_enabled):
     original = make_agent()
+    original._turn_meter_enabled = meter_enabled
     call = SimpleNamespace(id="original-tool", type="function", function=SimpleNamespace(name="read_file", arguments="{}"))
     original.client.chat.completions.create.return_value = response("", [call])
     payloads, effects = [], []
@@ -80,4 +84,8 @@ def test_real_driver_restores_original_turn_without_second_user_or_tool(monkeypa
     assert any(row.get("tool_call_id") == "original-tool" and "completed original result" in row["content"] for row in request["messages"])
     assert replacement._current_turn_id == original._current_turn_id
     assert replacement._user_turn_count == original._user_turn_count
+    assert request["tools"] == original.tools
+    if meter_enabled:
+        tool_rows = [row for row in request["messages"] if row.get("role") == "tool"]
+        assert sum(row["content"].count("[meter]") for row in tool_rows) == 1
     assert effects == ["read"]
