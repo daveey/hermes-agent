@@ -15,7 +15,7 @@ from persistence.aurora._binding_sessions import BindingSessions
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.transaction import Owner
-from persistence.core.errors import AuthorityRefusal, PermanentStoreError, PersistenceError
+from persistence.core.errors import AuthorityRefusal, PermanentStoreError, PersistenceError, StoreUnavailable
 from tests.persistence.aurora import test_cp_bindings as contracts
 
 cp = contracts.cp
@@ -129,6 +129,7 @@ def test_create_retry_is_bounded_and_does_not_retry_authority_or_bad_json(tmp_pa
     ControlPlaneError('foreign', status=409, detail={'detail': {'reason': 'owner_mismatch'}}),
     ControlPlaneError('PUT /v1/sessions/s: non-JSON response'),
     ControlPlaneError('unavailable', status=503),
+    StoreUnavailable('closed store, not a normalized transport failure'),
 ])
 def test_non_transport_create_failure_never_retries(tmp_path, failure):
     obj, wire = adapter(tmp_path, [{'session': None}, failure])
