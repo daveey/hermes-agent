@@ -784,6 +784,8 @@ def execute_code(
     session_id: Optional[str] = None,
     turn_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
+    enabled_toolsets: Optional[list[str]] = None,
+    disabled_toolsets: Optional[list[str]] = None,
 ) -> str:
     """Run Python in the session's persistent kernel (local) or on the remote terminal backend,
     with RPC access to a subset of Hermes tools; returns the JSON result string. "Sandbox" means
@@ -857,7 +859,8 @@ def execute_code(
     _mode = _get_execution_mode()
     # The CLI dependency is POSIX/UDS-only; do not import it on Windows or for
     # sessions without MCP tools (ordinary execute_code keeps its old import path).
-    mcp_catalog = programmatic_tool_catalog(enabled_tools) if os.name != "nt" else {}
+    mcp_catalog = programmatic_tool_catalog(
+        enabled_tools, enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets) if os.name != "nt" else {}
     sandbox_tools = _sandbox_tools_for(enabled_tools)
     if mcp_catalog:
         from tools.mcp.ptc import BRIDGE_TOOLS  # health: allow PLC0415 -- optional POSIX UDS dependency must not load on Windows
@@ -1006,7 +1009,8 @@ def _execute_code_handler(args: dict, **kwargs) -> str:
     return execute_code(code=code or "", task_id=kwargs.get("task_id"),
                         enabled_tools=kwargs.get("enabled_tools"), reset=bool(args.get("reset", False)),
                         session_id=kwargs.get("session_id"), turn_id=kwargs.get("turn_id"),
-                        conversation_id=kwargs.get("conversation_id"))
+                        conversation_id=kwargs.get("conversation_id"),
+                        enabled_toolsets=kwargs.get("enabled_toolsets"), disabled_toolsets=kwargs.get("disabled_toolsets"))
 
 
 registry.register(

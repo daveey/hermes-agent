@@ -239,7 +239,8 @@ def _approval_observability(ids: CallIds):
 
 
 def _execute_tool(function_name: str, function_args: dict[str, Any], original_args: dict[str, Any], ids: CallIds,
-                  *, user_task: Optional[str], enabled_tools: Optional[list[str]], skip_tool_execution_middleware: bool) -> Any:
+                  *, user_task: Optional[str], enabled_tools: Optional[list[str]], skip_tool_execution_middleware: bool,
+                  enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None) -> Any:
     """Run the registry handler (through tool-execution middleware unless skipped)
     with the approval observability context bound for the duration."""
     dispatch_kwargs: dict[str, Any] = {
@@ -249,6 +250,7 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
                                api_request_id=ids.api_request_id)
     if function_name == "execute_code":
         dispatch_kwargs["turn_id"] = ids.turn_id
+        dispatch_kwargs.update(enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
         # Prefer the caller's list so subagents can't overwrite the parent's
         # tool set via the process-global.
         dispatch_kwargs["enabled_tools"] = enabled_tools if enabled_tools is not None else schemas._last_resolved_tool_names
@@ -393,7 +395,8 @@ def handle_function_call(
         if function_name == "execute_code" and enabled_tools is not None:
             enabled_tools = _execute_code_tool_names(enabled_tools, enabled_toolsets, disabled_toolsets)
         result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
-                               enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware)
+                               enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware,
+                               enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
         duration_ms = _elapsed_ms(start)
         _emit(result, duration_ms=duration_ms)
         return _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)

@@ -1081,7 +1081,8 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
                 from tools.mcp.ptc import MCPBridge, CellProjection  # health: allow PLC0415 -- optional POSIX projection only loads for granted MCP cells
                 authority.mcp_bridge = MCPBridge(mcp_catalog)
                 if not _IS_WINDOWS:
-                    projection = CellProjection(authority.mcp_bridge, authority, kernel, max_tool_calls).start()
+                    projection = CellProjection(authority.mcp_bridge, authority, kernel, max_tool_calls,
+                                                tool_timeout=timeout).start()
             if kernel.proc is None:
                 _spawn(kernel, task_id=task_id, child_python=child_python, child_cwd=child_cwd,
                        sandbox_tools=sandbox_tools, max_tool_calls=max_tool_calls)

@@ -61,8 +61,8 @@ class CellProjection(CLIProjection):
 
     _dispatch_type = _CellDispatch
 
-    def __init__(self, bridge, authority, kernel, max_tool_calls):
-        super().__init__(bridge.catalog)
+    def __init__(self, bridge, authority, kernel, max_tool_calls, *, tool_timeout=60):
+        super().__init__(bridge.catalog, tool_timeout=tool_timeout)
         self._authority = authority
         self._kernel = kernel
         self._max_tool_calls = max_tool_calls

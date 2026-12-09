@@ -20,6 +20,7 @@ from tools.mcp import loop as _loop
 from tools.mcp import registration as _registration
 from tools.mcp.schema import MCP_TOOL_NAME_PREFIX, _convert_mcp_schema
 from tools.registry import registry
+from tools.toolsets import _select_tool_names
 from tools.mcp.schema_cache import get_cached_entry, tools_from_cache_entry
 from tools.mcp.common import mcp_field
 from tools.context import hosted_tool_refusal
@@ -598,15 +599,18 @@ def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
     return _registration._existing_tool_names()
 
 
-def programmatic_tool_catalog(enabled_tools=None) -> dict[str, list[dict]]:
+def programmatic_tool_catalog(enabled_tools=None, *, enabled_toolsets=None, disabled_toolsets=None) -> dict[str, list[dict]]:
     """Snapshot visible live/cached native tools, without connecting or issuing RPC.
 
     Registry ownership is authoritative after filtering/collision resolution. Hidden
-    entries are an explicit programmatic grant; ordinary entries still require the
-    session's tool grant. An empty grant never broadens to all tools.
+    entries bypass model-schema visibility, never session toolset authorization.
+    Ordinary entries also require the session's tool grant; an empty grant never broadens.
     """
     if enabled_tools == [] or safe_worker_enabled() or hosted_tool_refusal("mcp_call"):
         return {}
+    selected = None
+    if enabled_toolsets is not None or disabled_toolsets is not None:
+        selected = _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode=True)
     scope = _core._mcp_registry_scope()
     with _core._lock:
         live = [(key, list(server._tools)) for key, server in _core._servers.items()
@@ -623,6 +627,8 @@ def programmatic_tool_catalog(enabled_tools=None) -> dict[str, list[dict]]:
             name = _convert_mcp_schema(server, tool)["name"]
             registered = registry.get_entry(name)
             if registered is None or registered.source_identity != (server, tool.name):
+                continue
+            if selected is not None and name not in selected:
                 continue
             if enabled_tools is not None and registered.expose_in_tool_schema and name not in enabled_tools:
                 continue

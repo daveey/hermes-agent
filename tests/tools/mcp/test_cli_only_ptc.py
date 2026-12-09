@@ -113,6 +113,78 @@ def test_empty_grant_and_sibling_scope_cannot_discover(peer):
         assert discovery.programmatic_tool_catalog(["execute_code"]) == {}
 
 
+@pytest.mark.parametrize("visible", [False, True])
+@pytest.mark.parametrize(("enabled", "disabled", "allowed"), [
+    (None, None, True),
+    ([], None, False),
+    (["code_execution"], None, False),
+    (["code_execution", "no_mcp"], None, False),
+    (["ptc_peer"], None, True),
+    (["mcp-ptc_peer"], None, True),
+    (None, ["ptc_peer"], False),
+    (None, ["mcp-ptc_peer"], False),
+    (["ptc_peer"], ["mcp-ptc_peer"], False),
+])
+def test_programmatic_catalog_respects_session_toolsets(peer, visible, enabled, disabled, allowed):
+    config, log = peer
+    config["expose_in_tool_schema"] = visible
+    names = connect(config)
+    initial_rpc = log.read_text()
+    catalog = discovery.programmatic_tool_catalog(
+        ["execute_code", *names], enabled_toolsets=enabled, disabled_toolsets=disabled)
+    assert bool(catalog) is allowed
+    assert log.read_text() == initial_rpc
+
+
+@pytest.mark.parametrize("explicit_tools", [False, True])
+@pytest.mark.parametrize("visible", [False, True])
+@pytest.mark.parametrize(("enabled", "disabled", "allowed"), [
+    (["code_execution"], None, False),
+    (None, ["mcp-ptc_peer"], False),
+    (["code_execution", "mcp-ptc_peer"], None, True),
+])
+def test_execute_code_dispatch_preserves_session_toolsets(
+        peer, monkeypatch, explicit_tools, visible, enabled, disabled, allowed):
+    from tools.calls import handle_function_call
+
+    config, log = peer
+    config["expose_in_tool_schema"] = visible
+    names = connect(config)
+    initial_rpc = log.read_text()
+    seen = []
+    def capture(code, **kwargs):
+        seen.append(kwargs["mcp_catalog"])
+        return json.dumps({"status": "success"})
+    monkeypatch.setattr("tools.code_kernel.execute_in_session_kernel", capture)
+    monkeypatch.setattr("tools.schemas._last_resolved_tool_names", ["execute_code", *names])
+    result = json.loads(handle_function_call(
+        "execute_code", {"code": "pass"}, task_id="toolset-propagation",
+        enabled_tools=["execute_code", *names] if explicit_tools else None,
+        enabled_toolsets=enabled, disabled_toolsets=disabled))
+    assert result["status"] == "success", result
+    assert len(seen) == 1 and bool(seen[0]) is allowed
+    assert log.read_text() == initial_rpc
+
+
+@pytest.mark.parametrize("timeout", [120, 300])
+def test_cli_projection_uses_cell_timeout(peer, monkeypatch, timeout):
+    from tools.mcp.ptc import CellProjection
+
+    config, _ = peer
+    connect(config)
+    monkeypatch.setattr(execution, "_load_config", lambda: {"mode": "strict", "timeout": timeout})
+    observed = []
+    original_start = CellProjection.start
+    def start(projection):
+        result = original_start(projection)
+        manifest = json.loads((projection.directory / "manifest.json").read_text())
+        observed.append((projection.tool_timeout, manifest["timeout"]))
+        return result
+    monkeypatch.setattr(CellProjection, "start", start)
+    assert "timeout probe" in run('print("timeout probe")')["output"]
+    assert observed == [(timeout, timeout + 15)]
+
+
 def test_helpers_and_cli_share_budget(peer, monkeypatch):
     config, log = peer
     connect(config)
