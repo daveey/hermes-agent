@@ -363,6 +363,10 @@ class AdmissionRepository(Protocol):
         """The distinct targets holding an admission in ``statuses`` (and of ``principal_id`` when given)."""
         ...
 
+    def list_pending(self) -> list[AdmissionRecord]:
+        """Every queued, started or unknown admission in this profile, in ``seq`` order."""
+        ...
+
     def list_unknown(self) -> list[AdmissionRecord]:
         """Every ``unknown`` admission in ``seq`` order."""
         ...

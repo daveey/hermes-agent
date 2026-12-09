@@ -1,6 +1,8 @@
 """Local startup recovery: blocking preparation in workers, publication on the owner loop."""
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 from gateway.config import Platform
 from gateway.session_contract import SessionRef
@@ -25,7 +27,9 @@ def _prepare(authority, schedule):
     )
     from gateway.session_viewer_close import persisted_closes, startup_orphan_delays
     store, prepared, pending, retry = authority.runner.session_store, {}, {}, []
-    for sid in local_receipt_ids(authority):
+    ids = list(local_receipt_ids(authority))
+
+    def prepare(sid):
         try:
             item = prepare_local_session(authority, sid, catch_up=False)
             receipt, _, route, _, _ = item
@@ -33,14 +37,38 @@ def _prepare(authority, schedule):
                 store._ensure_loaded_locked()
                 snapshot = _route_snapshot(store, route)
                 stray = snapshot is not None and _stray_route_target(authority, receipt, snapshot[0])
-            prepared[sid] = item, (snapshot, stray)
-            pending[sid] = authority_persistence(authority, sid).admissions.list(session_id=sid)
+            return sid, (item, (snapshot, stray)), False
         except _CatchUpPending:
-            retry.append(sid)
+            return sid, None, True
         except _ReceiptRefused:
-            continue
+            return sid, None, False
         except AuthorityRefusal as exc:
             logger.warning('Local session %s paused: %s', sid, exc.reason)
+            return sid, None, False
+
+    # Bound remote identity/receipt reads, carrying this authority's profile into every
+    # worker. Joining the pool even on failure/cancellation retains store custody.
+    if ids:
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix='local-recovery') as pool:
+            futures = [pool.submit(copy_context().run, prepare, sid) for sid in ids]
+            for future in futures:
+                sid, item, catch_up = future.result()
+                if item is not None:
+                    prepared[sid] = item
+                    pending[sid] = []
+                if catch_up:
+                    retry.append(sid)
+        # A selected retained origin may use a different physical store. Scan each
+        # addressed store once, never admitting another store's shadow rows.
+        stores = {}
+        for sid in pending:
+            persistence = authority_persistence(authority, sid)
+            _, targets = stores.setdefault(id(persistence), (persistence, set()))
+            targets.add(sid)
+        for persistence, targets in stores.values():
+            for row in persistence.admissions.list_pending():
+                if row.target_session_id in targets:
+                    pending[row.target_session_id].append(row)
     closes = persisted_closes(authority) if schedule else {}
     orphans = [sid for sid, rows in pending.items()
                if not is_selected(authority, sid) and not any(r.status == 'unknown' for r in rows)]

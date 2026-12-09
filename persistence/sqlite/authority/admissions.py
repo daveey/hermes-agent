@@ -210,6 +210,10 @@ class SQLiteAdmissionRepository:
         with refused():
             return owner.pending_targets(self._store.holder(), statuses=statuses, principal_id=principal_id)
 
+    def list_pending(self) -> list[AdmissionRecord]:
+        with refused():
+            return [_record(row) for row in owner.list_pending(self._store.holder())]
+
     def list_unknown(self) -> list[AdmissionRecord]:
         with refused():
             return [_record(row) for row in owner.list_unknown(self._store.holder())]

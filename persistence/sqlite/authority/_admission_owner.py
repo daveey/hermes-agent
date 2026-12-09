@@ -280,6 +280,13 @@ def pending_targets(holder, *, statuses, principal_id=None):
     return frozenset(row[0] for row in holder._read_all(sql, params))
 
 
+def list_pending(holder):
+    """One profile-local cut of the recovery backlog, excluding settled history."""
+    with holder._read_ctx() as conn:
+        return [_row(r) for r in conn.execute(
+            "SELECT * FROM session_admissions WHERE status IN ('queued','started','unknown') ORDER BY seq")]
+
+
 # Every admission left ``unknown``, in ``seq`` order.
 def list_unknown(holder):
     with holder._read_ctx() as conn:

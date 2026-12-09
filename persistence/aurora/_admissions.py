@@ -899,6 +899,9 @@ class AuroraAdmissions(UnsupportedRepository):
             if r.status.value in statuses and (principal_id is None or r.principal_id == principal_id)
         )
 
+    def list_pending(self) -> list[AdmissionRecord]:
+        return [admission_record(r) for r in self._list_runtime_raw(statuses=_PENDING_STATUSES)]
+
     def list_unknown(self) -> list[AdmissionRecord]:
         return [admission_record(r) for r in self._list_runtime_raw(statuses=("unknown",))]
 
