@@ -189,6 +189,13 @@ async def _resume_latest(client, args):
                                  "or list sessions with `hermes sessions list`.") from None
 
 
+async def _describe_chat_gateway(client, *, finite):
+    """Negotiate this connection's projection demand before session setup."""
+    if finite:
+        await withdraw_projection_demand(client)
+    return await client.rpc("runtime.describe")
+
+
 async def run_gateway_chat(args, emitter=None):
     from hermes_cli.gateway_chat_view import GatewayChatView
     query = getattr(args, "query", None) or getattr(args, "q", None)
@@ -200,9 +207,7 @@ async def run_gateway_chat(args, emitter=None):
     oneshot = bool(oneshot_prompt or getattr(args, "oneshot_exit", False) or quiet or
                    (query and not (sys.stdin.isatty() and sys.stdout.isatty())))
     async with connect_gateway() as client:
-        if oneshot:
-            await withdraw_projection_demand(client)
-        description = await client.rpc("runtime.describe")
+        description = await _describe_chat_gateway(client, finite=oneshot)
         title = continue_title(args)
         create_if_missing = bool(title and getattr(args, "create_if_missing", False))
         latest = wants_latest(args)
