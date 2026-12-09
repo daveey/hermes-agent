@@ -713,6 +713,9 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
 # *outermost* middleware (Starlette's onion: last-added runs first).
 # Without this, an OPTIONS preflight from a cross-origin SPA hits the auth
 # middlewares before CORS can answer, producing 401 instead of 204 + headers.
+from hermes_cli.observability.http_metrics import HTTPMetricsMiddleware
+
+app.add_middleware(HTTPMetricsMiddleware)
 app.add_middleware(_LocalOriginCORSMiddleware, allow_methods=["*"], allow_headers=["*"])
 
 
@@ -933,6 +936,7 @@ from hermes_cli.web_routers import (
     dashboard_ui as _dashboard_ui_routes,
     webapp as _webapp_routes,
     shared_metrics as _shared_metrics_routes,
+    http_metrics as _http_metrics_routes,
     delegation as _delegation_routes,
     webapp_access as _webapp_access_routes,
     ui_preferences as _ui_preferences_routes,
@@ -987,6 +991,7 @@ app.include_router(_webapp_routes.router)
 app.include_router(_webapp_relay_proxy_routes.router)
 app.include_router(_peer_routes.router)
 app.include_router(_shared_metrics_routes.router)
+app.include_router(_http_metrics_routes.router)
 app.include_router(_delegation_routes.router)
 app.include_router(_webapp_access_routes.router, dependencies=[_Depends(_route_on("web_access"))])
 app.include_router(_ui_preferences_routes.router, dependencies=[_Depends(_route_on("ui_preferences"))])
