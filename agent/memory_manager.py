@@ -41,6 +41,24 @@ _LEGACY_PRE_COMPRESS_API_VERSION = 1
 # blocks interpreter exit.
 _SYNC_DRAIN_TIMEOUT_S = 5.0
 _EXTERNAL_PREFETCH_TIMEOUT_S = 8.0
+_INTERACTIVE_EXTERNAL_PREFETCH_TIMEOUT_S = 1.0
+_INTERACTIVE_PREFETCH_PLATFORMS = frozenset({"tui", "desktop", "gui", "cli"})
+
+
+def resolve_external_prefetch_timeout(mem_config: Optional[dict[str, Any]], platform: Optional[str]) -> Optional[float]:
+    """Resolve external-memory prefetch timeout from ``memory.external_prefetch_timeout``,
+    else cap interactive surfaces at ``_INTERACTIVE_EXTERNAL_PREFETCH_TIMEOUT_S``."""
+    raw = mem_config.get("external_prefetch_timeout") if isinstance(mem_config, dict) else None
+    if raw is not None and str(raw).strip():
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    if (platform or "").strip().lower() in _INTERACTIVE_PREFETCH_PLATFORMS:
+        return _INTERACTIVE_EXTERNAL_PREFETCH_TIMEOUT_S
+    return None
 # A background provider call (sync_turn / queue_prefetch) running longer than this is treated as
 # stuck. Well above the shutdown drain bound and the prefetch timeout so a slow-but-healthy backend
 # is never counted.

@@ -261,6 +261,9 @@ def _load_interim_assistant_messages() -> bool:
 
 
 def _shutdown_sessions() -> None:
+    with contextlib.suppress(Exception):
+        from tui_gateway.warm_agent_pool import shutdown_warm_agent_pool
+        shutdown_warm_agent_pool()
     # Durable-first: flush transcripts (bounded budget) BEFORE the slow teardown so a supervisor SIGKILL can't lose them.
     for step in (_flush_sessions_before_exit, _release_gateway_wake_owner, _stop_turns_before_exit):
         with contextlib.suppress(Exception):

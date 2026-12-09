@@ -628,6 +628,21 @@ def _refresh_mcp_tools_between_turns(agent: Any) -> None:
         # ``tools.mcp.client`` (~0.4s); not in sys.modules => nothing to do.
         if not getattr(agent, "_skip_mcp_refresh", False) and "tools.mcp.client" in sys.modules:
             from tools.mcp.discovery import has_registered_mcp_tools
+            from tools.registry import registry as _reg
+            from tools.toolsets import tool_selection_key as _sel_key
+            published_gen = getattr(agent, "_tool_snapshot_generation", None)
+            recorded_sel = getattr(agent, "_tool_snapshot_selection", None)
+            current_sel = _sel_key(
+                getattr(agent, "enabled_toolsets", None),
+                getattr(agent, "disabled_toolsets", None),
+            )
+            if (
+                isinstance(published_gen, int)
+                and _reg._generation == published_gen
+                and recorded_sel is not None
+                and current_sel == recorded_sel
+            ):
+                return
             from agent.tool_snapshot import refresh_agent_mcp_tools
             if has_registered_mcp_tools():
                 refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
@@ -1112,6 +1127,53 @@ def _memory_turn_start_and_prefetch(
     return ext_prefetch_cache
 
 
+def _collect_owner_notices_and_prefetch(
+    agent: Any,
+    original_user_message: Any,
+    turn_author: Optional[dict[str, Any]],
+    previous_user_message: str,
+    *,
+    want_owner_notices: bool,
+    want_memory_prefetch: bool,
+) -> tuple[str, str]:
+    """Run independent turn-start I/O (``owner_notice_context`` and
+    ``_memory_turn_start_and_prefetch``) concurrently when both are active."""
+    owner_notices = ""
+    ext_prefetch_cache = ""
+    if want_owner_notices and want_memory_prefetch:
+        from agent.card_notices.context import owner_notice_context
+        from agent.memory_provider import spawn_context_thread
+
+        notice_box: dict[str, Any] = {}
+
+        def _fetch_owner_notices() -> None:
+            try:
+                notice_box["value"] = owner_notice_context(agent)
+            except Exception as exc:  # health: allow BLE001 -- re-raised on caller thread after join
+                logger.debug("owner_notice_context raised on worker thread", exc_info=True)
+                notice_box["error"] = exc
+
+        notice_thread = spawn_context_thread(_fetch_owner_notices, name="owner-notice-context")
+        notice_thread.start()
+        try:
+            ext_prefetch_cache = _memory_turn_start_and_prefetch(
+                agent, original_user_message, turn_author, previous_user_message)
+        finally:
+            notice_thread.join()
+        if "error" in notice_box:
+            raise notice_box["error"]
+        owner_notices = notice_box.get("value") or ""
+        return owner_notices, ext_prefetch_cache
+
+    if want_owner_notices:
+        from agent.card_notices.context import owner_notice_context
+        owner_notices = owner_notice_context(agent)
+    if want_memory_prefetch:
+        ext_prefetch_cache = _memory_turn_start_and_prefetch(
+            agent, original_user_message, turn_author, previous_user_message)
+    return owner_notices, ext_prefetch_cache
+
+
 def _stamp_api_content_sidecar(
     agent: Any, messages: list[Any], current_turn_user_idx: int, ext_prefetch_cache: str,
     plugin_user_context: str, *, preflight_compressed: bool,
@@ -1149,6 +1211,7 @@ def _stamp_api_content_sidecar(
         if _db is None or not (isinstance(_row_id, int) or _in_place_compacted):
             return
         from agent.agent_init_session import agent_interface
+        from persistence.core.errors import CapabilityUnsupported
         _store = agent_interface(agent)
         _db = _store.messages if _store is not None else _db
         try:
@@ -1158,6 +1221,8 @@ def _stamp_api_content_sidecar(
                 # Compacted copies carry no row id; positional is safe only because
                 # archive_and_compact just made this message the newest active user row.
                 _db.set_latest_user_api_content(agent.session_id, durable_content, _api_content)
+        except CapabilityUnsupported:
+            logger.debug("api_content backfill unsupported by store for session=%s", agent.session_id or "none")
         except Exception:
             logger.warning("api_content backfill failed for session=%s", agent.session_id or "none", exc_info=True)
 
@@ -1192,12 +1257,15 @@ def _append_multimodal_context(
         if _db is None or not isinstance(_row_id, int):
             return
         from agent.agent_init_session import agent_interface
+        from persistence.core.errors import CapabilityUnsupported
         _store = agent_interface(agent)
         _db = _store.messages if _store is not None else _db
         _in_place_compacted = preflight_compressed and bool(getattr(agent, "_last_compaction_in_place", False))
         content = turn_user_msg["content"] if _in_place_compacted else _durable_content(turn_user_msg["content"])
         try:
             _db.set_user_message_content(agent.session_id, _row_id, content, typed_ask_fields(turn_user_msg))
+        except CapabilityUnsupported:
+            logger.debug("multimodal context backfill unsupported by store for session=%s", agent.session_id or "none")
         except Exception:
             logger.warning("multimodal context backfill failed for session=%s", agent.session_id or "none", exc_info=True)
 
@@ -1404,21 +1472,24 @@ def build_turn_context(
 
     # Passive owner history belongs to a new human input, not a machinery
     # continuation (process/delegation completion or internal notification).
-    if not plugin_block_message and not persist_user_display_kind and not (turn_author or {}).get("is_bot"):
-        from agent.card_notices.context import owner_notice_context
-
-        owner_notices = owner_notice_context(agent)
-        if owner_notices:
-            plugin_user_context = "\n\n".join(filter(None, (plugin_user_context, owner_notices)))
-            # The opt-in app-server bypasses build_api_messages and accepts the
-            # current input separately. Keep the visible ask/history untouched.
-            if getattr(agent, "api_mode", None) == "codex_app_server":
-                user_message = compose_user_api_content(user_message, "", owner_notices) or user_message
-
+    # Independent from external-memory prefetch: run both concurrently when both are active.
     _bind_interrupt_scope(agent, ra)
-    # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
-    ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(
-        agent, original_user_message, turn_author, previous_user_message)
+    owner_notices, ext_prefetch_cache = _collect_owner_notices_and_prefetch(
+        agent, original_user_message, turn_author, previous_user_message,
+        want_owner_notices=(
+            not plugin_block_message
+            and not persist_user_display_kind
+            and not (turn_author or {}).get("is_bot")
+        ),
+        want_memory_prefetch=not plugin_block_message and bool(agent._memory_manager),
+    )
+
+    if owner_notices:
+        plugin_user_context = "\n\n".join(filter(None, (plugin_user_context, owner_notices)))
+        # The opt-in app-server bypasses build_api_messages and accepts the
+        # current input separately. Keep the visible ask/history untouched.
+        if getattr(agent, "api_mode", None) == "codex_app_server":
+            user_message = compose_user_api_content(user_message, "", owner_notices) or user_message
 
     # Title the session now: titling depends only on the user's ask (before any injected
     # context lands on list content), so it runs concurrently with the turn. Daemon thread,

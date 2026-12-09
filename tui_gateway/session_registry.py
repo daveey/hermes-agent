@@ -176,6 +176,8 @@ def _attach_built_agent(sid: str, current: dict, agent) -> bool:
     _session_todo_state(current)
     # Baseline for the per-turn config sync (profile home override still active).
     current["config_model_seen"] = _config_model_target()
+    with contextlib.suppress(Exception):
+        current["config_compression_seen"] = _tui_compression_config_signature(_load_cfg() or {})
     return True
 
 
@@ -270,7 +272,14 @@ def _start_agent_build(sid: str, session: dict) -> None:
             except Exception:
                 logger.warning("MCP discovery startup failed", exc_info=True)
             try:
-                agent = _make_agent(sid, key, persistence=persistence, **_deferred_build_agent_kwargs(current, session_db))
+                import tui_gateway.server as _srv
+                from tui_gateway.warm_agent_pool import (
+                    is_session_warm_eligible, pop_warm_agent, schedule_warm_replenish,
+                )
+                agent = pop_warm_agent(_srv, sid, key, current)
+                if agent is None:
+                    agent = _make_agent(
+                        sid, key, persistence=persistence, **_deferred_build_agent_kwargs(current, session_db))
             finally:
                 _clear_session_context(tokens)
             # Attach atomically against session teardown: ``session.close`` may have popped this
@@ -289,6 +298,9 @@ def _start_agent_build(sid: str, session: dict) -> None:
             # MCP fleet, and live-transport sessions are never reaped, so fleets would accumulate.
             notify_registered = _wire_session_agent(sid, key, agent)
             _announce_built_agent(sid, key, current, agent)
+            if is_session_warm_eligible(_srv, current):
+                schedule_warm_replenish(
+                    _srv, platform=_session_source(current), user_id=_session_auth_user_id(current))
         except (Exception, ConfigBackendUnavailable) as e:  # health: allow BLE001 -- reported as agent_error + error event
             from agent.auxiliary_unavailable import ProviderNotConfiguredError
             current["agent_error"] = str(e)

@@ -330,9 +330,14 @@ class AIAgent(
         """Create the session DB row on first use; a transient failure leaves it to retry next turn."""
         if getattr(self, "_persist_disabled", False) or not self._session_db:
             return
-        from agent.harness_telemetry import record_harness_telemetry
+        from agent.harness_telemetry import record_harness_telemetry, record_harness_telemetry_async
+        _record_telemetry = (
+            record_harness_telemetry_async
+            if getattr(self, "platform", None) in ("tui", "desktop", "gui")
+            else record_harness_telemetry
+        )
         if self._session_db_created:
-            record_harness_telemetry(self)
+            _record_telemetry(self)
             return
         source = session_source_for(self.platform)
         try:
@@ -378,7 +383,7 @@ class AIAgent(
                     else:
                         self._session_db.patch_session_model_config(self.session_id, patch)
             self._session_db_created = True
-            record_harness_telemetry(self)
+            _record_telemetry(self)
         except Exception as e:
             # Transient failure (e.g. SQLite lock): _session_db_created stays False so the next turn retries.
             logger.warning("Session DB creation failed (will retry next turn): %s", e)

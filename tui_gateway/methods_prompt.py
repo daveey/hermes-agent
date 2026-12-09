@@ -695,6 +695,14 @@ def _run_after_agent_ready(
     # The wait delivers the prompt when the still-running build completes, honors a cancel promptly, notices
     # the user once past the slow threshold, and only errors when the build itself fails or the bounded cap
     # expires. See #63078.
+    ready = session.get("agent_ready")
+    if (
+        ready is not None
+        and not ready.is_set()
+        and not display_kind
+        and not (display_metadata or {}).get("notification_category")
+    ):
+        _emit("status.update", sid, {"kind": "phase", "text": "Preparing…"})
     err = _wait_agent_for_prompt(session, rid, sid)
     if err:
         # Terminal frame + retained snapshot (not a bare "error" event): the snapshot is
