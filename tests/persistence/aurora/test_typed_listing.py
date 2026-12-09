@@ -7,7 +7,7 @@ from persistence.aurora._sessions import AuroraSessions
 from persistence.aurora.coordination_cp.listing_observation import ListingObservation
 from persistence.aurora.coordination_cp.original_cells import OriginalObservation, scalar
 from persistence.aurora.coordination_cp.typed_listing import BASE, PROVENANCE, MARKERS
-from persistence.conversation.sessions import SessionQuery, SessionWindow
+from persistence.conversation.sessions import SessionCountQuery, SessionQuery, SessionWindow
 from persistence.core.errors import PersistenceError
 from tests.persistence.aurora import listing_wire, test_catalog_listing_physical as listing
 
@@ -68,7 +68,7 @@ def test_public_typed_list_selected_only_and_paginated(cp):
     assert len(entries) == 1 and entries[0].session.session_id == 't-000'
     assert entries[0].preview == 'preview'
     metadata = [b for p, b in cp.requests if p == listing_wire.METADATA_PATH]
-    assert len(metadata) == 3
+    assert len(metadata) == 1 and metadata[0]['limit'] == 1000
     selected = [(p, b) for p, b in cp.requests if p != listing_wire.METADATA_PATH]
     assert len(selected) == 4 and all(b['session_id'] == 't-000' for _, b in selected)
     assert all('/receipts/' not in p and '/catalog/' not in p for p, _ in cp.requests)
@@ -136,4 +136,31 @@ def test_typed_refusal_is_not_empty_success(cp):
     cp.reply = (409, dict(detail=dict(reason='storage_unavailable')))
     with pytest.raises(PersistenceError):
         AuroraSessions(cp.ctx).list_sessions(SessionQuery(), SessionWindow(limit=1))
+    assert len(cp.requests) == 1
+
+
+def test_typed_display_count_never_requires_original_catalog_or_transcripts(cp):
+    rows = install(cp)
+    rows[0]['session']['hidden'] = True  # Display totals, unlike list windows, include hidden.
+    rows[1]['session']['archived'] = True
+    rows[2]['session'].update(parent_session_id='t-000', source='subagent',
+        model_config={'_delegate_from':'t-000'}, model_config_keys=['_delegate_from'])
+    repo = AuroraSessions(cp.ctx)
+    assert repo.count_sessions(SessionCountQuery(exclude_children=True)) == 1
+    assert repo.count_sessions(SessionCountQuery(exclude_children=True,include_subagents=True)) == 2
+    assert repo.count_sessions(SessionCountQuery(include_archived=True)) == 3
+    assert all(path == listing_wire.METADATA_PATH for path,_ in cp.requests)
+
+
+def test_mixed_display_count_keeps_original_and_typed_predicates(cp):
+    rows = install(cp)
+    original = cp.value['source']['transcript']['original']
+    items = listing_wire.respond(listing_wire.METADATA_PATH,dict(after=None,limit=1000),original)['sessions']
+    items.extend(rows)
+    items.sort(key=lambda item: scalar(item['session']['id']) if item['representation']=='original' else item['session']['id'])
+    def respond(path,body):
+        assert path == listing_wire.METADATA_PATH
+        return dict(version=2,sessions=copy.deepcopy(items),next_cursor=None)
+    cp.respond=respond
+    assert AuroraSessions(cp.ctx).count_sessions(SessionCountQuery(include_archived=True)) == 6
     assert len(cp.requests) == 1

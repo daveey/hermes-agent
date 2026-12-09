@@ -505,6 +505,17 @@ SessionIdentity resolves exact/unique ASCII prefixes over all metadata
 pages, not by passing a prefix to a session-scoped exact read. Metadata also
 preserves complete parent visibility for backward/reset/conversation selectors.
 
+Core requests up to 1000 metadata rows per page, within the deployed v2
+contract and its existing response-byte budget; body-bearing message and receipt
+pages remain capped at 100. This bounds cold-read round trips without warming
+another process's cache or changing rollout readiness/canary deadlines.
+`count_sessions` uses these same listing predicate observations (including
+original receipt facts or explicit mixed-scope parent observations), without
+fetching rich records, prompts or transcripts. Its display total is not an
+exact-source/mutation cut. `count_by_source`, runtime catalogues and writers
+retain their independent original-cut paths. Original-only count predicates
+remain differential-tested against the public SQLite operation.
+
 Only selected listing rows (and projected compression tips) request `record/read`
 and `messages/page`. Prompt bodies are scoped to those records' references;
 preview sorting uses original timestamps/IDs, not CP physical message cursors.

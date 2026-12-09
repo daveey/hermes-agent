@@ -119,6 +119,17 @@ def cp(tmp_path,monkeypatch):
         def do_POST(self):
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             state.requests.append((self.path,body))
+            from tests.persistence.aurora import listing_wire
+            if self.path == listing_wire.METADATA_PATH or self.path.startswith(listing_wire.PATH):
+                assert {k:body[k] for k in ('install_id','profile_home')} == dict(install_id='b'*32,profile_home=str(home))
+                assert self.headers['Authorization']=='Bearer fixture'
+                if state.reply:
+                    self.respond(*state.reply)
+                else:
+                    value = listing_wire.respond(self.path,body,state.value)
+                    if hasattr(state,'damage'): state.damage(value)
+                    self.respond(200,value)
+                return
             target_path=PATH.removesuffix('catalog/read')+'read'
             expanded = PATH.removesuffix('catalog/read')+'pages/read'
             assert self.path in (PATH,target_path) or (self.path == expanded and

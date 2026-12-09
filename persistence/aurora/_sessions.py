@@ -697,7 +697,12 @@ class AuroraSessions(UnsupportedRepository):
 
     def count_sessions(self, query: SessionCountQuery = SessionCountQuery()) -> int:
         if self._ctx.coordination_owner is not None:
-            return CatalogCounts(self._ctx).count(query)
+            from .coordination_cp.catalog_listing import CatalogListing
+
+            # A display total needs the same bounded predicate observations as
+            # its listing, not whole original records/prompts or exact-source
+            # readiness (which deliberately refuses legacy/mixed owners).
+            return CatalogListing(self._ctx).counts.count(query)
         params: dict[str, Any] = {
             "profile_name": self._ctx.profile,
             "archived": "only" if query.archived_only else ("include" if query.include_archived else "exclude"),

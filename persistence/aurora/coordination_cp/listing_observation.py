@@ -47,10 +47,14 @@ def pages(client, route, label, *, after=None, **args):
     while True:
         metadata = route == 'metadata/page'
         path = 'runtime/sessions/listing/v2/' if metadata else PATH
-        value = _version(client.call(path + route, limit=100, after=after, **args),
+        # Metadata's deployed v2 contract admits 1000 bounded rows. Keep body-
+        # bearing message/receipt pages at 100; small metadata pages multiply
+        # owner-fenced SQL/HTTP setup on every cold sidebar read.
+        limit = 1000 if metadata else 100
+        value = _version(client.call(path + route, limit=limit, after=after, **args),
                          {label, 'next_cursor'}, 2 if metadata else 1)
         rows, cursor = value[label], value['next_cursor']
-        if type(rows) is not list or len(rows) > 100:
+        if type(rows) is not list or len(rows) > limit:
             raise bad()
         if cursor is not None:
             if route == 'metadata/page':

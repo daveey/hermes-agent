@@ -12,6 +12,7 @@ from persistence.conversation.sessions import SessionCountQuery
 from persistence.core.errors import PersistenceError
 from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
 from tests.persistence.aurora import test_catalog_metrics_physical as helpers
+from tests.persistence.aurora.listing_wire import METADATA_PATH, PATH as LISTING_PATH
 
 cp = helpers.cp
 PATH = helpers.PATH
@@ -150,7 +151,9 @@ def test_public_filtered_count_matches_original(cp, kind, query):
         cp.value = wire(conn)
         expected = original(conn).count_sessions(query)
     assert AuroraSessions(cp.ctx).count_sessions(query) == expected
-    assert cp.requests == [(PATH, dict(install_id='b'*32, profile_home=str(cp.ctx.scope.profile_dir)))]
+    assert cp.requests[0] == (METADATA_PATH, dict(install_id='b'*32,
+        profile_home=str(cp.ctx.scope.profile_dir), limit=1000, after=None))
+    assert [path for path,_ in cp.requests[1:]] == ([LISTING_PATH+'receipts/page'] if query.exclude_children else [])
 
 
 @pytest.mark.parametrize('kind', KINDS)
@@ -172,7 +175,7 @@ def test_refusal_unknown_and_owner_never_return_empty_or_retry(cp,verb,status,re
     try:result = getattr(AuroraSessions(cp.ctx),verb)()
     except PersistenceError as exc:result = exc
     assert isinstance(result, PersistenceError)
-    assert len(cp.requests)==(2 if (status,reason)==(409,'storage_unavailable') else 1)
+    assert len(cp.requests)==(2 if verb=='count_by_source' and (status,reason)==(409,'storage_unavailable') else 1)
     if len(cp.requests)==2:
         assert cp.requests[1] == (PATH.removesuffix('catalog/read')+'pages/read', cp.requests[0][1])
     assert not cp.ctx.scope.profile_dir.exists()
@@ -189,7 +192,7 @@ def test_readonly_refresh_and_empty_ready_cut(cp,verb):
     assert len(cp.requests)==2
 
 
-@pytest.mark.parametrize('verb',['count_sessions','count_by_source'])
+@pytest.mark.parametrize('verb',['count_by_source'])
 @pytest.mark.parametrize('damage',['receipt_shape','receipt_duplicate','receipt_value','session_extra'])
 def test_malformed_cut_is_not_partial_count(cp,verb,damage):
     cp.override=copy.deepcopy(cp.value)
@@ -198,6 +201,18 @@ def test_malformed_cut_is_not_partial_count(cp,verb,damage):
     if damage=='receipt_value':cp.override['receipts']=[dict(key='x',value=1)]
     if damage=='session_extra':cp.override['sessions'][0]['extra']=['null',None]
     with pytest.raises(PersistenceError):getattr(AuroraSessions(cp.ctx),verb)()
+    assert len(cp.requests)==1
+
+
+@pytest.mark.parametrize('damage',['row_shape','duplicate_id','activity_type','session_extra'])
+def test_malformed_observation_is_not_partial_count(cp,damage):
+    def damage_page(value):
+        if damage=='row_shape': value['sessions']=[{}]
+        if damage=='duplicate_id': value['sessions']*=2
+        if damage=='activity_type': value['sessions'][0]['activity']['message_count']='bad'
+        if damage=='session_extra': value['sessions'][0]['session']['extra']=['null',None]
+    cp.damage=damage_page
+    with pytest.raises(PersistenceError):AuroraSessions(cp.ctx).count_sessions()
     assert len(cp.requests)==1
 
 
@@ -230,4 +245,4 @@ def test_duplicate_receipt_last_empty_lineage_refuses_instead_of_total(cp, verb)
         result = getattr(AuroraSessions(cp.ctx),verb)(exclude_children=True) if verb=='count_by_source' else AuroraSessions(cp.ctx).count_sessions(SessionCountQuery(exclude_children=True))
     except PersistenceError as exc:result = exc
     assert isinstance(result, PersistenceError)
-    assert len(cp.requests)==1
+    assert len(cp.requests)==(2 if verb=='count_sessions' else 1)

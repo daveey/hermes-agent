@@ -53,15 +53,15 @@ def test_metadata_pages_restore_original_order_and_prefix_ambiguity(cp):
         conn.execute('DELETE FROM messages')
         conn.execute('DELETE FROM sessions')
         conn.executemany("INSERT INTO sessions(id,source,started_at) VALUES(?,'cli',1700000000)",
-                         [(f's-{i:03}',) for i in reversed(range(205))])
+                         [(f's-{i:04}',) for i in reversed(range(2005))])
         cp.value = listing.wire(conn)
         expected = listing.helpers.original(conn).list_sessions(SessionQuery(include_children=True), SessionWindow(limit=1))
     repo = AuroraSessions(cp.ctx)
     assert repo.list_sessions(SessionQuery(include_children=True), SessionWindow(limit=1)) == expected
     cp.requests.clear()
-    assert repo.resolve_id('s-204') == 's-204'
+    assert repo.resolve_id('s-2004') == 's-2004'
     assert len(cp.requests) == 3
-    assert repo.resolve_id('s-20') is None
+    assert repo.resolve_id('s-200') is None
     assert all(path.endswith('/metadata/page') for path, _ in cp.requests)
 
 
@@ -82,6 +82,22 @@ def test_empty_filtered_receipt_page_follows_cursor():
             return dict(version=1, receipts=[], next_cursor=123 if args['after'] is None else None)
     assert list(pages(Client(), 'receipts/page', 'receipts')) == [[], []]
     assert calls == [None, 123]
+
+
+@pytest.mark.parametrize('route,label,version,limit', [
+    ('metadata/page','sessions',2,1000),('messages/page','messages',1,100),
+    ('receipts/page','receipts',1,100)])
+def test_page_budget_is_route_specific_and_oversized_response_refuses(route,label,version,limit):
+    class Client:
+        extra = 0
+        def call(self,path,**args):
+            assert args['limit'] == limit
+            return dict(version=version,**{label:[{}]*(limit+self.extra)},next_cursor=None)
+    client = Client()
+    assert len(next(pages(client,route,label))) == limit
+    client.extra = 1
+    with pytest.raises(PersistenceError):
+        list(pages(client,route,label))
 
 
 def test_metadata_observation_does_not_load_receipts_or_prompts(cp):
