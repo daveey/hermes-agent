@@ -21,6 +21,7 @@ import { clearAllPaneSizeOverrides } from '@/store/panes'
 import { $portalShell, $shellChoice, rendersPortalShell } from '@/store/shell-variant'
 import { isBrowserWindow, isSecondaryWindow } from '@/store/windows'
 
+import { isEdgeDocked } from './edge-dock'
 import {
   allPaneIds,
   anchorsFirst,
@@ -1455,9 +1456,7 @@ export function resetEnforcedDocks(): void {
  * migration. Center hints consolidate panes into their anchor's tab strip;
  * edge hints restore the declared split beside their anchor.
  *
- * Silent like adoption — the anchor zone keeps its active tab. The center
- * insert pins the zone's header shown, which is the point: the strip is how
- * the user finds the tab.
+ * Silent like adoption — the anchor zone keeps its active tab.
  */
 function enforceDockedPanes(
   tree: LayoutNode,
@@ -1495,15 +1494,15 @@ function enforceDockedPanes(
     }
 
     if (dock.pos !== 'center') {
-      const moved = movePaneOp(next, pane.id, {
+      if (isEdgeDocked(next, from, anchor, dock.pos)) {
+        continue
+      }
+
+      next = movePaneOp(next, pane.id, {
         groupId: anchor.id,
         pos: dock.pos,
         before: dock.before
       })
-
-      if (moved !== next) {
-        next = moved
-      }
 
       continue
     }
