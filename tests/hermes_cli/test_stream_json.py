@@ -64,6 +64,9 @@ def _run_stream_json_chat(monkeypatch, capsys, run_turn, credentials_ok=True):
                 "type": kind, "session_id": "session-123", "admission_id": admission, "payload": payload}})
 
         async def rpc(self, method, **params):
+            if method == "client.capabilities":
+                assert params == {"projection_changes": False}
+                return {}
             if method == "runtime.describe":
                 return {"session_create": {"sources": ["cli"], "parameters": ["cwd", "model", "request_id", "source"]}}
             if method == "session.create":
