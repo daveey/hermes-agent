@@ -94,6 +94,11 @@ def test_real_agent_worker_persists_context_usage_and_releases_lease(tmp_path, p
             with closing(sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True)) as db:
                 assert db.execute('SELECT COUNT(*) FROM session_turn_leases').fetchone()[0] == 0
                 assert db.execute('SELECT input_tokens,output_tokens FROM sessions WHERE id=?', (sid,)).fetchone() == (10, 5)
+                config = json.loads(db.execute('SELECT model_config FROM sessions WHERE id=?', (sid,)).fetchone()[0])
+                assert config['harness_profile'] == 'standard'
+                assert config['system_prompt_tokens'] > 0
+                assert config['tool_schema_tokens'] >= 0
+                assert config['prompt_token_count_method'] == 'estimate_tokens_rough'
                 rows = db.execute('SELECT role,content FROM messages WHERE session_id=? ORDER BY id', (sid,)).fetchall()
                 assert any(role == 'user' and 'WORKER_INFERENCE' in content for role, content in rows)
                 assert any(role == 'assistant' and 'RECOVERY_ACK_WORKER_INFERENCE' in content for role, content in rows)

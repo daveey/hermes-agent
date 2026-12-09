@@ -960,15 +960,16 @@ def test_rotation_publish_failure_restores_proactive_prune_runway(
         message["_db_persisted"] = True
     agent = _build_agent_with_db(db, parent_sid)
     agent.context_compressor._proactive_prune_rearm_tokens = 120_000
-
     def _compress(*_args, **_kwargs):
         agent.context_compressor._proactive_prune_rearm_tokens = 0
         return [
             {"role": "user", "content": "[CONTEXT COMPACTION] summary"},
             {"role": "user", "content": "tail"},
         ]
-
     agent.context_compressor.compress.side_effect = _compress
+    # Establish normal turn-start provenance before measuring compression rollback.
+    agent._ensure_db_session()
+    config_before = json.loads(session_row(db, parent_sid)["model_config"])
     durable_before = conversation(db, parent_sid)
     with patch.object(
         db.lineage,
@@ -983,10 +984,9 @@ def test_rotation_publish_failure_restores_proactive_prune_runway(
     assert agent.session_id == parent_sid
     assert agent.context_compressor._proactive_prune_rearm_tokens == 120_000
     assert conversation(db, parent_sid) == durable_before
-    assert json.loads(session_row(db, parent_sid)["model_config"]) == {
-        "keep": "value",
-        "_proactive_prune_rearm_tokens": 120_000,
-    }
+    assert config_before["keep"] == "value"
+    assert config_before["_proactive_prune_rearm_tokens"] == 120_000
+    assert json.loads(session_row(db, parent_sid)["model_config"]) == config_before
 
 def test_full_in_place_compression_atomically_clears_durable_prune_runway(
     tmp_path: Path,

@@ -182,6 +182,29 @@ def test_internal_memory_flush_keeps_explicit_capabilities(tmp_path, monkeypatch
         agent.close()
 
 
+@pytest.mark.parametrize("profile", ["standard", "frontier_minimal"])
+@pytest.mark.parametrize("implicit", [False, True])
+def test_connected_mcp_selections_survive_repeated_refresh(profile, implicit):
+    from agent.tool_snapshot import _resolve_refresh_toolsets
+
+    agent = SimpleNamespace(
+        session_id="connections", _cached_system_prompt=None, _harness_profile=profile,
+        _harness_enabled_toolsets=None if implicit else ["coding"],
+        _harness_toolset_config={"platform_toolsets": {"cli": ["coding"]}},
+        enabled_toolsets=["frontier_minimal" if profile == "frontier_minimal" else "coding", "mcp-new"],
+        disabled_toolsets=[], platform="cli",
+    )
+    for _ in range(2):
+        enabled, _disabled = _resolve_refresh_toolsets(agent, None, None)
+        assert enabled is None or "mcp-new" in enabled
+        if profile == "frontier_minimal":
+            assert set(enabled) == {"frontier_minimal", "mcp-new"}
+            assert "read_file" not in toolsets._select_tool_names(enabled, None, True)
+    # An explicit reload remains authoritative and can remove a prior connection.
+    enabled, _disabled = _resolve_refresh_toolsets(agent, ["coding"], None)
+    assert "mcp-new" not in enabled
+
+
 @pytest.mark.parametrize("initial,target", [("standard", "frontier_minimal"), ("frontier_minimal", "standard")])
 def test_reused_agent_adopts_target_session_tools_and_survives_reload(tmp_path, monkeypatch, initial, target):
     from agent.tool_snapshot import refresh_agent_mcp_tools, restore_agent_tool_prefix

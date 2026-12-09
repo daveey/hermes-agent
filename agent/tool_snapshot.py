@@ -10,6 +10,7 @@ from typing import Optional
 from tools.mcp.common import _core
 from agent.agent_init_session import configure_harness_toolsets
 from agent.system_prompt import _harness_profile
+from tools.toolsets import _harness_extensions
 
 logger = logging.getLogger("tools.mcp.client")
 
@@ -44,7 +45,13 @@ def _resolve_refresh_toolsets(agent, enabled_override, disabled_override):
     """Explicit reloads pass freshly-resolved toolsets (so a server just ENABLED in config is
     picked up) and the agent's selection is updated to match; automatic paths pass nothing
     and reuse the build-time selection."""
-    enabled = getattr(agent, "_harness_enabled_toolsets", getattr(agent, "enabled_toolsets", None))
+    effective = getattr(agent, "enabled_toolsets", None)
+    enabled = getattr(agent, "_harness_enabled_toolsets", effective)
+    # Connection tools widen the effective selection without rebuilding tools[].
+    # Carry extensions into the next build, but never re-import stock wrappers.
+    connected = _harness_extensions(effective or [], getattr(agent, "_harness_toolset_config", {}))
+    if enabled_override is None and enabled is not None:
+        enabled = list(dict.fromkeys([*enabled, *connected]))
     disabled = getattr(agent, "disabled_toolsets", None)
     if enabled_override is not None or disabled_override is not None:
         enabled = enabled_override if enabled_override is not None else enabled
@@ -55,6 +62,8 @@ def _resolve_refresh_toolsets(agent, enabled_override, disabled_override):
             disabled = session_disabled_toolsets(
                 disabled_override, getattr(agent, "platform", None), oneshot=agent_is_oneshot(agent))
     enabled = configure_harness_toolsets(agent, enabled, None)
+    if enabled_override is None and enabled is not None:
+        enabled = list(dict.fromkeys([*enabled, *connected]))
     agent.enabled_toolsets, agent.disabled_toolsets = enabled, disabled
     return enabled, disabled
 
