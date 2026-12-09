@@ -15,6 +15,8 @@ def validate_message(row: Any) -> None:
     body = row.get("content")
     if not content(body) and not (row["role"] == "assistant" and body is None):
         raise ValueError("invalid message content")
+    if "api_content" in row and row["api_content"] is not None and not content(row["api_content"]):
+        raise ValueError("invalid message api content")
     if row["role"] == "tool" and (type(row.get("tool_call_id")) is not str or not row["tool_call_id"]):
         raise ValueError("invalid tool message identity")
 

@@ -76,7 +76,8 @@ def _route(agent: Any) -> dict[str, Any]:
     from agent.chat_completion_helpers import _provider_preferences_for_agent
     routing = {key: getattr(agent, key, None) for key in ROUTING_FIELDS}
     effective = _provider_preferences_for_agent(SimpleNamespace(model=agent.model, **routing))
-    return {**_selected(agent, ROUTE_FIELDS), "routing": routing, "effective_preferences": effective}
+    return {**_selected(agent, ROUTE_FIELDS), "routing": routing, "effective_preferences": effective,
+            "prefill_messages": getattr(agent, "prefill_messages", None)}
 
 
 def _credential_free_route(agent: Any) -> None:

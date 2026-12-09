@@ -124,3 +124,29 @@ def test_changed_provider_routing_refuses_without_installation():
     with pytest.raises(ValueError):
         restore(target, payload, _LoopState)
     assert all(vars(target)[key] is value for key, value in before.items())
+
+
+def test_changed_prefill_refuses_before_installation():
+    source, state = fixture()
+    target, _ = fixture()
+    source.prefill_messages = [{"role": "assistant", "content": "frozen prefill"}]
+    target.prefill_messages = []
+    payload = capture(source, state)
+    before = vars(target).copy()
+    with pytest.raises(ValueError):
+        restore(target, payload, _LoopState)
+    assert all(vars(target)[key] is value for key, value in before.items())
+
+
+@pytest.mark.parametrize("sidecar", [42, {}, True])
+def test_malformed_api_content_refuses_before_installation(sidecar):
+    source, state = fixture()
+    target, _ = fixture()
+    payload = capture(source, state)
+    record = decode(payload["loop"])
+    record["messages"][record["current_turn_user_idx"]]["api_content"] = sidecar
+    payload["loop"] = encode(record)
+    before = vars(target).copy()
+    with pytest.raises(ValueError, match="api content"):
+        restore(target, payload, _LoopState)
+    assert all(vars(target)[key] is value for key, value in before.items())
