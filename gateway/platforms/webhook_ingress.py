@@ -311,6 +311,7 @@ def _resolve_webhook_recovery_target(authority, sid, route):
 async def recover_webhook_finalizations(authority):
     """Close settled original webhooks only after current route authorization succeeds."""
     from gateway.session_envelope import check_native_route
+    from gateway.session_runtime_workers import tracked_write
 
     admissions = authority_store(authority).admissions
     results = {}
@@ -327,7 +328,8 @@ async def recover_webhook_finalizations(authority):
             )
             adapter = authority.runner._adapter_for_source(entry.origin) if entry.origin is not None else None
             await check_native_route(authority.runner, row['payload'], target, entry.origin, adapter)
-            finalized = await asyncio.to_thread(finalize_webhook, authority, authority._receipt(row))
+            receipt = authority._receipt(row)
+            finalized = await tracked_write(authority, lambda: finalize_webhook(authority, receipt))
             results[sid] = 'finalized' if finalized else 'unchanged'
         except (KeyError, AuthorityRefusal):
             results[sid] = 'unavailable'

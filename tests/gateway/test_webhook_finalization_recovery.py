@@ -225,3 +225,48 @@ async def test_recover_webhook_finalizations_keeps_event_loop_responsive(monkeyp
         finally:
             release.set()
             await heartbeat
+
+
+@pytest.mark.asyncio
+async def test_cancelled_recovery_retains_inflight_finalizer_for_retirement(monkeypatch):
+    import threading
+
+    from gateway.platforms import webhook_ingress as recovery
+    from gateway.session_runtime_workers import mutation_tasks
+
+    async with settled_before_finalizer() as (_client, _body, _headers, _runner, authority, row):
+        entered, release = threading.Event(), threading.Event()
+        original = recovery.finalize_webhook
+        calls = []
+
+        def held_finalizer(owner, receipt):
+            calls.append(receipt.admission_id)
+            entered.set()
+            assert release.wait(10)
+            return original(owner, receipt)
+
+        monkeypatch.setattr(recovery, 'finalize_webhook', held_finalizer)
+        task = asyncio.create_task(recovery.recover_webhook_finalizations(authority))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            retained = mutation_tasks(authority)
+            assert len(retained) == 1, 'retirement must still see the active finalization writer'
+            assert not retained[0].done()
+            assert authority.persistence.sessions.get(row['target_session_id']).ended_at is None
+            release.set()
+            await asyncio.wait_for(asyncio.shield(retained[0]), 5)
+            assert authority.persistence.sessions.get(row['target_session_id']).end_reason == 'webhook_complete'
+            assert calls == [row['admission_id']]
+            assert mutation_tasks(authority) == []
+            assert await recovery.recover_webhook_finalizations(authority) == {}
+        finally:
+            release.set()
+            if not task.done():
+                await task
+            for retained_task in mutation_tasks(authority):
+                await asyncio.shield(retained_task)
+
+
