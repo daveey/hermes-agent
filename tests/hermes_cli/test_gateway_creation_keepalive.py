@@ -10,6 +10,12 @@ from websockets.asyncio.server import serve
 from hermes_cli import gateway_chat, gateway_client
 
 
+def test_typed_disconnect_stays_recoverable_but_rpc_deadline_is_not_replayed():
+    from hermes_cli.gateway_owner_restart import _transport_lost
+    assert _transport_lost(gateway_client.GatewayRequestUnknownError(gateway_client.DISCONNECTED))
+    assert not _transport_lost(gateway_client.GatewayRPCTimeoutError(gateway_client.DISCONNECTED))
+
+
 @asynccontextmanager
 async def independent_owner(monkeypatch, *, refuse=False, lost=False, disconnect=False, ignore_pongs=False):
     """A separate owner loop: blocking it really prevents wire pong processing."""
