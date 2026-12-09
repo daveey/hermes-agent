@@ -403,6 +403,29 @@ hermes update --check --branch experimental   # preview behindness only
 
 If your local checkout is on a different branch, Hermes auto-stashes any uncommitted work, switches HEAD to the target branch, and then pulls. Branches that don't exist locally are auto-tracked from `origin/<name>` (`git checkout -B <name> origin/<name>`). Branches that don't exist anywhere fail cleanly — your stashed changes are restored before exit so you're never stranded in a weird state. The `main`-only fork-upstream sync logic is automatically skipped on non-`main` branches.
 
+### Applying an exact tested source commit: `--up-to`
+
+```bash
+hermes update --channel main --up-to FULL_40_CHARACTER_LOWERCASE_SHA --yes
+```
+
+For staged rollovers, `--up-to` caps this installation at exactly the tested commit,
+not whatever newer tip arrives during the update. The commit must be reachable from
+this run's tracked channel (`--branch NAME` selects that branch instead), and the
+installed HEAD must be its ancestor. Unknown ancestry, missing commits, divergence,
+backward moves and unavailable channel fetches refuse before checkout or stash changes.
+Shallow Git installs fetch the history needed to prove ancestry; Git-less installs
+cannot use this flag. Published-release channels bound the target by their published
+commit, not by unreleased `main` history.
+
+The checkout lands detached at the exact commit, preserving named branches. Fork
+upstream merging and the automatic newer-runtime release hold cannot substitute a
+different target. Normal syntax, downgrade, update-lock, pause, completion and restart
+guards still apply. `--check` and `--plan` remain read-only channel/inventory queries;
+they do not validate a pin. An older installation without this flag needs a separately
+validated bootstrap; never remove a canary's exact-target capability guard or run an
+unbounded update to acquire it.
+
 ### Checkout parked on a feature branch
 
 If the source checkout was left sitting on a feature branch (by tooling, a worktree experiment, or a manual checkout), `hermes update` switches it back to the update target automatically whenever the working tree is clean:

@@ -1879,7 +1879,11 @@ def _cmd_update_impl(args, gateway_mode: bool):
         args, branch, completion_request, git_cmd=None if use_zip_update else git_cmd,
         stop=lambda: _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request))
     branch = completion_request["branch"]
-
+    from hermes_cli.update_targets.pin import pin_apply_target
+    target_ref, release_sha, target_is_head, target_repository = pin_apply_target(
+        args, None if use_zip_update else git_cmd, _m().PROJECT_ROOT,
+        (target_ref, release_sha, target_is_head, target_repository), completion_request,
+        lambda: _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request))
     if use_zip_update:
         try:
             _update_via_zip(
@@ -1942,7 +1946,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
         current_branch = _current_branch_name(git_cmd, check=True)
         _commit.record_run_start(git_cmd, _m().PROJECT_ROOT)
         held_message = None
-        if release_sha and not target_is_head:
+        if release_sha and not target_is_head and not getattr(args, "up_to", None):
             channel = _update_run_channel(args)
             held = _check.hold_channel_release_behind_runtime(git_cmd, target_ref, channel)
             if held:

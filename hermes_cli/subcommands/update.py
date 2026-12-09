@@ -8,6 +8,7 @@ from typing import Callable
 def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
     """Attach the ``update`` subcommand to ``subparsers``."""
     from hermes_cli.release_channels import validate_name
+    from hermes_cli.update_targets.pin import full_sha
     update_parser = subparsers.add_parser(
         "update", help="Update Hermes Agent to the latest version",
         description="Pull the latest changes from git and reinstall dependencies")
@@ -112,6 +113,10 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
             "releases, 'main' the branch tip. Source installs only."
         ),
     )
+    update_parser.add_argument(
+        "--up-to", type=full_sha, default=None, metavar="FULL_SHA",
+        help="Apply exactly this tested commit, not a newer channel tip. Requires a full lowercase "
+             "SHA reachable from the tracked channel and a fast-forward from HEAD; Git source installs only.")
     update_parser.add_argument(
         "--no-gateway-restart", action="store_true", default=False,
         help="Update code and dependencies but defer the fleet restart. Use for updates "

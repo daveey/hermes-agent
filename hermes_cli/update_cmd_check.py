@@ -262,7 +262,8 @@ def select_apply_target(args, branch: str, request: dict, *, git_cmd, stop) -> t
     try:
         with retrying_reads():
             target = resolve_source_target(selected, git_cmd, root,
-                                           forward_only=rides_default_channel(original, selected, root))
+                                           forward_only=not getattr(args, "up_to", None)
+                                           and rides_default_channel(original, selected, root))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"✗ Could not resolve the {selected} source channel: {exc}. No update was applied.")
         _record_stop("channel_unresolved")
