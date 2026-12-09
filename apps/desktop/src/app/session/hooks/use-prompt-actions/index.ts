@@ -576,6 +576,7 @@ export function usePromptActions({
     getRoutedStoredSessionId,
     getRuntimeIdForStoredSession,
     getRouteToken,
+    refreshSessions,
     // Window dispatcher: exact owner + turn lease through the terminal event.
     // A private requestGatewayForAgent wrapper released the only client at ACK.
     requestGateway,

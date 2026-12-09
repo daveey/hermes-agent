@@ -73,6 +73,7 @@ import {
   releaseSubmitInFlight,
   SessionRecoveryAborted,
   type SubmitTextOptions,
+  withGatewayReconnectSubmit,
   withSessionBusyRetry,
   withSessionNotFoundResume
 } from './utils'
@@ -86,6 +87,7 @@ export interface SubmitPromptDeps {
   getRuntimeIdForStoredSession: (storedSessionId: string) => null | string
   getRouteToken: () => string
   onRuntimeRecovered?: (runtimeId: string) => void
+  refreshSessions?: () => Promise<void>
   requestGateway: GatewayRequest
   runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
   resumeStoredSession: (storedSessionId: string) => Promise<void> | void
@@ -345,6 +347,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
     getRuntimeIdForStoredSession,
     getRouteToken,
     onRuntimeRecovered,
+    refreshSessions,
     requestGateway: ambientRequestGateway,
     runtimeIdByStoredSessionIdRef,
     resumeStoredSession,
@@ -1224,77 +1227,89 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           // A bot's chat is a tile scoped to the `bots` workspace; the primary chat is Sessions mode.
           noteMessageSent($sessionTiles.get().find(tile => tile.runtimeId === sessionId)?.workspaceMode ?? 'sessions')
 
-          const { result, sessionId: receiptSessionId } = await withSessionNotFoundResume<SubmitReceipt>(
-            sessionId,
-            recoverStoredSessionId,
-            legacySubmissionPolicy.noteUnansweredReplays((liveId: string) =>
-              withSessionBusyRetry(async () => {
-                // Recovery can re-enter this callback within the same submit.
-                // An identityless write cannot be deduplicated after a lost ACK.
-                if (prepared.legacyAttempted) {
-                  throw new Error('Legacy submission acknowledgement is unknown; automatic retry is unsafe')
-                }
-
-                const params: Record<string, unknown> = { ...prepared.params, session_id: liveId }
-
-                try {
-                  return await requestGateway<SubmitReceipt>('prompt.submit', params, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
-                } catch (error) {
-                  // A retry whose payload no longer matches its admitted original (an attachment send
-                  // offered back as text) is that original: settled as the dedupe it is, no new turn.
-                  // 4094 is an explicit PRE-admission capability refusal; 4000 is the
-                  // legacy `hermes serve` contract refusing `submission_id` as an unknown
-                  // key (version skew) before any handler ran. Both are pre-admission and
-                  // safe to retry identityless. Never downgrade on a timeout, malformed ACK or an
-                  // ambiguous retry, and never when an earlier attempt of this retained identity
-                  // may have been admitted: that intent is retired instead (LegacySendUnconfirmed).
-                  return await legacySubmissionPolicy.fallback<SubmitReceipt>(
-                    error,
-                    {
-                      admittedReceipt: { status: 'terminal', submission_id: submissionId },
-                      preAdmission: isPreAdmissionRefusal(error),
-                      legacyAttempted: prepared.legacyAttempted,
-                      uncertain: replayUncertain
-                    },
-                    async () => {
-                      const result = await legacySubmissionPolicy.sendIdentityless<SubmitReceipt>(
-                        retryKey, prepared, params,
-                        legacyParams => requestGateway<SubmitReceipt>('prompt.submit', legacyParams, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
-                      )
-
-                      legacyAccepted = true
-
-                      return result
+          const submitSessionId = sessionId
+          const { result, sessionId: receiptSessionId } = await withGatewayReconnectSubmit(
+            () =>
+              withSessionNotFoundResume<SubmitReceipt>(
+                submitSessionId,
+                recoverStoredSessionId,
+                legacySubmissionPolicy.noteUnansweredReplays((liveId: string) =>
+                  withSessionBusyRetry(async () => {
+                    // Recovery can re-enter this callback within the same submit.
+                    // An identityless write cannot be deduplicated after a lost ACK.
+                    if (prepared.legacyAttempted) {
+                      throw new Error('Legacy submission acknowledgement is unknown; automatic retry is unsafe')
                     }
-                  )
-                }
-              }), () => { replayUncertain = true }),
-            {
-              requestGateway,
-              driftReason: sessionDriftReason,
-              onRecovered: recoveredId => {
-                if (onRuntimeRecovered) {
-                  onRuntimeRecovered(recoveredId)
-                } else {
-                  // Publish stored-to-runtime ownership before retrying the
-                  // session-scoped request. The window router needs this
-                  // binding to keep a recovered remote runtime on the gateway
-                  // that owns its durable session.
-                  if (recoverStoredSessionId) {
-                    updateSessionState(recoveredId, state => state, recoverStoredSessionId)
-                  }
 
-                  if (targetIsCurrentView()) {
-                    activeSessionIdRef.current = recoveredId
-                    setActiveSessionId(recoveredId)
+                    const params: Record<string, unknown> = { ...prepared.params, session_id: liveId }
+
+                    try {
+                      return await requestGateway<SubmitReceipt>('prompt.submit', params, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+                    } catch (error) {
+                      // A retry whose payload no longer matches its admitted original (an attachment send
+                      // offered back as text) is that original: settled as the dedupe it is, no new turn.
+                      // 4094 is an explicit PRE-admission capability refusal; 4000 is the
+                      // legacy `hermes serve` contract refusing `submission_id` as an unknown
+                      // key (version skew) before any handler ran. Both are pre-admission and
+                      // safe to retry identityless. Never downgrade on a timeout, malformed ACK or an
+                      // ambiguous retry, and never when an earlier attempt of this retained identity
+                      // may have been admitted: that intent is retired instead (LegacySendUnconfirmed).
+                      return await legacySubmissionPolicy.fallback<SubmitReceipt>(
+                        error,
+                        {
+                          admittedReceipt: { status: 'terminal', submission_id: submissionId },
+                          preAdmission: isPreAdmissionRefusal(error),
+                          legacyAttempted: prepared.legacyAttempted,
+                          uncertain: replayUncertain
+                        },
+                        async () => {
+                          const result = await legacySubmissionPolicy.sendIdentityless<SubmitReceipt>(
+                            retryKey, prepared, params,
+                            legacyParams => requestGateway<SubmitReceipt>('prompt.submit', legacyParams, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+                          )
+
+                          legacyAccepted = true
+
+                          return result
+                        }
+                      )
+                    }
+                  }), () => { replayUncertain = true }),
+                {
+                  requestGateway,
+                  driftReason: sessionDriftReason,
+                  onRecovered: recoveredId => {
+                    if (onRuntimeRecovered) {
+                      onRuntimeRecovered(recoveredId)
+                    } else {
+                      // Publish stored-to-runtime ownership before retrying the
+                      // session-scoped request. The window router needs this
+                      // binding to keep a recovered remote runtime on the gateway
+                      // that owns its durable session.
+                      if (recoverStoredSessionId) {
+                        updateSessionState(recoveredId, state => state, recoverStoredSessionId)
+                      }
+
+                      if (targetIsCurrentView()) {
+                        activeSessionIdRef.current = recoveredId
+                        setActiveSessionId(recoveredId)
+                      }
+                    }
                   }
-                }
-              }
-            },
-            // A starved backend loop (#55578 symptom d) rejects the submit even
-            // though the stored session is fine — recover it like a dead id
-            // instead of erroring out and losing the session binding.
-            { alsoTimeout: true }
+                },
+                // A starved backend loop (#55578 symptom d) rejects the submit even
+                // though the stored session is fine — recover it like a dead id
+                // instead of erroring out and losing the session binding.
+                { alsoTimeout: true }
+              ),
+            {
+              driftReason: sessionDriftReason,
+              isLegacyAttempted: () => Boolean(prepared.legacyAttempted),
+              onReconnectedResult: outcome => outcome.result?.status === 'terminal' && void refreshSessions?.(),
+              onUncertain: () => { replayUncertain = true },
+              owner: destination.owner,
+              sessionId: submitSessionId
+            }
           )
 
           // Validate the admission receipt and bind it to the optimistic bubble.
@@ -1486,6 +1501,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       getRuntimeIdForStoredSession,
       getRouteToken,
       onRuntimeRecovered,
+      refreshSessions,
       ambientRequestGateway,
       runtimeIdByStoredSessionIdRef,
       resumeStoredSession,

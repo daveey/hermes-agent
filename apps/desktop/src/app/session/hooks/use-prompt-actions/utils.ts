@@ -9,6 +9,9 @@ import type { ErrorSurface } from '@/lib/error-surface'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { shellCopy } from '@/lib/shell-copy'
 import type { ComposerAttachment } from '@/store/composer'
+import { $gateway, activeGatewayRoute, gatewayRouteState, isActivePrimary } from '@/store/gateway'
+import { $gatewayState } from '@/store/session'
+import type { SessionOwnerScope } from '@/store/session-request-router'
 
 import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
 import type { SubmissionDestination } from './submission-destination'
@@ -272,6 +275,191 @@ export function isGatewayTimeoutError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
 
   return /request timed out/i.test(message)
+}
+
+const TRANSIENT_GATEWAY_DISCONNECT_MESSAGES = new Set([
+  'Hermes gateway connection closed',
+  'Hermes gateway connection closed before protocol readiness',
+  'Hermes gateway is not connected',
+  'Hermes gateway unavailable',
+  'Hermes gateway protocol readiness timed out'
+])
+
+/**
+ * True when an RPC failed because the WebSocket dropped or was force-closed
+ * during a transient network/SSH blip (never for JSON-RPC server refusals,
+ * HTTP errors, or explicit aborts).
+ */
+export function isGatewayDisconnectError(error: unknown): boolean {
+  if (
+    !(error instanceof Error) ||
+    error.name === 'AbortError' ||
+    'code' in error ||
+    'status' in error ||
+    'statusCode' in error
+  ) {
+    return false
+  }
+
+  return (
+    TRANSIENT_GATEWAY_DISCONNECT_MESSAGES.has(error.message) ||
+    /^Backend for "[^"\n]+" is reconnecting; retry after it settles\.$/.test(error.message)
+  )
+}
+
+export const PROMPT_SUBMIT_RECONNECT_WAIT_MS = 25_000
+
+export type GatewayReconnectWaitOutcome =
+  | { readonly status: 'drifted'; readonly reason: string }
+  | { readonly status: 'reconnected' }
+  | { readonly status: 'timeout' }
+
+/**
+ * Wait for a disconnected foreground gateway to return to `'open'` so an
+ * idempotent `prompt.submit` (carrying `submission_id`) can reconcile with the
+ * backend instead of immediately showing a misleading "Prompt failed" card.
+ */
+export function waitForGatewayReconnect(
+  options: {
+    budgetMs?: number
+    driftReason?: () => null | string
+  } = {}
+): Promise<GatewayReconnectWaitOutcome> {
+  const initialGateway = $gateway.get()
+
+  if (!initialGateway) {
+    return Promise.resolve({ status: 'timeout' })
+  }
+
+  const initialDrift = options.driftReason?.()
+
+  if (initialDrift) {
+    return Promise.resolve({ status: 'drifted', reason: initialDrift })
+  }
+
+  if ($gatewayState.get() === 'open' && initialGateway.connectionState === 'open') {
+    return Promise.resolve({ status: 'reconnected' })
+  }
+
+  const budgetMs = options.budgetMs ?? PROMPT_SUBMIT_RECONNECT_WAIT_MS
+
+  return new Promise(resolve => {
+    let settled = false
+    let unsubState: (() => void) | null = null
+    let unsubGateway: (() => void) | null = null
+    let timer: null | ReturnType<typeof setTimeout> = null
+
+    const finish = (outcome: GatewayReconnectWaitOutcome) => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+
+      unsubState?.()
+      unsubState = null
+      unsubGateway?.()
+      unsubGateway = null
+      resolve(outcome)
+    }
+
+    const check = () => {
+      const drift = options.driftReason?.()
+
+      if (drift) {
+        finish({ status: 'drifted', reason: drift })
+
+        return
+      }
+
+      const currentGateway = $gateway.get()
+
+      if ($gatewayState.get() === 'open' && currentGateway?.connectionState === 'open') {
+        finish({ status: 'reconnected' })
+      }
+    }
+
+    timer = setTimeout(() => finish({ status: 'timeout' }), budgetMs)
+    unsubState = $gatewayState.listen(() => check())
+    unsubGateway = $gateway.listen(() => check())
+    check()
+  })
+}
+
+function isForegroundGatewayOwner(owner: SessionOwnerScope): boolean {
+  if (!owner) {
+    return true
+  }
+
+  const active = activeGatewayRoute()
+
+  if (typeof owner === 'string') {
+    return (owner.trim() || 'default') === active.profile
+  }
+
+  const connId = owner.connectionId.trim()
+  const profile = owner.profile.trim() || 'default'
+
+  if (connId === active.connectionId && profile === active.profile) {
+    return true
+  }
+
+  return isActivePrimary() && gatewayRouteState(connId, profile).key.startsWith('primary:')
+}
+
+/**
+ * Wrap an idempotent `prompt.submit` attempt so a mid-flight WebSocket drop or
+ * wake-recovery force-close waits for reconnect and replays the same
+ * `submission_id` instead of immediately surfacing a false "Prompt failed" card.
+ */
+export async function withGatewayReconnectSubmit<T>(
+  attempt: () => Promise<T>,
+  options: {
+    budgetMs?: number
+    driftReason?: () => null | string
+    isLegacyAttempted: () => boolean
+    onReconnectedResult?: (value: T) => void
+    onUncertain?: () => void
+    owner: SessionOwnerScope
+    sessionId: string
+  }
+): Promise<T> {
+  try {
+    return await attempt()
+  } catch (disconnectErr) {
+    if (
+      !isForegroundGatewayOwner(options.owner) ||
+      options.isLegacyAttempted() ||
+      !isGatewayDisconnectError(disconnectErr) ||
+      $gateway.get() === null
+    ) {
+      throw disconnectErr
+    }
+
+    options.onUncertain?.()
+    const wait = await waitForGatewayReconnect({
+      budgetMs: options.budgetMs,
+      driftReason: options.driftReason
+    })
+
+    if (wait.status === 'drifted') {
+      throw new SessionRecoveryAborted(wait.reason, options.sessionId)
+    }
+
+    if (wait.status !== 'reconnected') {
+      throw disconnectErr
+    }
+
+    const value = await attempt()
+    options.onReconnectedResult?.(value)
+
+    return value
+  }
 }
 
 // The gateway refuses prompt.submit while a turn is running (4009 "session
