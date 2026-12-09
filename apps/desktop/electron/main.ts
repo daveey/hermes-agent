@@ -572,6 +572,7 @@ import {
 } from './ssh-config'
 import { createSshProbeConnection, pickLocalPort, redactSecrets, SshConnection } from './ssh-connection'
 import { createSshIsolatedKeepaliveRegistry } from './ssh-isolated-keepalive'
+import { withSshRequestPriority } from './ssh-request-priority'
 import { managedSshConfig, resolveSharedSshProfileBackend } from './ssh-shared-profile-backend'
 import { createSshTeardownTracker } from './ssh-teardown'
 import { remoteCleanupFor, remoteTeardownAction, type SshTeardownReason } from './ssh-teardown-policy'
@@ -14475,11 +14476,7 @@ async function postJsonForBackend(descriptor, path, body, opts: any = {}) {
 // Any-method REST call against a resolved backend descriptor, the one sink for renderer-routed paths (so the
 // join refuses any path that would move the credentials off the backend origin). OAuth backends prefer a native
 // bearer (cookieless RFC 8252) and fall back to the cookie partition; token/local use the session-token header.
-async function fetchJsonForBackend(
-  descriptor,
-  path,
-  opts: BackendFetchOptions = {}
-) {
+async function fetchJsonForBackend(descriptor, path, opts: BackendFetchOptions = {}) {
   const url = joinBackendApiUrl(descriptor.baseUrl, path)
 
   // A native grant names one profile and the gateway refuses `all`: assemble the unified
@@ -14512,7 +14509,7 @@ async function fetchJsonForBackend(
     return withRemoteAnswer(descriptor.baseUrl, path, rememberLog, request)
   }
 
-  const request = fetchJson(url, descriptor.token, {
+  const request = withSshRequestPriority(descriptor, path, opts.method, () => fetchJson(url, descriptor.token, {
     method: opts.method,
     body: opts.body,
     upload: opts.upload,
@@ -14520,7 +14517,7 @@ async function fetchJsonForBackend(
     freshSocket: opts.freshSocket,
     headers: descriptor.headers,
     gatewayDescriptor: descriptor.gatewayEndpoint ? descriptor : undefined
-  })
+  }))
 
   return withRemoteAnswer(descriptor.baseUrl, path, rememberLog, request)
 }
