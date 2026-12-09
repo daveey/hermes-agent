@@ -56,7 +56,7 @@ import { HelpHint } from './help-hint'
 import { useAtCompletions } from './hooks/use-at-completions'
 import { useCardWaitingSubmit } from './hooks/use-card-waiting-submit'
 import { useComposerBusyInput } from './hooks/use-composer-busy-input'
-import { controlsDisabled, useComposerConnection } from './hooks/use-composer-connection'
+import { controlsDisabled } from './hooks/use-composer-connection'
 import { useComposerDraft } from './hooks/use-composer-draft'
 import { useComposerDrop } from './hooks/use-composer-drop'
 import { useComposerEscCancel } from './hooks/use-composer-esc-cancel'
@@ -77,6 +77,7 @@ import { useMiddlewareSubmit } from './hooks/use-middleware-submit'
 import { useSlashCompletions } from './hooks/use-slash-completions'
 import { useStatusDrawer } from './hooks/use-status-drawer'
 import { useSessionStatusPresence } from './hooks/use-status-presence'
+import { useTranscriptComposerConnection } from './hooks/use-transcript-composer-connection'
 import { shouldConvertPasteToAttachment } from './large-paste'
 import { ActionBadges } from './micro-actions'
 import { chipTypedPathOnSpace, pathifyRefs } from './path-refs'
@@ -290,7 +291,7 @@ export function ChatBar({
   const emoji = useEmojiCompletions()
 
   const { t } = useI18n()
-  const { backendTransition, disabled, inputDisabled, reconnecting } = useComposerConnection(gatewayDisabled, profile)
+  const { backendTransition, disabled, inputDisabled, reconnecting, transcriptPlaceholder } = useTranscriptComposerConnection(gatewayDisabled, profile, activeQueueSessionKey)
 
   // The draft engine — detached source of truth (DOM + draftRef + edge
   // selectors); typing never re-renders the chrome. ChatBar owns `queueEditRef`
@@ -1164,7 +1165,7 @@ export function ChatBar({
           hudNativeDrag && '[-webkit-app-region:no-drag]'
         )}
         contentEditable={!inputDisabled}
-        data-placeholder={placeholder}
+        data-placeholder={transcriptPlaceholder(placeholder)}
         data-slot={RICH_INPUT_SLOT}
         dir={textDirection}
         onBeforeInput={handleEditorBeforeInput}

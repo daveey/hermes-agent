@@ -50,6 +50,7 @@ import { routeTargetFromToken, sessionContextDrift } from '../session-context-dr
 import type { CreateBackendSessionForSend } from '../use-session-actions/create-overrides'
 import { resolveSessionOwner, resolveSessionProfile } from '../use-session-actions/utils'
 
+import { interceptCardGuidance } from './card-steering'
 import { isPreAdmissionRefusal, legacySubmissionPolicy } from './legacy-submission-policy'
 import {
   preparedSubmissionKey,
@@ -76,7 +77,7 @@ import {
   withSessionNotFoundResume
 } from './utils'
 
-interface SubmitPromptDeps {
+export interface SubmitPromptDeps {
   activeSessionIdRef: MutableRefObject<string | null>
   busyRef: MutableRefObject<boolean>
   copy: Translations['desktop']
@@ -307,6 +308,33 @@ type SubmitReceipt = Pick<PromptSubmitResult, 'forwarded' | 'user_row_id'> & {
   voice_stopped?: boolean
 }
 
+function composerContextText(attachments: ComposerAttachment[], visibleText: string): string {
+  // Post-sync arrays can reintroduce holes; terminal fences are already frozen in visibleText.
+  const present = attachments.filter((a): a is ComposerAttachment => Boolean(a))
+  const contextRefs = present.map(a => a.refText).filter(Boolean).join('\n')
+
+  return [contextRefs, visibleText].filter(Boolean).join('\n\n') ||
+    (present.some(a => a.kind === 'image') ? 'What do you see in this image?' : '')
+}
+
+async function refreshTargetCronGate(target: string | null | undefined, selected: MutableRefObject<string | null>): Promise<boolean> {
+  if (!cronRunWriteGateApplies(target)) {
+    return true
+  }
+
+  const viewBeforeGate = selected.current
+
+  await refreshCronRunWriteGate(target, id =>
+    resolveSessionOwner(id).then(owner => getSession(id, profileScopeForSessionOwner(owner)))
+  )
+
+  return selected.current === viewBeforeGate
+}
+
+function legacyTargetBusy(serverQueue: boolean, options: SubmitTextOptions | undefined, target: string | null, busy: boolean): boolean {
+  return !serverQueue && !options?.fromQueue && isTargetSessionBusy($sessionStates.get(), target, busy)
+}
+
 export function useSubmitPrompt(deps: SubmitPromptDeps) {
   const {
     activeSessionIdRef,
@@ -338,6 +366,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       const attachments = (options?.attachments ?? scope.readAttachments()).filter((a): a is ComposerAttachment =>
         Boolean(a)
       )
+
+      const guidance = interceptCardGuidance({ getRoutedStoredSessionId, getRuntimeIdForStoredSession, selectedStoredSessionIdRef, updateSessionState, scope }, rawText, options, attachments)
+
+      if (guidance) {
+        return guidance
+      }
 
       const titlePreview = attachments.find(
         a => typeof a.titlePreview === 'string' && a.titlePreview.trim()
@@ -380,22 +414,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // renders inline without embedding the full source — see optimisticAttachmentRef.
       let attachmentRefs = attachments.map(optimisticAttachmentRef).filter((r): r is string => Boolean(r))
 
-      const buildContextText = (atts: ComposerAttachment[]): string => {
-        // atts may be the post-sync array, which can reintroduce holes; filter
-        // before touching a.refText / a.kind.
-        const present = atts.filter((a): a is ComposerAttachment => Boolean(a))
-
-        const contextRefs = present
-          .map(a => a.refText)
-          .filter(Boolean)
-          .join('\n')
-
-        // Terminal fences live inside visibleText (frozen above / at enqueue).
-        return (
-          [contextRefs, visibleText].filter(Boolean).join('\n\n') ||
-          (present.some(a => a.kind === 'image') ? 'What do you see in this image?' : '')
-        )
-      }
+      const buildContextText = (atts: ComposerAttachment[]) => composerContextText(atts, visibleText)
 
       // Queue drains fire on the busy→false settle edge, where busyRef (synced
       // from $busy by a separate effect) may still read true — honoring it would
@@ -415,12 +434,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         serverQueue &&
         Boolean(options?.fromQueue || isTargetSessionBusy($sessionStates.get(), guardSessionId, busyRef.current))
 
-      if (
-        !hasSendable ||
-        (!serverQueue &&
-          !options?.fromQueue &&
-          isTargetSessionBusy($sessionStates.get(), guardSessionId, busyRef.current))
-      ) {
+      if (!hasSendable || legacyTargetBusy(serverQueue, options, guardSessionId, busyRef.current)) {
         return false
       }
 
@@ -462,16 +476,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // after a restart (no verdict yet) is gated too. No-op for non-cron
       // sessions. If the user moved to another chat meanwhile, drop the send
       // rather than route it on a stale target — the draft stays.
-      if (cronRunWriteGateApplies(targetStoredSessionId)) {
-        const viewBeforeGate = selectedStoredSessionIdRef.current
-
-        await refreshCronRunWriteGate(targetStoredSessionId, id =>
-          resolveSessionOwner(id).then(owner => getSession(id, profileScopeForSessionOwner(owner)))
-        )
-
-        if (selectedStoredSessionIdRef.current !== viewBeforeGate) {
-          return false
-        }
+      if (cronRunWriteGateApplies(targetStoredSessionId) && !(await refreshTargetCronGate(targetStoredSessionId, selectedStoredSessionIdRef))) {
+        return false
       }
 
       // A read-only stored-transcript open (#94724: owner unresolvable under

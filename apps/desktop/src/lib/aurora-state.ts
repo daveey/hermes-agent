@@ -125,6 +125,20 @@ export async function fetchAuroraState(opts: AuroraClientOptions, sessionId?: st
   return normalizeState(await res.json())
 }
 
+/** Exact card detail also works after the card leaves the open-card inventory. */
+export async function fetchAuroraCard(opts: AuroraClientOptions, cardId: string, signal?: AbortSignal): Promise<AuroraCard | null> {
+  const res = await (opts.fetchImpl ?? fetch)(`${root(opts.baseUrl)}/v1/cards/${encodeURIComponent(cardId)}`, {
+    headers: headers(opts.token),
+    signal
+  })
+
+  if (!res.ok) {
+    throw new Error(`Aurora card HTTP ${res.status}`)
+  }
+
+  return normalizeCard(asRec(await res.json())?.card)
+}
+
 export async function postAuroraAction(
   opts: AuroraClientOptions,
   action: string,

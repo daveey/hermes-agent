@@ -54,6 +54,20 @@ export function isKanbanWorkerResumeRefusal(error: unknown): error is KanbanWork
  *  that has no routable live runtime. */
 export const $readOnlyStoredTranscripts = atom<ReadonlySet<string>>(new Set())
 
+/** A rotated worker transcript still steers the original card, never a new writer. */
+export function cardIdForWorkingSession(storedSessionId: null | string | undefined): string | null {
+  return storedSessionId?.match(/^card_sess_([A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*)(?:__g[0-9]+)?$/)?.[1] ?? null
+}
+
+export function useStoredTranscriptReadOnly(storedSessionId: null | string | undefined): boolean {
+  const recovered = useHasReadOnlyStoredTranscript(storedSessionId)
+  const cron = useStoreSelector($cronRunReadOnlyVerdicts, verdicts =>
+    Boolean(storedSessionId && verdicts.get(storedSessionId.trim()))
+  )
+
+  return recovered || cron
+}
+
 export function markStoredTranscriptReadOnly(storedSessionId: string): void {
   const id = storedSessionId.trim()
 

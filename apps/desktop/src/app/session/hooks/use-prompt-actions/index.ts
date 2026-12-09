@@ -30,6 +30,7 @@ import { holdPrompt } from '@/store/held-prompt'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { clearAllPrompts } from '@/store/prompts'
+import { isStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import {
   $busy,
   $currentCwd,
@@ -702,6 +703,12 @@ export function usePromptActions({
 
       const attachments = options?.attachments ?? $composerAttachments.get()
 
+      // Worker guidance is literal text, including slash-prefixed instructions.
+      // Never execute commands against a read-only worker transcript.
+      if (isStoredTranscriptReadOnly(options?.storedSessionId ?? getRoutedStoredSessionId() ?? selectedStoredSessionIdRef.current)) {
+        return await submitPromptText(rawText, options)
+      }
+
       // Nothing runs for a visitor who must sign up: the composer, a starter idea and a queue drain all
       // send through here, so the message is held for after sign up and never reaches the gateway.
       // Attachments are memory-only and cannot survive that navigation (or a checkout), so an
@@ -737,7 +744,7 @@ export function usePromptActions({
 
       return await submitPromptText(rawText, options)
     },
-    [executeSlashCommand, submitPromptText]
+    [copy.slashCommandIgnoredBody, copy.slashCommandIgnoredTitle, executeSlashCommand, getRoutedStoredSessionId, selectedStoredSessionIdRef, submitPromptText]
   )
 
   const transcribeVoiceAudio = useCallback(

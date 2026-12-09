@@ -4319,6 +4319,11 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     readOnlyTranscriptTitle: string
     readOnlyTranscriptBody: string
     readOnlyTranscriptSendBlocked: string
+    cardSteeringPlaceholder: string
+    cardSteeringSent: string
+    cardSteeringFailed: string
+    cardSteeringTextOnly: string
+    discussInLaneChat: string
     resumeStrandedTitle: string
     resumeStrandedBody: string
     poolSlotTimeoutBody: string

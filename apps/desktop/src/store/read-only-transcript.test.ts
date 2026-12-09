@@ -5,6 +5,7 @@ import { $profiles } from './profile'
 import {
   $cronRunReadOnlyVerdicts,
   $readOnlyStoredTranscripts,
+  cardIdForWorkingSession,
   clearStoredTranscriptReadOnly,
   hasReadOnlyStoredTranscript,
   isCronRunReadOnly,
@@ -26,6 +27,22 @@ const registry = (...ids: string[]) =>
     launchMode: 'primary',
     primary: ids[0] ?? null
   }) as never
+
+describe('card steering identity', () => {
+  it.each(['card_sess_t_123', 'card_sess_t_123__g0', 'card_sess_t_123__g42'])(
+    'extracts the original card from %s without making its transcript writable', id => {
+      markStoredTranscriptReadOnly(id)
+      expect(cardIdForWorkingSession(id)).toBe('t_123')
+      expect(isStoredTranscriptReadOnly(id)).toBe(true)
+    }
+  )
+
+  it.each([null, undefined, '', 'orphan', 'cron_run_123', 'card_sess_', 'card_sess_t_123__gno', 'card_sess_t_123/other'])(
+    'does not treat %s as a card steering destination', id => {
+      expect(cardIdForWorkingSession(id)).toBeNull()
+    }
+  )
+})
 
 beforeEach(() => {
   $connectionsRegistry.set(null)
