@@ -86,6 +86,18 @@ def test_anonymous_actor_never_enters_principal_alias_resolution(monkeypatch):
     assert for_source(runner_for(allow_owner_from=["owner-id"]), source_for(uid="")).role == "member"
 
 
+def test_platform_config_shapes_and_explicit_actor_override():
+    runner = runner_for()
+    source = source_for()
+    runner.config.platforms[Platform.DISCORD] = {"allow_owner_from": ["owner-id"]}
+    assert for_source(runner, source).role == "owner"
+    assert for_source(runner, replace(source, profile="legacy-profile")).role == "owner"
+    assert for_source(runner, source, actor_id="member-id").role == "member"
+    assert for_source(runner, source, actor_id="").role == "member"
+    runner.config.platforms[Platform.DISCORD] = SimpleNamespace(extra=None)
+    assert for_source(runner, source).role == "member"
+
+
 def test_real_turn_binding_follow_up_and_mixed_sender():
     runner = runner_for(allow_owner_from=["owner-id"])
     source = source_for()
@@ -129,6 +141,41 @@ def test_owner_can_reach_memory_review_even_with_separate_admins():
     runner = runner_for(allow_owner_from=["owner-id"], allow_admin_from=["admin-id"])
     assert runner._check_slash_access(source_for(), "memory") is None
     assert runner._check_slash_access(source_for(uid="member-id"), "memory") is not None
+
+
+@pytest.mark.parametrize("case", ["same-sender", "no-event", "no-running-event", "stale-agent"])
+def test_busy_nonmixed_input_preserves_owner(case, monkeypatch):
+    runner = runner_for(allow_owner_from=["owner-id"])
+    source = source_for()
+    opener = MessageEvent(source=source, text="hello")
+    incoming = MessageEvent(source=source, text="more")
+    if case == "no-event":
+        incoming = None
+    elif case == "stale-agent":
+        incoming = MessageEvent(source=replace(source, user_id="member-id"), text="elsewhere")
+    agent = SimpleNamespace(redirect=lambda _: True)
+    turn = SimpleNamespace(agent=object() if case == "stale-agent" else agent,
+                           running_event=lambda: None if case == "no-running-event" else opener)
+    monkeypatch.setattr(runner, "_session_state", lambda _: SimpleNamespace(turn=turn))
+    monkeypatch.setattr(runner, "_steer_text_with_origin", lambda text, event: text)
+    with runner._session_env_scope(SessionContext(source, [], {}, turn_event=opener)):
+        assert runner._try_agent_verb(agent, "redirect", "more", "session", event=incoming)
+        assert current_sender_authority().role == "owner"
+
+
+def test_bound_authority_without_event_and_reset_do_not_leak(monkeypatch):
+    from gateway.session_context import clear_session_vars, reset_session_vars, set_session_vars
+    for reset in (lambda tokens: clear_session_vars(tokens), lambda tokens: reset_session_vars()):
+        tokens = set_session_vars(platform="discord", sender_authority=SenderAuthority(role="owner"))
+        assert current_sender_authority().role == "owner"
+        reset(tokens)
+        monkeypatch.setenv("HERMES_PLATFORM", "unknown-plugin")
+        assert current_sender_authority().role == "member"
+        tokens = set_session_vars(platform="unknown-plugin")
+        try:
+            assert current_sender_authority().role == "member"
+        finally:
+            clear_session_vars(tokens)
 
 
 @pytest.mark.asyncio

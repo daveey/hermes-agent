@@ -44,8 +44,10 @@ class _Model(BaseHTTPRequestHandler):
             message, finish = {'role': 'assistant', 'content': None, 'tool_calls': [call]}, 'tool_calls'
         else:
             text = next((m.get('content') or '' for m in reversed(messages) if m['role'] == 'user'), '')
-            # Echo the actual fixture message, not the gateway's verified identity line.
-            text = str(text).splitlines()[-1]
+            # First-contact onboarding may follow the actual user message. Acknowledge
+            # the fixture trigger, not that sidecar or the verified identity prefix.
+            if any(m['role'] == 'user' and 'OPENED_PR_42' in str(m.get('content') or '') for m in messages):
+                text = 'OPENED_PR_42'
             message, finish = {'role': 'assistant', 'content': 'ACK_' + text[:40]}, 'stop'
         if body.get('stream'):
             delta = dict(message)
@@ -127,7 +129,7 @@ def test_messaging_refine_reviews_the_stored_conversation_once_the_cached_agent_
             mark = warm.mark()
             warm.send_user('OPENED_PR_42')
             assert warm.wait_for(lambda e: e.ev == 'send' and 'ACK_OPENED_PR_42' in e.data.get('text', ''),
-                                 60, 'turn reply', since=mark), warm.log_tail()
+                                 60, 'turn reply', since=mark), (warm.log_tail(), peer.requests, warm.sends_since(mark))
             out['warm'] = refine(warm, 'resident pass')
         finally:
             warm.stop()
