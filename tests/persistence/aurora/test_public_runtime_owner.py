@@ -44,8 +44,8 @@ def test_public_open_binds_physical_owner_and_never_emits_legacy_epochs(install,
         assert store.runtime.begin_epoch(instance_id='new') == 2
         assert store.runtime.current_epoch() == 2
         assert [path for _, path, _ in wire.calls] == [
-            '/v1/coordination/runtime/latest', '/v1/coordination/runtime/epochs',
-            '/v1/coordination/runtime/latest',
+            '/v1/coordination/runtime/latest/conditional/read', '/v1/coordination/runtime/epochs',
+            '/v1/coordination/runtime/latest/conditional/read',
         ]
         assert all(call[2]['body']['profile_home'] == str(home) for call in wire.calls)
         assert all(call[2]['body']['install_id'] == 'a' * 32 for call in wire.calls)
@@ -113,7 +113,7 @@ def test_owned_cp_failure_never_downgrades(install):
         store = backend.open(ProfileScope(install, 'default'))
         with pytest.raises(StoreUnavailable):
             store.runtime.begin_epoch(instance_id='new')
-        assert [path for _, path, _ in wire.calls] == ['/v1/coordination/runtime/latest']
+        assert [path for _, path, _ in wire.calls] == ['/v1/coordination/runtime/latest/conditional/read']
         assert not list(install.rglob('*.db'))
     finally:
         backend.close()
@@ -155,7 +155,7 @@ def test_public_owned_reader_observes_but_never_allocates(install):
         assert store.runtime.current_epoch() == 1
         with pytest.raises(PermanentStoreError, match='read-only'):
             store.runtime.begin_epoch(instance_id='forbidden')
-        assert [path for _, path, _ in wire.calls] == ['/v1/coordination/runtime/latest']
+        assert [path for _, path, _ in wire.calls] == ['/v1/coordination/runtime/latest/conditional/read']
     finally:
         backend.close()
 

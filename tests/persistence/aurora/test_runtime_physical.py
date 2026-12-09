@@ -23,6 +23,8 @@ class Wire:
         value = self.replies.pop(0)
         if isinstance(value, Exception):
             raise value
+        if path.endswith('/conditional/read'):
+            return dict(not_modified=False, token=str(len(self.calls)), value=copy.deepcopy(value))
         return copy.deepcopy(value)
 
 

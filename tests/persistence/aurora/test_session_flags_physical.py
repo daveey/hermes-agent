@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.persistence.aurora.conditional_peer import missing_conditional
+
 from hermes_cli.control_plane import ControlPlaneClient
 from persistence import ProfileScope
 from persistence.aurora._base import Context
@@ -55,6 +57,8 @@ def cp(tmp_path,monkeypatch):
         do_PUT=do_PATCH
         def do_POST(self):
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if missing_conditional(self, body, state):
+                return
             state.requests.append((self.path,body))
             if self.path.startswith('/v1/coordination/'):
                 assert body['install_id']=='a'*32 and body['profile_home']==str(home)

@@ -13,6 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from tests.persistence.aurora.conditional_peer import missing_conditional
+
 from hermes_cli._launchers import runtime_command
 
 
@@ -68,6 +70,8 @@ def test_installed_style_physical_epoch_and_dead_cp(tmp_path, named):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if missing_conditional(self, body, self.server):
+                return
             calls.append((self.path, body))
             assert body['install_id'] == 'c' * 32
             assert body['profile_home'] == str(home)

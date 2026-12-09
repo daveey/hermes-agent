@@ -38,7 +38,7 @@ def test_explicit_physical_handle_preserves_default_rollback(install, monkeypatc
         assert not default.serves_same_store(selected)
         assert selected.serves_same_store(backend.open_physical(scope))
         assert selected.runtime.current_epoch() == 605
-        assert [path for _, path, _ in wire.calls] == ['/v1/coordination/runtime/latest']
+        assert [path for _, path, _ in wire.calls] == ['/v1/coordination/runtime/latest/conditional/read']
         for name in ('sessions', 'runtime', 'admissions', 'messages'):
             assert getattr(selected, name)._ctx.coordination_owner == selected._owner
         assert selected.bindings._ctx.coordination_owner == selected._owner
@@ -169,7 +169,7 @@ def test_public_handles_share_lifetime_not_authority(install, monkeypatch, physi
             physical.runtime.current_epoch()
         assert builds == ['aurora']
         assert [call[1] for call in wire.calls] == [
-            '/v1/coordination/runtime/latest', '/v1/runtime/epochs/latest']
+            '/v1/coordination/runtime/latest/conditional/read', '/v1/runtime/epochs/latest']
     finally:
         for handle in handles:
             handle.close()

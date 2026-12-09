@@ -16,6 +16,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
+from tests.persistence.aurora.conditional_peer import missing_conditional
+
 from persistence import ProfileScope
 
 
@@ -78,6 +80,8 @@ def control_plane(monkeypatch, tmp_path):
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length)) if length else None
+            if missing_conditional(self, body, state):
+                return
             method = self.command
             state.calls.append((method, url.path, query, copy.deepcopy(body)))
             key = (method, url.path)

@@ -1,7 +1,7 @@
 """The one HTTP door of the Aurora backend: control-plane requests and their typed errors.
 
-Every verb of this backend is one or a few control-plane REST calls made through ``AuroraTransport``; nothing is cached
-and nothing is written to a local file. A failed call surfaces as a member of the persistence error taxonomy, never as
+Every verb of this backend is one or a few control-plane REST calls made through ``AuroraTransport``. Three original
+read routes retain bounded JSON, freshly validated by CP on every call; nothing is written to a local file. A failed call surfaces as a member of the persistence error taxonomy, never as
 a transport exception:
 
 * no HTTP status (connection refused, timeout, non-JSON body)  -> ``StoreUnavailable``
@@ -21,6 +21,7 @@ import time
 import urllib.parse
 from typing import Any, Callable, Mapping, Optional
 
+from .coordination_cp.conditional_observations import ConditionalObservations, ROUTES
 from ..core.errors import (
     AuthorityRefusal,
     Conflict,
@@ -127,6 +128,7 @@ class AuroraTransport:
         self._timeout = timeout
         self._lock = threading.Lock()
         self._closed = False
+        self._observations = ConditionalObservations()
 
     @property
     def base_url(self) -> str:
@@ -135,6 +137,7 @@ class AuroraTransport:
 
     def close(self) -> None:
         self._closed = True
+        self._observations.clear()
 
     def _get_client(self) -> Any:
         if self._closed:
@@ -156,6 +159,20 @@ class AuroraTransport:
         return status is None and not str(exc).endswith(": non-JSON response")
 
     def request(
+        self, method: str, path: str, *, query=None, body=None, headers=None,
+        entity: str = 'session', entity_id: str = '', missing: Optional[Missing] = None,
+    ) -> Optional[dict[str, Any]]:
+        if self._closed:
+            raise StoreUnavailable('aurora backend is closed')
+        kwargs: dict[str, Any] = dict(query=query, headers=headers, entity=entity, entity_id=entity_id)
+        if (method.upper() == 'POST' and path in ROUTES and isinstance(body, dict)
+                and isinstance(body.get('install_id'), str) and isinstance(body.get('profile_home'), str)):
+            client = self._get_client()
+            identity = (self.base_url, id(client))
+            return self._observations.read(self._request, path, body, kwargs, missing, identity)
+        return self._request(method, path, body=body, missing=missing, **kwargs)
+
+    def _request(
         self,
         method: str,
         path: str,

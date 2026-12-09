@@ -9,6 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
+
+from tests.persistence.aurora.conditional_peer import missing_conditional
 from hermes_cli.control_plane import ControlPlaneClient
 from persistence import ProfileScope
 from persistence.aurora._base import Context
@@ -98,6 +100,8 @@ def cp(tmp_path, monkeypatch):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if missing_conditional(self, body, state):
+                return
             state.requests.append((self.path, body))
             assert body["install_id"] == "a" * 32 and body["profile_home"] == str(home)
             assert self.headers["Authorization"] == "Bearer fixture"

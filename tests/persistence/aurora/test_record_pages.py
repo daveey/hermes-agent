@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.persistence.aurora.conditional_peer import missing_conditional
+
 from hermes_cli.control_plane import ControlPlaneClient
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.session_records import SessionRecords
@@ -29,6 +31,8 @@ def peer():
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if missing_conditional(self, body, state):
+                return
             state.requests.append((self.path, body))
             assert body['install_id'] == 'b'*32 and body['profile_home'] == '/physical/home'
             assert self.headers['Authorization'] == 'Bearer fixture-token'
@@ -82,6 +86,8 @@ def test_legacy_small_owner_keeps_single_page_and_never_negotiates(peer):
     peer.legacy = True
     assert SessionRecords(peer.ctx,'sid').list_row('sid').session_id == 'sid'
     assert [path for path, _ in peer.requests] == [ROOT+'read']
+    assert [path for path, _ in peer.conditional_requests] == [ROOT+'conditional/read']
+    assert peer.conditional_requests[0][1]['token'] is None
 
 
 def test_large_owner_pages_more_than_old_caps_and_preserves_global_order(peer):
