@@ -59,9 +59,14 @@ def _aurora_primary(scope: ProfileScope | None) -> bool:
 
 
 def _physical_owner_disabled(scope: ProfileScope | None = None) -> bool:
-    """The legacy rollback selector cannot introduce SQLite into a primary home."""
-    if _aurora_primary(scope):
-        return False
+    """Return True when HERMES_AURORA_PHYSICAL_OWNER explicitly opts out of physical-owner assembly.
+
+    Explicit ``HERMES_AURORA_PHYSICAL_OWNER=0`` must remain honored even on
+    ``HERMES_AURORA_PRIMARY=1`` homes (such as ``hermes-hub``) while legacy/mixed
+    sessions with NULL ``original_compression_cells`` exist; otherwise physical
+    ``HydratedSessionRecords`` / ``TranscriptCut`` reads fail closed with
+    ``HTTP 409 storage_unavailable``.
+    """
     raw = os.environ.get("HERMES_AURORA_PHYSICAL_OWNER")  # health: allow HX002 -- temporary production rollback gate for B3 physical-owner cutover via systemd EnvironmentFile or aurora-cp.env
     if raw is not None and raw.strip() != "":
         return raw.strip().lower() in _DISABLED_VALUES

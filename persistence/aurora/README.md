@@ -8,11 +8,12 @@ canonical session IDs and existing gateway epoch allocation are unchanged.
 No constructor or reader provisions readiness or allocates a gateway epoch.
 
 Required invariant for a primary home: `HERMES_AURORA_PRIMARY` selects Aurora
-for bindings, coordination and runtime admissions together. The legacy
-`HERMES_AURORA_PHYSICAL_OWNER=0` rollback flag must not select a local receipt
-store inside that home. Selection resolves the requested profile's configuration
-and inherited root, with process settings taking precedence. Non-primary homes
-retain their existing explicit rollback behavior.
+for bindings, coordination and runtime admissions together unless the explicit
+production rollback gate `HERMES_AURORA_PHYSICAL_OWNER=0` is set (which stays
+active on legacy/mixed homes like `hermes-hub` until all sessions have
+`original_compression_cells` backfilled). Selection resolves the requested
+profile's configuration and inherited root, with process settings taking
+precedence. Non-primary homes retain their existing explicit rollback behavior.
 
 The canonical exact-key receipt reader is
 `/v1/coordination/runtime/bindings/receipt/read`; a missing or refused canonical

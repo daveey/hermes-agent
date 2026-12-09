@@ -39,7 +39,7 @@ class ReceiptTransport(AuroraTransport):
 @pytest.mark.parametrize('primary_source', ['process', 'root_file', 'profile_file'])
 @pytest.mark.parametrize('profile', ['default', 'coder'])
 @pytest.mark.parametrize('present', [True, False])
-def test_primary_receipt_uses_aurora_even_with_legacy_rollback(
+def test_primary_receipt_uses_aurora_without_local_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, primary_source: str, profile: str, present: bool,
 ):
     root = tmp_path / 'home'
@@ -50,7 +50,7 @@ def test_primary_receipt_uses_aurora_even_with_legacy_rollback(
     home.mkdir(parents=True, exist_ok=True)
     (home / 'state.db').touch()
     monkeypatch.setenv('HERMES_HOME', str(root))
-    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
     monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
     if primary_source == 'process':
         monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
@@ -82,6 +82,35 @@ def test_primary_receipt_uses_aurora_even_with_legacy_rollback(
         })]
         assert (root / 'state.db').stat().st_size == 0
         assert not (home / 'aurora-coordination.db').exists()
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize('rollback_source', ['process', 'root_file'])
+def test_explicit_physical_owner_rollback_honored_even_when_primary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback_source: str,
+):
+    from persistence.aurora._bindings import AuroraBindings
+
+    (tmp_path / 'install_id').write_text('a' * 32 + '\n')
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    if rollback_source == 'process':
+        monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    else:
+        (tmp_path / 'aurora-cp.env').write_text(
+            'HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_PHYSICAL_OWNER=0\n'
+        )
+    transport = ReceiptTransport(None)
+    backend = AuroraBackend(transport=transport)
+    try:
+        scope = ProfileScope(profile_dir=tmp_path, name='default')
+        store = backend.open(scope)
+        assert isinstance(store.bindings, AuroraBindings)
+        assert backend.coordination_owner(scope) is None
+        assert store._owner is None
+        assert transport.calls == []
     finally:
         backend.close()
 
@@ -133,7 +162,7 @@ def test_primary_cp_refusal_never_retries_or_selects_local(tmp_path, monkeypatch
     (tmp_path / 'state.db').touch()
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
-    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
     failure = AuthorityRefusal(reason)
     transport = ReceiptTransport(failure)
     backend = AuroraBackend(transport=transport)
