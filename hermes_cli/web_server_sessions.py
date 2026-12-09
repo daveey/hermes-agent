@@ -202,6 +202,26 @@ def _mutate_offline_store(profile, actor, params):
     return _with_session_maintenance(profile, run)
 
 
+async def _discover_mutation_owner(home, operation):
+    """Absorb brief restarts before sending a sidebar write, never replay a write.
+
+    Keep the wait below Desktop's REST deadline: four backoffs total 3.75s,
+    with at most five 1.5s discovery calls. All mutations still use the owner's
+    original revision/receipt fence; no new snapshot or offline writer is opened
+    while a starting/draining owner holds the home.
+    """
+    from hermes_cli.gateway_runtime import discover_gateway_endpoint
+
+    discovery = await asyncio.to_thread(discover_gateway_endpoint, home, timeout=1.5)
+    if operation == 'sidebar':
+        for delay in (0.25, 0.5, 1.0, 2.0):
+            if discovery.endpoint is not None or discovery.state not in ('starting', 'draining'):
+                break
+            await asyncio.sleep(delay)
+            discovery = await asyncio.to_thread(discover_gateway_endpoint, home, timeout=1.5)
+    return discovery
+
+
 async def _mutate_via_gateway_owner(profile, actor, params):
     """Forward a standalone dashboard mutation to the live gateway owner.
 
@@ -231,12 +251,11 @@ async def _mutate_via_gateway_owner(profile, actor, params):
     from fastapi import HTTPException
     from gateway.runtime_ownership import OwnershipConflict
     from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError, connect_gateway
-    from hermes_cli.gateway_runtime import discover_gateway_endpoint
     from hermes_cli.gateway_runtime_discovery import DiscoveryError
 
     home = _session_db_path_for_profile(profile).parent
     # Discovery is read-only and never starts a gateway.
-    discovery = await asyncio.to_thread(discover_gateway_endpoint, home, timeout=1.5)
+    discovery = await _discover_mutation_owner(home, params['operation'])
     endpoint = discovery.endpoint
     if endpoint is None:
         if discovery.state in ('starting', 'draining'):
