@@ -73,7 +73,7 @@ class ReceiptStorage:
     def policy(self, text, *, write):
         try:
             value = json.loads(text)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return text  # unrelated malformed historical cells remain opaque
         if not isinstance(value, dict) or not isinstance(value.get('policy'), dict):
             return text
@@ -83,7 +83,11 @@ class ReceiptStorage:
                 return text
             # Imported opaque/noncanonical cells are not migration candidates.
             # In particular, never collapse duplicate labels in a full graph write.
-            if canonical(value).decode('utf-8') != text:
+            try:
+                eligible = canonical(value).decode('utf-8') == text
+            except (TypeError, ValueError, UnicodeError, OverflowError, RecursionError):
+                eligible = False
+            if not eligible:
                 return text
             value['policy']['config_json'] = {'v': 1, 'config_hash': self.snapshots.put(config)}
         else:

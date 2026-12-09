@@ -186,3 +186,26 @@ def test_opaque_inline_spelling_and_duplicate_labels_survive_full_graph_round_tr
     assert cp.client.receipts.response('worker-graph/read', copy.deepcopy(graph)) == graph
     assert cp.client.receipts.request('worker-graph/replace', copy.deepcopy(graph)) == graph
     assert cp.snapshot_calls == []
+
+
+@pytest.mark.parametrize('text', [
+    '{"policy":{"config_json":"frozen"},"unknown":NaN}',
+    '{"policy":{"config_json":"frozen"},"unknown":Infinity}',
+])
+def test_opaque_malformed_cells_never_block_unrelated_writes(cp, text):
+    row = {'key': POLICY_PREFIX + 's', 'value': text}
+    assert cp.client.receipts.rows(row, write=False) == row
+    assert cp.client.receipts.rows(row, write=True) == row
+    assert cp.snapshot_calls == []
+
+
+def test_opaque_recursion_failures_never_block_unrelated_writes(cp, monkeypatch):
+    import persistence.aurora.coordination_cp.receipt_storage as storage
+
+    row = {'key': POLICY_PREFIX + 's', 'value': 'opaque legacy cell'}
+    def exhausted(*args, **kwargs):
+        raise RecursionError('decoder depth exhausted')
+    monkeypatch.setattr(storage.json, 'loads', exhausted)
+    assert cp.client.receipts.rows(row, write=False) == row
+    assert cp.client.receipts.rows(row, write=True) == row
+    assert cp.snapshot_calls == []
