@@ -142,12 +142,22 @@ def _named_profile(home: Path) -> str:
 def _ledgered_profiles(home: Path | None) -> list[tuple[str, Path]]:
     from hermes_cli.backup import _sibling_profile_homes
     from hermes_constants import get_hermes_home
+    from hermes_yaml import YAMLError
     from persistence_assembly import profile_scope, store_location
 
     home = Path(home or get_hermes_home())
     profiles = [(_named_profile(home), home), *_sibling_profile_homes(home)]
-    stores = [(name, h, store_location(profile_scope(home=h))) for name, h in profiles]
-    return [(name, h) for name, h, db in stores if db is not None and _has_ledger_rows(db)]
+    ledgered = []
+    for name, profile_home in profiles:
+        try:
+            db = store_location(profile_scope(home=profile_home))
+        except YAMLError:
+            # An unreadable profile proves nothing about a downgrade. Continue scanning:
+            # another profile may still have runtime history that must prevent it.
+            continue
+        if db is not None and _has_ledger_rows(db):
+            ledgered.append((name, profile_home))
+    return ledgered
 
 
 def would_refuse(root: Path, target_ref: str, home: Path | None = None, *, git: Callable[..., int],

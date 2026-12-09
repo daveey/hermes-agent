@@ -82,6 +82,30 @@ def test_a_pre_runtime_target_is_refused_before_the_move_with_the_snapshot_that_
     assert "hermes gateway stop" in out and "No update was applied" in out
 
 
+@pytest.mark.parametrize("ledgered", [False, True])
+def test_malformed_sibling_config_does_not_abort_or_hide_other_runtime_history(repo, tmp_path, monkeypatch, ledgered):
+    home = tmp_path / "home"
+    broken = tmp_path / "broken"
+    healthy = tmp_path / "healthy"
+    home.mkdir()
+    broken.mkdir()
+    (broken / "config.yaml").write_text("model: [unterminated\n", encoding="utf-8")
+    if ledgered:
+        _ledgered_store(healthy)
+    else:
+        healthy.mkdir()
+    monkeypatch.setattr("hermes_cli.backup._sibling_profile_homes", lambda h: [("broken", broken), ("healthy", healthy)])
+    old = _git(repo, "rev-parse", "old-release")
+    before = (broken / "config.yaml").read_bytes()
+    refusal = guard.downgrade_refusal(["git"], repo, old, home=home)
+    assert bool(refusal) is ledgered
+    if ledgered:
+        assert str(healthy / "state.db") in refusal
+    assert guard.would_refuse(repo, old, home=home, git=guard._updater_git(["git"], repo)) is ledgered
+    assert (broken / "config.yaml").read_bytes() == before
+    assert not (broken / "state.db").exists()
+
+
 def test_forward_updates_and_stores_without_ledger_rows_are_never_refused(repo, tmp_path, monkeypatch):
     monkeypatch.setattr("hermes_cli.backup._sibling_profile_homes", lambda h: [])
     old = _git(repo, "rev-parse", "old-release")

@@ -583,10 +583,39 @@ export function composer(page: Page) {
   return page.locator('[data-slot="composer-root"] [contenteditable="true"]').filter({ visible: true }).first()
 }
 
+/** Focus the real composer, dismissing only the optional discovery welcome through its public Escape action.
+ * The splash can arrive after the composer mounts (the backend's newcomer classification is async).
+ * Other overlays must still fail actionability rather than being dismissed or clicked through.
+ */
+async function focusComposer(page: Page, timeout = 120_000): Promise<void> {
+  const box = composer(page)
+  const welcome = page.locator('[data-slot="discovery-splash"][data-splash="first-time"]')
+
+  await expect
+    .poll(
+      async () => {
+        if (await welcome.isVisible()) {
+          await welcome.press('Escape')
+        }
+
+        try {
+          await box.click({ timeout: 1_000 })
+
+          return true
+        } catch {
+          return false
+        }
+      },
+      { timeout, message: 'composer accepts focus after the optional first-time welcome' }
+    )
+    .toBe(true)
+}
+
 /** Composer mounted, no full-viewport overlay above it, window visible. */
 export async function waitForInteractive(app: ElectronApplication, page: Page, timeout = 180_000): Promise<void> {
   try {
     await expect(composer(page)).toBeVisible({ timeout })
+    await focusComposer(page, timeout)
     await page.waitForFunction(
       () => {
         const el = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2)
@@ -666,7 +695,7 @@ export async function send(
 ): Promise<void> {
   const box = composer(page)
   const probe = text.slice(0, 12)
-  await box.click()
+  await focusComposer(page)
   await box.fill(text)
   await expect(box).toContainText(probe)
   const submitted = () => (ws?.sent ?? []).some(frame => JSON.stringify(frame.params ?? '').includes(probe))

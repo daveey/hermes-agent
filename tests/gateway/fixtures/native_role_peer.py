@@ -110,10 +110,15 @@ async def probe(peer):
     assert len(peer.requests) == 1
     if sys.argv[1] == 'multiplex':
         guild.roles = [SimpleNamespace(id=700)]
-        # Hot policy edits during SDK I/O must not reuse the entry-time secret scope.
+        # Publish the policy edit through the same invalidation seam as Hermes's .env writers.
+        # A raw filesystem edit is not a new prepared-scope generation within this task.
         def revoke_policy():
+            from agent.secret_scope import invalidate_env_file_cache
+
             guild.hook = None
-            (transport / '.env').write_text('DISCORD_ALLOWED_ROLES=999\n')
+            env_path = transport / '.env'
+            env_path.write_text('DISCORD_ALLOWED_ROLES=999\n')
+            invalidate_env_file_cache(env_path)
         guild.hook = revoke_policy
         from gateway.session_ingress_context import native_callback
         from persistence.core.errors import AuthorityRefusal

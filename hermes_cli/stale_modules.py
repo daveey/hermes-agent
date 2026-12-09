@@ -25,7 +25,8 @@ from typing import Mapping, Sequence
 # exist on the on-disk copy after this release. Extend when a new root-level
 # symbol would otherwise break the pre-handoff upgrade path.
 _ROOT_MODULE_REQUIRED_ATTRS: dict[str, tuple[str, ...]] = {
-    "utils": ("file_signature", "file_cache_version"),
+    # utils.py became a package: legacy exports alone cannot satisfy utils.files imports.
+    "utils": ("file_signature", "file_cache_version", "__path__"),
 }
 
 

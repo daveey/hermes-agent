@@ -56,6 +56,25 @@ def test_fresh_hermes_cli_import_heals_stale_utils_missing_file_signature(
     assert hasattr(sys.modules["utils"], "file_signature")
 
 
+@pytest.mark.parametrize("consumer", ["utils.files", "utils.timestamps"])
+def test_fresh_consumer_heals_a_flat_utils_with_all_legacy_attributes(monkeypatch, pre_handoff_purge, consumer):
+    """An old utils.py can have every required symbol but cannot host new submodules."""
+    from types import ModuleType
+
+    import utils
+
+    stale = ModuleType("utils")
+    stale.__dict__.update({key: value for key, value in vars(utils).items() if key != "__path__"})
+    monkeypatch.setitem(sys.modules, "utils", stale)
+    monkeypatch.delitem(sys.modules, consumer, raising=False)
+    pre_handoff_purge()
+    # A restart-phase consumer must repair the graph before importing utils submodules.
+    importlib.import_module("hermes_cli.config")
+    module = importlib.import_module(consumer)
+    assert module.__package__ == "utils"
+    assert sys.modules["utils"] is not stale
+
+
 def test_drop_stale_root_modules_leaves_complete_utils_alone():
     import utils
     from hermes_cli.stale_modules import drop_stale_root_modules
