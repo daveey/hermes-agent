@@ -540,7 +540,13 @@ class AuroraBindings(BindingSessions):
                     return _decode_coordination_meta_value(str(row[0]))
             return None
 
-        raw = self._local.read(_read, default=None)
+        if self._ctx is not None and self._ctx.coordination_owner is not None:
+            from ._receipt_read import read_receipt
+            from .coordination_cp.transaction import CoordinationClient
+
+            raw = read_receipt(CoordinationClient(self._ctx.transport, self._ctx.coordination_owner), session_id)
+        else:
+            raw = self._local.read(_read, default=None)
         if raw is None:
             raise AuthorityRefusal("storage_unavailable")
         try:

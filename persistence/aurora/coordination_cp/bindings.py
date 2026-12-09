@@ -355,12 +355,10 @@ class CPBindings(BindingSessions):
 
     def receipt(self, session_id: SessionId) -> SessionBinding:
         if self._ctx is not None:
+            from .._receipt_read import read_receipt
+
             self._transaction.ensure_open()
-            result = self._transaction.client.call('runtime/bindings/receipt/read', session_id=session_id)
-            if (result.keys() != {'value'}
-                    or result['value'] is not None and not isinstance(result['value'], str)):
-                raise PermanentStoreError('Invalid physical binding receipt observation')
-            raw = result['value']
+            raw = read_receipt(self._transaction.client, session_id)
         else:
             raw = self._transaction.run(lambda s: _receipts(s).get(POLICY_PREFIX+session_id), write=False)
         if raw is None:
