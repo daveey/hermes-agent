@@ -12,6 +12,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent.subagents import background as ad
+from gateway.config import Platform
+from gateway.platforms.event import MessageEvent
+from gateway.session import SessionSource
 from terminal_backends.process_registry import process_registry
 
 @pytest.fixture(autouse=True)
@@ -54,14 +57,10 @@ def _make_runner(agent):
     runner._session_key_for_source = lambda source: SESSION_KEY
     return runner
 
-class _Event:
-    source = object()  # any non-None sentinel
-
+class _Event(MessageEvent):
     def __init__(self, args=""):
-        self._args = args
-
-    def get_command_args(self):
-        return self._args
+        super().__init__(source=SessionSource(platform=Platform.LOCAL, chat_id="1", user_id="native-owner"),
+                         text=f"/review {args}".rstrip())
 
 @pytest.mark.asyncio
 async def test_review_command_dispatches_background_subagent(monkeypatch):
