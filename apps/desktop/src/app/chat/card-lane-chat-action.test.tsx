@@ -5,9 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HermesGateway } from '@/hermes'
 import { I18nProvider } from '@/i18n'
 import { $readOnlyStoredTranscripts, markStoredTranscriptReadOnly } from '@/store/read-only-transcript'
-import { setGatewayState } from '@/store/session'
+import { _resetSessionOwnerHintsForTests, setGatewayState, setSessionOwnerHint } from '@/store/session'
+import { requestForSessionProfile } from '@/store/session-request-router'
 
 import { CardLaneChatAction } from './card-lane-chat-action'
+
+vi.mock('@/store/session-request-router', async original => ({
+  ...await original<Record<string, unknown>>(),
+  requestForSessionProfile: vi.fn((_owner, request, method, params) => request(method, params))
+}))
 
 const request = vi.fn()
 const gateway = { request } as unknown as HermesGateway
@@ -29,6 +35,11 @@ function Harness({ id }: { id: string }) {
 
 beforeEach(() => {
   $readOnlyStoredTranscripts.set(new Set())
+  _resetSessionOwnerHintsForTests()
+  for (const id of ['card_sess_t_123', 'card_sess_t_123__g2']) {
+    setSessionOwnerHint(id, { connectionId: 'remote', profile: 'worker' })
+  }
+  vi.mocked(requestForSessionProfile).mockClear()
   setGatewayState('open')
   request.mockReset().mockResolvedValue({ connection: { base_url: 'https://cp.example.com', token: 'fixture-token' } })
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ card: { id: 't_123', owning_session_id: 'lane-chat' } }))))
@@ -37,6 +48,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   $readOnlyStoredTranscripts.set(new Set())
+  _resetSessionOwnerHintsForTests()
   vi.unstubAllGlobals()
 })
 
@@ -50,6 +62,17 @@ describe('card Lane Chat header action', () => {
     fireEvent.click(button)
     expect(screen.getByRole('status').textContent).toBe('/lane-chat')
     expect(request.mock.calls.map(([method]) => method)).toEqual(['aurora.connection'])
+    expect(requestForSessionProfile).toHaveBeenCalledWith({ connectionId: 'remote', profile: 'worker' }, expect.any(Function), 'aurora.connection', { profile: 'worker' })
+  })
+
+  it('does not resolve navigation through an unknown transcript owner', async () => {
+    _resetSessionOwnerHintsForTests()
+    markStoredTranscriptReadOnly('card_sess_t_123')
+    render(<Harness id="card_sess_t_123" />)
+    await act(async () => {})
+    expect(request).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button')).toBeNull()
   })
 
   it.each([null, 'card_sess_t_other'])('offers no interactive destination for owner %s', async owner => {

@@ -10,7 +10,7 @@ import { fetchAuroraCard } from '@/lib/aurora-state'
 import { $activeGatewayProfile } from '@/store/profile'
 import { cardIdForWorkingSession, useStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import { $connection, $gatewayState, setSessionOwnerHint } from '@/store/session'
-import { requestForSessionProfile } from '@/store/session-request-router'
+import { isSessionOwnerRoute, requestForSessionProfile } from '@/store/session-request-router'
 import { knownOwnerForSession } from '@/store/session-states'
 
 interface Props {
@@ -36,6 +36,11 @@ export function CardLaneChatAction({ gateway, storedSessionId }: Props) {
     }
 
     const owner = knownOwnerForSession(storedSessionId)
+
+    if (!isSessionOwnerRoute(owner) || !owner.connectionId.trim() || !(owner.targetProfile ?? owner.profile).trim()) {
+      return
+    }
+
     const controller = new AbortController()
     let live = true
 

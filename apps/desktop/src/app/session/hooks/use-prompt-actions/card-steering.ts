@@ -7,7 +7,7 @@ import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
 import type { ComposerAttachment } from '@/store/composer'
 import { notify } from '@/store/notifications'
 import { cardIdForWorkingSession, isStoredTranscriptReadOnly } from '@/store/read-only-transcript'
-import { profileScopeForSessionOwner } from '@/store/session-request-router'
+import { isSessionOwnerRoute, profileScopeForSessionOwner } from '@/store/session-request-router'
 import { knownOwnerForSession } from '@/store/session-states'
 
 import type { SubmitPromptDeps } from './submit'
@@ -66,7 +66,17 @@ export async function submitCardGuidance(
   text: string,
   paint: (update: (messages: ChatMessage[]) => ChatMessage[]) => void
 ): Promise<boolean> {
-  const scope = capabilityScoped(profileScopeForSessionOwner(knownOwnerForSession(storedSessionId)))
+  const owner = knownOwnerForSession(storedSessionId)
+
+  // Read-only also includes owner-resolution refusals. A bare profile or the
+  // window's ambient backend cannot authorize a write for this transcript.
+  if (!isSessionOwnerRoute(owner) || !owner.connectionId.trim() || !(owner.targetProfile ?? owner.profile).trim()) {
+    notify({ kind: 'error', message: translateNow('desktop.cardSteeringFailed') })
+
+    return false
+  }
+
+  const scope = capabilityScoped(profileScopeForSessionOwner(owner))
   const key = JSON.stringify([scope.connectionId, scope.profile, storedSessionId])
 
   if (inFlight.has(key)) {

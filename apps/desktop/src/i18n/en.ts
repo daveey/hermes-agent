@@ -4891,7 +4891,7 @@ export const en: Translations = {
     readOnlyTranscriptSendBlocked: 'This chat is open as a read-only transcript — sending is disabled.',
     cardSteeringPlaceholder: 'Reply to steer this card — resolves open ask & resumes worker',
     cardSteeringSent: 'Sent guidance to card — worker resuming',
-    cardSteeringFailed: 'Could not confirm guidance was sent. Check the card before retrying, or discuss in Lane Chat. Ensure the session-panel plugin is enabled and reachable.',
+    cardSteeringFailed: 'Could not confirm guidance was sent. Check the card before retrying, or discuss in Lane Chat. Reopen the card from its owning connection and ensure the card-steering plugin is enabled and reachable.',
     cardSteeringTextOnly: 'Card guidance supports text only. Remove attachments or discuss in Lane Chat.',
     discussInLaneChat: 'Discuss in Lane Chat',
     resumeStrandedTitle: "Couldn't load this session",

@@ -1,13 +1,14 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { hermesApi } from '@/api/client'
+import { hermesApi, setApiRequestConnection, setApiRequestProfile } from '@/api/client'
 import { en } from '@/i18n/en'
 import { type ChatMessage, chatMessageText } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { $notifications, clearNotifications } from '@/store/notifications'
 import { $cronRunReadOnlyVerdicts, $readOnlyStoredTranscripts, isStoredTranscriptReadOnly, markStoredTranscriptReadOnly, recordCronRunVerdict } from '@/store/read-only-transcript'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { $sessions, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { makeSessionInfo } from '@/test/session-info'
 
 import { useSubmitPrompt } from '../use-prompt-actions/submit'
 
@@ -62,6 +63,10 @@ beforeEach(() => {
   $cronRunReadOnlyVerdicts.set(new Map())
   clearNotifications()
   _resetSessionOwnerHintsForTests()
+  $sessions.set([])
+  for (const id of ['card_sess_t_123', 'card_sess_t_123__g12']) {
+    setSessionOwnerHint(id, { connectionId: 'local', profile: 'default' })
+  }
 })
 
 afterEach(() => {
@@ -69,9 +74,29 @@ afterEach(() => {
   $readOnlyStoredTranscripts.set(new Set())
   $cronRunReadOnlyVerdicts.set(new Map())
   _resetSessionOwnerHintsForTests()
+  $sessions.set([])
+  setApiRequestConnection(null)
+  setApiRequestProfile(null)
 })
 
 describe('read-only card steering submit', () => {
+  it.each([undefined, 'worker'])('refuses unproven owner %s instead of posting to the ambient backend', async owner => {
+    const id = 'card_sess_t_123'
+    _resetSessionOwnerHintsForTests()
+    if (owner) { $sessions.set([makeSessionInfo({ id, profile: owner })]) }
+    setApiRequestConnection('unrelated-backend')
+    setApiRequestProfile('unrelated-profile')
+    markStoredTranscriptReadOnly(id)
+    const h = harness(id)
+    expect(await h.submit('do not misroute')).toBe(false)
+    expect(hermesApi).not.toHaveBeenCalled()
+    expect(h.messages()).toEqual([])
+    expect(h.requestGateway).not.toHaveBeenCalled()
+    expect(h.create).not.toHaveBeenCalled()
+    expect(h.resume).not.toHaveBeenCalled()
+    expect($notifications.get().at(-1)?.message).toBe(en.desktop.cardSteeringFailed)
+  })
+
   it.each(['card_sess_t_123', 'card_sess_t_123__g12'])('steers %s, paints guidance and never starts a second writer', async id => {
     markStoredTranscriptReadOnly(id)
     const h = harness(id)
