@@ -45,7 +45,7 @@ class MCPBridge:
         entry = registry.get_entry(target)
         if entry is None or entry.source_identity != (server, tool):
             return tool_error("MCP tool identity changed; rediscover before calling")
-        result = handle_function_call(target, arguments, **identity)
+        result = handle_function_call(target, arguments, expected_source_identity=(server, tool), **identity)
         return result if isinstance(result, str) else json.dumps(result)
 
 

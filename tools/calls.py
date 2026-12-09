@@ -240,11 +240,14 @@ def _approval_observability(ids: CallIds):
 
 def _execute_tool(function_name: str, function_args: dict[str, Any], original_args: dict[str, Any], ids: CallIds,
                   *, user_task: Optional[str], enabled_tools: Optional[list[str]], skip_tool_execution_middleware: bool,
-                  enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None) -> Any:
+                  enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
+                  expected_source_identity: tuple[str, str] | None = None) -> Any:
     """Run the registry handler (through tool-execution middleware unless skipped)
     with the approval observability context bound for the duration."""
     dispatch_kwargs: dict[str, Any] = {
         "task_id": ids.task_id, "session_id": ids.session_id, "conversation_id": ids.conversation_id}
+    if expected_source_identity is not None:
+        dispatch_kwargs["expected_source_identity"] = expected_source_identity
     if function_name == "run_guarded_chain":
         dispatch_kwargs.update(tool_call_id=ids.tool_call_id, turn_id=ids.turn_id,
                                api_request_id=ids.api_request_id)
@@ -308,6 +311,7 @@ def handle_function_call(
     skip_tool_execution_middleware: bool = False, tool_request_middleware_trace: Optional[list[dict[str, Any]]] = None,
     enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
     conversation_id: Optional[str] = None,
+    expected_source_identity: tuple[str, str] | None = None,
 ) -> str:
     """Route a tool call through hooks/middleware to the registry; returns a JSON string.
 
@@ -396,7 +400,8 @@ def handle_function_call(
             enabled_tools = _execute_code_tool_names(enabled_tools, enabled_toolsets, disabled_toolsets)
         result = _execute_tool(function_name, function_args, original_args, ids, user_task=user_task,
                                enabled_tools=enabled_tools, skip_tool_execution_middleware=skip_tool_execution_middleware,
-                               enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
+                               enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets,
+                               expected_source_identity=expected_source_identity)
         duration_ms = _elapsed_ms(start)
         _emit(result, duration_ms=duration_ms)
         return _apply_transform_tool_result_hook(function_name, function_args, result, duration_ms, ids)

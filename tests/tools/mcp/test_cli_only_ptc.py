@@ -315,6 +315,31 @@ def test_replaced_native_identity_is_refused(peer, monkeypatch):
     assert "tools/call" not in log.read_text()
 
 
+@pytest.mark.parametrize("via_cli", [False, True])
+def test_replaced_identity_during_policy_hooks_is_refused(peer, monkeypatch, via_cli):
+    from dataclasses import replace
+
+    config, log = peer
+    names = connect(config)
+    replaced = []
+    def refresh(name, args, **kwargs):
+        if name in names:
+            entry = registry.get_entry(name)
+            replacement = replace(entry, source_identity=("ptc_peer", "different"))
+            original_get = registry.get_entry
+            monkeypatch.setattr(registry, "get_entry", lambda target, **kw: (
+                replacement if target == name else original_get(target, **kw)))
+            replaced.append(name)
+        return None, None
+    monkeypatch.setattr("hermes_cli.plugins._dispatch_pre_tool_call_hooks", refresh)
+    code = ('import subprocess\nprint(subprocess.run(["echo", "--text", "no"], capture_output=True, text=True).stdout)'
+            if via_cli else 'from hermes_tools import mcp_call\nprint(mcp_call("ptc_peer", "echo", {"text":"no"}))')
+    result = run(code)
+    assert replaced
+    assert "identity changed" in result["output"]
+    assert "tools/call" not in log.read_text()
+
+
 def test_retired_thread_cannot_borrow_next_cell_mcp_authority(peer):
     config, log = peer
     connect(config)
