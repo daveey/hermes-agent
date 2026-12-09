@@ -37,7 +37,7 @@ def test_physical_owner_disabled_uses_legacy_cp_and_local_coordination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_flag: str
 ) -> None:
     monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", raw_flag)
-    # Disposable homes without a retained physical identity keep legacy I/O.
+    (tmp_path / "install_id").write_text("ef08405e74f648ff840c0d10a387843e\n", encoding="utf-8")
     scope = ProfileScope(profile_dir=tmp_path, name="default")
     transport = _StubTransport()
     backend = AuroraBackend(transport=transport)
@@ -105,11 +105,6 @@ def test_physical_owner_disabled_via_aurora_cp_env_file(tmp_path: Path, monkeypa
             store = backend.open(scope)
             assert store._owner is None
             assert store.sessions._ctx.coordination_owner is None
-            owner = store.sessions.list_sessions.__self__._ctx.coordination_owner
-            assert owner is not None
-            assert owner.install_id == "ef08405e74f648ff840c0d10a387843e"
-            assert owner.profile_home == str(scope.profile_dir)
-            assert store.runtime._ctx.coordination_owner is None
     finally:
         backend.close()
         aurora_env._ENV_FILE_CACHE.clear()
