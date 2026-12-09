@@ -59,6 +59,29 @@ def test_breakdown_recognizes_volatile_skills_without_double_counting():
     assert categories["system_prompt"] == _chars_to_tokens("identity\n\nruntime")
 
 
+def test_external_memory_is_counted_from_the_actual_render_once():
+    from types import SimpleNamespace
+    from agent.context_breakdown import _chars_to_tokens
+    from run_agent import AIAgent
+
+    block = "# External memory\nA provider-specific durable fact."
+    with patch("agent.model_metadata.fetch_model_metadata", return_value={}):
+        agent = AIAgent(api_key="test-only", base_url="http://127.0.0.1:1/v1", provider="custom",
+                        model="test-model", quiet_mode=True, skip_context_files=True, skip_memory=True,
+                        enabled_toolsets=["memory"])
+    provider = MagicMock(return_value=block)
+    agent._memory_manager = SimpleNamespace(build_system_prompt=provider)
+    try:
+        data = compute_session_context_breakdown(agent)
+        categories = {item["id"]: item["tokens"] for item in data["categories"]}
+        assert categories["memory"] == _chars_to_tokens(block)
+        provider.assert_called_once_with()
+        assert agent._rendered_memory_blocks == (block,)
+    finally:
+        agent._memory_manager = None
+        agent.close()
+
+
 def test_context_used_never_exceeds_model_window():
     """Regression for #109760: anchor + appended-delta estimate can overshoot the window
     (355.8k / 262.1k); one prompt can never be larger than the model's context."""

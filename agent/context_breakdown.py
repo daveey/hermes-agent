@@ -92,7 +92,12 @@ def _split_tools(tools: Sequence[dict]) -> tuple[list[dict], list[dict], list[di
     return builtin, mcp, subagent
 
 
-def _memory_blocks(agent: Any) -> tuple[str, str]:
+def _memory_blocks(agent: Any) -> tuple[str, ...]:
+    # Use exactly the blocks rendered by this build, including external memory.
+    # Do not invoke a provider a second time merely to inspect its contribution.
+    rendered = getattr(agent, "_rendered_memory_blocks", None)
+    if isinstance(rendered, tuple) and all(isinstance(block, str) for block in rendered):
+        return rendered
     memory_block = user_block = ""
     store = getattr(agent, "_memory_store", None)
     try:
@@ -207,12 +212,12 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
     # Current builders put the index in the volatile tail; retain support for
     # older builders that placed it in the stable tier.
     skills_index = _skills_block(_join(stable, volatile))
-    memory_block, user_block = _memory_blocks(agent)
+    memory_blocks = _memory_blocks(agent)
     system_prompt_text = _join(
-        _strip_blocks(stable, skills_index), _strip_blocks(volatile, skills_index, memory_block, user_block)
+        _strip_blocks(stable, skills_index), _strip_blocks(volatile, skills_index, *memory_blocks)
     )
     breakdown = _categories(system_prompt_text, skills_index, list(getattr(agent, "tools", None) or []), messages,
-                            rules=parts.get("context", "") or "", memory=_join(memory_block, user_block))
+                            rules=parts.get("context", "") or "", memory=_join(*memory_blocks))
     estimated_total = breakdown["estimated_total"]
 
     comp = getattr(agent, "context_compressor", None)

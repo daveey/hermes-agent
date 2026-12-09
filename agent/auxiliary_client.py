@@ -6533,17 +6533,11 @@ def _validate_llm_response(
     response: Any, task: Optional[str] = None, provider: Optional[str] = None, base_url: Optional[str] = None, client: Any = None,
     *, requested_model: Optional[str] = None,
 ) -> Any:
-    """Validate the .choices[0].message shape (fail fast, not a downstream AttributeError).
+    """Validate choices[0].message and best-effort account each successful non-streaming call once.
 
-    Also the single aux-usage accounting chokepoint: every successful non-streaming response
-    passes here exactly once; *provider*/*base_url* are optional hints. Async callers
-    await this off-loop because accounting may commit through synchronous worker RPC.
-
-    See #7264.
-    Recording is best-effort and never affects validation. *provider*/*base_url* are optional accounting
-    hints — fallback-path calls omit them and the row keeps the model with an empty route.
-    *requested_model* belongs to the successful attempt, not the original route, and is used only when
-    the response omits its model. See #23270. *client* produced *response*; only its credential's cost lookup reads it.
+    Async callers run off-loop: accounting can commit through synchronous worker RPC.
+    Route/client hints affect pricing; requested_model is the successful attempt's
+    fallback label only when response.model is absent. See #7264 and #23270.
     """
     if response is None:
         raise RuntimeError(
