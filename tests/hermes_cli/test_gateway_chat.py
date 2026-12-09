@@ -91,7 +91,8 @@ async def test_creation_preserves_advertised_cwd_model_and_toolsets(monkeypatch,
     args = argparse.Namespace(query="literal", model="explicit-model", toolsets="terminal, file", quiet=True,
                               skills=["a,b", "a"], checkpoints=True, pass_session_id=True)
     assert await gateway_chat.run_gateway_chat(args) == 0
-    create = calls[1][1]
+    assert calls[0] == ("client.capabilities", {"projection_changes": False})
+    create = next(params for method, params in calls if method == "session.create")
     assert create["cwd"] == str(tmp_path)
     assert create["model"] == "explicit-model"
     assert create["toolsets"] == ["terminal", "file"]
@@ -111,6 +112,9 @@ async def test_finite_runs_create_oneshot_sessions_and_explicit_source_wins(monk
 
     class Peer:
         async def rpc(self, method, **params):
+            if method == "client.capabilities":
+                assert params == {"projection_changes": False}
+                return {}
             if method == "runtime.describe":
                 return {"session_create": {"sources": sources, "parameters": ["cwd", "request_id", "source"]}}
             created.append(params["source"])
@@ -215,6 +219,9 @@ async def test_documented_env_opt_ins_ride_the_classic_create_and_bypass_needs_a
 
     class Peer:
         async def rpc(self, method, **params):
+            if method == "client.capabilities":
+                assert params == {"projection_changes": False}
+                return {}
             if method == "runtime.describe":
                 return {"session_create": {"sources": ["cli"], "parameters": [
                     "cwd", "model", "request_id", "source", *flags]}}

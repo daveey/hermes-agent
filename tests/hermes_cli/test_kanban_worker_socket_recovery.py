@@ -145,10 +145,10 @@ async def test_projection_opt_out_compatibility_does_not_hide_refusals(code, rea
             raise gateway_client.GatewayRPCError(reason, code=code)
 
     if allowed:
-        await kanban_worker_client._withdraw_projection_demand(Client())
+        await gateway_client.withdraw_projection_demand(Client())
     else:
         with pytest.raises(gateway_client.GatewayRPCError):
-            await kanban_worker_client._withdraw_projection_demand(Client())
+            await gateway_client.withdraw_projection_demand(Client())
 
 
 @pytest.mark.asyncio

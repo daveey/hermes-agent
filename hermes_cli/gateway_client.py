@@ -88,6 +88,19 @@ class GatewayRPCError(GatewayClientError):
         return self.code == -32601 or str(self) == "unknown_method"
 
 
+async def withdraw_projection_demand(client):
+    """Opt a finite/receipt client out of UI polling, not its session event stream.
+
+    Older owners reject the additive field, retaining their existing behavior.
+    Transport failures and other owner refusals retain their normal semantics.
+    """
+    try:
+        await client.rpc('client.capabilities', projection_changes=False)
+    except GatewayRPCError as exc:
+        if not (exc.unknown_method or exc.code == 4000):
+            raise
+
+
 def _bounded_reason(value):
     return value if isinstance(value, str) and value.replace("_", "").isalnum() and len(value) <= 80 else None
 

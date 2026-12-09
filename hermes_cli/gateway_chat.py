@@ -12,7 +12,7 @@ import sys
 import uuid
 
 from hermes_cli.gateway_client import (RESUME_KEY_MISMATCH, GatewayClientError, GatewayRequestUnknownError,
-                                       GatewayRPCTimeoutError, connect_gateway)
+                                       GatewayRPCTimeoutError, connect_gateway, withdraw_projection_demand)
 from hermes_cli.gateway_connection import RESUME_REFUSALS
 
 logger = logging.getLogger(__name__)
@@ -200,6 +200,8 @@ async def run_gateway_chat(args, emitter=None):
     oneshot = bool(oneshot_prompt or getattr(args, "oneshot_exit", False) or quiet or
                    (query and not (sys.stdin.isatty() and sys.stdout.isatty())))
     async with connect_gateway() as client:
+        if oneshot:
+            await withdraw_projection_demand(client)
         description = await client.rpc("runtime.describe")
         title = continue_title(args)
         create_if_missing = bool(title and getattr(args, "create_if_missing", False))
