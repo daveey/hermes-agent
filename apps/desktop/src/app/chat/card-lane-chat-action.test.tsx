@@ -7,6 +7,7 @@ import { I18nProvider } from '@/i18n'
 import { $readOnlyStoredTranscripts, markStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import { _resetSessionOwnerHintsForTests, setGatewayState, setSessionOwnerHint } from '@/store/session'
 import { requestForSessionProfile } from '@/store/session-request-router'
+import { knownOwnerForSession } from '@/store/session-states'
 
 import { CardLaneChatAction } from './card-lane-chat-action'
 
@@ -53,6 +54,17 @@ afterEach(() => {
 })
 
 describe('card Lane Chat header action', () => {
+  it.each([false, true])('preserves the destination owner without borrowing the worker route (known=%s)', async known => {
+    const laneOwner = { connectionId: 'local', profile: 'default' }
+    if (known) { setSessionOwnerHint('lane-chat', laneOwner) }
+    markStoredTranscriptReadOnly('card_sess_t_123')
+    render(<Harness id="card_sess_t_123" />)
+    const button = await screen.findByRole('button', { name: 'Discuss in Lane Chat' })
+    fireEvent.click(button)
+    expect(knownOwnerForSession('lane-chat')).toEqual(known ? laneOwner : undefined)
+    expect(screen.getByRole('status').textContent).toBe('/lane-chat')
+  })
+
   it('resolves the exact card owner for a rotated transcript and navigates only on click', async () => {
     markStoredTranscriptReadOnly('card_sess_t_123__g2')
     render(<Harness id="card_sess_t_123__g2" />)

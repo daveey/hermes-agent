@@ -9,7 +9,7 @@ import { useI18n } from '@/i18n'
 import { fetchAuroraCard } from '@/lib/aurora-state'
 import { $activeGatewayProfile } from '@/store/profile'
 import { cardIdForWorkingSession, useStoredTranscriptReadOnly } from '@/store/read-only-transcript'
-import { $connection, $gatewayState, setSessionOwnerHint } from '@/store/session'
+import { $connection, $gatewayState } from '@/store/session'
 import { isSessionOwnerRoute, requestForSessionProfile } from '@/store/session-request-router'
 import { knownOwnerForSession } from '@/store/session-states'
 
@@ -28,7 +28,7 @@ export function CardLaneChatAction({ gateway, storedSessionId }: Props) {
   const readOnly = useStoredTranscriptReadOnly(storedSessionId)
   const cardId = readOnly ? cardIdForWorkingSession(storedSessionId) : null
   const scopeKey = JSON.stringify([storedSessionId, connection?.connectionId, profile])
-  const [target, setTarget] = useState<{ scopeKey: string; id: string; owner: ReturnType<typeof knownOwnerForSession> } | null>(null)
+  const [target, setTarget] = useState<{ scopeKey: string; id: string } | null>(null)
 
   useEffect(() => {
     if (!cardId || !gateway || gatewayState !== 'open' || !storedSessionId) {
@@ -61,7 +61,7 @@ export function CardLaneChatAction({ gateway, storedSessionId }: Props) {
       const id = card?.owning_session_id
 
       if (live && card?.id === cardId && id && !cardIdForWorkingSession(id) && id !== storedSessionId) {
-        setTarget({ scopeKey, id, owner })
+        setTarget({ scopeKey, id })
       }
     })().catch(() => {
       // Optional navigation: unavailable metadata never blocks steering or guesses another chat.
@@ -84,9 +84,8 @@ export function CardLaneChatAction({ gateway, storedSessionId }: Props) {
     <button
       className="pointer-events-auto ml-auto shrink-0 rounded px-2 py-1 text-xs text-muted-foreground hover:bg-accent [-webkit-app-region:no-drag]"
       onClick={() => {
-        if (target.owner && typeof target.owner === 'object') {
-          setSessionOwnerHint(target.id, target.owner)
-        }
+        // The lane chat may belong to another connection/profile. Its normal
+        // open path resolves that owner; the worker's route proves nothing about it.
         navigate(sessionRoute(target.id))
       }}
       type="button"

@@ -80,6 +80,24 @@ afterEach(() => {
 })
 
 describe('read-only card steering submit', () => {
+  it('refuses guidance composed for a different card after delayed middleware', async () => {
+    markStoredTranscriptReadOnly('card_sess_t_123')
+    const h = harness('card_sess_t_123')
+    expect(await h.submit('guidance for the previous card', { composerScope: 'card_sess_t_other' })).toBe(false)
+    expect(hermesApi).not.toHaveBeenCalled()
+    expect(h.messages()).toEqual([])
+    expect(h.requestGateway).not.toHaveBeenCalled()
+  })
+
+  it('accepts matching lineage-root composer scope after transcript compression', async () => {
+    const id = 'card_sess_t_123__g12'
+    $sessions.set([makeSessionInfo({ id, _lineage_root_id: 'card_sess_t_123', _lineage_ids: ['card_sess_t_123', id] })])
+    markStoredTranscriptReadOnly(id)
+    const h = harness(id)
+    expect(await h.submit('same card', { composerScope: 'card_sess_t_123' })).toBe(true)
+    expect(hermesApi).toHaveBeenCalledTimes(1)
+  })
+
   it.each([undefined, 'worker'])('refuses unproven owner %s instead of posting to the ambient backend', async owner => {
     const id = 'card_sess_t_123'
     _resetSessionOwnerHintsForTests()

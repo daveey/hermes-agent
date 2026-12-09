@@ -7,6 +7,7 @@ import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
 import type { ComposerAttachment } from '@/store/composer'
 import { notify } from '@/store/notifications'
 import { cardIdForWorkingSession, isStoredTranscriptReadOnly } from '@/store/read-only-transcript'
+import { $sessions, resolveComposerSessionKey } from '@/store/session'
 import { isSessionOwnerRoute, profileScopeForSessionOwner } from '@/store/session-request-router'
 import { knownOwnerForSession } from '@/store/session-states'
 
@@ -24,6 +25,12 @@ export function interceptCardGuidance(deps: GuidanceDeps, rawText: string, optio
 
   if (!target || !cardId || !isStoredTranscriptReadOnly(target)) {
     return null
+  }
+
+  // Match the normal submit pipeline's composer drift prong before any POST:
+  // delayed composer middleware may finish after the route moved to another card.
+  if (options?.composerScope != null && options.composerScope !== resolveComposerSessionKey(target, $sessions.get())) {
+    return Promise.resolve(false)
   }
 
   if (attachments.length) {
