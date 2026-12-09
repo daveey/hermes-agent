@@ -7,7 +7,7 @@ import errno
 import re
 import sqlite3
 
-from persistence.core.errors import PERSISTENCE_ERROR_CAUSES, DiskFull, PersistenceError, StoreContention
+from persistence.core.errors import PERSISTENCE_ERROR_CAUSES, DiskFull, PersistenceError, StoreContention, StoreUnavailable
 
 __all__ = [
     "PERSISTENCE_ERROR_CAUSES",
@@ -161,7 +161,8 @@ def is_backend_unreachable(exc: object) -> bool:
         if not isinstance(current, BaseException) or id(current) in seen:
             continue
         seen.add(id(current))
-        if (_typed_cause(current) is not None or isinstance(current, sqlite3.Error)
+        if ((_typed_cause(current) is not None and not isinstance(current, StoreUnavailable))
+                or isinstance(current, sqlite3.Error)
                 or is_disk_full_error(current)
                 or (isinstance(current, OSError) and current.errno is not None and current.errno not in {
                     errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN})):
@@ -185,13 +186,18 @@ def classify_persistence_error(exc_or_str) -> str:
     corruption to the FTS index (the transcript store is not damaged); "replaced" =
     main-file replacement; "deleted_wal" = a retired sidecar generation requiring
     capture inspection; "session_row_missing" = the session row was deleted under a
-    live agent (FK rejection; the flush recreates it).
+    live agent (FK rejection; the flush recreates it); "store_unavailable" = the
+    store did not confirm the operation (a remote write may already have committed).
 
     A contract error that declares its cause answers with it; any other error or string is
     classified by result code, then by phrase. Corruption comes BEFORE the lock/disk buckets
     ("disk image is malformed" contains "disk")."""
     if exc_or_str is None:
         return "unknown"
+    # StoreUnavailable diagnoses an unknown outcome, not necessarily an unreachable socket.
+    # Retain the narrower connection proof for interactive continuation; never infer it from a timeout.
+    if isinstance(exc_or_str, StoreUnavailable) and is_backend_unreachable(exc_or_str):
+        return "unreachable"
     cause = _typed_cause(exc_or_str)
     if cause is not None:
         return cause

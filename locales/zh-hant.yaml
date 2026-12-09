@@ -3533,6 +3533,7 @@ explainer:
     error_near_max_iterations: "在接近迭代上限、尚未得出最終答案時發生錯誤。請檢查上方的工具輸出，然後傳送 `continue`。"
     repeated_outer_errors: "這一輪持續出現重複錯誤，已提前停止，不再無限重試。請檢查上方的錯誤，然後傳送 `continue` 重試。"
   persistence:
+    store_unavailable: "由於 Control Plane 逾時或無法使用，Hermes 無法確認對話寫入是否成功。你的訊息可能已經儲存。請等待 Control Plane 恢復，然後重新整理對話，並在重試前檢查訊息是否已存在，以免重複傳送。"
     compression: "這一輪已停止，因為另一個程序正在壓縮此工作階段。你的訊息應該已經儲存 — 請在壓縮完成後再傳送一次。"
     compression_closed: "這一輪已停止，因為此工作階段已因上下文壓縮而輪替，且無法接手其進行中的後續工作階段。儲存空間本身正常 — 請重新整理客戶端（或開始新的一輪），讓它取得新的工作階段 ID，然後再傳送一次訊息。"
     turn_lease: "這一輪已停止，因為另一個 Hermes 程序接管了此工作階段。你的回覆未儲存 — 請等另一個程序完成後再傳送一次訊息。"

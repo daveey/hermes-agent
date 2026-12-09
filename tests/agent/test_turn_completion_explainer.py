@@ -138,6 +138,22 @@ def test_explanation_persistence_disk_cause_keeps_disk_wording():
     assert "free some space" in lower or "disk space" in lower
 
 
+def test_store_timeout_explains_unknown_write_outcome_not_sqlite_repair():
+    from persistence.core.errors import StoreUnavailable
+    from storage_errors import classify_persistence_error
+
+    cause = classify_persistence_error(
+        StoreUnavailable("POST /v1/sessions/s1/messages failed: timed out")
+    )
+    assert cause == "store_unavailable"
+    out = AIAgent._format_turn_completion_explanation("session_persistence_failed", cause).lower()
+    assert "control plane" in out
+    assert "may still have been saved" in out
+    assert "before retrying" in out
+    for sqlite_advice in ("disk", "drive", "database", "doctor", "close other hermes"):
+        assert sqlite_advice not in out
+
+
 def test_explanation_persistence_corrupt_cause_never_says_free_space():
     """Structural corruption must point at the repair path, not disk space
     (the #77386-family misdiagnosis: 'database disk image is malformed'

@@ -209,6 +209,7 @@ class AuroraTransport:
         field = field if isinstance(field, str) else None
         message = f"aurora {status}: {text or exc}"
         if status is None:
+            # No ACK is not proof of no commit. Classify availability without granting a write retry.
             return StoreUnavailable(str(exc))
         if status in (400, 422):
             return AuthorityRefusal(reason or "invalid_params", field=field, detail=text)
@@ -223,5 +224,6 @@ class AuroraTransport:
                 return AuthorityRefusal(str(reason), field=field, detail=text)
             return Conflict(entity, entity_id)
         if status in _TRANSIENT_STATUSES:
-            return TransientStoreError(message, reason="busy" if status in _BUSY_STATUSES else None)
+            return TransientStoreError(message, reason="busy" if status in _BUSY_STATUSES else None,
+                                       cause="store_unavailable")
         return PermanentStoreError(message)

@@ -3533,6 +3533,7 @@ explainer:
     error_near_max_iterations: "在接近迭代上限时出错，尚未得出最终答案。请查看上方的工具输出，然后发送 `continue`。"
     repeated_outer_errors: "本回合反复出错，已提前停止，不再无限重试。请查看上方的错误，然后发送 `continue` 重试。"
   persistence:
+    store_unavailable: "由于 Control Plane 超时或不可用，Hermes 无法确认会话写入是否成功。你的消息可能已经保存。请等待 Control Plane 恢复，然后刷新会话，并在重试前检查消息是否已存在，以免重复发送。"
     compression: "本回合已停止，因为另一个进程正在压缩此会话。你的消息应已保存——请在压缩完成后重新发送。"
     compression_closed: "本回合已停止，因为此会话已被上下文压缩轮换，且无法接管其实时后续会话。存储本身没有问题——请刷新客户端（或开始新回合）以获取新的会话 ID，然后重新发送你的消息。"
     turn_lease: "本回合已停止，因为另一个 Hermes 进程接管了此会话。你的回复未保存——请等待另一个进程完成后重新发送。"

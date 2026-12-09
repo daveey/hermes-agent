@@ -103,6 +103,23 @@ def test_aurora_transport_does_not_retry_writes_or_permanent_errors(monkeypatch,
     assert len(client.calls) == 1
 
 
+@pytest.mark.parametrize("status", [None, 408, 429, 502, 503, 504])
+def test_control_plane_availability_failure_is_not_disk_full_or_replayable(status):
+    from storage_errors import classify_persistence_error, is_backend_unreachable
+
+    error = ControlPlaneError("POST /v1/sessions/s1/messages failed: timed out", status=status)
+    client = _StubCPClient([error, {"ok": True}])
+    expected = StoreUnavailable if status is None else TransientStoreError
+    with pytest.raises(expected) as caught:
+        AuroraTransport(client=client).request("POST", "/v1/sessions/s1/messages")
+    assert len(client.calls) == 1
+    assert caught.value.__cause__ is error
+    assert classify_persistence_error(caught.value) == "store_unavailable"
+    assert not is_backend_unreachable(caught.value)
+    if status is not None:
+        assert caught.value.reason == ("busy" if status in (429, 503) else None)
+
+
 def _fake_lease(refresh_side_effect=None, release_side_effect=None) -> tuple[DurableTurnLease, MagicMock, MagicMock]:
     agent = MagicMock()
     agent.session_id = "local-sess-1"

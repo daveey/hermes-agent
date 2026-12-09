@@ -3533,6 +3533,7 @@ explainer:
     error_near_max_iterations: "ocurrió un error cerca del límite de iteraciones antes de una respuesta final. Revisa la salida de la herramienta arriba y luego envía `continue`."
     repeated_outer_errors: "el turno siguió fallando con errores repetidos y se detuvo antes de tiempo en lugar de reintentar indefinidamente. Revisa los errores arriba y luego envía `continue` para reintentar."
   persistence:
+    store_unavailable: "Hermes no pudo confirmar que se guardara la conversación porque el plano de control (Control Plane) agotó el tiempo de espera o no estaba disponible. Es posible que tu mensaje ya se haya guardado. Espera a que se recupere el plano de control, actualiza la conversación y comprueba si el mensaje ya aparece antes de volver a intentarlo, para evitar duplicados."
     compression: "el turno se detuvo porque otro proceso estaba comprimiendo esta sesión. Tu mensaje ya debería estar guardado — vuelve a enviarlo cuando termine la compresión."
     compression_closed: "el turno se detuvo porque la compresión de contexto rotó esta sesión y no se pudo adoptar su continuación activa. El almacenamiento está en buen estado — actualiza el cliente (o inicia un nuevo turno) para que tome el nuevo id de sesión y vuelve a enviar tu mensaje."
     turn_lease: "el turno se detuvo porque otro proceso de Hermes tomó el control de esta sesión. Tu respuesta no se guardó — espera a que el otro proceso termine y vuelve a enviar tu mensaje."

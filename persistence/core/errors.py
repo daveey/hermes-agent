@@ -62,7 +62,7 @@ __all__ = [
 # Every bucket of the store's error classification; consumers enumerate this tuple.
 PERSISTENCE_ERROR_CAUSES = (
     "locked", "compression", "compression_closed", "turn_lease", "corrupt", "fts_index",
-    "replaced", "deleted_wal", "disk", "session_row_missing", "unreachable", "unknown",
+    "replaced", "deleted_wal", "disk", "session_row_missing", "unreachable", "store_unavailable", "unknown",
 )
 
 
@@ -216,13 +216,20 @@ class SessionLedgered(_SessionConflict, RuntimeError):
 
 
 class TransientStoreError(PersistenceError):
-    """The backend failed in a way that may succeed on retry (disk I/O, an exhausted pool, contention). ``reason`` is ``"busy"`` when the store was overloaded: a write that waited its whole patience for its turn."""
+    """The backend failed in a way that may succeed on retry (disk I/O, an exhausted pool, contention).
+
+    ``reason`` is ``"busy"`` when the store was overloaded. Remote backends can declare
+    ``cause="store_unavailable"`` instead of local disk I/O; this is diagnostic, not proof a write is safe to replay.
+    """
 
     cause = "disk"
 
-    def __init__(self, *args: object, reason: Optional[str] = None) -> None:
+    def __init__(self, *args: object, reason: Optional[str] = None,
+                 cause: Optional[Literal["disk", "store_unavailable"]] = None) -> None:
         super().__init__(*args)
         self.reason = reason
+        if cause is not None:
+            self.cause = cause
 
 
 class StoreContention(TransientStoreError):
@@ -274,7 +281,12 @@ class DeclarativeDrift(PermanentStoreError, RuntimeError):
 
 
 class StoreUnavailable(PersistenceError):
-    """The backing store cannot be reached or opened at all; no operation outcome can be reported."""
+    """The backing store cannot be reached or opened; a write may have committed before its reply was lost.
+
+    This diagnostic cause does not grant permission to replay a non-idempotent operation.
+    """
+
+    cause = "store_unavailable"
 
 
 class StoreReplaced(PersistenceError, RuntimeError):
