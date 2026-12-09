@@ -11,12 +11,6 @@ update_tree = helpers.update_tree
 git = helpers.git
 
 
-@pytest.fixture(autouse=True)
-def isolated_interpreter_owner(monkeypatch):
-    # The shared runner's interpreter belongs to the worker, not our disposable Git install.
-    monkeypatch.setattr("hermes_cli.update_owning_install.retarget_to_owning_install", lambda *_: None)
-
-
 def arguments(t, *extra):
     parser = argparse.ArgumentParser()
     build_update_parser(parser.add_subparsers(), cmd_update=main.cmd_update)
