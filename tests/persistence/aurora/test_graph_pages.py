@@ -55,6 +55,9 @@ class Client:
                     rows.append(row)
                 else:
                     rows[index]=row
+            for moved in change.get('moves', []):
+                index = next(i for i,r in enumerate(rows) if key(r)==key(moved))
+                rows.append(rows.pop(index))
             self.state[domain][label]=rows
         self.revisions = {k: v+1 for k,v in self.revisions.items()}
         return dict(revisions=self.revisions)
@@ -102,8 +105,9 @@ def test_cross_page_conflict_restarts_and_unknown_patch_never_replays():
 
 def test_delta_rejects_reorder_oversized_mutation_and_invalid_retained_rows():
     client = populated()
+    client.state['authority']['receipts'].append(dict(key='extra', value='v'))
     transaction = GraphTransaction(client, read_only=False, paginated=True)
-    with pytest.raises(PermanentStoreError, match='reorder'):
+    with pytest.raises(PermanentStoreError, match='budget'):
         transaction.run(lambda s: s.authority['receipts'].reverse(), write=True)
     with pytest.raises(PermanentStoreError, match='budget'):
         transaction.run(lambda s: s.authority['receipts'].clear(), write=True)
@@ -111,3 +115,39 @@ def test_delta_rejects_reorder_oversized_mutation_and_invalid_retained_rows():
     with pytest.raises(PermanentStoreError):
         transaction.run(lambda s: None, write=True)
     assert not any(path.endswith('/patch') for path,_ in client.calls)
+
+
+def test_existing_reducers_preserve_reordered_survivors_and_rekey_positions(monkeypatch):
+    from persistence.aurora.coordination_cp.hygiene import CPHygiene
+    from persistence.aurora.coordination_cp.routing import CPRouting
+    from persistence.aurora.coordination_cp.profile_identity import CPProfileIdentity
+    monkeypatch.setattr('persistence.aurora.coordination_cp.hygiene.time.time', lambda: 100)
+    monkeypatch.setattr('persistence.aurora.coordination_cp.hygiene.holder_process_is_dead', lambda h: False)
+    client = Client(profile=True)
+    client.state['workers']['compression_locks'] = [
+        dict(session_id='expired', holder='old', acquired_at=1, expires_at=2),
+        dict(session_id='live', holder='live', acquired_at=1, expires_at=200)]
+    transaction = ProfileTransaction(client, read_only=False, paginated=True)
+    assert CPHygiene(transaction).try_acquire_compression_lock(session_id='expired', holder='new')
+    assert [r['session_id'] for r in client.state['workers']['compression_locks']] == ['live', 'expired']
+    client.state['authority']['routing'] = [
+        dict(scope='a', session_key='agent:old:chat', entry_json='{}', updated_at=0),
+        dict(scope='b', session_key='unrelated', entry_json='{}', updated_at=0)]
+    assert CPRouting(transaction).replace_routing_entries({'agent:old:chat': '{}'}, routing_scope='a') == set()
+    assert [r['scope'] for r in client.state['authority']['routing']] == ['b', 'a']
+    client.state['authority']['routing'].reverse()
+    counts = CPProfileIdentity(transaction).rekey_profile('old', 'new')
+    assert counts.gateway_routing == 1
+    assert [r['session_key'] for r in client.state['authority']['routing']] == ['agent:new:chat', 'unrelated']
+
+
+def test_order_plans_match_all_small_permutations():
+    from itertools import permutations
+    for order in permutations(['a', 'b', 'c', 'new']):
+        client = Client()
+        client.state['metadata']['entries'] = [dict(key=k, value='v') for k in ['a', 'b', 'c']]
+        transaction = GraphTransaction(client, read_only=False, paginated=True)
+        def reduce(state):
+            state.metadata['entries'] = [dict(key=k, value='v') for k in order]
+        transaction.run(reduce, write=True)
+        assert [r['key'] for r in client.state['metadata']['entries']] == list(order)

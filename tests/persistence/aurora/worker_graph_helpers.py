@@ -134,6 +134,9 @@ def owned_graph(monkeypatch):
                                     rows.append(row)
                                 else:
                                     rows[index] = row
+                            for moved in change.get('moves', []):
+                                index = next(i for i,r in enumerate(rows) if key(r)==key(moved))
+                                rows.append(rows.pop(index))
                             proposed[domain][label] = rows
                         body.pop('graph')
                         body = {**body, **proposed}

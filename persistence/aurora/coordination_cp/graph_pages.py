@@ -85,18 +85,31 @@ def changes(transaction, before, after):
         old_rows, new_rows = before[table.domain][table.label], after[table.domain][table.label]
         key = lambda row: tuple(row[name] for name in table.keys)
         old, new = {key(row): row for row in old_rows}, {key(row): row for row in new_rows}
+        moves = []
         if table.domain != 'ledger':
-            retained = [key(row) for row in old_rows if key(row) in new]
-            proposed = [key(row) for row in new_rows if key(row) in old]
-            # New ordered rows must be appended, never inserted before survivors.
-            expected = retained + [key(row) for row in new_rows if key(row) not in old]
-            if retained != proposed or [key(row) for row in new_rows] != expected:
-                raise PermanentStoreError('Aurora graph delta cannot reorder retained rows')
+            # Keep the longest desired prefix already in relative source order.
+            # Move only the remaining suffix to the end, without deleting rows
+            # that may have FK children. New keys can occupy former key slots.
+            positions = {key(row): i for i, row in enumerate(old_rows)}
+            previous = -1
+            tail = False
+            natural = [k for k in old if k in new] + [k for k in new if k not in old]
+            if natural != list(new):
+                for row in new_rows:
+                    position = positions.get(key(row), -1)
+                    tail = tail or position <= previous
+                    if tail:
+                        moves.append({name: row[name] for name in table.keys})
+                    else:
+                        previous = position
         deleted = [{name: row[name] for name in table.keys} for k, row in old.items() if k not in new]
         puts = [row for k, row in new.items() if k not in old or row != old[k]]
-        count += len(deleted) + len(puts)
-        if deleted or puts:
-            result.append(dict(table=table.domain + '.' + table.label, deletes=deleted, puts=copy.deepcopy(puts)))
+        count += len(deleted) + len(puts) + len(moves)
+        if deleted or puts or moves:
+            change = dict(table=table.domain + '.' + table.label, deletes=deleted, puts=copy.deepcopy(puts))
+            if moves:
+                change['moves'] = moves
+            result.append(change)
     if count > 10000 or len(json.dumps(result, ensure_ascii=True).encode()) > 8 * 1024 * 1024 - 4096:
         raise PermanentStoreError('Aurora graph delta exceeds bounded mutation budget')
     return result
