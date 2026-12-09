@@ -6,7 +6,7 @@ This directory holds **1-page improvement candidates and experiment records** fo
 
 ```yaml
 ---
-status: idea        # idea | ready | in-progress | weak-evidence | rejected | shipped
+status: idea        # idea | ready | in-progress | passed | weak-evidence | rejected | shipped
 priority: medium    # high | medium | low
 issue: null         # GitHub issue number in softmax-universe/daveey-hermes
 source: manual      # Repo, PR, benchmark, or incident that inspired this
@@ -18,4 +18,5 @@ created: 2026-12-08
 
 | Idea | Status | Priority | Issue | Source Inspiration |
 | --- | --- | --- | --- | --- |
-| [Guarded Tool-Call Chains (`run_guarded_chain`) & Trace Replay Tags](guarded-tool-chains-and-compiled-skills.md) | `ready` | high | — | `chengwu2020/HarnessMM`, `kevinb6e/pi-harnessmm` |
+| [Guarded Tool-Call Chains (`run_guarded_chain`) & Trace Replay Tags](guarded-tool-chains-and-compiled-skills.md) | `passed` | high | — | `chengwu2020/HarnessMM`, `kevinb6e/pi-harnessmm` |
+| [Hermes Client & `always-on-backend` Performance Audit & Ideas (2026-12-09)](2026-12-09-hermes-client-backend-perf.md) | `passed` | high | — | `2026-12-09 client/backend performance investigation` |

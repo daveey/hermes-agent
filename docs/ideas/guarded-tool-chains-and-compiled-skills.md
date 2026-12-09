@@ -1,9 +1,12 @@
 ---
-status: ready
+status: passed
+critic_verdict: pass
+critic_reason: V1 already merged in PR 5568; remaining consumer and comparative-worker evidence is not authorization for a duplicate primitive or V2.
 priority: high
 issue: null
 source: "chengwu2020/HarnessMM, kevinb6e/pi-harnessmm"
 created: 2026-12-08
+routed_at: "2026-12-09T19:15:42+00:00"
 ---
 
 # Guarded Tool-Call Chains (`run_guarded_chain`) & Trace Replay Tags
@@ -44,3 +47,29 @@ HarnessMM (`chengwu2020/HarnessMM`) and its lightweight `pi-harnessmm` port show
 - [ ] Unit tests cover: all-pass chain, mid-chain failure short-circuit, regex/file/diff guards, timeout handling, and approval rejection.
 - [ ] Tool receipts and persisted session trace spans include structured `execution_mode: "guarded_replay"` + guard verdict metadata.
 - [ ] Smoke-verified on a real Kanban worker build/lint/test sequence showing reduced model round-trips (`step_count`) with no regression in failure diagnostics.
+
+## Critic disposition (2026-12-09)
+
+Pass on new implementation of this proposal: V1 is already merged in
+[PR #5568](https://github.com/softmax-universe/daveey-hermes/pull/5568),
+merge commit `7f53df40a47db3cea2c7b4c584d051316e623f38`.
+This is a duplicate-build disposition, not a claim that every original
+acceptance box has been verified.
+
+Evidence at audited main `b52352f228`:
+- `tools/guarded_chain/tool.py:65-74` executes each step through the native
+  terminal dispatcher; `:84-94` returns receipts and a first-failure result.
+- `tools/guarded_chain/tool.py:37-40,51-61,86-87` persists fsynced, linked
+  step certificates in a separate per-profile journal. That does not by itself
+  prove canonical transcript or RL/SFT consumer ingestion.
+- `tests/tools/test_guarded_chain.py` contains guard, failure, timeout,
+  workspace-refusal and approval-refusal coverage. This critic pass inspected
+  the source; it did not rerun the implementation test suite.
+
+Required invariant: preserve per-step safety, approval and workspace checks;
+do not infer model-round-trip savings from `step_count` (executed steps).
+
+Suggested mechanism for any later follow-up: first identify a concrete trace
+consumer and measure a comparable real worker workload. Scope consumer
+integration or declarative V2 recipes as separate proposals, with their own
+evidence and approval, rather than rebuilding the shipped V1 tool.
