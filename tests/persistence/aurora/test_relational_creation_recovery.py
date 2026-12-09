@@ -75,3 +75,55 @@ def test_only_explicit_same_request_can_finish_partial_create(candidate, monkeyp
             binding.recover_creation(sid, **args)
         assert writes == []
     assert reads == [sid]
+
+
+@pytest.mark.parametrize('same_request', [True, False])
+def test_overlapping_reservations_publish_materialization_winner(monkeypatch, same_request):
+    from persistence.authority.bindings import NewSessionBinding
+
+    sid = local_session_id('/fixture', 'owner', 'request')
+    route = 'agent:main:local:dm:' + sid
+    def candidate(model, at):
+        return NewSessionBinding(profile_id='/fixture', principal_id='owner', request_id='request',
+            session_id=sid, route=route, created_source='cli',
+            entry=dict(session_id=sid, session_key=route, created_at=at, updated_at=at,
+                origin=dict(platform='local', chat_id=sid, user_id='owner')),
+            policy=dict(source='cli', cwd=None, model=model, request_json=json.dumps({'model': model})))
+
+    state = {'row': None, 'receipt': None}
+    published = []
+    contender = []
+    repo = object.__new__(RelationalBindings)
+    repo._ctx = Context(None, ProfileScope(profile_dir=Path('/fixture'), name='default'), False,
+        coordination_owner=Owner('a'*32, '/fixture'), relational_receipts=True)
+    def publish(session_id, raw):
+        assert session_id == sid
+        assert state['receipt'] in (None, raw)
+        created = state['receipt'] is None
+        state['receipt'] = raw
+        published.append(raw)
+        return created
+    monkeypatch.setattr(repo, '_receipts', lambda **kw: SimpleNamespace(
+        read=lambda session_id: state['receipt'], publish=publish))
+    monkeypatch.setattr(AuroraSessions, 'get', lambda self, session_id: state['row'])
+    def materialize(**kw):
+        if state['row'] is not None:
+            return False
+        state['row'] = SimpleNamespace(session_key=route, chat_id=sid, user_id='owner',
+            model_config={'_primary_creation_receipt_v1': json.dumps(kw['receipt'])})
+        # First request's commit is visible, but its acknowledgement is delayed.
+        second = candidate('A' if same_request else 'B', '2026-01-01T00:00:01')
+        if same_request:
+            contender.append(repo.reserve(epoch=1, binding=second, client_request={}, owner=None))
+        else:
+            with pytest.raises(AuthorityRefusal):
+                repo.reserve(epoch=1, binding=second, client_request={}, owner=None)
+            assert published == []
+        return True
+    monkeypatch.setattr(repo, '_ensure_aurora_session', materialize)
+    result = repo.reserve(epoch=1, binding=candidate('A', '2026-01-01T00:00:00'), client_request={}, owner=None)
+    assert result.binding.policy['model'] == 'A'
+    assert published == [state['row'].model_config['_primary_creation_receipt_v1']]
+    if same_request:
+        assert contender[0].binding == result.binding
+        assert contender[0].created and not result.created

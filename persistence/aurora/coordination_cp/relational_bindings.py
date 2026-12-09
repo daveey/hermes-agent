@@ -85,8 +85,16 @@ class RelationalBindings(CPBindings):
         value = json.loads(encoded)
         self._ensure_aurora_session(session_id=binding.session_id, receipt=value, entry=value['entry'],
                                     created_source=binding.created_source, epoch=epoch)
-        created = adapter.publish(binding.session_id, encoded)
-        return ReservedBinding(binding=binding_record(value), created=created)
+        # The materialization winner owns the creation bytes. Another exact
+        # request can reach here before our PUT acknowledgement; never publish
+        # independently timestamped (or conflicting-policy) candidate bytes.
+        created = self.recover_creation(binding.session_id, principal_id=binding.principal_id,
+            request_id=binding.request_id, request_json=binding.policy['request_json'],
+            client_request=dict(client_request or {}))
+        saved = self.receipt(binding.session_id)
+        if not same_create_retry(saved.policy, binding.policy['request_json'], dict(client_request or {})):
+            raise AuthorityRefusal('invalid_params')
+        return ReservedBinding(binding=saved, created=bool(created))
 
     def recover_creation(self, session_id, *, principal_id, request_id, request_json, client_request):
         """Finish only an explicit retry of new-row creation with retained bytes.
@@ -115,7 +123,7 @@ class RelationalBindings(CPBindings):
                 or (record.session_key, record.chat_id, record.user_id) != (saved.route, session_id, principal_id)
                 or not same_create_retry(saved.policy, request_json, client_request)):
             raise AuthorityRefusal('admission_conflict')
-        adapter.publish(session_id, raw)
+        return adapter.publish(session_id, raw)
 
     def local_session_ids(self):
         adapter, found, cursor = self._receipts(), [], None

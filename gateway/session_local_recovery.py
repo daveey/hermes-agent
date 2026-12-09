@@ -324,8 +324,11 @@ def restore_local_session(authority, sid):
 
 def require_local_note_head(live, first):
     if live.relational_typed:
-        from gateway.session_completion_notes import noted_completion
-        if not noted_completion(first):
+        from gateway.session_completion_notes import _ALWAYS_NOTED, _noted_descriptor, _producer
+        descriptor = _noted_descriptor(first)
+        if (descriptor is None or _producer(descriptor['identity']) not in _ALWAYS_NOTED
+                or descriptor.get('wakes_parent') or descriptor.get('resumes_parent')
+                or live.pending_reasoning is not None or live.pending_workspace is not None):
             raise AuthorityRefusal('storage_unavailable')
         return True
     from gateway.session_retained_origin import require_note_head

@@ -18,9 +18,9 @@ def test_owned_receipt_never_reads_local_state(tmp_path, value):
     calls = []
     owner = Owner('a' * 32, str(tmp_path))
 
-    def request(method, path, *, body, **kwargs):
-        calls.append((method, path, body))
-        return {'value': value}
+    def request(method, path, *, query, **kwargs):
+        calls.append((method, path, query))
+        return None if value is None else {'receipt': value}
 
     def no_local(*args, **kwargs):
         pytest.fail('physical receipt consulted auxiliary SQLite')
@@ -36,13 +36,11 @@ def test_owned_receipt_never_reads_local_state(tmp_path, value):
     else:
         with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
             bindings.receipt('logical')
-    assert calls == [('POST', '/v1/coordination/runtime/bindings/receipt/read', {
-        **owner.wire(), 'session_id': 'logical',
-    })]
+    assert calls == [('GET', '/v1/state/session-receipts/logical', owner.wire())]
     assert (tmp_path / 'state.db').stat().st_size == 0
 
 
-@pytest.mark.parametrize('response', [{}, {'value': 1}, {'value': None, 'extra': True}, None])
+@pytest.mark.parametrize('response', [{}, {'receipt': 1}, {'receipt': None, 'extra': True}, []])
 def test_owned_receipt_rejects_malformed_response_without_local_fallback(tmp_path, response):
     def no_local(*args, **kwargs):
         pytest.fail('malformed remote response selected local receipt')
