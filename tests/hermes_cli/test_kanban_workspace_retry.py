@@ -96,3 +96,45 @@ def test_dirty_start_has_no_checkpoint(checkout):
     with pytest.raises(RuntimeError, match="rev-parse failed"):
         workspace.reset_workspace_to_run_start(checkout, "task", "run1", opt_in=True)
     assert (checkout / "file").read_text() == "preexisting"
+
+
+@pytest.mark.parametrize("published_ref", ["refs/heads/published", "refs/tags/published"])
+def test_pushed_commit_outside_configured_fetch_refspec_refuses_reset(checkout, published_ref):
+    workspace.record_workspace_run_start(checkout, "task", "run1")
+    start = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "push", "origin", f"{start}:refs/heads/main")
+    head = commit(checkout)
+    git(checkout, "push", "origin", f"HEAD:{published_ref}")
+    git(checkout, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+    git(checkout, "config", "remote.origin.skipFetchAll", "true")
+    git(checkout, "update-ref", "-d", "refs/remotes/origin/published")
+    with pytest.raises(ValueError, match="pushed"):
+        workspace.reset_workspace_to_run_start(checkout, "task", "run1", opt_in=True)
+    assert git(checkout, "rev-parse", "HEAD") == head
+
+
+def test_reset_refuses_actual_foreign_branch_in_reused_canonical_path(checkout):
+    main = checkout.parent / "main"
+    target = main / ".worktrees" / "task"
+    target.parent.mkdir()
+    git(main, "worktree", "move", str(checkout), str(target))
+    try:
+        workspace.record_workspace_run_start(target, "task", "run1")
+        git(target, "switch", "-c", "other-task")
+        head = commit(target)
+        task = SimpleNamespace(id="task", workspace_kind="worktree", workspace_path=str(main),
+                               branch_name="wt/task", current_run_id="run2")
+        with pytest.raises(ValueError, match="another task"):
+            workspace.resolve_workspace(task, reset_to_run_start="run1")
+        assert git(target, "rev-parse", "HEAD") == head
+    finally:
+        git(main, "worktree", "move", str(target), str(checkout))
+
+
+def test_failed_remote_verification_never_resets(checkout):
+    workspace.record_workspace_run_start(checkout, "task", "run1")
+    head = commit(checkout)
+    git(checkout, "remote", "set-url", "origin", str(checkout / "absent.git"))
+    with pytest.raises(RuntimeError, match="fetch failed"):
+        workspace.reset_workspace_to_run_start(checkout, "task", "run1", opt_in=True)
+    assert git(checkout, "rev-parse", "HEAD") == head

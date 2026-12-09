@@ -817,10 +817,16 @@ def reset_workspace_to_run_start(path: Path, task_id: str, run_id: str, *, opt_i
     _checked_workspace_git(path, "merge-base", "--is-ancestor", start, head)
     # Refresh every configured remote before deciding whether any discarded
     # commit is published. A private backup ref preserves even unpublished work.
-    _checked_workspace_git(path, "fetch", "--all", "--prune")
+    for remote in _checked_workspace_git(path, "remote").splitlines():
+        # Explicit heads bypass single-branch refspecs and skipFetchAll. Tags
+        # retain the old conservative refusal for locally known publication.
+        namespace = hashlib.sha256(remote.encode()).hexdigest()
+        _checked_workspace_git(path, "fetch", "--prune", "--no-tags", remote,
+                               f"+refs/heads/*:refs/hermes/reset-check/{namespace}/heads/*",
+                               f"+refs/tags/*:refs/hermes/reset-check/{namespace}/tags/*")
     commits = _checked_workspace_git(path, "rev-list", f"{start}..{head}").splitlines()
     for commit in commits:
-        if _checked_workspace_git(path, "for-each-ref", "--format=%(refname)", f"--contains={commit}", "refs/remotes/", "refs/tags/"):
+        if _checked_workspace_git(path, "for-each-ref", "--format=%(refname)", f"--contains={commit}", "refs/hermes/reset-check/", "refs/remotes/", "refs/tags/"):
             raise ValueError("refusing reset-to-run-start: a commit is pushed; use a new revert commit")
     _checked_workspace_git(path, "update-ref", f"refs/hermes/retry-backup/{head}", head)
     # --keep also refuses overwriting dirty tracked files, so an explicit reset
@@ -833,7 +839,8 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None,
     path, branch = _resolve_worktree_target(task, board=board)
     expected = (task.branch_name or "").strip() or f"wt/{task.id}"
     if reset_to_run_start is not None:
-        if branch != expected:
+        actual_branch = _checked_workspace_git(path, "symbolic-ref", "--quiet", "--short", "HEAD")
+        if branch != expected or actual_branch != expected:
             raise ValueError("cannot reset another task's worktree branch")
         reset_workspace_to_run_start(path, task.id, reset_to_run_start, opt_in=True)
     run_id = getattr(task, "current_run_id", None)

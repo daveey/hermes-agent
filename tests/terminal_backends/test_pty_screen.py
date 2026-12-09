@@ -31,6 +31,34 @@ def test_curses_snapshot_survives_chunks_and_rolling_log_truncation():
     assert "\x1b" not in result["output"] and "stale" not in result["output"]
 
 
+def test_alternate_screen_restores_primary_display_and_cursor():
+    screen = PtyScreen()
+    screen.feed("main prompt")
+    for char in "\x1b[?1049h":
+        screen.feed(char)
+    assert screen.snapshot() == ""
+    screen.feed("alternate app")
+    assert screen.snapshot() == "alternate app"
+    for char in "\x1b[?1049l":
+        screen.feed(char)
+    screen.feed("!")
+    assert screen.snapshot() == "main prompt!"
+
+
+def test_legacy_alternate_buffers_and_nonprivate_modes():
+    screen = PtyScreen()
+    screen.feed("primary\x1b[?47halt\x1b[?47l")
+    assert screen.snapshot() == "primary"
+    screen.feed("\x1b[?47h")
+    assert screen.snapshot() == "alt"
+    screen.feed("\x1b[?1047l\x1b[?47h")
+    assert screen.snapshot() == ""
+    screen.feed("\x1b[?47l\x1b[4h")
+    assert screen.snapshot() == "primary"
+    screen.feed("\x1b[4l!")
+    assert screen.snapshot() == "primary!"
+
+
 @pytest.mark.platforms("posix")
 def test_real_pty_log_renders_curses_fixture(tmp_path, monkeypatch):
     import terminal_backends.process_registry as module
