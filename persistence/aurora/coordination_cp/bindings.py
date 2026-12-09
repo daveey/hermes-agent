@@ -313,7 +313,7 @@ class CPBindings(BindingSessions):
         return self._transaction.run(lambda s: any(r['session_id'] == session_id for r in s.workers['executions'])
             or any(r['parent_session_id'] == session_id for r in s.authority['targets']), write=False)
 
-    def retained_origin(self, session_id: SessionId, *, epoch: int):
+    def retained_origin(self, session_id: SessionId, *, epoch: int, source=None):
         """Positively select a reconciled closure; never reinterpret an original-read failure.
 
         Selection is not authorization: the fresh complete cut revalidates the
@@ -327,15 +327,15 @@ class CPBindings(BindingSessions):
             return None
         if self._ctx is None:
             raise AuthorityRefusal('storage_unavailable')
-        return read(self._ctx, session_id, epoch=epoch)
+        return read(self._ctx, session_id, epoch=epoch, source=source)
 
-    def retained_origin_view(self, session_id: SessionId, *, epoch: int):
+    def retained_origin_view(self, session_id: SessionId, *, epoch: int, source=None):
         """Fresh identity-only read for an already mounted retained origin; never a cold fallback."""
         from .origin_restore import read_view
         self._transaction.ensure_open()
         if self._ctx is None:
             raise AuthorityRefusal('storage_unavailable')
-        return read_view(self._ctx, session_id, epoch=epoch)
+        return read_view(self._ctx, session_id, epoch=epoch, source=source)
 
     def receipt(self, session_id: SessionId) -> SessionBinding:
         if self._ctx is not None:

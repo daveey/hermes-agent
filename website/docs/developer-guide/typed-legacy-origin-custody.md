@@ -135,9 +135,30 @@ Cold restoration and every FIFO head still use the original cold verdict and
 the common CP claim's graph/runtime/head/lease fences. Unknown work stays unknown
 and is never replayed. Warm reads never replace the next claim's guard.
 
-This does not solve mutable routing versus the immutable import digest or select
-physical origins beside rollback. Those obligations and the activation gate above
-remain unchanged.
+Physical origin selection beside rollback remains a separate assembly obligation.
+
+## Explicit sealed-source baseline for live display routing
+
+The cold and warm APIs accept an optional `source=` read-only `LocalCoordination`
+handle. This dependency must be selected before reading, never after a refusal.
+Without it, the original source-independent exact-closure-digest contract remains
+unchanged. No source handle is discovered or opened implicitly.
+
+With it, the original sealed source is recaptured under its existing SQL fences
+and authenticated against the physical marker's complete digest, owner, session
+and original source epoch. The source epoch is not the current physical epoch.
+Current receipts (including absence) and singleton target must remain byte-exact.
+Current routing must keep the same scope, key, session, embedded origin and all
+reset/resume/security/configuration fields. Only updated-at, display-name and
+nonnegative typed usage counters may evolve through normal serialization.
+Duplicate fields, sanitized-away fields and unknown additions refuse. Source
+failure never falls back to the current physical closure or cached evidence.
+
+A fresh physical observation still supplies each cold claim guard; authenticated
+historical policy is not execution eligibility. This additive API is not wired
+into gateway selected-session assembly yet and does not activate live custody.
+
+    scripts/run_tests.sh tests/persistence/aurora/test_origin_baseline.py
 
     scripts/run_tests.sh tests/persistence/aurora/test_origin_warm_view.py \
       tests/persistence/aurora/test_origin_restore.py \

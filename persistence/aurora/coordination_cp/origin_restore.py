@@ -15,7 +15,7 @@ from ...authority.bindings import SessionBinding, local_session_id
 from ...conversation.sessions import BOUNDARY_END_REASONS
 from ...core.errors import AuthorityRefusal
 from ...sqlite.authority._local import binding_record
-from . import origin_observation, origin_reconciliation, origin_source
+from . import origin_baseline, origin_observation, origin_reconciliation, origin_source
 from .binding_rows import raw_get
 from .origin_routing import select as select_routes
 
@@ -38,9 +38,8 @@ def refuse(reason='storage_unavailable'):
     raise AuthorityRefusal(reason, field='retained_origin_restore')
 
 
-def _closure(cut, owner, sid):
-    graph = cut.graph
-    marker = json.loads(raw_get(graph, origin_reconciliation.PREFIX + sid))
+def _marker(cut, owner, sid):
+    marker = json.loads(raw_get(cut.graph, origin_reconciliation.PREFIX + sid))
     if (type(marker) is not dict or marker.keys() != {'version', 'representation', 'sha256',
             'source_epoch', 'install_id', 'profile_home'}
             or type(marker['version']) is not int or marker['version'] != 1
@@ -48,6 +47,12 @@ def _closure(cut, owner, sid):
             or marker['install_id'] != owner.install_id or marker['profile_home'] != owner.profile_home
             or type(marker['source_epoch']) is not int or not 0 < marker['source_epoch'] < 2**63):
         refuse()
+    return marker
+
+
+def _closure(cut, owner, sid, frozen=None):
+    graph = cut.graph
+    marker = _marker(cut, owner, sid)
     binding = binding_record(json.loads(raw_get(graph, origin_source.POLICY_PREFIX + sid)))
     if (binding.session_id != sid or binding.lineage != (sid,)
             or binding.entry.get('session_id') != sid or binding.entry.get('session_key') != binding.route
@@ -68,10 +73,19 @@ def _closure(cut, owner, sid):
     routes = select_routes(graph.authority['routing'], sid, binding.route)
     if len(routes) != 1:
         refuse()
-    payload = origin_source._encode(dict(keys=keys, receipts=receipts, targets=targets, routing=routes))
-    if hashlib.sha256(payload.encode()).hexdigest() != marker['sha256']:
-        refuse()
-    frozen = origin_source.FrozenClosure(owner, sid, marker['source_epoch'], payload)
+    if frozen is None:
+        # Source-independent callers retain the original exact-closure contract.
+        payload = origin_source._encode(dict(keys=keys, receipts=receipts, targets=targets, routing=routes))
+        if hashlib.sha256(payload.encode()).hexdigest() != marker['sha256']:
+            refuse()
+        frozen = origin_source.FrozenClosure(owner, sid, marker['source_epoch'], payload)
+    else:
+        origin_baseline.authenticate(frozen, owner, sid, marker)
+        original = frozen.rows()
+        if origin_source._encode(dict(keys=keys, receipts=receipts, targets=targets)) != origin_source._encode(
+                {key: original[key] for key in ('keys', 'receipts', 'targets')}):
+            refuse()
+        origin_baseline.validate_routes(original['routing'], routes)
     origin_reconciliation._identity(frozen, cut)
     # This first cold path cannot interpret retirement/close/history/fence
     # markers as permission. Legacy identity is the sole allowed extra marker.
@@ -88,7 +102,7 @@ def _closure(cut, owner, sid):
     return binding
 
 
-def validate_view(cut, owner, session_id, *, epoch):
+def validate_view(cut, owner, session_id, *, epoch, frozen=None):
     """Validate fresh provenance/topology for a warm read, never execution eligibility.
 
     A running or unknown admission does not hide its transcript from its existing
@@ -100,7 +114,7 @@ def validate_view(cut, owner, session_id, *, epoch):
         epochs = cut.graph.authority['epochs']
         if len(epochs) != 1 or epochs[0]['epoch'] != epoch:
             refuse('stale_epoch')
-        binding = _closure(cut, owner, session_id)
+        binding = _closure(cut, owner, session_id, frozen)
         if any(row['session_id'] == session_id for row in cut.graph.authority['peers']):
             refuse()
         for row in cut.graph.authority['receipts']:
@@ -127,13 +141,13 @@ def validate_view(cut, owner, session_id, *, epoch):
         raise AuthorityRefusal('storage_unavailable', field='retained_origin_restore') from exc
 
 
-def validate(cut, owner, session_id, *, epoch):
+def validate(cut, owner, session_id, *, epoch, frozen=None):
     """Pure cold/preclaim verdict; started/unknown work is never reconstructed.
 
     Expired leases are judged against the server's snapshot, not a worker clock.
     Every claim needs a fresh observation and the common CP transaction's fences.
     """
-    view = validate_view(cut, owner, session_id, epoch=epoch)
+    view = validate_view(cut, owner, session_id, epoch=epoch, frozen=frozen)
     try:
         facts = cut.facts
         if any(row['status'] == 'unknown' for row in facts['admissions']):
@@ -161,13 +175,27 @@ def validate(cut, owner, session_id, *, epoch):
         raise AuthorityRefusal('storage_unavailable', field='retained_origin_restore') from exc
 
 
-def read(ctx, session_id, *, epoch):
+def _read_baseline(ctx, cut, sid, source):
+    if source is None:
+        return None  # original source-independent exact-digest contract
+    try:
+        marker = _marker(cut, ctx.coordination_owner, sid)
+        return origin_baseline.read(source, ctx.coordination_owner, sid, marker)
+    except AuthorityRefusal:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as exc:
+        raise AuthorityRefusal('storage_unavailable', field='retained_origin_restore') from exc
+
+
+def read(ctx, session_id, *, epoch, source=None):
     """Explicit fresh cold preparation; never selected as an exception fallback."""
     cut = origin_observation.read(ctx, session_id)
-    return validate(cut, ctx.coordination_owner, session_id, epoch=epoch)
+    frozen = _read_baseline(ctx, cut, session_id, source)
+    return validate(cut, ctx.coordination_owner, session_id, epoch=epoch, frozen=frozen)
 
 
-def read_view(ctx, session_id, *, epoch):
+def read_view(ctx, session_id, *, epoch, source=None):
     """One fresh, read-only cut; no retry, cached fallback, publication or guard."""
     cut = origin_observation.read(ctx, session_id)
-    return validate_view(cut, ctx.coordination_owner, session_id, epoch=epoch)
+    frozen = _read_baseline(ctx, cut, session_id, source)
+    return validate_view(cut, ctx.coordination_owner, session_id, epoch=epoch, frozen=frozen)
