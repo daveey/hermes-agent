@@ -27,6 +27,13 @@ from hermes_cli.swr_cache import SWRCache
 
 log = logging.getLogger("plugins.kanban.dashboard.plugin_api")
 
+_AURORA_BOARD_SWR_CACHE = SWRCache(
+    fresh_ttl_s=2.5,
+    stale_ttl_s=30.0,
+    max_entries=8,
+    should_cache=lambda v: isinstance(v, dict),
+    name="kanban_aurora_board",
+)
 _AURORA_BOARDS_SWR_CACHE = SWRCache(
     fresh_ttl_s=10.0,
     stale_ttl_s=300.0,
@@ -44,6 +51,7 @@ _AURORA_STATS_SWR_CACHE = SWRCache(
 
 
 def invalidate_aurora_read_caches() -> None:
+    _AURORA_BOARD_SWR_CACHE.invalidate()
     _AURORA_BOARDS_SWR_CACHE.invalidate()
     _AURORA_STATS_SWR_CACHE.invalidate()
 
@@ -272,10 +280,10 @@ def try_get_board(
     current_step_key: Optional[str],
     done_limit: int = 80,
 ) -> Optional[dict[str, Any]]:
-    # Display polling opts into bounded-age SWR; explicit raw inventory readers
-    # remain uncached. Ownership is rechecked before every cache lookup.
-    try:
-        cards = get_board_snapshot(board=board, cached=True)
+    def _compute() -> Optional[dict[str, Any]]:
+        # Cache the rendered response, not the multi-megabyte raw inventory.
+        # A refresh reads fresh input so layered caches cannot renew old data.
+        cards = get_board_snapshot(board=board)
         if cards is None:
             return None
         return translate_board(
@@ -288,6 +296,13 @@ def try_get_board(
             current_step_key=current_step_key,
             done_limit=int(done_limit),
         )
+
+    try:
+        scope = ak.board_snapshot_cache_key(board=board)
+        if scope is None:
+            return None
+        key = (scope, tenant, bool(include_archived), workflow_template_id, current_step_key, int(done_limit))
+        return _AURORA_BOARD_SWR_CACHE.get_or_compute(key, _compute)
     except _AURORA_ERRORS as exc:
         _raise_aurora_http("get_board", exc)
         return None

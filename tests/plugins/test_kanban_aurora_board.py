@@ -315,14 +315,23 @@ def test_outage_after_success_and_mid_scan_never_replays(board_env, cp_http, no_
 def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, cp_http, no_sqlite, monkeypatch):
     client, _ = board_env
     clock = [100.0]
-    cache = ak._BOARD_SNAPSHOT_CACHE
+    cache = sys.modules["kanban_board_loopback_test"]._aurora._AURORA_BOARD_SWR_CACHE
     monkeypatch.setattr(cache, "_clock", lambda: clock[0])
     cp_http.cards = [card(f"t_{i:04d}") for i in range(1001)]
     assert len(columns(client.get(URL))["ready"]) == 1001
     initial_reads = len([p for p, _ in cp_http.calls if p == "/v1/cards"])
     assert initial_reads == 3
-    columns(client.get(URL))
-    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads
+    initial_calls = len(cp_http.calls)
+    route = sys.modules["kanban_board_loopback_test"]._aurora
+    def refuse_recompute(*_args, **_kwargs):
+        raise AssertionError("Warm display poll repeated raw copy/translation")
+    # Neither raw-inventory copying nor translation nor lane HTTP belongs on
+    # the warm path. CP card-read counts alone missed all three costs.
+    with monkeypatch.context() as warm:
+        warm.setattr(route, "get_board_snapshot", refuse_recompute)
+        warm.setattr(route, "translate_board", refuse_recompute)
+        columns(client.get(URL))
+    assert len(cp_http.calls) == initial_calls
 
     entered, release, finished = Event(), Event(), Event()
     def after_page(state, query):

@@ -237,6 +237,22 @@ def _board_page(payload: Mapping[str, Any], after: str | None) -> tuple[list[dic
     return page, previous if more else None
 
 
+def board_snapshot_cache_key(*, board: str | None = None) -> tuple[str, str, int] | None:
+    """Recheck board ownership and scope derived display caches to write generation.
+
+    None means a local database owns this selection. No inventory is fetched or
+    copied; callers must run this fence even when their rendered cache is warm.
+    """
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import _paths_refer_to_same_db
+
+    if not is_enabled() or not _paths_refer_to_same_db(
+        kanban_db.kanban_db_path(board=board), kanban_db.kanban_home() / "kanban.db",
+    ):
+        return None
+    return (str(kanban_db.kanban_home()), AuroraKanbanClient().base_url, _BOARD_SNAPSHOT_CACHE.generation)
+
+
 def get_board_snapshot(*, board: str | None = None, cached: bool = False) -> list[dict[str, Any]] | None:
     """Raw dashboard card inventory, or None for a locally owned database.
 
@@ -247,18 +263,13 @@ def get_board_snapshot(*, board: str | None = None, cached: bool = False) -> lis
     ``cached=True`` opts display polling into a 2.5s fresh / 30s maximum-age
     SWR inventory. Ownership is checked even on hits; other readers stay fresh.
     """
-    from hermes_cli import kanban_db
-    from hermes_cli.kanban_db_connect import _paths_refer_to_same_db
-
-    if not is_enabled() or not _paths_refer_to_same_db(
-        kanban_db.kanban_db_path(board=board), kanban_db.kanban_home() / "kanban.db",
-    ):
+    key = board_snapshot_cache_key(board=board)
+    if key is None:
         return None
     client = AuroraKanbanClient()
     if not cached:
         return client.list_board_cards()
-    key = (str(kanban_db.kanban_home()), client.base_url)
-    return _BOARD_SNAPSHOT_CACHE.get_or_compute(key, client.list_board_cards)
+    return _BOARD_SNAPSHOT_CACHE.get_or_compute(key[:2], client.list_board_cards)
 
 
 _ENV_FILE_CACHE = aurora_env._ENV_FILE_CACHE
