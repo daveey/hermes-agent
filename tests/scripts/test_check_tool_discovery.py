@@ -57,9 +57,9 @@ def test_schema_preflight_catches_clipped_catalog_and_missing_tool_names(tmp_pat
     tools.mkdir()
     desc = "word " * 20 + "."
     forms = {
-        "dict": f"SCHEMA = {{'name': 'terminal', 'description': {desc!r}}}",
+        "dict": f"SCHEMA = {{'name': 'terminal', 'description': {desc!r}, 'parameters': {{}}}}",
         "builder": f"SCHEMA = _schema('terminal', {desc!r}, {{}}, [])",
-        "fstring": f"SCHEMA = {{'name': 'terminal', 'description': f'{desc} {{suffix}}'}}",
+        "fstring": f"SCHEMA = {{'name': 'terminal', 'description': f'{desc} {{suffix}}', 'parameters': {{}}}}",
     }
     (tools / "tool.py").write_text(forms[shape], encoding="utf-8")
     for version in (3, 4):
@@ -71,5 +71,6 @@ def test_schema_preflight_catches_clipped_catalog_and_missing_tool_names(tmp_pat
     assert len(problems) == 3
     assert sum("catalog first sentence" in p for p in problems) == 1
     assert sum("tool_unavailable_counter missing terminal" in p for p in problems) == 2
-    (tools / "tool.py").write_text("SCHEMA = {'name': 'terminal', 'description': 'Short first. ' + 'long ' * 30}")
-    assert not any("catalog" in p for p in schema_problems(tools, tmp_path))
+    for desc in ("Short first. " + "long " * 30, "x" * 79 + ".", "e.g. " + "x" * 76):
+        (tools / "tool.py").write_text(f"SCHEMA = {{'name': 'terminal', 'description': {desc!r}, 'parameters': {{}}}}")
+        assert any("catalog" in p for p in schema_problems(tools, tmp_path)) == (len(desc) == 81)

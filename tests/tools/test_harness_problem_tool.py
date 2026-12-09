@@ -173,8 +173,7 @@ def test_retention_keeps_complete_recent_records_on_same_inode(tmp_path, monkeyp
         records = [json.loads(row) for row in path.read_bytes().splitlines()]
         assert records[-1] == {"event": i, "text": "雪" * 40}
         if i == 0:
-            original = line * (limit // len(line) + 1)
-            assert path.read_bytes().startswith(original[-(limit // 2):].partition(b"\n")[2])
+            assert path.read_bytes().startswith((line * (limit // len(line) + 1))[-(limit // 2):].partition(b"\n")[2])
             assert len(records) > 1
         assert all(r.get("symptom", r.get("text")) == "雪" * 40 for r in records)
         assert path.stat().st_size <= limit + 256

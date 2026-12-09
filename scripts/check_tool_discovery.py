@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Iterable
@@ -87,10 +88,7 @@ def discovery_problems(tools_dir: Path, listed: Iterable[str]) -> list[str]:
 
 def schema_problems(tools_dir: Path, schema_dir: Path) -> list[str]:
     """Fast static preflight; runtime tests additionally cover computed/dynamic schemas."""
-    from tools.toolsets import BUILTIN_TOOL_NAMES
-    from tools.tool_search_catalog import _short_desc
-
-    names = set(BUILTIN_TOOL_NAMES)
+    names = set()
     descriptions = []
     for path in tools_dir.rglob("*.py"):
         source = path.read_text(encoding="utf-8-sig")
@@ -100,18 +98,29 @@ def schema_problems(tools_dir: Path, schema_dir: Path) -> list[str]:
             if isinstance(node, ast.Dict):
                 fields = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
                 name, desc = fields.get("name"), fields.get("description")
-            elif isinstance(node, ast.Call) and len(node.args) >= 2:
+                if "parameters" not in fields:
+                    continue
+            elif isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_schema" and len(node.args) >= 2:
                 name, desc = node.args[:2]  # schema-builder calls, e.g. Kanban's _schema
             else:
                 continue
-            if not isinstance(name, ast.Constant) or name.value not in names:
+            if not isinstance(name, ast.Constant) or not isinstance(name.value, str):
                 continue
+            names.add(name.value)
             if isinstance(desc, ast.JoinedStr):
                 desc = desc.values[0]  # a dynamic suffix cannot shorten an overlong literal lead
             if isinstance(desc, ast.Constant) and isinstance(desc.value, str):
                 descriptions.append((name.value, desc.value))
-    problems = [f"{name}: catalog first sentence exceeds 80 characters"
-                for name, desc in descriptions if _short_desc(desc).endswith("…")]
+    # Match tool_search_catalog's sentence boundaries without importing optional dependencies.
+    sentence_end = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)[.!?](?=\s|$)")
+    problems = []
+    for name, desc in descriptions:
+        text = " ".join(desc.split())
+        match = sentence_end.search(text)
+        if (match.end() if match else len(text)) > 80:
+            problems.append(f"{name}: catalog first sentence exceeds 80 characters")
+    if not names:  # Minimal hook fixtures have no builtin schemas.
+        return problems
     for version in (3, 4):
         path = schema_dir / f"hermes.shared_metrics.v{version}.schema.json"
         schema = json.loads(path.read_text(encoding="utf-8-sig"))
