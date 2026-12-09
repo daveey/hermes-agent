@@ -955,6 +955,8 @@ def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
     for platform_config in config.platforms.values():
         platform_config.loaded_version = version
     config.loaded_from_home = True
+    from approval.shared_policy import warn_shared_approvers
+    warn_shared_approvers(config)
     return config
 
 

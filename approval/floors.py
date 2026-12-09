@@ -9,6 +9,7 @@ through it at call time.
 
 import fnmatch
 import logging
+from gateway.session_context import standing_approvals_allowed
 import re
 import shlex
 import time
@@ -230,6 +231,8 @@ def _matching_permanent_allowlist_entry(command: str) -> str | None:
     ``recursive delete``; manual entries are command text, possibly with
     shell-style wildcards like ``podman *``."""
     from approval import gate as _a
+    if not standing_approvals_allowed():
+        return None
     command = (command or "").strip()
     if not command or _has_allowlist_shell_operator(command):
         return None

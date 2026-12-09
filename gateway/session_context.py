@@ -64,6 +64,23 @@ _SESSION_ASYNC_DELIVERY = ContextVar("HERMES_SESSION_ASYNC_DELIVERY", default=_U
 # or child-process export: a bound id alone cannot authorize detached delivery.
 _SESSION_HISTORY_DELIVERY = ContextVar("HERMES_SESSION_HISTORY_DELIVERY", default=_UNSET)
 
+# In-process receiving-bot authority; never exported as a caller-controlled env flag.
+_SESSION_APPROVAL_ADMINS = ContextVar("session_approval_admins", default=None)
+
+
+def standing_approvals_allowed() -> bool:
+    """Host turns retain their grants; messaging turns need a verified scope admin.
+
+    Admission, display names and permission to run /approve do not establish ownership.
+    Re-read ACTOR so mixed-sender steering revokes an original admin's standing consent.
+    """
+    platform = bound_session_env("HERMES_SESSION_PLATFORM")
+    if platform in NON_MESSAGING_SESSION_SURFACES:
+        return True
+    policy = _SESSION_APPROVAL_ADMINS.get()
+    actor = bound_session_env("HERMES_SESSION_ACTOR_ID")
+    return bool(policy is not None and policy.enabled and policy.is_admin(actor))
+
 # Cron auto-delivery vars, set per-job in run_job() so concurrent jobs don't clobber.
 _CRON_AUTO_DELIVER_PLATFORM = ContextVar("HERMES_CRON_AUTO_DELIVER_PLATFORM", default=_UNSET)
 _CRON_AUTO_DELIVER_CHAT_ID = ContextVar("HERMES_CRON_AUTO_DELIVER_CHAT_ID", default=_UNSET)
@@ -168,7 +185,7 @@ def set_session_vars(
     message_id: str = "", profile: str = "", cwd: str = "", async_delivery: bool = True,
     ui_session_id: str = "", cron_session: Any = _UNSET, parent_chat_id: str = "",
     session_history_delivery: str | None = None, actor_id: str | None = None, actor_name: str | None = None,
-    turn_event: Any = None,
+    turn_event: Any = None, approval_admin_policy: Any = None,
 ) -> list:
     """Set all session context variables and return reset tokens.  Call
     ``clear_session_vars(tokens)`` in a ``finally``; not nestable, clearing resets every var
@@ -190,8 +207,44 @@ def set_session_vars(
     tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
     tokens.append(_SESSION_TURN_EVENT.set(turn_event))
+    tokens.append(_SESSION_APPROVAL_ADMINS.set(approval_admin_policy))
     _runtime_cwd("set_session_cwd", cwd)
     return tokens
+
+
+def bind_gateway_context(runner, context) -> list:
+    """Set session context variables (contextvars, not os.environ, so concurrent messages can't
+    overwrite each other). Returns reset tokens for ``_clear_session_env`` in a ``finally``."""
+    from gateway.session_detached import session_env_source  # health: allow PLC0415 -- turn-only detached routing; keeps this context leaf import-light
+    source = session_env_source(runner, context.source)
+    from gateway.slash_access import policy_for_runner_source  # health: allow PLC0415 -- receiving-policy depends on gateway session identity; resolve after initialization
+    approval_admin_policy = policy_for_runner_source(runner, context.source)
+    # Can async tools wake a later turn here? Default True (CLI/unknown); api_server declares False.
+    _adapter = (getattr(runner, "adapters", None) or {}).get(source.platform)
+    _async_delivery = getattr(_adapter, "supports_async_delivery", True)
+    # #98619: an admitted API turn carries its session-id provenance; other platforms leave it unset.
+    from gateway.session_api_turn import api_session_vars  # health: allow PLC0415 -- API authority imports session context; defer this cycle to turn binding
+    _history_delivery = api_session_vars().get("session_history_delivery")
+    return set_session_vars(
+        platform=source.platform.value,
+        chat_id=source.chat_id,
+        chat_type=str(source.chat_type) if source.chat_type else "",
+        chat_name=source.chat_name or "",
+        thread_id=str(source.thread_id) if source.thread_id else "",
+        user_id=str(source.user_id) if source.user_id else "",
+        user_id_alt=str(source.user_id_alt) if source.user_id_alt else "",
+        user_name=str(source.user_name) if source.user_name else "",
+        actor_id=context.actor_user_id, actor_name=context.actor_user_name, turn_event=context.turn_event,  # None: route user
+        scope_id=str(getattr(source, "scope_id", "") or ""),
+        parent_chat_id=str(getattr(source, "parent_chat_id", "") or ""),
+        session_key=context.session_key,
+        # A cached agent binds HERMES_SESSION_ID only on the turn that built it; every later turn
+        # (and a command it yields to the background) must still see its own session.
+        session_id=context.session_id or "",
+        message_id=str(source.message_id) if source.message_id else "",
+        profile=getattr(source, "profile", "") or "",
+        async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery,
+        approval_admin_policy=approval_admin_policy)
 
 
 def clear_session_vars(tokens: list) -> None:
@@ -205,6 +258,7 @@ def clear_session_vars(tokens: list) -> None:
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    _SESSION_APPROVAL_ADMINS.set(None)
     _runtime_cwd("clear_session_cwd")
 
 
@@ -219,6 +273,7 @@ def reset_session_vars() -> None:
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    _SESSION_APPROVAL_ADMINS.set(None)
     _runtime_cwd("clear_session_cwd")
 
 

@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from gateway.session_context import clear_session_vars, set_session_vars
+from gateway.slash_access import SlashAccessPolicy
 from hermes_cli.config import load_config
 from approval import gate as approval, prompt as approval_prompt
 from tools.mcp import client as mcp_tool
@@ -36,7 +37,11 @@ class _Chat:
         self.session_key, self.choice, self.cards = session_key, choice, []
 
     def __enter__(self):
-        self._vars = set_session_vars(platform="telegram", session_key=self.session_key)
+        # These persistence assertions exercise the host operator's messaging turn,
+        # not an anonymous admitted member borrowing the host's standing grants.
+        self._vars = set_session_vars(
+            platform="telegram", session_key=self.session_key, actor_id="operator",
+            approval_admin_policy=SlashAccessPolicy(True, frozenset({"operator"}), frozenset()))
         self._key = set_current_session_key(self.session_key)
         approval.register_gateway_notify(self.session_key, self._answer)
         return self

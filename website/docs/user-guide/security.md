@@ -343,6 +343,28 @@ approvals:
 
 This opt-in applies to **dangerous-command approvals**, not slash confirmations, clarify questions or host UI approvals. For those exec requests, only explicitly listed chat user ids and scoped admins can **approve** (once, session, or always); the requester is not trusted solely for asking. A listed requester can still approve, so omit bot ids from the list. Any admitted chat member can **deny** via a reaction or reply. With `approvers_only: true`, the default wildcard `approvers: ["*"]` grants **no** approval authority by itself (explicit admins still qualify). Matrix allows a separately listed approver to react even with `MATRIX_APPROVAL_REQUIRE_SENDER` enabled, and silently ignores unauthorized exec-approval reactions to avoid bot loops. Typed slash commands still honor the chat's command access policy.
 
+### Standing grants on messaging turns
+
+A saved `command_allowlist` entry (exact command, glob or detector key) is host
+consent, not consent from every admitted chat member. On messaging turns, standing
+permanent and session grants are used only for an explicitly configured admin of
+that chat scope: `allow_admin_from` in DMs, `group_allow_admin_from` in groups, from
+the profile whose bot received the message. A display name, ordinary admission,
+a listed `approvers` id or permission to run `/approve` does not establish this
+identity. With no explicit admin policy or no single verified sender, standing
+grants are ignored and flagged commands reach the normal smart/manual decision.
+Session grants are also ignored for members because an `always` answer leaves a
+session copy, and a shared session can contain input from several people.
+
+Host CLI/TUI/Desktop/API turns and explicitly configured chat admins retain their
+existing grants. This does not change the independent `mode: off`, YOLO or isolated
+backend policies, nor make approval heuristics an OS security boundary.
+
+For every shared gateway profile, use `approvers: []` plus `approvers_only: true`
+and configure explicit admins in each chat scope. `approvers: []` alone still lets
+the requester answer. Gateway config loading warns when a configured shared
+platform retains wildcard approvers; the warning does not rewrite configuration.
+
 ### Permanent Allowlist
 
 Commands approved with "always" are saved to `~/.hermes/config.yaml`:
@@ -354,7 +376,8 @@ command_allowlist:
   - systemctl
 ```
 
-These patterns are loaded at startup and silently approved in all future sessions.
+These patterns are loaded at startup and silently approved in future host or
+explicit chat-admin turns. Ordinary messaging members do not inherit them.
 
 Entries can be exact command text, a shell-style glob (`podman *`), or a
 dangerous-pattern rule key such as `script execution via heredoc` (the key shown
