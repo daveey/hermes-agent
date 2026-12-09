@@ -38,7 +38,7 @@ Member tool calls cannot manage cron jobs. Member session recall is confined to 
 
 Memory `patch` and `remove` operations from any non-owner (including admins) are staged as pinned proposals rather than applied, including inside an atomic batch. Only the owner can review/apply them with `/memory pending` and `/memory approve`; a staging failure never applies the change. Adds retain the existing write-approval policy. Native local CLI, TUI and Desktop owner behavior is unchanged.
 
-These are model-tool policy checks, not an OS sandbox: terminal/file capabilities remain separate. The schema and cached system prompt are not swapped when another sender joins a shared conversation; tools recheck the current turn's authority at execution. Mixed-sender steering downgrades the running turn before publishing the additional input.
+These are model-tool policy checks, not an OS sandbox: terminal/file capabilities remain separate. The schema and cached system prompt are not swapped when another sender joins a shared conversation; tools recheck the current turn's authority at execution. Mixed-sender steering downgrades the running turn before publishing the additional input. Off-turn `/refine` and `/review` forks inherit the invoking sender's role, not the cached agent's opener, including after a gateway restart.
 
 ## Interactive CLI slash commands
 

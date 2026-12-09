@@ -7,6 +7,7 @@ import logging
 
 from agent.i18n import t
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.sender_roles.policy import command_sender_policy
 
 # Log-record parity with gateway/run.py and the origin module.
 logger = logging.getLogger("gateway.run")
@@ -131,6 +132,7 @@ class GatewayGoalCommandsMixin:
             return quick_key, None, t(f"gateway.{verb}.nothing_yet")
         return quick_key, agent, None
 
+    @command_sender_policy
     async def _handle_refine_command(self, event: MessageEvent) -> str:
         """Handle /refine — run the memory/skill review fork on demand, in a daemon thread against a
         snapshot of the cached AIAgent's conversation (live session and prompt cache untouched)."""
@@ -174,6 +176,7 @@ class GatewayGoalCommandsMixin:
         tail = t("gateway.refine.focus_suffix", focus=args) if args else ""
         return t("gateway.refine.started", focus_suffix=tail)
 
+    @command_sender_policy
     async def _handle_review_command(self, event: MessageEvent) -> str:
         """Handle /review — spawn an independent reviewer subagent. The approval session-key
         contextvar is only bound during agent turns, so bind it explicitly here or the completion

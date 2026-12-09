@@ -188,6 +188,26 @@ async def test_memory_approval_is_owner_only():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["refine", "review"])
+async def test_off_turn_commands_bind_the_invoker_and_restore_opener(command, monkeypatch):
+    runner = runner_for(allow_owner_from=["owner-id"])
+    owner_source = source_for()
+    opener = MessageEvent(source=owner_source, text="hello")
+    incoming = MessageEvent(source=source_for(uid="member-id"), text=f"/{command}")
+    seen = []
+
+    def inspect(event, verb):
+        seen.append(current_sender_authority())
+        return "key", SimpleNamespace(_session_messages=[{"role": "user", "content": "hello"}]), "no dispatch"
+
+    monkeypatch.setattr(runner, "_idle_cached_agent_or_error", inspect)
+    with runner._session_env_scope(SessionContext(owner_source, [], {}, turn_event=opener)):
+        assert await getattr(runner, f"_handle_{command}_command")(incoming) == "no dispatch"
+        assert seen[0].role == "member" and seen[0].user_id == "member-id"
+        assert current_sender_authority().role == "owner"
+
+
+@pytest.mark.asyncio
 async def test_turn_text_and_busy_text_carry_verified_role(monkeypatch):
     runner = runner_for(allow_owner_from=["owner-id"])
     runner._session_model_overrides = {}

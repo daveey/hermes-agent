@@ -99,7 +99,8 @@ def _gateway(root, url, **overrides):
 
 
 @pytest.mark.platforms("linux")  # the chaos harness reaps by POSIX signals
-def test_messaging_refine_reviews_the_stored_conversation_once_the_cached_agent_is_gone(tmp_path):
+@pytest.mark.parametrize("role", ["owner", "member"])
+def test_messaging_refine_reviews_the_stored_conversation_once_the_cached_agent_is_gone(tmp_path, role):
     peer = ThreadingHTTPServer(('127.0.0.1', 0), _Model)
     peer.requests = []
     threading.Thread(target=peer.serve_forever, daemon=True).start()
@@ -121,8 +122,9 @@ def test_messaging_refine_reviews_the_stored_conversation_once_the_cached_agent_
                 'tools': sorted(t['function']['name'] for t in review.get('tools') or [])}
 
     out = {}
+    role_config = {} if role == 'owner' else {'platforms': {'chaosfake': {'enabled': True}}}
     try:
-        warm = _gateway(root, url)
+        warm = _gateway(root, url, **role_config)
         out['memory_file'] = warm.hermes_home / 'memories' / 'MEMORY.md'
         try:
             warm.start()
@@ -133,7 +135,7 @@ def test_messaging_refine_reviews_the_stored_conversation_once_the_cached_agent_
             out['warm'] = refine(warm, 'resident pass')
         finally:
             warm.stop()
-        cold = _gateway(root, url)  # same home and state.db; the restarted gateway holds no agent
+        cold = _gateway(root, url, **role_config)  # same home; the restarted gateway holds no agent
         try:
             cold.start()
             out['cold'] = refine(cold, 'cold pass')
@@ -146,7 +148,12 @@ def test_messaging_refine_reviews_the_stored_conversation_once_the_cached_agent_
     assert out['cold']['saw_conversation'] and out['cold']['chat'] == 'chaos-chat', out
     # Each /refine applied its removal as the user's own request (both surfaces pass explicit=True).
     memory = out['memory_file'].read_text()
-    assert 'WARM_FACT' not in memory and 'COLD_FACT' not in memory and 'KEEP_FACT' in memory, memory
+    if role == 'owner':
+        assert 'WARM_FACT' not in memory and 'COLD_FACT' not in memory and 'KEEP_FACT' in memory, memory
+    else:
+        assert all(fact in memory for fact in ('WARM_FACT', 'COLD_FACT', 'KEEP_FACT')), memory
+        assert any(m.get('role') == 'tool' and '"staged": true' in str(m.get('content'))
+                   for request in peer.requests for m in request.get('messages', []))
     assert out['warm']['provider'] == {'only': ['probe-route'], 'data_collection': 'deny'}, out
     assert out['cold'] == out['warm'], ('a cold /refine must send what a resident one sends', out)
 

@@ -147,7 +147,9 @@ def test_scroll_cannot_rebind_to_foreign_lineage(history):
     own = handle.messages.read_transcript("mine")[0].id
     with sender():
         assert not json.loads(session_search(session_id="mine", around_message_id=foreign, persistence=handle))["success"]
-        assert not json.loads(session_search(session_id="mine", around_message_id=999999, persistence=handle))["success"]
+        missing = json.loads(session_search(session_id="mine", around_message_id=999999, persistence=handle))
+        assert not missing["success"]
+        assert missing["error"] == "Message not found in this session."
         result = json.loads(session_search(session_id="mine", around_message_id=own, persistence=handle))
         assert result["success"] and result["session_id"] == "mine"
 

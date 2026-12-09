@@ -70,6 +70,18 @@ def current_sender_authority():
         return replace(authority, role="member", user_id="")
     return authority
 
+
+@contextmanager
+def sender_authority_scope(authority, event):
+    """Bind off-turn model forks without disturbing the command caller's routing context."""
+    role_token = _SENDER_AUTHORITY.set(authority)
+    event_token = _SESSION_TURN_EVENT.set(event)
+    try:
+        yield
+    finally:
+        _SESSION_TURN_EVENT.reset(event_token)
+        _SENDER_AUTHORITY.reset(role_token)
+
 # Whether this channel can route an ASYNC completion back AFTER the turn ends (see
 # ``async_delivery_supported()``).  _UNSET => supported (CLI, contextvar-unaware paths); stateless
 # adapters (API server, Kanban workers) opt OUT via ``supports_async_delivery = False`` at bind.

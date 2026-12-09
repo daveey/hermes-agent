@@ -3,7 +3,7 @@
 This is a tool-policy boundary, not an OS sandbox: file/terminal capabilities are separate.
 """
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import partial, wraps
 from typing import Literal
 
 from gateway.config import Platform
@@ -52,6 +52,16 @@ def for_source(runner, source, *, actor_id=None) -> SenderAuthority:
 
 def for_event(runner, event) -> SenderAuthority:
     return for_source(runner, event.source, actor_id=event.sender_id())
+
+
+def command_sender_policy(handler):
+    """Off-turn /refine and /review forks inherit the invoker, not the cached agent's opener."""
+    @wraps(handler)
+    async def bound(runner, event, *args, **kwargs):
+        from gateway.session_context import sender_authority_scope
+        with sender_authority_scope(for_event(runner, event), event):
+            return await handler(runner, event, *args, **kwargs)
+    return bound
 
 
 def turn_policy(runner, source, actor_id):
