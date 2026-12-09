@@ -56,14 +56,50 @@ _OWNED_JOB_LOCK = threading.Lock()
 _LEDGER_LOCK = threading.Lock()
 
 
+def _release_install_root(root: Path) -> Path:
+    """A steward-declared release shares process identity, never PM state or imports.
+
+    Ordinary worktrees remain independent. A copied/foreign binding must not
+    silence the shared-profile warning or extend an install's reaper scope.
+    """
+    from hermes_cli.update_lock import _git_common_dir
+
+    try:
+        source = root.resolve()
+        record = json.loads((source / '.always-on-process-install.json').read_text(encoding='utf-8-sig'))
+        if not isinstance(record, dict) or type(record.get('version')) is not int or record['version'] != 1:
+            return root
+        if record.get('source_root') != str(source):
+            return root
+        declared = record.get('install_root')
+        if not isinstance(declared, str) or not Path(declared).is_absolute():
+            return root
+        owner = Path(declared).resolve()
+        dot = source / '.git'
+        text = dot.read_text(encoding='utf-8-sig').strip()
+        if not text.startswith('gitdir:'):
+            return root
+        gitdir = source / text[len('gitdir:'):].strip()
+        head = (gitdir / 'HEAD').read_text(encoding='utf-8-sig').strip()
+        if len(head) not in (40, 64) or any(c not in '0123456789abcdef' for c in head):
+            return root
+        common = _git_common_dir(source)
+        owning_common = _git_common_dir(owner)
+        if common is not None and owning_common is not None and common.resolve() == owning_common.resolve():
+            return owner
+    except (OSError, ValueError, UnicodeError):
+        pass
+    return root
+
+
 def install_id(project_root: Optional[Path] = None) -> str:
-    """Stable 12-hex identifier for THIS install (derived from its path)."""
+    """Stable 12-hex process identity; declared detached releases share their install."""
     if project_root is None:
         from hermes_cli._startup_fast import project_root_str
 
         project_root = Path(project_root_str())
     try:
-        canonical = str(Path(project_root).resolve()).lower()
+        canonical = str(_release_install_root(Path(project_root)).resolve()).lower()
     except OSError:
         canonical = str(project_root).lower()
     return hashlib.sha256(canonical.encode("utf-8", "replace")).hexdigest()[:12]
