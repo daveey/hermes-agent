@@ -12,6 +12,7 @@ from hermes_constants import get_default_hermes_root
 from .._base import Context
 from .bindings import CPBindings
 from .coordination import CPCoordination
+from .domain_transaction import DomainTransaction
 from .hosted_attachment_bytes import HostedAttachmentTransaction
 from .hosted_attachments import CPHostedRoomAttachments
 from .hosted_driver import CPHostedRoomDriver
@@ -44,6 +45,8 @@ class PhysicalRepositories:
         graph = GraphTransaction(client, read_only=read_only, preserve_epoch=True, paginated=True)
         profile = ProfileTransaction(client, read_only=read_only, preserve_epoch=True, paginated=True)
         self._graph, self._profile = graph, profile
+        self._ledger = DomainTransaction(profile, 'ledger')
+        self._gateway = DomainTransaction(profile, 'gateway')
         hosted = HostedGraphTransaction(client, read_only=read_only, preserve_epoch=True)
         placement = HostedPlacementTransaction(client, placement='profile', read_only=read_only)
         shared = HostedPlacementTransaction(client, placement='shared', read_only=read_only)
@@ -56,7 +59,7 @@ class PhysicalRepositories:
         self.repositories = {
             'usage': PhysicalUsage(self.context),
             'state_meta': metadata,
-            'coordination': CPCoordination(profile, self.context),
+            'coordination': CPCoordination(profile, self.context, ledger=self._ledger, gateway=self._gateway),
             'bindings': CPBindings(graph, self.context),
             'routing': CPRouting(profile),
             'worker_executions': CPWorkerExecutions(graph),
@@ -76,7 +79,7 @@ class PhysicalRepositories:
         ctx = replace(self.context, scope=scope)
         repositories = {**self.repositories,
             'usage': PhysicalUsage(ctx),
-            'coordination': CPCoordination(self._profile, ctx),
+            'coordination': CPCoordination(self._profile, ctx, ledger=self._ledger, gateway=self._gateway),
             'bindings': CPBindings(self._graph, ctx),
         }
         return ctx, repositories

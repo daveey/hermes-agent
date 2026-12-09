@@ -88,13 +88,13 @@ class _RouteMoved(Exception):
 
 class CPSubagents:
     def __init__(self, transaction: GraphTransaction) -> None:
-        self._transaction = transaction
+        self._ledger_transaction = transaction
 
     def get_subagent(self, *, subagent_id: str) -> SubagentRecord | None:
-        return self._transaction.run(lambda s: sr.record(sr.find(s, subagent_id)), write=False)
+        return self._ledger_transaction.run(lambda s: sr.record(sr.find(s, subagent_id)), write=False)
 
     def list_inflight_subagents(self) -> tuple[SubagentRecord, ...]:
-        return self._transaction.run(lambda s: tuple(sr.record(r) for r in sr.rows(s) if r['state'] in ('running', 'claimed')), write=False)
+        return self._ledger_transaction.run(lambda s: tuple(sr.record(r) for r in sr.rows(s) if r['state'] in ('running', 'claimed')), write=False)
 
     def list_continuable_subagents(self, *, unit_id: str) -> tuple[str, ...]:
         def reduce(state):
@@ -105,29 +105,29 @@ class CPSubagents:
                 if row['state'] == 'resumable' and unit == unit_id:
                     selected.append(row['subagent_id'])
             return tuple(selected)
-        return self._transaction.run(reduce, write=False)
+        return self._ledger_transaction.run(reduce, write=False)
 
     def list_pinned_subagents(self, *, max_resumable: int, now: float | None = None) -> tuple[SubagentRecord, ...]:
         at = _at(now)
-        return self._transaction.run(lambda s: tuple(sr.record(r) for r in sorted((r for r in sr.rows(s)
+        return self._ledger_transaction.run(lambda s: tuple(sr.record(r) for r in sorted((r for r in sr.rows(s)
             if r['pinned'] == 1 and r['state'] in ('resumable', 'superseded', 'running', 'claimed')
             and (r['expires_at'] is None or r['expires_at'] > at)), key=lambda r: r['updated_at'], reverse=True)[:max(max_resumable, 0)]), write=False)
 
     def list_auto_resume_candidates(self, *, owed_only: bool = False) -> tuple[SubagentRecord, ...]:
-        return self._transaction.run(lambda s: tuple(sr.record(r) for r in sorted(sr.rows(s), key=lambda r: r['updated_at'])
+        return self._ledger_transaction.run(lambda s: tuple(sr.record(r) for r in sorted(sr.rows(s), key=lambda r: r['updated_at'])
             if (r['state'] == 'resumable' or r['state'] == 'expired' and sr.owed(r)) and (not owed_only or sr.owed(r))), write=False)
 
     def has_owed_subagents(self) -> bool:
-        return self._transaction.run(lambda s: any(r['state'] in ('resumable', 'expired') and sr.owed(r) for r in sr.rows(s)), write=False)
+        return self._ledger_transaction.run(lambda s: any(r['state'] in ('resumable', 'expired') and sr.owed(r) for r in sr.rows(s)), write=False)
 
     def list_waiting_subagents(self, *, now: float | None = None) -> tuple[SubagentRecord, ...]:
         at = _at(now)
-        return self._transaction.run(lambda s: tuple(sr.record(r) for r in sr.rows(s) if r['state'] == 'resumable' and sr.owed(r)
+        return self._ledger_transaction.run(lambda s: tuple(sr.record(r) for r in sr.rows(s) if r['state'] == 'resumable' and sr.owed(r)
             and (r['expires_at'] is None or r['expires_at'] > at)), write=False)
 
     def subagent_parent_superseded(self, *, parent_session_id: SessionId) -> str | None:
         del parent_session_id
-        self._transaction.ensure_open()
+        self._ledger_transaction.ensure_open()
         return None
 
     def get_delegation_route(self, *, delegation_id: DelegationId) -> DelegationRoute | None:
@@ -140,7 +140,7 @@ class CPSubagents:
                 origin_session_id=row['origin_session_id'] or '', task=json.loads(row['task_json']) if row['task_json'] else None,
                 result=json.loads(row['result_json']) if row['result_json'] else None,
                 dispatched_at=row['dispatched_at'], updated_at=row['updated_at'])
-        return self._transaction.run(reduce, write=False)
+        return self._ledger_transaction.run(reduce, write=False)
 
     def put_subagent(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord | None,
             limits: SubagentLimits | None = None, now: float | None = None) -> bool:
@@ -152,7 +152,7 @@ class CPSubagents:
             if limits is not None:
                 sr.apply_limits(state, limits, at)
             return True
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def checkpoint_subagent(self, *, subagent_id: str, cwd: str, repo_baselines: Mapping[str, JsonValue], now: float | None = None) -> bool:
         at, raw = _at(now), document(json.dumps(repo_baselines))[0]
@@ -163,7 +163,7 @@ class CPSubagents:
             row['record_json'] = edit(row['record_json'], sets=(('cwd', scalar(cwd)), ('repo_baselines', raw)))
             row['updated_at'] = at
             return True
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def mark_subagents_gateway_shutdown(self, *, owner_pid: int) -> int:
         def reduce(state):
@@ -171,14 +171,14 @@ class CPSubagents:
             for row in selected:
                 row['stop_cause'] = GATEWAY_SHUTDOWN
             return len(selected)
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def apply_subagent_limits(self, *, limits: SubagentLimits, subagent_id: str | None = None, now: float | None = None) -> SubagentRecord | None:
         at = _at(now)
         def reduce(state):
             sr.apply_limits(state, limits, at)
             return None if subagent_id is None else sr.record(sr.find(state, subagent_id))
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def claim_subagent(self, *, subagent_id: str, expected_state: SubagentState, owner_pid: int,
             owner_started_at: int | None, now: float | None = None) -> bool:
@@ -190,7 +190,7 @@ class CPSubagents:
             _edit(row, auto_promised=False)
             row.update(state='claimed', owner_pid=owner_pid, owner_started_at=owner_started_at, updated_at=at)
             return True
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def hand_back_subagent(self, *, subagent_id: str, state: SubagentState, promised: bool | None = None, owner_pid: int | None = None) -> None:
         def reduce(snapshot):
@@ -211,23 +211,23 @@ class CPSubagents:
                 values['auto_promised'] = bool(hand_promised)
             _edit(row, removes=('auto_claim', 'auto_cancel'), **values)
             row['state'] = target
-        self._transaction.run(reduce, write=True)
+        self._ledger_transaction.run(reduce, write=True)
 
     def note_subagent(self, *, subagent_id: str, note: str, state: SubagentState | None = None,
             from_states: Sequence[SubagentState] = (SubagentState.RESUMABLE,), unpin: bool = False,
             unstarted_claim: bool = False, now: float | None = None) -> bool:
         at = _at(now)
-        return self._transaction.run(lambda s: _note(sr.find(s, subagent_id), state=state, note=note, now=at,
+        return self._ledger_transaction.run(lambda s: _note(sr.find(s, subagent_id), state=state, note=note, now=at,
             from_states=from_states, unpin=unpin, unstarted_claim=unstarted_claim), write=True)
 
     def cancel_expired_subagent(self, *, subagent_id: str, note: str, now: float | None = None) -> bool:
         at = _at(now)
-        return self._transaction.run(lambda s: _cancel_expired(sr.find(s, subagent_id), note, at), write=True)
+        return self._ledger_transaction.run(lambda s: _cancel_expired(sr.find(s, subagent_id), note, at), write=True)
 
     def cancel_manual_subagent_claim(self, *, subagent_id: str, state: Literal[SubagentState.STOPPED, SubagentState.SUPERSEDED],
             note: str, now: float | None = None) -> bool:
         at = _at(now)
-        return self._transaction.run(lambda s: _cancel_manual(sr.find(s, subagent_id), state, note, at), write=True)
+        return self._ledger_transaction.run(lambda s: _cancel_manual(sr.find(s, subagent_id), state, note, at), write=True)
 
     def claim_auto_resume(self, *, subagent_id: str, expected_attempts: int, parent_session_id: SessionId,
             owner_pid: int, owner_started_at: int | None, now: float | None = None) -> AutoResumeClaim:
@@ -242,10 +242,10 @@ class CPSubagents:
             _edit(row, auto_attempts=expected_attempts+1, auto_last_at=at, auto_claim=parent)
             row.update(state='claimed', owner_pid=owner_pid, owner_started_at=owner_started_at, updated_at=at)
             return AutoResumeClaim(record=sr.record(row), superseded=None)
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def confirm_auto_start(self, *, subagent_id: str) -> str | None:
-        return self._transaction.run(lambda s: None if _auto(sr.find(s, subagent_id)) else AUTO_RESUME_CANCELLED, write=True)
+        return self._ledger_transaction.run(lambda s: None if _auto(sr.find(s, subagent_id)) else AUTO_RESUME_CANCELLED, write=True)
 
     def start_auto_resumed_run(self, *, subagent_id: str, write: SubagentWrite, expected: SubagentRecord,
             owner_pid: int, now: float | None = None) -> AutoStart:
@@ -263,7 +263,7 @@ class CPSubagents:
                 _refund(row)
                 return AutoStart(written=False, cancelled=f'{AUTO_RESUME_CANCELLED}: {reason}')
             return AutoStart(written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: the record moved ({record.state.value if record else 'gone'})")
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def settle_auto_refusal(self, *, subagent_id: str, kind: AutoRefusal, attempts: int, note: str, owner_pid: int) -> None:
         def reduce(state):
@@ -276,7 +276,7 @@ class CPSubagents:
             _edit(row, removes=('auto_claim',), **values)
             if row['state'] == 'claimed' and row['owner_pid'] == owner_pid:
                 row['state'] = 'resumable'
-        self._transaction.run(reduce, write=True)
+        self._ledger_transaction.run(reduce, write=True)
 
     def give_up_auto_resume(self, *, subagent_id: str, reason: str, completion: GaveUpCompletion | None,
             now: float | None = None) -> GiveUpOutcome:
@@ -297,7 +297,7 @@ class CPSubagents:
             _insert_completion(state, completion, at)
             return GiveUpOutcome.RECORDED
         try:
-            return self._transaction.run(reduce, write=True)
+            return self._ledger_transaction.run(reduce, write=True)
         except _RouteMoved:
             return GiveUpOutcome.ROUTE_MOVED
 
@@ -315,7 +315,7 @@ class CPSubagents:
                 and extract(r['record_json'], 'unit_id') in units]
             return sum(_note(r, state=SubagentState.SUPERSEDED, note=note, now=at, unstarted_claim=True)
                 or _cancel_expired(r, note, at) or _cancel_manual(r, SubagentState.SUPERSEDED, note, at) for r in selected)
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def dismiss_subagent(self, *, expected: SubagentRecord, note: str, now: float | None = None) -> Literal['dismissed', 'recorded'] | None:
         at = _at(now)
@@ -329,7 +329,7 @@ class CPSubagents:
             done = _note(row, state=SubagentState.STOPPED, note=note, now=at, from_states=(SubagentState.RESUMABLE, SubagentState.SUPERSEDED),
                          unpin=True, unstarted_claim=True) or _cancel_expired(row, note, at)
             return 'dismissed' if done else None
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
 
 def _insert_completion(state, completion, now):

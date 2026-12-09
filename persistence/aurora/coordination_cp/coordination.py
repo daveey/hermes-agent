@@ -1,8 +1,7 @@
-"""Complete pure coordination repository, awaiting full backend assembly.
+"""Coordination facets with explicit original-domain transaction boundaries.
 
-Every facet shares the same seven-domain ProfileTransaction, so callers may
-compose reducers across original domains without separate HTTP commits. This
-class has no physical path, local store facade, SQL callback hook or fallback.
+Ledger-only and obligation-only operations can use their existing independent
+CAS endpoints. Cross-domain hygiene/lease/handoff reducers keep the profile cut.
 """
 from __future__ import annotations
 
@@ -17,5 +16,7 @@ __all__ = ['CPCoordination']
 
 
 class CPCoordination(CPHygiene, CPObligations, CPDelegations, CPSubagents):
-    def __init__(self, transaction: ProfileTransaction, ctx: Context | None = None) -> None:
+    def __init__(self, transaction: ProfileTransaction, ctx: Context | None = None, *, ledger=None, gateway=None) -> None:
         CPHygiene.__init__(self, transaction, ctx)
+        self._ledger_transaction = transaction if ledger is None else ledger
+        self._gateway_transaction = transaction if gateway is None else gateway

@@ -78,7 +78,7 @@ def eligible(row, exclude_ids, dead_owners, lost_ids) -> bool:
 
 class CPDelegations:
     def __init__(self, transaction: GraphTransaction) -> None:
-        self._transaction = transaction
+        self._ledger_transaction = transaction
 
     def record_delegation_dispatch(self, *, delegation_id: DelegationId, origin_session: str,
             origin_ui_session_id: str, parent_session_id: SessionId | None, dispatched_at: float,
@@ -93,7 +93,7 @@ class CPDelegations:
                 delivered_at=None, owner_pid=owner.pid, owner_started_at=owner.started_at,
                 task_json=raw, owner_execution_id=None, delivery_claim=None, delivery_claimed_at=None,
                 origin_session_id=origin_session_id))
-        self._transaction.run(reduce, write=True)
+        self._ledger_transaction.run(reduce, write=True)
 
     def record_delegation_completion(self, *, delegation_id: DelegationId, state: str, completed_at: float,
             event: JsonValue, result: JsonValue, delivery: Literal['pending', 'delivered'] = 'pending') -> None:
@@ -105,7 +105,7 @@ class CPDelegations:
             if row is not None:
                 row.update(state=state, completed_at=completed_at, updated_at=now, event_json=event_raw,
                            result_json=result_raw, delivery_state=delivery)
-        self._transaction.run(reduce, write=True)
+        self._ledger_transaction.run(reduce, write=True)
 
     def record_unit_child(self, *, delegation_id: DelegationId, entry: JsonValue) -> None:
         now = time.time()
@@ -118,7 +118,7 @@ class CPDelegations:
             results = [r for r in partial.get('results') or [] if r.get('task_index') != entry.get('task_index')]
             results.append(entry)
             row.update(result_json=json.dumps({'results': results, 'partial': True}), updated_at=now)
-        self._transaction.run(reduce, write=True)
+        self._ledger_transaction.run(reduce, write=True)
 
     def recover_abandoned_delegations(self, *, recoveries: Sequence[DelegationRecovery],
             subagent_recoveries: Sequence[SubagentRecovery] = (), limits: SubagentLimits | None = None) -> int:
@@ -133,7 +133,7 @@ class CPDelegations:
                         event_json=json.dumps(recovery.event), result_json=json.dumps(recovery.result), delivery_state=recovery.delivery)
                     count += 1
             return count
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def prune_delegation_ledger(self) -> None:
         now = time.time()
@@ -153,14 +153,14 @@ class CPDelegations:
             pendings = sorted((r for r in candidates if r['state'] != 'running' and r['delivery_state'] == 'pending'), key=lambda r: r['updated_at'])
             deleted = {r['delegation_id'] for r in pendings[:max(0, len(pendings)-DELEGATION_MAX_DURABLE_PENDING)]}
             candidates[:] = [r for r in candidates if r['delegation_id'] not in deleted]
-        self._transaction.run(reduce, write=True)
+        self._ledger_transaction.run(reduce, write=True)
 
     def take_replayable_completions(self) -> tuple[PendingCompletion, ...]:
         now = time.time()
-        return self._transaction.run(lambda s: replay(sorted((r for r in rows(s) if pending(r)), key=replay_order), now), write=True)
+        return self._ledger_transaction.run(lambda s: replay(sorted((r for r in rows(s) if pending(r)), key=replay_order), now), write=True)
 
     def has_replayable_completions(self) -> bool:
-        return self._transaction.run(lambda s: any(pending(r) for r in rows(s)), write=False)
+        return self._ledger_transaction.run(lambda s: any(pending(r) for r in rows(s)), write=False)
 
     def sweep_orphaned_completions(self, *, now: float, exclude_ids: frozenset[DelegationId] = frozenset(),
             dead_owners: frozenset[RecordedOwner], lost_ids: frozenset[DelegationId] = frozenset()) -> tuple[PendingCompletion, ...]:
@@ -174,21 +174,21 @@ class CPDelegations:
                 else:
                     candidates.append(row)
             return replay(candidates, now)
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def list_orphan_completion_offers(self, *, now: float, exclude_ids: frozenset[DelegationId] = frozenset(),
             dead_owners: frozenset[RecordedOwner], lost_ids: frozenset[DelegationId] = frozenset()) -> tuple[PendingCompletion, ...]:
-        return self._transaction.run(lambda s: tuple(offer(r) for r in sorted(rows(s), key=replay_order)
+        return self._ledger_transaction.run(lambda s: tuple(offer(r) for r in sorted(rows(s), key=replay_order)
             if orphan(r, now) and eligible(r, exclude_ids, dead_owners, lost_ids)
             and (r['delivery_attempts'] or 0) < DELEGATION_MAX_DELIVERY_ATTEMPTS
             and not _past_replay_age(now, r['completed_at'], r['dispatched_at'])), write=False)
 
     def list_orphan_completion_owners(self, *, now: float) -> frozenset[RecordedOwner]:
-        return self._transaction.run(lambda s: frozenset(RecordedOwner(pid=r['owner_pid'], started_at=r['owner_started_at'])
+        return self._ledger_transaction.run(lambda s: frozenset(RecordedOwner(pid=r['owner_pid'], started_at=r['owner_started_at'])
             for r in rows(s) if orphan(r, now)), write=False)
 
     def list_orphan_completions(self, *, now: float) -> tuple[OrphanCompletion, ...]:
-        return self._transaction.run(lambda s: tuple(OrphanCompletion(delegation_id=DelegationId(r['delegation_id']),
+        return self._ledger_transaction.run(lambda s: tuple(OrphanCompletion(delegation_id=DelegationId(r['delegation_id']),
             owner=RecordedOwner(pid=r['owner_pid'], started_at=r['owner_started_at']), updated_at=r['updated_at'])
             for r in sorted(rows(s), key=replay_order) if orphan(r, now)), write=False)
 
@@ -200,7 +200,7 @@ class CPDelegations:
                 return False
             row.update(delivery_state='delivered', delivered_at=now, updated_at=now)
             return True
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def claim_delivery(self, *, delegation_id: DelegationId, claim_id: str) -> bool:
         now = time.time()
@@ -213,7 +213,7 @@ class CPDelegations:
                 return False
             row.update(delivery_claim=claim_id, delivery_claimed_at=now, delivery_attempts=row['delivery_attempts']+1, updated_at=now)
             return True
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def _settle_delivery(self, did: str, claim: str, action: str) -> bool:
         now = time.time()
@@ -231,7 +231,7 @@ class CPDelegations:
                 row['delivery_attempts'] = max(0, row['delivery_attempts']-1)
             clear_claim(row, now, delivery)
             return True
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def release_delivery(self, *, delegation_id: DelegationId, claim_id: str) -> bool:
         return self._settle_delivery(delegation_id, claim_id, 'release')
@@ -259,7 +259,7 @@ class CPDelegations:
             row.update(delivery_state='pending', delivered_at=None, updated_at=now)
             offered = replay([row], now)
             return offered[0] if offered else None
-        return self._transaction.run(reduce, write=True)
+        return self._ledger_transaction.run(reduce, write=True)
 
     def get_admitted_completion(self, *, delegation_id: DelegationId) -> PendingCompletion | None:
         now = time.time()
@@ -270,12 +270,12 @@ class CPDelegations:
                     or _past_replay_age(now, row['completed_at'], row['dispatched_at'])):
                 return None
             return offer(row)
-        return self._transaction.run(reduce, write=False)
+        return self._ledger_transaction.run(reduce, write=False)
 
     def delete_unscheduled_delegation(self, *, delegation_id: DelegationId) -> None:
         def reduce(state):
             rows(state)[:] = [r for r in rows(state) if r['delegation_id'] != delegation_id]
-        self._transaction.run(reduce, write=True)
+        self._ledger_transaction.run(reduce, write=True)
 
     def get_delegation(self, *, delegation_id: DelegationId) -> DelegationRecord | None:
         def reduce(state):
@@ -287,7 +287,7 @@ class CPDelegations:
                 result=json.loads(row['result_json']) if row['result_json'] else None,
                 delivery_state=DeliveryState(row['delivery_state']), delivery_attempts=row['delivery_attempts'],
                 origin_session_id=row['origin_session_id'] or '')
-        return self._transaction.run(reduce, write=False)
+        return self._ledger_transaction.run(reduce, write=False)
 
     def list_finished_delegations(self, *, origin_ui_session_id: str = '', parent_session_id: str = '',
             limit: int = 20, now: float | None = None) -> tuple[FinishedDelegationRow, ...]:
@@ -301,10 +301,10 @@ class CPDelegations:
             return tuple(FinishedDelegationRow(delegation_id=DelegationId(r['delegation_id']), state=r['state'],
                 dispatched_at=r['dispatched_at'], completed_at=r['completed_at'], task=_json_object(r['task_json']),
                 result=_json_object(r['result_json'])) for r in (selected if limit < 0 else selected[:limit]))
-        return self._transaction.run(reduce, write=False)
+        return self._ledger_transaction.run(reduce, write=False)
 
     def list_inflight_delegations(self) -> tuple[InflightDelegation, ...]:
-        return self._transaction.run(lambda s: tuple(InflightDelegation(delegation_id=DelegationId(r['delegation_id']),
+        return self._ledger_transaction.run(lambda s: tuple(InflightDelegation(delegation_id=DelegationId(r['delegation_id']),
             origin_session=r['origin_session'], origin_ui_session_id=r['origin_ui_session_id'], parent_session_id=r['parent_session_id'],
             dispatched_at=r['dispatched_at'], owner_pid=r['owner_pid'], owner_started_at=r['owner_started_at'],
             task=json.loads(r['task_json'] or '{}'), origin_session_id=r['origin_session_id'] or '',

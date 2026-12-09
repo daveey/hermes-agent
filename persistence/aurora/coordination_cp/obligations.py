@@ -62,7 +62,7 @@ class CPObligations:
     """Complete delivery-obligation facet, composed into CPCoordination later."""
 
     def __init__(self, transaction: ProfileTransaction) -> None:
-        self._transaction = transaction
+        self._gateway_transaction = transaction
 
     def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str,
                                    thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
@@ -80,7 +80,7 @@ class CPObligations:
                 discard = {r['obligation_id'] for r in ordered[:len(rows)-OBLIGATION_MAX_ROWS]}
                 rows = [r for r in rows if r['obligation_id'] not in discard]
             state.gateway['obligations'] = rows
-        self._transaction.run(reduce, write=True)
+        self._gateway_transaction.run(reduce, write=True)
 
     def record_crash_left_reply(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str,
                                 thread_id: Optional[str], content: str, since: float,
@@ -92,7 +92,7 @@ class CPObligations:
             if not any(r['obligation_id'] == obligation_id or (r['session_key'] == session_key
                        and r['content'] == content and r['created_at'] >= since) for r in rows):
                 rows.append(dict(new))
-        self._transaction.run(reduce, write=True)
+        self._gateway_transaction.run(reduce, write=True)
 
     def _update_state(self, obligation_id: str, state: str, error: str = '') -> None:
         now = time.time()
@@ -100,7 +100,7 @@ class CPObligations:
             for row in _rows(snapshot):
                 if row['obligation_id'] == obligation_id:
                     row.update(state=state, updated_at=now, last_error=error[:500] if error else None)
-        self._transaction.run(reduce, write=True)
+        self._gateway_transaction.run(reduce, write=True)
 
     def mark_obligation_attempting(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, 'attempting')
@@ -122,7 +122,7 @@ class CPObligations:
             row.update(state='failed', attempts=max(0, row['attempts']-1), updated_at=now,
                        last_error=error[:500] if error else None)
             return True
-        return self._transaction.run(reduce, write=True)
+        return self._gateway_transaction.run(reduce, write=True)
 
     def sweep_recoverable_obligations(self, *, now: Optional[float] = None,
                                       deliverable_platforms: Optional[frozenset[str]] = None,
@@ -157,7 +157,7 @@ class CPObligations:
                            updated_at=now, adapter_profile='default' if row['adapter_profile'] is None else row['adapter_profile'],
                            state='attempting', last_error=None if flood else row['last_error'])
             return tuple(claimed)
-        return self._transaction.run(reduce, write=True)
+        return self._gateway_transaction.run(reduce, write=True)
 
     def sweep_failed_obligations_for_runtime(self, platform: str, *, now: Optional[float] = None,
                                              profile: Optional[str] = None, owner: OwnerStamp,
@@ -183,18 +183,18 @@ class CPObligations:
                 claimed.append(_claim(row, runtime=True, flood=is_flood_error(row['last_error'])))
                 row.update(state='attempting', attempts=row['attempts']+1, updated_at=now, last_error=None)
             return tuple(claimed)
-        return self._transaction.run(reduce, write=True)
+        return self._gateway_transaction.run(reduce, write=True)
 
     def list_owned_failed_obligations(self, *, owner: OwnerStamp) -> tuple[FailedObligationRow, ...]:
         if owner.started_at is None:
             return ()
-        return self._transaction.run(lambda state: tuple(FailedObligationRow(
+        return self._gateway_transaction.run(lambda state: tuple(FailedObligationRow(
             platform=r['platform'], adapter_profile=r['adapter_profile'], updated_at=r['updated_at'],
             last_error=r['last_error'], attempts=r['attempts'], created_at=r['created_at'])
             for r in _rows(state) if r['state'] == 'failed' and _stamped(r, owner)), write=False)
 
     def list_obligation_owners(self) -> frozenset[RecordedOwner]:
-        return self._transaction.run(lambda state: frozenset(RecordedOwner(r['owner_pid'], r['owner_started_at'])
+        return self._gateway_transaction.run(lambda state: frozenset(RecordedOwner(r['owner_pid'], r['owner_started_at'])
             for r in _rows(state) if r['state'] in ('pending', 'attempting', 'failed')), write=False)
 
     def list_runtime_retry_candidates(self, platform: str, *, profile: Optional[str] = None,
@@ -202,7 +202,7 @@ class CPObligations:
         if owner.started_at is None:
             return ()
         expected_profile = _profile(profile)
-        return self._transaction.run(lambda state: tuple(RetryCandidate(
+        return self._gateway_transaction.run(lambda state: tuple(RetryCandidate(
             obligation_id=r['obligation_id'], updated_at=r['updated_at'], last_error=r['last_error'], attempts=r['attempts'])
             for r in _rows(state) if r['state'] == 'failed' and r['platform'] == platform
             and r['adapter_profile'] == expected_profile and _stamped(r, owner)), write=False)
