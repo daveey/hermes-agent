@@ -726,7 +726,7 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     steer was injected; never raises. Own comments (``_persisted_identity``) are skipped."""
     global _comment_poll_last_attempt
     if kanban_aurora_tools.aurora_tools_enabled():
-        return False
+        return kanban_aurora_tools.inject_worker_comments(agent)
     # Operator notes address the dispatcher-owned worker; a delegate_task child sharing
     # this process must neither receive them nor advance the shared watermark (#112817).
     tid = os.environ.get("HERMES_KANBAN_TASK") if _is_dispatcher_owned_worker() else None

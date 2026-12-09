@@ -104,7 +104,7 @@ def aurora_server():
                 return self._send(200, {
                     "card": card,
                     "dependencies": [pre for wait, pre in state.dependencies if wait == parts[2]],
-                    "runs": [],
+                    "runs": getattr(state, "runs", []),
                     "comments": [c for cid, c in state.comments if cid == parts[2]],
                     "events": [],
                 })
@@ -582,6 +582,57 @@ def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server
     assert kt.register_current_worker_from_env() is True
     assert kt.heartbeat_current_worker_from_env() is False
     assert kt.inject_new_comments_from_env(object()) is False
+
+
+def test_aurora_comment_reaches_next_worker_request(aurora_server, monkeypatch, no_sqlite):
+    """CP-only worker binding, real HTTP read, real steer queue and next-request projection."""
+    from copy import deepcopy
+
+    from agent.activity_tracking import ActivityTrackingMixin
+    from agent.interrupt_control import InterruptControlMixin
+    from agent.turn_iteration_prep import _inject_steer_after_newest_tool_result
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_AURORA_KANBAN", "1")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", aurora_server.url)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_CARD_ID", "t_aaa")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_RUN_ID", aurora_server.run_id)
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_LEASE_TOKEN", aurora_server.lease_token)
+    aurora_server.cards["t_aaa"]["current_run_started_at"] = "2026-12-09T09:00:00+00:00"
+    aurora_server.runs = [{"id": aurora_server.run_id, "worker_id": "pool-worker", "started_at": "2026-12-09T09:00:00+00:00"}]
+    # Posted after claim but before the first activity poll: not in the startup prompt.
+    aurora_server.comments = [("t_aaa", {
+        "id": 1, "author": "default", "author_kind": "agent", "body": "pre-run history",
+        "created_at": "2026-12-09T08:59:00+00:00",
+    }), ("t_aaa", {
+        "id": 2, "author": "default", "author_kind": "agent", "body": "MIDRUN-ACK use v2",
+        "created_at": "2026-12-09T09:00:01+00:00",
+    })]
+
+    class Worker(ActivityTrackingMixin, InterruptControlMixin):
+        def _persist_session_activity_if_due(self):
+            pass
+
+    worker = Worker()
+    messages = [
+        {"role": "system", "content": "fixed system prompt"},
+        {"role": "user", "content": "work the card"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "tc1", "function": {"name": "terminal", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "tc1", "content": "unchanged output"},
+    ]
+    prefix = deepcopy(messages)
+    worker._touch_activity("tool complete")
+    worker._aurora_comment_thread.join(timeout=5)
+    assert not worker._aurora_comment_thread.is_alive()
+    note = worker._drain_pending_steer()
+    assert note and "MIDRUN-ACK use v2" in note
+    assert "pre-run history" not in note
+    _inject_steer_after_newest_tool_result(worker, messages, note)
+    assert messages[:-1] == prefix
+    assert messages[-1]["role"] == "user" and "MIDRUN-ACK use v2" in messages[-1]["content"]
+    assert worker._drain_pending_steer() is None
+    assert kt.inject_new_comments_from_env(worker) is False
+    assert not list(no_sqlite.rglob("kanban.db"))
 
 
 def test_explicit_aurora_flag_without_url_never_falls_back(monkeypatch, no_sqlite):

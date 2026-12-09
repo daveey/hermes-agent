@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import threading
+import time
 from typing import Any, Callable, Mapping, Optional
 
 from agent.delegation_context import is_dispatcher_owned_worker_context
@@ -57,6 +58,8 @@ _NON_DAG_MUTATING_WORKER_ROLES = frozenset({"", "worker", "builder"})
 _WORKER_CARD_ROLE_CACHE: dict[tuple[str, str], str] = {}
 _WORKER_CARD_ROLE_CACHE_MAX = 64
 _ROLE_LOOKUP_STATE = threading.local()
+_OWN_COMMENT_IDS: dict[tuple[str, str], set[int]] = {}
+_COMMENT_POLL_LOCK = threading.Lock()
 WORKER_CANNOT_MUTATE_DAG_ERROR = (
     "worker_cannot_mutate_dag: builder workers own their assigned card end-to-end and cannot "
     "create review/prerequisite cards or add dependency edges. Deliver in-card, or call "
@@ -376,8 +379,110 @@ def _tool_comment(a: dict[str, Any], *, cli: Any, tid: str, actor: str, **_kw: A
         return _err("task_id is required: discover task ids with kanban_list, or pass an explicit task_id.")
     if not body:
         return _err("body is required")
-    res = cli.comment(tid, body, author=actor)
+    with _COMMENT_POLL_LOCK:
+        res = cli.comment(tid, body, author=actor)
+        env = _kw.get("env", os.environ)
+        run_id, _ = _lease_creds(tid, _env_task_id(env), env)
+        if run_id:
+            # Do not let polling observe our committed comment before its POST
+            # response records the ID. Same-profile operator notes still qualify.
+            if len(_OWN_COMMENT_IDS) >= 64 and (tid, run_id) not in _OWN_COMMENT_IDS:
+                _OWN_COMMENT_IDS.pop(next(iter(_OWN_COMMENT_IDS)))
+            _OWN_COMMENT_IDS.setdefault((tid, run_id), set()).add(res["comment"]["id"])
     return json.dumps({"ok": True, "source": "aurora", "task_id": tid, **(res if isinstance(res, dict) else {})})
+
+
+def inject_worker_comments(agent: Any) -> bool:
+    """Poll ordinary Aurora comments into the existing append-only steer channel.
+
+    State belongs to the receiving agent and exact CP/card/run, not a delegate or
+    another run. Failed reads/delivery retain the cursor; attempts stay throttled.
+    Explicit directives already have a daemon delivery/ACK path, so omit mirrors.
+    """
+    # Activity heartbeats and tool completion can race in different threads.
+    # Never block progress behind an in-flight poll or queue the same note twice.
+    if not _COMMENT_POLL_LOCK.acquire(blocking=False):
+        return False
+    try:
+        return _poll_worker_comments(agent)
+    finally:
+        _COMMENT_POLL_LOCK.release()
+
+
+def schedule_worker_comments(agent: Any) -> None:
+    """Keep CP I/O off activity/stream callbacks; steer() is a thread-safe queue."""
+    from agent.memory_provider import spawn_context_thread
+
+    if not _env_task_id(os.environ) or not callable(getattr(agent, "steer", None)):
+        return
+    if not _COMMENT_POLL_LOCK.acquire(blocking=False):
+        return
+    now = time.monotonic()
+    if now < getattr(agent, "_aurora_comment_next_poll", 0.0):
+        _COMMENT_POLL_LOCK.release()
+        return
+    agent._aurora_comment_next_poll = now + 6.0
+
+    def poll():
+        try:
+            _poll_worker_comments(agent)
+        finally:
+            _COMMENT_POLL_LOCK.release()
+
+    try:
+        agent._aurora_comment_thread = spawn_context_thread(target=poll, daemon=True, name="aurora-comment-steer")
+        agent._aurora_comment_thread.start()
+    except RuntimeError:
+        _COMMENT_POLL_LOCK.release()
+        logger.debug("Aurora comment poll thread unavailable", exc_info=True)
+
+
+def _poll_worker_comments(agent: Any) -> bool:
+    tid = _env_task_id(os.environ)
+    run_id, lease = _lease_creds(tid, tid, os.environ)
+    if not (tid and run_id and lease and callable(getattr(agent, "steer", None))):
+        return False
+    url = control_plane.configured_url()
+    key = (url, tid, run_id)
+    now = time.monotonic()
+    old_key, attempted, seen = getattr(agent, "_aurora_comment_poll", (None, 0.0, 0))
+    if old_key != key:
+        attempted, seen = 0.0, 0
+    if old_key == key and now - attempted < 6.0:
+        return False
+    agent._aurora_comment_poll = (key, now, seen)
+    try:
+        cli = ControlPlaneClient(url, token=control_plane.configured_token(), timeout=2.0)
+        detail = cli.get_card_detail(tid)
+        card = detail["card"]
+        if card["id"] != tid or card["current_run_id"] != run_id or card["status"] != "running":
+            return False
+        run = next((r for r in detail["runs"] if r["id"] == run_id), None)
+        if run is None:
+            return False
+        rows = [c for c in detail["comments"] if c["id"] > seen]
+        fresh = _operator_comments(rows, run, _OWN_COMMENT_IDS.get((tid, run_id), set()))
+        if fresh:
+            note = ("New notes on your kanban task (delivered mid-run). "
+                    "Take them into account for the work you're doing right now:\n"
+                    + "\n".join(f"- {c['author']}: {c['body'].strip()}" for c in fresh))
+            if not agent.steer(note):
+                return False
+        agent._aurora_comment_poll = (key, now, max((c["id"] for c in rows), default=seen))
+        return bool(fresh)
+    except (ControlPlaneError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+        logger.debug("Aurora comment steer unavailable", exc_info=True)
+        return False
+
+
+def _operator_comments(rows: list[dict], run: dict, own_ids: set[int]) -> list[dict]:
+    started = datetime.fromisoformat(run["started_at"])
+    own_worker = f"worker:{run['worker_id']}"
+    return [c for c in rows
+            if c["id"] not in own_ids and c["author"] != own_worker
+            and c.get("author_kind") != "system"
+            and c["body"].strip() and not c["body"].startswith("[directive #")
+            and datetime.fromisoformat(c["created_at"]) > started]
 
 
 def _tool_complete(
