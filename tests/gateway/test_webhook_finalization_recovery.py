@@ -172,3 +172,56 @@ async def test_duplicate_request_finalizes_settled_webhook_without_reexecution()
         assert authority.persistence.sessions.get(row["target_session_id"]).end_reason == "webhook_complete"
         assert scheduled == []
         assert len(raw_holder(authority.persistence)._read_all("SELECT * FROM session_admissions")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stage",
+    ["unfinalized_webhook_admissions", "get", "logical_owner", "physical_target", "finalize_webhook"],
+)
+async def test_recover_webhook_finalizations_keeps_event_loop_responsive(monkeypatch, stage):
+    import threading
+    from gateway.platforms import webhook_ingress
+    from gateway.session_authority import initialize_session_authority
+
+    async with settled_before_finalizer() as (_client, _body, _headers, runner, authority, row):
+        restarted = await initialize_session_authority(
+            runner,
+            profile_id=authority.profile_id,
+            instance_id="replacement-owner",
+            persistence=authority.persistence,
+        )
+        owner_thread = threading.get_ident()
+        entered, release, control = threading.Event(), threading.Event(), threading.Event()
+        observed = []
+
+        if stage == "finalize_webhook":
+            target, attr = webhook_ingress, "finalize_webhook"
+        elif stage in {"logical_owner", "physical_target"}:
+            target, attr = restarted, stage
+        else:
+            target, attr = restarted.persistence.admissions, stage
+        original = getattr(target, attr)
+
+        def stalled(*args, **kwargs):
+            observed.append(threading.get_ident())
+            if not entered.is_set():
+                entered.set()
+                release.wait(3)
+            return original(*args, **kwargs)
+
+        async def control_task():
+            await asyncio.to_thread(entered.wait, 5)
+            control.set()
+            release.set()
+
+        monkeypatch.setattr(target, attr, stalled)
+        heartbeat = asyncio.create_task(control_task())
+        try:
+            results = await webhook_ingress.recover_webhook_finalizations(restarted)
+            assert results == {row["target_session_id"]: "finalized"}
+            assert control.is_set(), f"{stage} blocked the event loop"
+            assert observed and all(tid != owner_thread for tid in observed)
+        finally:
+            release.set()
+            await heartbeat

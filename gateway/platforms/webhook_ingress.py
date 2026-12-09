@@ -298,29 +298,37 @@ def finalize_webhook(authority, receipt):
         generation=receipt.execution_generation, admission_epoch=receipt.authority_epoch, reason='webhook_complete')
 
 
+def _resolve_webhook_recovery_target(authority, sid, route):
+    """Resolve a webhook admission's routing entry and physical target off the owner loop."""
+    from gateway.session_contract import SessionRef
+    entry = authority.runner.session_store.lookup_by_session_key(route)
+    if entry is None or authority.logical_owner(entry.session_id) != sid:
+        raise AuthorityRefusal('admission_conflict')
+    target = authority.physical_target(SessionRef(authority.profile_id, sid))
+    return entry, target
+
+
 async def recover_webhook_finalizations(authority):
     """Close settled original webhooks only after current route authorization succeeds."""
     from gateway.session_envelope import check_native_route
-    from gateway.session_contract import SessionRef
 
     admissions = authority_store(authority).admissions
     results = {}
-    for admission_id in admissions.unfinalized_webhook_admissions():
-        record = admissions.get(admission_id=admission_id)
+    for admission_id in await asyncio.to_thread(admissions.unfinalized_webhook_admissions):
+        record = await asyncio.to_thread(admissions.get, admission_id=admission_id)
         if record is None:
             continue
         row = asdict(record)
         sid = row['target_session_id']
         try:
             envelope = row['payload']['native_text_v1']
-            entry = authority.runner.session_store.lookup_by_session_key(envelope['route'])
-            if entry is None or authority.logical_owner(entry.session_id) != sid:
-                raise AuthorityRefusal('admission_conflict')
+            entry, target = await asyncio.to_thread(
+                _resolve_webhook_recovery_target, authority, sid, envelope['route']
+            )
             adapter = authority.runner._adapter_for_source(entry.origin) if entry.origin is not None else None
-            target = authority.physical_target(SessionRef(authority.profile_id, sid))
             await check_native_route(authority.runner, row['payload'], target, entry.origin, adapter)
-            results[sid] = 'finalized' if finalize_webhook(
-                authority, authority._receipt(row)) else 'unchanged'
+            finalized = await asyncio.to_thread(finalize_webhook, authority, authority._receipt(row))
+            results[sid] = 'finalized' if finalized else 'unchanged'
         except (KeyError, AuthorityRefusal):
             results[sid] = 'unavailable'
     return results
