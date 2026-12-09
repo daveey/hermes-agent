@@ -299,6 +299,27 @@ class TestBuildSkillsSystemPrompt:
 
 
 
+    def test_names_only_index_preserves_catalog_and_config_cache(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skill = tmp_path / "skills" / "tools" / "sample"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: sample\ndescription: Specialized sample workflow\n---\nFull instructions\n")
+        config = tmp_path / "config.yaml"
+        config.write_text("skills:\n  index_mode: names_only\n")
+        compact = build_skills_system_prompt()
+        assert "sample" in compact
+        assert "Specialized sample workflow" not in compact
+        assert "skills_list" in compact
+        config.write_text("skills:\n  index_mode: descriptions\n")
+        full = build_skills_system_prompt()
+        assert "Specialized sample workflow" in full
+        config.write_text("skills:\n  index_mode: names_only\n")
+        assert build_skills_system_prompt() == compact
+        # Index mode changes neither discovery descriptions nor the loadable content.
+        from tools.skills_tool import skill_view, skills_list
+        assert "Specialized sample workflow" in skills_list()
+        assert "Full instructions" in skill_view("sample", preprocess=False)
+
     def test_excludes_disabled_skills(self, monkeypatch, tmp_path):
         """Skills in the user's disabled list should not appear in the system prompt."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))

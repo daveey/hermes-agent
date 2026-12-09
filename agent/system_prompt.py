@@ -406,13 +406,17 @@ def _skills_prompt(agent: Any) -> str:
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
     from tools import schemas as tool_schemas
-    avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
+    names = agent.valid_tool_names
+    if "tool_call" in names:
+        from agent.tool_executor import _tool_search_scoped_names
+        names = names | _tool_search_scoped_names(agent)
+    avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in names} - {None, ""}
     try:
         from agent.coding_context import coding_compact_skill_categories
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
     except Exception:
         _compact_cats = frozenset()
-    return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
+    return _pb.build_skills_system_prompt(available_tools=names, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent))
 
 

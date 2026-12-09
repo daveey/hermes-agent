@@ -949,6 +949,7 @@ The system prompt lists every skill as `name: description`, and that description
 ```yaml
 skills:
   index_desc_limit: 200   # default: 60; accepted range 60–1024
+  index_mode: descriptions  # or names_only: list every skill name without descriptions
 ```
 
 Longer rows cost prompt tokens on every session (about one token per four extra characters, per skill whose description is longer than 60). `skill_manage`, `/learn` and the curator use the same width, so the agent may write descriptions up to it. Bundled skills still follow the 60-character authoring standard. Applies to new sessions; profile-scoped.

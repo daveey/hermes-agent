@@ -40,6 +40,18 @@ def _make_agent(**overrides):
     return SimpleNamespace(**base)
 
 
+def test_skill_guidance_keeps_only_session_reachable_deferred_capabilities(monkeypatch):
+    from agent.system_prompt import _skills_prompt
+    agent = _make_agent(valid_tool_names={"skill_view", "skills_list", "tool_call"})
+    monkeypatch.setattr("agent.tool_executor._tool_search_scoped_names", lambda _agent: frozenset({"web_search"}))
+    with patch("agent.prompt_builder.build_skills_system_prompt", return_value="index") as build:
+        assert _skills_prompt(agent) == "index"
+    names = build.call_args.kwargs["available_tools"]
+    assert "web_search" in names
+    assert "terminal" not in names
+    assert agent.valid_tool_names == {"skill_view", "skills_list", "tool_call"}
+
+
 def _captured_context_cwd(agent):
     """The cwd build_system_prompt_parts hands to build_context_files_prompt."""
     captured = {}
