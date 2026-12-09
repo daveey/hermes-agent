@@ -208,6 +208,45 @@ class AuroraKanbanError(ControlPlaneError):
         super().__init__(message, status=status, detail=detail)
 
 
+def _board_page(payload: Mapping[str, Any], after: str | None) -> tuple[list[dict[str, Any]], str | None]:
+    """Reject unsupported, partial or nonadvancing cursor replies, not a plausible subset."""
+    page = payload.get("cards")
+    more = payload.get("has_more")
+    if not isinstance(page, list) or len(page) > 500 or type(more) is not bool:
+        raise AuroraKanbanError(503, "Aurora board keyset pagination unavailable or malformed")
+    previous = after or ""
+    for card in page:
+        ident = card.get("id") if isinstance(card, dict) else None
+        if not isinstance(ident, str) or ident <= previous:
+            raise AuroraKanbanError(503, "Aurora board page is not strictly ID ordered")
+        previous = ident
+    cursor = payload.get("next_cursor", object())
+    if more:
+        if not page or cursor != previous:
+            raise AuroraKanbanError(503, "Aurora board continuation does not match the page")
+    elif cursor is not None:
+        raise AuroraKanbanError(503, "Aurora board terminal page has a continuation")
+    return page, previous if more else None
+
+
+def get_board_snapshot(*, board: str | None = None) -> list[dict[str, Any]] | None:
+    """Raw dashboard card inventory, or None for a locally owned database.
+
+    Selection shares the SQLite ownership fence, including explicit DB pins
+    and hardlink/symlink aliases. No database is opened here. The inventory is
+    a bounded live keyset traversal, not a cross-request transactional snapshot.
+    Remote refusal/unsupported cursors raise; they never authorize local fallback.
+    """
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import _paths_refer_to_same_db
+
+    if not is_enabled() or not _paths_refer_to_same_db(
+        kanban_db.kanban_db_path(board=board), kanban_db.kanban_home() / "kanban.db",
+    ):
+        return None
+    return AuroraKanbanClient().list_board_cards()
+
+
 _ENV_FILE_CACHE = aurora_env._ENV_FILE_CACHE
 _load_aurora_env_file = aurora_env.load_aurora_env_file
 _pytest_live_aurora_blocked = _pytest_guard.pytest_live_aurora_blocked
@@ -480,6 +519,26 @@ class AuroraKanbanClient(_BaseAuroraClient):
             return decode_json_bytes(_fetch_bytes())
         raw = _CARD_LIST_CACHE.get_or_fetch(cache_key, _fetch_bytes, ttl_s=_KANBAN_READ_CACHE_TTL_S)
         return decode_json_bytes(raw)
+
+    def list_board_cards(self) -> list[dict[str, Any]]:
+        """Read a bounded live ID-keyset traversal, never independent OFFSET pages.
+
+        Continuously present cards are not skipped by deletion/status/priority
+        changes. This is not a cross-request MVCC snapshot: insertions behind
+        the cursor may appear only on the next dashboard refresh.
+        """
+        cards: list[dict[str, Any]] = []
+        after: str | None = None
+        for _ in range(200):
+            payload = self._request("GET", "/v1/cards", query={
+                "order": "id_asc", "include_terminal": True, "limit": 500, "after": after,
+            })
+            page, cursor = _board_page(payload, after)
+            cards.extend(page)
+            if cursor is None:
+                return cards
+            after = cursor
+        raise AuroraKanbanError(503, "Aurora board exceeds the dashboard read budget")
 
     def get_card(self, card_id: str) -> dict[str, Any]:
         cid = str(card_id)

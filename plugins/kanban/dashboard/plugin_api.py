@@ -13,6 +13,7 @@ import asyncio
 import importlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -304,7 +305,8 @@ def get_board(
     include_archived: bool = Query(False),
     board: Optional[str] = _BOARD_Q,
     workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
-    current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key")):
+    current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
+    done_limit: int = 80):
     """Full board grouped by status column; omitting ``board`` uses the active board
     (``HERMES_KANBAN_BOARD`` env → on-disk ``current`` pointer → ``default``)."""
     if (res := _aurora.try_get_board(
@@ -313,6 +315,7 @@ def get_board(
         include_archived=include_archived,
         workflow_template_id=workflow_template_id,
         current_step_key=current_step_key,
+        done_limit=done_limit,
     )) is not None:
         return res
     with _board_conn(board) as (board, conn):
@@ -358,6 +361,9 @@ def get_board(
         # into the "completed_at DESC NULLS LAST, id DESC" SQL key.
         columns["done"].sort(key=lambda d: d["id"], reverse=True)
         columns["done"].sort(key=lambda d: (d["completed_at"] is None, -(d["completed_at"] or 0)))
+        done_total = len(columns["done"])
+        if done_limit > 0:
+            columns["done"] = columns["done"][:done_limit]
 
         # Queue columns keep list_tasks' dispatch order (priority DESC, created_at ASC).
         tenants = [r["tenant"] for r in conn.execute("SELECT DISTINCT tenant FROM tasks WHERE tenant IS NOT NULL ORDER BY tenant")]
@@ -369,7 +375,11 @@ def get_board(
         # which already uses this helper.
         assignees = [entry["name"] for entry in kanban_db.known_assignees(conn)]
         return {
-            "columns": [{"name": name, "tasks": columns[name]} for name in columns], "tenants": tenants,
+            "columns": [
+                {"name": name, "tasks": tasks,
+                 **({"total": done_total, "omitted": done_total - len(tasks)} if name == "done" else {})}
+                for name, tasks in columns.items()], "tenants": tenants,
+            "done_total": done_total, "done_truncated": done_total > len(columns["done"]),
             "assignees": assignees, "latest_event_id": int(latest_event_id), "now": int(time.time())}
 
 
@@ -383,14 +393,16 @@ async def get_board_endpoint(
     board: Optional[str] = _BOARD_Q,
     workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
     current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
+    done_limit: int = Query(80, ge=0, description="Recent completed cards to return; 0 returns full done history"),
 ):
     # Resolve selection before keying so a board switch cannot join an older read.
     return await _read_board(
         tenant=tenant,
         include_archived=include_archived,
-        board=board or kanban_db.get_current_board(),
+        board=board or (None if os.environ.get("HERMES_KANBAN_DB") else kanban_db.get_current_board()),
         workflow_template_id=workflow_template_id,
         current_step_key=current_step_key,
+        done_limit=done_limit,
     )
 
 

@@ -12,11 +12,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 
 from hermes_cli import aurora_kanban as ak
+from hermes_cli.aurora_kanban import get_board_snapshot
 from hermes_cli import kanban_db, kanban_workflow
 from hermes_cli.aurora_kanban_common import parse_iso_epoch_ms, parse_iso_epoch_s
 from hermes_cli.aurora_read_cache import poller_reads
@@ -26,13 +27,6 @@ from hermes_cli.swr_cache import SWRCache
 
 log = logging.getLogger("plugins.kanban.dashboard.plugin_api")
 
-_AURORA_BOARD_SWR_CACHE = SWRCache(
-    fresh_ttl_s=10.0,
-    stale_ttl_s=300.0,
-    max_entries=64,
-    should_cache=lambda v: isinstance(v, dict),
-    name="kanban_aurora_board",
-)
 _AURORA_BOARDS_SWR_CACHE = SWRCache(
     fresh_ttl_s=10.0,
     stale_ttl_s=300.0,
@@ -50,7 +44,6 @@ _AURORA_STATS_SWR_CACHE = SWRCache(
 
 
 def invalidate_aurora_read_caches() -> None:
-    _AURORA_BOARD_SWR_CACHE.invalidate()
     _AURORA_BOARDS_SWR_CACHE.invalidate()
     _AURORA_STATS_SWR_CACHE.invalidate()
 
@@ -119,16 +112,15 @@ def _matches_workflow_filters(
     workflow_template_id: Optional[str],
     current_step_key: Optional[str],
 ) -> bool:
-    if not workflow_template_id and not current_step_key:
-        return True
-    meta = card.get("metadata") if isinstance(card.get("metadata"), Mapping) else {}
-    if workflow_template_id:
-        wf = card.get("workflow_template_id") or meta.get("workflow_template_id")
-        if str(wf or "") != workflow_template_id:
+    raw_meta = card.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+    if workflow_template_id is not None:
+        wf = card.get("workflow_template_id", meta.get("workflow_template_id"))
+        if wf != workflow_template_id:
             return False
-    if current_step_key:
-        step = card.get("current_step_key") or meta.get("current_step_key")
-        if str(step or "") != current_step_key:
+    if current_step_key is not None:
+        step = card.get("current_step_key", meta.get("current_step_key"))
+        if step != current_step_key:
             return False
     return True
 
@@ -138,8 +130,8 @@ def _empty_counts() -> dict[str, int]:
 
 
 def translate_board(
-    cards: list[Mapping[str, Any]],
-    lanes: list[Mapping[str, Any]] | None = None,
+    cards: Sequence[Mapping[str, Any]],
+    lanes: Sequence[Mapping[str, Any]] | None = None,
     *,
     board: str = "default",
     tenant: Optional[str] = None,
@@ -169,7 +161,10 @@ def translate_board(
         if board_norm != "default" and raw_lane != board_norm:
             continue
         raw_tenant = raw.get("tenant") or raw_lane
-        if tenant and raw_tenant != tenant:
+        tenants_set.add(str(raw_tenant))
+        if raw.get("assignee") and raw.get("status") not in ("archived", "cancelled"):
+            assignees_set.add(str(raw["assignee"]))
+        if tenant is not None and raw_tenant != tenant:
             continue
         if not _matches_workflow_filters(raw, workflow_template_id, current_step_key):
             continue
@@ -182,12 +177,13 @@ def translate_board(
             bucket = status if status in columns else "todo"
 
         item = ak.translate_card(raw, now_s=now)
+        if status == "cancelled":
+            item["status"] = "archived"
+            item["aurora_status"] = status
         columns[bucket].append(item)
-        if item.get("tenant"):
-            tenants_set.add(str(item["tenant"]))
-        if item.get("assignee"):
-            assignees_set.add(str(item["assignee"]))
 
+    for tasks in columns.values():
+        tasks.sort(key=lambda d: (-d["priority"], d["created_at"] or 0, d["id"]))
     columns["done"].sort(key=lambda d: d["id"], reverse=True)
     columns["done"].sort(key=lambda d: (d["completed_at"] is None, -(d["completed_at"] or 0)))
     done_total = len(columns["done"])
@@ -209,6 +205,8 @@ def translate_board(
         "latest_event_id": 0,
         "now": now,
         "source": "aurora",
+        "done_total": done_total,
+        "done_truncated": done_total > len(columns["done"]),
     }
     if lanes is not None:
         out["lanes"] = list(lanes)
@@ -274,42 +272,25 @@ def try_get_board(
     current_step_key: Optional[str],
     done_limit: int = 80,
 ) -> Optional[dict[str, Any]]:
-    def _run(cli: ak.AuroraKanbanClient) -> dict[str, Any]:
-        lane = _lane_filter(board)
-        with poller_reads():
-            open_cards = cli.list_cards(lane=lane, tenant=tenant, include_terminal=False, limit=500)
-            done_cards = cli.list_cards(
-                status="done", lane=lane, tenant=tenant, include_terminal=True, limit=max(80, int(done_limit)),
-            )
-            extra = (
-                cli.list_cards(status="archived", lane=lane, tenant=tenant, include_terminal=True, limit=200)
-                if include_archived
-                else []
-            )
-            lanes = cli.list_lanes()
+    # A completed scan is never replayed as a successful read after a remote
+    # failure. HTTP coalescing still joins concurrent identical requests.
+    try:
+        cards = get_board_snapshot(board=board)
+        if cards is None:
+            return None
         return translate_board(
-            [*open_cards, *done_cards, *extra],
-            lanes,
-            board=board or "default",
+            cards,
+            ak.AuroraKanbanClient().list_lanes(),
+            board="default",
             tenant=tenant,
             include_archived=bool(include_archived),
             workflow_template_id=workflow_template_id,
             current_step_key=current_step_key,
             done_limit=int(done_limit),
         )
-
-    if not is_enabled():
+    except _AURORA_ERRORS as exc:
+        _raise_aurora_http("get_board", exc)
         return None
-    cache_key = (
-        str(get_hermes_home()),
-        board or "default",
-        tenant or "",
-        bool(include_archived),
-        workflow_template_id or "",
-        current_step_key or "",
-        int(done_limit),
-    )
-    return _AURORA_BOARD_SWR_CACHE.get_or_compute(cache_key, lambda: _call("get_board", _run))
 
 
 def try_list_boards(current: str) -> Optional[dict[str, Any]]:
