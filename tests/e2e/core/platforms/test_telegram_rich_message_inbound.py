@@ -32,6 +32,7 @@ def test_rich_message_blocks_reach_the_agent_as_text(rig) -> None:
     C.wait_reply(rig, str(uid), aid, "the rich_message DM to be answered")
     assert C.turns(rig, token) == 1
     assert rig.gw.user_rows(f"[in:{token}]") == [
+        '**User:** "Tester" (verified role: member)\n'
         f"Can't you update it? [in:{token}]\n\n• Kapazität: 1TB\n• Modell: HD103UJ"]
 
 

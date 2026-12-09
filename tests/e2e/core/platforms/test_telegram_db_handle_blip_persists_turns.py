@@ -78,8 +78,10 @@ def test_turns_on_an_agent_built_during_a_db_handle_blip_reach_state_db(tmp_path
         wait_until(lambda: len(_rows(gw.db_path)) >= 4, "both turns in state.db", timeout=15,
                    on_timeout=lambda: f"rows={_rows(gw.db_path)}\n{gw.tail()}")
         assert _rows(gw.db_path) == [
-            ("user", "question first [in:first]"), ("assistant", "first answer"),
-            ("user", "question second [in:second]"), ("assistant", "reply to second"),
+            ("user", '**User:** "Tester" (verified role: member)\nquestion first [in:first]'),
+            ("assistant", "first answer"),
+            ("user", '**User:** "Tester" (verified role: member)\nquestion second [in:second]'),
+            ("assistant", "reply to second"),
         ]
     finally:
         gw.stop()
