@@ -22,7 +22,8 @@ from tools.session_search_tool import session_search
     ("default", True, True, False), ("named", True, True, False),
 ])
 def test_member_public_recall_matches_producer_transport(tmp_path, profile, multiplexed, inferred, owned):
-    source = SessionSource(platform=Platform.DISCORD, user_id="member-id", chat_id="dm", chat_type="dm")
+    source = SessionSource(platform=Platform.DISCORD, user_id="member-id", chat_id="dm", chat_type="dm",
+                           scope_id="workspace")
     runner = SimpleNamespace(config=GatewayConfig(multiplex_profiles=multiplexed),
                              _primary_profile_name=profile, _transport_owner=lambda _: None)
     if multiplexed:
@@ -35,7 +36,7 @@ def test_member_public_recall_matches_producer_transport(tmp_path, profile, mult
     assert transport == (profile if multiplexed and not inferred else None)
     authority = for_event(runner, MessageEvent(source=source, text="recall"))
     with open_persistence(profile_scope(home=tmp_path / "store"), eager=True) as handle:
-        origin = {"platform": "discord", "user_id": "member-id", "chat_type": "dm"}
+        origin = {"platform": "discord", "user_id": "member-id", "chat_type": "dm", "scope_id": "workspace"}
         for sid, uid, stored_transport in (("mine", "member-id", transport),
                                             ("other-user", "other-id", transport),
                                             ("other-bot", "member-id", "foreign")):

@@ -62,6 +62,15 @@ def test_delivery_rewrite_cannot_promote_messaging_actor_to_native_owner(monkeyp
         assert current_sender_authority().role == "owner"
 
 
+def test_non_whatsapp_owner_ids_are_exact_not_phone_normalized():
+    runner = _runner(Platform.DISCORD, allow_owner_from=["15550001"])
+    source = _source(uid="15550001")
+    event = MessageEvent(source=source, text="hello")
+    assert for_event(runner, event).role == "owner"
+    source.user_id = "+15550001"
+    assert for_event(runner, event).role == "member"
+
+
 @pytest.mark.parametrize("platform", [Platform.WHATSAPP, Platform.WHATSAPP_CLOUD])
 def test_whatsapp_owner_requires_receiving_bridge_namespace_mapping(tmp_path, platform):
     runner = _runner(platform, allow_owner_from=["15550001"])
