@@ -3,7 +3,7 @@
 On a host with many/large profile stores the recovery's synchronous SQLite reads parked the
 event loop past the shutdown watchdog's liveness budget, so the gateway was exit-75'd mid-startup
 and the supervisor restarted into the same blocking pass -- an unbreakable restart loop. The
-admission scan, the route list and every ``logical_owner`` walk are store reads, so they must run
+admission scan, the route list and the batched ``owned_lineages`` read access the store and must run
 off the loop; the scheduling half (``recover_detached_sessions``) still runs on it.
 """
 import threading
@@ -61,7 +61,8 @@ async def test_startup_recovery_reads_the_store_off_the_event_loop(tmp_path, mon
                         recorder('admissions', recovered.persistence.admissions.pending_targets))
     monkeypatch.setattr(runner.session_store, 'list_sessions',
                         recorder('routes', runner.session_store.list_sessions))
-    monkeypatch.setattr(recovered, 'logical_owner', recorder('lineage', recovered.logical_owner))
+    monkeypatch.setattr(recovered.persistence.lineage, 'owned_lineages',
+                        recorder('lineage', recovered.persistence.lineage.owned_lineages))
     try:
         outcome = await recover_profile_native_sessions(runner, recovered)
         assert outcome, 'startup recovery found no queued native turn to recover'
