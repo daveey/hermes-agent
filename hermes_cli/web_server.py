@@ -545,6 +545,10 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
     caller must get auth's 401, never this 404, or the status code becomes a
     plugin-name oracle.
     """
+    from hermes_cli.ui_api.proxy import forward_ui_request
+    forwarded = await forward_ui_request(request)
+    if forwarded is not None:
+        return forwarded
     path = request.url.path
     plugin_name = _plugin_api_name(request.scope)
     # Only gate authenticated requests. Unauthenticated ones fall through so
@@ -1647,6 +1651,7 @@ def _start_server_runtime(
     start_mcp_discovery_after_bind: bool = False,
     ssh_lock_path: Optional[Path] = None,
     external_supervisor: bool = False,
+    ui_api_port: Optional[int] = None,
 ):
     """Start the web UI server.
 
@@ -1685,6 +1690,10 @@ def _start_server_runtime(
         _log.debug("Nous auth keepalive did not start: %s", exc)
 
     _configure_auth_gate(host, allow_public, ssh_session_token, ssh_owner_nonce)
+
+    from hermes_cli.ui_api.proxy import validate_ui_api_port
+    validate_ui_api_port(ui_api_port, host=host, listen_port=port)
+    app.state.ui_api_port = ui_api_port
 
     # host_header_middleware validates Host against this (DNS rebinding,
     # GHSA-ppp5-vxwm-4cf7).

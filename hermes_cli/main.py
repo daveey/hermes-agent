@@ -2445,7 +2445,7 @@ def cmd_dashboard(args):
     _start_dashboard_server(
         start_server,
         host=args.host,
-        port=args.port,
+        port=args.port, ui_api_port=getattr(args, "ui_api_port", None),
         open_browser=not args.no_open,
         allow_public=getattr(args, "insecure", False),
         initial_profile=getattr(args, "open_profile", "") or "",

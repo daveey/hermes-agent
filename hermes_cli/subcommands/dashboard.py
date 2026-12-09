@@ -19,6 +19,10 @@ def _add_server_runtime_args(parser) -> None:
         "--port", type=int, default=9119, help="Port (default 9119, 0 for auto-assign by OS)")
     parser.add_argument("--host", default="127.0.0.1", help="Host (default 127.0.0.1)")
     parser.add_argument(
+        "--ui-api-port", type=int, default=None, metavar="PORT",
+        help="Forward plugin/profile HTTP to a loopback hermes-ui-api listener; "
+             "WebSockets and conversation/ownership routes stay on this endpoint")
+    parser.add_argument(
         "--insecure", action="store_true",
         help="DEPRECATED / NO-OP. Formerly bypassed auth on a non-loopback "
             "bind. As of the June 2026 hardening it no longer disables "

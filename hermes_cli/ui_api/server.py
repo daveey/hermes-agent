@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from hermes_cli.ui_api.runtime import app_scope
+from hermes_cli.ui_api.proxy import is_ui_path
 from hermes_cli.web_server_boundary import _is_accepted_host, should_require_auth
 from hermes_cli.web_server_session_token import resolve_session_token
 
@@ -33,7 +34,7 @@ class UIHttpRoutes:
             await send({"type": "websocket.close", "code": 1008})
             return
         path = scope["path"]
-        if not (path == "/api/profiles" or path.startswith(("/api/profiles/", "/api/plugins/"))):
+        if not is_ui_path(path):
             await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
             return
         with app_scope(self.app):

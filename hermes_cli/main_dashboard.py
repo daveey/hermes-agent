@@ -1206,6 +1206,7 @@ def _route_named_profile_dashboard(
         "--host", args.host,
         "--open-profile", _launch_profile]
     for enabled, extra in (
+        (getattr(args, "ui_api_port", None), ["--ui-api-port", str(getattr(args, "ui_api_port", None))]),
         (_ssh_owner_nonce, ["--ssh-owner-nonce", _ssh_owner_nonce]),
         (_token_file, ["--ssh-session-token-file", _token_file]),
         (args.no_open, ["--no-open"]),

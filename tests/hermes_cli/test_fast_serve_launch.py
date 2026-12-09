@@ -20,6 +20,7 @@ def test_lean_serve_parser_matches_full_subcommand_parser() -> None:
 
     argv = [
         "--host", "127.0.0.1", "--port", "0", "--no-open",
+        "--ui-api-port", "9151",
         "--ssh-session-token-file", "token.txt", "--ssh-owner-nonce", "0123456789abcdef",
     ]
 
