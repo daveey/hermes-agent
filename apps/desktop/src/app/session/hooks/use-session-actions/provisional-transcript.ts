@@ -1,8 +1,13 @@
 import type { SessionInfo } from '@/hermes'
-import type { ChatMessage } from '@/lib/chat-messages'
+import { type ChatMessage, stripPendingClarifyProjectionForCache } from '@/lib/chat-messages'
 import { $messages, setMessages } from '@/store/session'
 import type { SessionProfileRoute } from '@/store/session-request-router'
-import { loadTranscriptTail, type TranscriptTailScope } from '@/store/transcript-tail-cache'
+import {
+  loadTranscriptTail,
+  saveTranscriptTail,
+  type TranscriptTailScope,
+  transcriptTailVersion
+} from '@/store/transcript-tail-cache'
 
 export function transcriptRestScope(
   owner: SessionProfileRoute | undefined,
@@ -13,6 +18,20 @@ export function transcriptRestScope(
   const profile = owner?.targetProfile || owner?.profile || stored?.profile
 
   return connectionId ? { connectionId, profile: profile || 'default' } : profile || undefined
+}
+
+export function saveSessionTranscriptTail(
+  storedSessionId: string,
+  messages: ChatMessage[],
+  scope: TranscriptTailScope | undefined,
+  stored: SessionInfo | undefined,
+  options?: { pendingClarifyRequestId?: string; stripPendingClarify?: boolean }
+): void {
+  const sanitized = options?.stripPendingClarify
+    ? stripPendingClarifyProjectionForCache(messages, options.pendingClarifyRequestId)
+    : messages
+
+  saveTranscriptTail(storedSessionId, sanitized, scope, { version: transcriptTailVersion(stored) })
 }
 
 /** Display-only cache paint: never becomes runtime or persisted-display authority. */

@@ -1,6 +1,6 @@
 import { compactNumber } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { memo } from 'react'
+import { memo, useEffect } from 'react'
 import type * as React from 'react'
 
 import { PrTag } from '@/app/chat/pr-tag'
@@ -38,6 +38,7 @@ import { $sessionListDensity } from '@/store/session-list-density'
 import { canOpenSessionOwner } from '@/store/session-owner-open'
 import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $openStoredSessionIds } from '@/store/session-states'
+import { cancelHoverPrewarm, scheduleHoverPrewarm } from '@/store/session-tail-prewarm'
 import { sessionCostUsd } from '@/store/sidebar-archive'
 import { $todoProgressBySession } from '@/store/todos'
 
@@ -237,11 +238,17 @@ function SidebarSessionRowImpl({
   className,
   style,
   ref,
+  onBlur,
+  onFocus,
+  onMouseEnter,
+  onMouseLeave,
   ...rest
 }: SidebarSessionRowProps) {
   const { t } = useI18n()
   const r = t.sidebar.row
   const { cancelPrewarm, notePointerMove, startPrewarm } = useProfilePrewarm(session.profile)
+
+  useEffect(() => () => cancelHoverPrewarm(session.id), [session.id])
   const title = sessionTitle(session)
   const density = useStore($sessionListDensity)
 
@@ -472,6 +479,28 @@ function SidebarSessionRowImpl({
         data-sidebar-session-id={session.id}
         data-sidebar-stripe={stripeAttr}
         data-working={liveTurn ? 'true' : undefined}
+        onBlur={event => {
+          cancelHoverPrewarm(session.id)
+          onBlur?.(event)
+        }}
+        onFocus={event => {
+          if (!isSelected) {
+            scheduleHoverPrewarm(session)
+          }
+
+          onFocus?.(event)
+        }}
+        onMouseEnter={event => {
+          if (!isSelected) {
+            scheduleHoverPrewarm(session)
+          }
+
+          onMouseEnter?.(event)
+        }}
+        onMouseLeave={event => {
+          cancelHoverPrewarm(session.id)
+          onMouseLeave?.(event)
+        }}
         // The row runs BOTH drags off one press, and each declines outside its
         // own region — so no timing/arbitration rule is needed and neither can
         // steal the other's gesture. Over the sidebar only the reorder has a

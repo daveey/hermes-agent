@@ -180,6 +180,7 @@ import { SidebarSessionsSection, VIRTUALIZE_THRESHOLD } from './sessions-section
 import { useEnteredProjectSessions } from './use-entered-project-sessions'
 import { useServerSessionSearch } from './use-server-session-search'
 import { useSidebarCardFilters } from './use-sidebar-card-filters'
+import { useSidebarIdlePrewarm } from './use-sidebar-idle-prewarm'
 
 export { searchResultToSession, stripFtsMarkers } from './search-result-to-session'
 
@@ -1496,20 +1497,12 @@ export function ChatSidebar({
     setSidebarSessionOrderIds(ids)
   }
 
-  // Persist the new project overview order (drag-to-reorder); orderByIds applies
-  // it over the default sort, so stale/new ids reconcile on the next render.
   const reorderProjects = (ids: string[]) => setSidebarProjectOrderIds(ids)
 
-  // Sortable rows carry live session ids; the pinned store is keyed by durable
-  // (lineage-root) ids, so translate before persisting the new order.
   const reorderPinned = (ids: string[]) =>
-    setPinnedSessionOrder(
-      ids.map(id => {
-        const session = sessionByAnyId.get(id)
+    setPinnedSessionOrder(ids.map(id => sessionByAnyId.get(id)).map((s, i) => (s ? sessionPinId(s) : ids[i])))
 
-        return session ? sessionPinId(session) : id
-      })
-    )
+  useSidebarIdlePrewarm({ displayAgentSessions, gatewayReady, pinnedSessions, sessionsLoading })
 
   return (
     <Sidebar

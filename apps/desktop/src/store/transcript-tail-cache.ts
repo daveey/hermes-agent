@@ -51,9 +51,60 @@ export type TranscriptTailScope =
 interface CacheEntry {
   messages: ChatMessage[]
   savedAt: number
+  version?: string
+}
+
+export interface SaveTranscriptTailOptions {
+  version?: string
+}
+
+export interface TranscriptTailVersionInput {
+  last_active?: null | number
+  message_count?: null | number
+  started_at?: null | number
+  updated_at?: null | number | string
+}
+
+/** Stable cache version token derived from sidebar session metadata so callers
+ *  can skip network pre-warms in O(1) when the cached tail is already current. */
+export function transcriptTailVersion(
+  session: TranscriptTailVersionInput | null | undefined
+): string | undefined {
+  if (!session) {
+    return undefined
+  }
+
+  const count =
+    typeof session.message_count === 'number' && Number.isFinite(session.message_count)
+      ? session.message_count
+      : null
+
+  const updated =
+    session.updated_at != null && session.updated_at !== ''
+      ? String(session.updated_at)
+      : typeof session.last_active === 'number' && Number.isFinite(session.last_active)
+        ? String(session.last_active)
+        : typeof session.started_at === 'number' && Number.isFinite(session.started_at)
+          ? String(session.started_at)
+          : ''
+
+  if (count === null && !updated) {
+    return undefined
+  }
+
+  return `${count ?? ''}:${updated}`
 }
 
 let legacyPurged = false
+let cacheEpoch = 0
+
+/** Monotonic epoch incremented whenever `clearTranscriptTails()` wipes the cache
+ *  (e.g. gateway switch / connection re-home). Speculative background pre-warms
+ *  capture this before awaiting REST so a late response never poisons the new
+ *  connection's cache. */
+export function transcriptTailCacheEpoch(): number {
+  return cacheEpoch
+}
 
 /** One-time sweep of pre-scoping v1 entries (#94828): a bare-id key cannot
  *  be attributed to a profile, so it must never paint again. Best effort —
@@ -166,7 +217,8 @@ function touchIndex(store: Storage, suffix: string): void {
 export function saveTranscriptTail(
   storedSessionId: string,
   messages: ChatMessage[],
-  scope?: TranscriptTailScope
+  scope?: TranscriptTailScope,
+  options?: SaveTranscriptTailOptions
 ): void {
   const id = (storedSessionId ?? '').trim()
   const store = storage()
@@ -175,7 +227,13 @@ export function saveTranscriptTail(
     return
   }
 
-  const entry: CacheEntry = { messages: messages.slice(-TAIL_MESSAGES), savedAt: Date.now() }
+  const version = typeof options?.version === 'string' && options.version.trim() ? options.version.trim() : undefined
+
+  const entry: CacheEntry = {
+    messages: messages.slice(-TAIL_MESSAGES),
+    savedAt: Date.now(),
+    ...(version ? { version } : {})
+  }
 
   let serialized: string
 
@@ -188,7 +246,11 @@ export function saveTranscriptTail(
   if (serialized.length > MAX_ENTRY_BYTES) {
     // Retry with a shorter tail before giving up; a session dominated by a
     // few huge tool results still caches its recent turns.
-    const shorter: CacheEntry = { messages: messages.slice(-8), savedAt: entry.savedAt }
+    const shorter: CacheEntry = {
+      messages: messages.slice(-8),
+      savedAt: entry.savedAt,
+      ...(version ? { version } : {})
+    }
 
     try {
       serialized = JSON.stringify(shorter)
@@ -262,6 +324,48 @@ export function loadTranscriptTail(storedSessionId: string, scope?: TranscriptTa
     }
 
     return null
+  }
+}
+
+/** O(1) freshness check against a sidebar metadata version token. Returns true
+ *  only when a non-empty cached tail exists under the exact scope and its
+ *  persisted version matches `version`. */
+export function isTranscriptTailFresh(
+  storedSessionId: string,
+  scope: TranscriptTailScope | undefined,
+  version: string | undefined
+): boolean {
+  const id = (storedSessionId ?? '').trim()
+  const expected = typeof version === 'string' ? version.trim() : ''
+  const store = storage()
+
+  if (!store || !id || !expected) {
+    return false
+  }
+
+  let raw: null | string = null
+
+  try {
+    raw = store.getItem(PREFIX + entrySuffix(id, scope))
+  } catch {
+    return false
+  }
+
+  if (!raw) {
+    return false
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as CacheEntry
+
+    return (
+      Boolean(parsed) &&
+      Array.isArray(parsed.messages) &&
+      parsed.messages.length > 0 &&
+      parsed.version === expected
+    )
+  } catch {
+    return false
   }
 }
 
@@ -395,6 +499,7 @@ export function migrateTranscriptTailsForProfile(oldProfile: string, newProfile:
 
 /** Wipe the whole cache (connection/mode re-home, quota recovery). */
 export function clearTranscriptTails(): void {
+  cacheEpoch += 1
   const store = storage()
 
   if (!store) {

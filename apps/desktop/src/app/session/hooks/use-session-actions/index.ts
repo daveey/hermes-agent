@@ -1,6 +1,6 @@
 import { mergeUsage, randomUuid } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
+import { type MutableRefObject, useCallback, useEffect, useMemo, useRef } from 'react'
 import type { NavigateFunction } from 'react-router'
 
 import { NO_PROJECT_ID } from '@/app/chat/sidebar/projects/workspace-groups'
@@ -26,7 +26,6 @@ import {
   preserveLocalAssistantErrors,
   restorePendingClarifyToolCall,
   settlePendingClarifyToolCall,
-  stripPendingClarifyProjectionForCache,
   textPart,
   toChatMessages
 } from '@/lib/chat-messages'
@@ -130,10 +129,11 @@ import {
   type TileDock
 } from '@/store/session-states'
 import { broadcastSessionsChanged } from '@/store/session-sync'
+import { withForegroundSessionResume } from '@/store/session-tail-prewarm'
 import { forgetSessionUnread } from '@/store/session-unread'
 import { $archivedSessions } from '@/store/sidebar-archive'
 import { restoreSessionTodosFromSnapshot } from '@/store/todos'
-import { dropTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
+import { dropTranscriptTail } from '@/store/transcript-tail-cache'
 import { isWatchWindow } from '@/store/windows'
 import type { SessionCreateResponse, SessionMessagesResponse, SessionResumeResult, UsageStats } from '@/types/hermes'
 
@@ -155,7 +155,7 @@ import { clearNotificationsForDeletion, sessionDeletionPolicy } from './deletion
 import { captureDisplayHydration } from './display-hydration'
 import { adoptNewSessionDraft } from './draft-adoption'
 import { reconcilePersistedLiveTurn } from './persisted-live-turn'
-import { provisionalTranscriptPaint, transcriptRestScope } from './provisional-transcript'
+import { provisionalTranscriptPaint, saveSessionTranscriptTail, transcriptRestScope } from './provisional-transcript'
 import { rememberedOwnerForResume } from './remembered-owner'
 import { restorePendingApproval } from './restore-pending-approval'
 import {
@@ -1853,19 +1853,13 @@ export function useSessionActions({
               }
 
               hydration.release()
-              // Cache backend transcript truth only. The pending/running bit and
-              // any synthetic clarify row are a live resume projection and must
-              // not survive after the server-side request expires.
-              saveTranscriptTail(
-                storedSessionId,
-                stripPendingClarifyProjectionForCache(
-                  activatedMessages,
+              saveSessionTranscriptTail(storedSessionId, activatedMessages, sessionRestScope, stored, {
+                pendingClarifyRequestId:
                   pendingClarify?.requestId ??
-                    pendingClarifyState.cleared?.requestId ??
-                    $clarifyRequests.get()[cachedRuntimeId]?.requestId
-                ),
-                sessionRestScope
-              )
+                  pendingClarifyState.cleared?.requestId ??
+                  $clarifyRequests.get()[cachedRuntimeId]?.requestId,
+                stripPendingClarify: true
+              })
 
               return
             }
@@ -2031,7 +2025,7 @@ export function useSessionActions({
           displayRead.owns() &&
           (!prefetchedResult.session_id || prefetchedResult.session_id === stored.id)
         ) {
-          saveTranscriptTail(storedSessionId, toChatMessages(prefetchedResult.messages), sessionRestScope)
+          saveSessionTranscriptTail(storedSessionId, toChatMessages(prefetchedResult.messages), sessionRestScope, stored)
         }
 
         // Paint the persisted transcript as soon as REST returns instead of
@@ -2326,18 +2320,13 @@ export function useSessionActions({
           setMessages(visibleMessagesForView)
         }
 
-        // Refresh the durable tail cache with backend transcript truth only;
-        // the live pending clarify projection expires with the server request.
-        saveTranscriptTail(
-          storedSessionId,
-          stripPendingClarifyProjectionForCache(
-            messagesForView,
+        saveSessionTranscriptTail(storedSessionId, messagesForView, sessionRestScope, stored, {
+          pendingClarifyRequestId:
             pendingClarify?.requestId ??
-              pendingClarifyState.cleared?.requestId ??
-              $clarifyRequests.get()[resumed.session_id]?.requestId
-          ),
-          sessionRestScope
-        )
+            pendingClarifyState.cleared?.requestId ??
+            $clarifyRequests.get()[resumed.session_id]?.requestId,
+          stripPendingClarify: true
+        })
       } catch (err) {
         if (!isCurrentResume()) {
           return
@@ -2519,6 +2508,8 @@ export function useSessionActions({
       updateSessionState
     ]
   )
+
+  const trackedResumeSession = useMemo(() => withForegroundSessionResume(resumeSession), [resumeSession])
 
   // Shared fork: create a child session seeded with `branchMessages`, linked to
   // `parentStoredId` so it nests under its parent, then open it as its own tab
@@ -2734,7 +2725,7 @@ export function useSessionActions({
         // (ensureSessionState/updateSessionState) instead of an extra resume RPC.
         if (parentStoredId !== null && selectedStoredSessionIdRef.current === parentStoredId) {
           navigate(sessionRoute(routedSessionId), { replace: true })
-          await resumeSession(routedSessionId)
+          await trackedResumeSession(routedSessionId)
         } else {
           // Carry the exact owner onto the tile: its persisted ownerRoute is
           // what pins the owning backend's socket in the gateway keep-set
@@ -2795,7 +2786,7 @@ export function useSessionActions({
       ensureSessionState,
       navigate,
       requestGateway,
-      resumeSession,
+      trackedResumeSession,
       selectedStoredSessionIdRef,
       t,
       updateSessionState
@@ -3271,7 +3262,7 @@ export function useSessionActions({
     openNewSessionTile,
     openSettings,
     removeSession,
-    resumeSession,
+    resumeSession: trackedResumeSession,
     selectSidebarItem,
     startFreshSessionDraft,
     submitTextToNewSession,

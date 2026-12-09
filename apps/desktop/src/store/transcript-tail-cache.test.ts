@@ -6,8 +6,10 @@ import {
   clearTranscriptTails,
   dropTranscriptTail,
   dropTranscriptTailEverywhere,
+  isTranscriptTailFresh,
   loadTranscriptTail,
-  saveTranscriptTail
+  saveTranscriptTail,
+  transcriptTailVersion
 } from './transcript-tail-cache'
 
 const msg = (id: string, chars = 10): ChatMessage =>
@@ -207,6 +209,51 @@ describe('transcript tail cache', () => {
       } finally {
         vi.resetModules()
       }
+    })
+  })
+
+  describe('version-gated freshness', () => {
+    it('derives stable version tokens from message_count and timestamps', () => {
+      expect(transcriptTailVersion({ last_active: 1_700_000_100, message_count: 12 })).toBe('12:1700000100')
+      expect(transcriptTailVersion({ last_active: 1_700_000_100, message_count: 12, updated_at: 1_700_000_200 })).toBe(
+        '12:1700000200'
+      )
+      expect(transcriptTailVersion({ message_count: 4, started_at: 1_700_000_000 })).toBe('4:1700000000')
+      expect(transcriptTailVersion(null)).toBeUndefined()
+      expect(transcriptTailVersion({})).toBeUndefined()
+    })
+
+    it('reports fresh only when id, scope, and version all match', () => {
+      const scope = { connectionId: 'conn:hub', profile: 'default' }
+      const v1 = transcriptTailVersion({ last_active: 100, message_count: 5 })
+      const v2 = transcriptTailVersion({ last_active: 105, message_count: 6 })
+
+      expect(isTranscriptTailFresh('sess-v', scope, v1)).toBe(false)
+
+      saveTranscriptTail('sess-v', [msg('m1')], scope, { version: v1 })
+
+      expect(isTranscriptTailFresh('sess-v', scope, v1)).toBe(true)
+      expect(isTranscriptTailFresh('sess-v', scope, v2)).toBe(false)
+      expect(isTranscriptTailFresh('sess-v', { connectionId: 'local', profile: 'default' }, v1)).toBe(false)
+      expect(isTranscriptTailFresh('sess-v', scope, undefined)).toBe(false)
+    })
+
+    it('treats legacy unversioned entries and corrupt entries as not fresh', () => {
+      saveTranscriptTail('sess-unversioned', [msg('m1')], 'default')
+      expect(isTranscriptTailFresh('sess-unversioned', 'default', '1:100')).toBe(false)
+
+      window.localStorage.setItem('hermes.transcript-tail.v2:sess-corrupt', '{bad-json')
+      expect(isTranscriptTailFresh('sess-corrupt', undefined, '1:100')).toBe(false)
+    })
+
+    it('preserves version when falling back to the shorter tail on oversized entries', () => {
+      const heavy = Array.from({ length: 40 }, (_, index) => msg(`h${index}`, 30_000))
+      const version = transcriptTailVersion({ last_active: 999, message_count: 40 })
+
+      saveTranscriptTail('sess-heavy-v', heavy, 'default', { version })
+
+      expect(loadTranscriptTail('sess-heavy-v', 'default')).toHaveLength(8)
+      expect(isTranscriptTailFresh('sess-heavy-v', 'default', version)).toBe(true)
     })
   })
 })
