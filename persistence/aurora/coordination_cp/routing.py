@@ -315,6 +315,9 @@ class CPRouting:
         return self._transaction.run(lambda state: _retired(state, session_key, entry_json, now), write=False)
 
     def load_routing_entries(self, *, routing_scope: str = '') -> dict[str, str]:
+        if self._transaction.paginated:
+            from .routing_pages import load
+            return load(self._transaction, routing_scope)
         return self._transaction.run(lambda state: {r['session_key']: r['entry_json'] for r in state.authority['routing'] if r['scope'] == routing_scope}, write=False)
 
     def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:

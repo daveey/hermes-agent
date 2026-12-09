@@ -260,6 +260,18 @@ class CPBindings(BindingSessions):
         self._transaction.run_prepared(prepare, write=True)
 
     def release_handed_off_receipts(self, *, epoch: int, lanes: frozenset[str]) -> dict[str, tuple[str, str]]:
+        if self._ctx is not None:
+            self._transaction.ensure_open(write=True)
+            result = self._transaction.client.call('bindings/release-handed-off', epoch=epoch, lanes=sorted(lanes))
+            if (result.keys() != {'revision', 'handed_off'}
+                    or type(result['revision']) is not int or not 0 < result['revision'] < 2**63
+                    or not isinstance(result['handed_off'], dict)):
+                raise PermanentStoreError('Invalid physical handoff acknowledgement')
+            handed = result['handed_off']
+            if any(not isinstance(owner, str) or not isinstance(pair, list) or len(pair) != 2
+                    or any(not isinstance(value, str) for value in pair) for owner, pair in handed.items()):
+                raise PermanentStoreError('Invalid physical handoff acknowledgement')
+            return {owner: tuple(pair) for owner, pair in handed.items()}
         def reduce(state):
             check_epoch(state, epoch, write=True)
             handed = {}
