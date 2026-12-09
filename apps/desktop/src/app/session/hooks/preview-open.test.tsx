@@ -4,10 +4,12 @@ import { useEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { assistantTextPart, type ChatMessage } from '@/lib/chat-messages'
+import { clearPluginHostedSessions, registerPluginHostedSession } from '@/store/plugin-hosted-sessions'
 import {
   $browserPages,
   $previewTabs,
   $previewTarget,
+  $visiblePreviewTabs,
   closeRightRail,
   markBrowserTabPopped,
   noteBrowserPage,
@@ -89,6 +91,7 @@ describe('preview routing', () => {
     $messages.set([])
     $browserPages.set({})
     closeRightRail()
+    clearPluginHostedSessions()
     $activeSessionId.set(null)
     $selectedStoredSessionId.set(null)
     window.localStorage.clear()
@@ -342,6 +345,97 @@ describe('preview routing', () => {
       } finally {
         $sessionTiles.set(tiles)
       }
+    })
+  })
+
+  describe('plugin-hosted sessions', () => {
+    it('opens, reveals, and closes a preview tab for a registered hosted session while another chat is focused', async () => {
+      $selectedStoredSessionId.set('stored-main')
+
+      const dispose = registerPluginHostedSession({
+        runtimeId: 'hosted-runtime',
+        storedSessionId: 'hosted-stored'
+      })
+
+      render(<Harness />)
+
+      try {
+        await emitPreviewOpen('/tmp/hosted.html', 'hosted-runtime')
+
+        await waitFor(() =>
+          expect($previewTabs.get().map(tab => [tab.target.path, tab.sessionId])).toEqual([
+            ['/tmp/hosted.html', 'hosted-stored']
+          ])
+        )
+        expect($visiblePreviewTabs.get().map(tab => tab.target.path)).toEqual(['/tmp/hosted.html'])
+        expect($previewTarget.get()?.path).toBe('/tmp/hosted.html')
+
+        await emitPreviewClose('/tmp/hosted.html', 'hosted-runtime')
+
+        await waitFor(() => expect($previewTabs.get()).toHaveLength(0))
+      } finally {
+        dispose()
+      }
+    })
+
+    it('opens and closes a preview tab when registered by storedSessionId only (event carries runtimeId)', async () => {
+      const { $sessionStates } = await import('@/store/session-states')
+      const prevStates = $sessionStates.get()
+
+      $selectedStoredSessionId.set('stored-main')
+      $sessionStates.set({
+        ...prevStates,
+        'hosted-rt-only': {
+          awaitingResponse: false,
+          messages: [],
+          needsInput: false,
+          sawAssistantPayload: false,
+          storedSessionId: 'hosted-stored-only',
+          streamId: null
+        } as never
+      })
+
+      const dispose = registerPluginHostedSession({
+        profile: 'ops',
+        storedSessionId: 'hosted-stored-only'
+      })
+
+      render(<Harness />)
+
+      try {
+        await emitPreviewOpen('/tmp/hosted-stored-only.html', 'hosted-rt-only')
+
+        await waitFor(() =>
+          expect($previewTabs.get().map(tab => [tab.target.path, tab.sessionId])).toEqual([
+            ['/tmp/hosted-stored-only.html', 'hosted-stored-only']
+          ])
+        )
+        expect($visiblePreviewTabs.get().map(tab => tab.target.path)).toEqual(['/tmp/hosted-stored-only.html'])
+
+        await emitPreviewClose('/tmp/hosted-stored-only.html', 'hosted-rt-only')
+
+        await waitFor(() => expect($previewTabs.get()).toHaveLength(0))
+      } finally {
+        dispose()
+        $sessionStates.set(prevStates)
+      }
+    })
+
+    it('ignores preview.open again once the hosted session registration is disposed', async () => {
+      $selectedStoredSessionId.set('stored-main')
+
+      const dispose = registerPluginHostedSession({
+        runtimeId: 'hosted-runtime',
+        storedSessionId: 'hosted-stored'
+      })
+
+      render(<Harness />)
+      dispose()
+
+      await emitPreviewOpen('/tmp/after-dispose.html', 'hosted-runtime')
+
+      expect($previewTabs.get()).toHaveLength(0)
+      expect($visiblePreviewTabs.get()).toHaveLength(0)
     })
   })
 })

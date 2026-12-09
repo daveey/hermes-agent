@@ -28,3 +28,4 @@ export type {
 } from '@/contrib/plugin'
 
 export type { PluginWorkspaceOptions } from '@/contrib/types'
+export type { PluginHostedSession } from '@/store/plugin-hosted-sessions'

@@ -12,6 +12,7 @@ import { normalize } from '@/lib/text'
 
 import { recordFeatureUse } from './desktop-metrics'
 import { $rightRailActiveTabId, type RightRailTabId, selectRightRailTab } from './layout'
+import { $pluginHostedSessions, hostedSessionIdentitySets } from './plugin-hosted-sessions'
 import { clearExplicitPreviewOpen, noteExplicitPreviewOpen, PREVIEW_TILE_PREFIX } from './preview-explicit'
 import {
   $pendingRuntimeByTab,
@@ -434,12 +435,25 @@ export const $visiblePreviewTabs = computed(
     $pendingRuntimeByTab,
     $activeSessionId,
     $focusedSessionIsTile,
-    $selectionIsListed
+    $selectionIsListed,
+    $pluginHostedSessions
   ],
-  (tabs, sessionId, rotated, pending, activeRuntime, focusedIsTile, selectionIsListed) =>
-    tabs.filter(tab =>
-      drawerShowsTab(tab, { activeRuntime, focusedIsTile, pending, rotated, selectionIsListed, sessionId })
+  (tabs, sessionId, rotated, pending, activeRuntime, focusedIsTile, selectionIsListed, hostedSessions) => {
+    const { runtimeIds: hostedRuntimeIds, storedIds: hostedStoredIds } = hostedSessionIdentitySets(hostedSessions)
+
+    return tabs.filter(tab =>
+      drawerShowsTab(tab, {
+        activeRuntime,
+        focusedIsTile,
+        hostedRuntimeIds,
+        hostedStoredIds,
+        pending,
+        rotated,
+        selectionIsListed,
+        sessionId
+      })
     )
+  }
 )
 
 // The tab each session last had in front, so switching back to a session

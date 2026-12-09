@@ -6,6 +6,7 @@ import { group } from '@/components/pane-shell/tree/model'
 import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/store'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { runTour } from '@/lib/tour'
+import { clearPluginHostedSessions, registerPluginHostedSession } from '@/store/plugin-hosted-sessions'
 import { $previewTabs, closeRightRail, openPreview, setPreviewTabPinned } from '@/store/preview'
 import { clearAllPrompts, sessionApprovalRequests } from '@/store/prompts'
 import { hasOpenServerRequest, resetServerRequestsForTests } from '@/store/server-requests'
@@ -935,5 +936,96 @@ describe('blocking-input guard for interrupted sessions', () => {
 
     expect(hasOpenServerRequest('srq-live')).toBe(true)
     expect(request.fail).not.toHaveBeenCalled()
+  })
+})
+
+describe('plugin-hosted session preview requests', () => {
+  beforeEach(() => {
+    hasLivePreviewSurface.mockReturnValue(true)
+    closeRightRail()
+    clearPluginHostedSessions()
+    setActiveSessionId('rt-main')
+    setSelectedStoredSessionId('stored-main')
+  })
+
+  afterEach(() => {
+    clearPluginHostedSessions()
+    setActiveSessionId(null)
+    setSelectedStoredSessionId(null)
+    closeRightRail()
+    hasLivePreviewSurface.mockReturnValue(false)
+  })
+
+  it('routes previewSessionRoute, preview.read, and preview.act for a registered hosted session and declines after dispose', async () => {
+    const dispose = registerPluginHostedSession({
+      profile: 'default',
+      runtimeId: 'rt-hosted',
+      storedSessionId: 'stored-hosted'
+    })
+
+    openPreview({ kind: 'url', label: 'main', source: 'https://main.example', url: 'https://main.example' }, 'stored-main')
+    openPreview(
+      { kind: 'url', label: 'hosted', source: 'https://hosted.example', url: 'https://hosted.example' },
+      'stored-hosted'
+    )
+
+    const [mainTab, hostedTab] = $previewTabs.get()
+    const backMain = vi.fn()
+    const backHosted = vi.fn()
+
+    const unbind = [
+      registerPreviewNav(mainTab!.id, { back: backMain, forward: () => {}, reload: () => {} }),
+      registerPreviewNav(hostedTab!.id, { back: backHosted, forward: () => {}, reload: () => {} }),
+      registerPreviewPageReader(mainTab!.id, async () => ({
+        text: 'MAIN_PAGE_TEXT',
+        title: 'main',
+        url: 'https://main.example'
+      })),
+      registerPreviewPageReader(hostedTab!.id, async () => ({
+        text: 'HOSTED_PAGE_TEXT',
+        title: 'hosted',
+        url: 'https://hosted.example'
+      }))
+    ]
+
+    try {
+      expect(
+        previewSessionRoute({ activeSessionId: 'rt-main', method: 'preview.read', replayed: false, sessionId: 'rt-hosted' })
+      ).toBe('run')
+      expect(
+        previewSessionRoute({ activeSessionId: 'rt-main', method: 'preview.act', replayed: false, sessionId: 'rt-hosted' })
+      ).toBe('run')
+
+      const readRes = deliver('preview.read', { session_id: 'rt-hosted' }, 'rt-main')
+
+      await vi.waitFor(() => expect(readRes.respond).toHaveBeenCalledTimes(1), { timeout: 30_000 })
+      expect(readRes.decline).not.toHaveBeenCalled()
+      expect(JSON.parse(readRes.respond.mock.calls[0][0].value)).toMatchObject({ text: 'HOSTED_PAGE_TEXT' })
+
+      const actRes = deliver('preview.act', { action: 'back', session_id: 'rt-hosted' }, 'rt-main')
+
+      await vi.waitFor(() => expect(actRes.respond).toHaveBeenCalledTimes(1), { timeout: 30_000 })
+      expect(actRes.decline).not.toHaveBeenCalled()
+      expect(JSON.parse(actRes.respond.mock.calls[0][0].value)).toMatchObject({ acted: 'back', success: true })
+      expect(backHosted).toHaveBeenCalledTimes(1)
+      expect(backMain).not.toHaveBeenCalled()
+
+      dispose()
+
+      expect(
+        previewSessionRoute({ activeSessionId: 'rt-main', method: 'preview.read', replayed: false, sessionId: 'rt-hosted' })
+      ).toBe('ignore')
+
+      const readAfterDispose = deliver('preview.read', { session_id: 'rt-hosted' }, 'rt-main')
+      const actAfterDispose = deliver('preview.act', { action: 'back', session_id: 'rt-hosted' }, 'rt-main')
+
+      expect(readAfterDispose.decline).toHaveBeenCalledTimes(1)
+      expect(readAfterDispose.respond).not.toHaveBeenCalled()
+      expect(actAfterDispose.decline).toHaveBeenCalledTimes(1)
+      expect(actAfterDispose.respond).not.toHaveBeenCalled()
+    } finally {
+      dispose()
+      unbind.forEach(stop => stop())
+    }
   })
 })

@@ -4,6 +4,7 @@ import { useCallback } from 'react'
 import { gatewayEventCompletedFileDiff } from '@/lib/gateway-events'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { reachablePreviewUrl } from '@/lib/preview-reach'
+import { hostedSessionProfile, hostedSessionStoredId, isPluginHostedSession } from '@/store/plugin-hosted-sessions'
 import {
   $previewTabs,
   beginPreviewServerRestart,
@@ -37,25 +38,41 @@ function asRecord(payload: unknown): Record<string, unknown> {
 }
 
 function sessionIsOnScreen(sessionId: string): boolean {
+  const storedId = storedSessionIdForRuntimeId(sessionId)
+
   return (
     sessionId === $focusedRuntimeId.get() ||
     sessionId === $activeSessionId.get() ||
-    $sessionTiles.get().some(tile => tile.runtimeId === sessionId)
+    $sessionTiles.get().some(tile => tile.runtimeId === sessionId) ||
+    isPluginHostedSession(sessionId) ||
+    Boolean(storedId && isPluginHostedSession(storedId))
   )
+}
+
+function previewProfileForEvent(sessionId: string): string {
+  const storedId = storedSessionIdForRuntimeId(sessionId)
+
+  return hostedSessionProfile(sessionId) ?? hostedSessionProfile(storedId) ?? previewScopeForRuntime(sessionId)
 }
 
 /** The stored id whose drawer an agent's preview event belongs to: the session
  *  that ran the tool, not whichever one holds focus (#73890). A runtime with no
  *  stored id yet is a fresh draft, whose tabs are ownerless until adopted. */
 function previewOwnerForEvent(sessionId: string | undefined): null | string {
-  return sessionId ? storedSessionIdForRuntimeId(sessionId) : $focusedStoredSessionId.get()
+  return sessionId
+    ? (storedSessionIdForRuntimeId(sessionId) ?? hostedSessionStoredId(sessionId) ?? null)
+    : $focusedStoredSessionId.get()
 }
 
 /** The full identity an agent's close acts for: its stored id, the runtime
  *  (its pending tabs) and its profile (the only pins it may close). */
 function previewCloserForEvent(sessionId: string | undefined): PreviewOwner {
   return sessionId
-    ? { profile: previewScopeForRuntime(sessionId), runtimeId: sessionId, sessionId: previewOwnerForEvent(sessionId) }
+    ? {
+        profile: previewProfileForEvent(sessionId),
+        runtimeId: sessionId,
+        sessionId: previewOwnerForEvent(sessionId)
+      }
     : previewOwnerForEvent(sessionId)
 }
 
@@ -128,7 +145,7 @@ export function usePreviewRouting({ baseHandleGatewayEvent, currentCwd, requestG
                 // The runtime that ran the tool, should its stored id lag.
                 event.session_id || undefined,
                 // Its profile: another profile's pinned Browser is not its to navigate.
-                event.session_id ? previewScopeForRuntime(event.session_id) : undefined
+                event.session_id ? previewProfileForEvent(event.session_id) : undefined
               )
             }
           )

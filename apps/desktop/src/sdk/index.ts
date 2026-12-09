@@ -58,6 +58,7 @@ import {
   retireLocalProfileGateways
 } from '@/store/gateway'
 import { notify, notifyError } from '@/store/notifications'
+import { type PluginHostedSession, registerPluginHostedSession } from '@/store/plugin-hosted-sessions'
 import {
   $activeGatewayProfile,
   $gatewaySwapTarget,
@@ -1507,6 +1508,12 @@ export const host = {
    *  which need the instance, not just a JSON-RPC door. Re-read per use — the
    *  active instance changes on a profile swap. */
   getGateway: (): HermesGateway | null => $gateway.get(),
+
+  /** Register a visible chat session hosted inside a plugin surface (such as
+   *  an inline discussion panel) so preview open/read/act/close and the
+   *  preview drawer recognize it as on-screen while mounted. Returns an
+   *  idempotent disposer to call on unmount or when the session changes. */
+  registerHostedSession: (session: PluginHostedSession): (() => void) => registerPluginHostedSession(session),
 
   /** Change-only desktop.log line for multi-connection identity diagnostics
    *  (`[category win=…] tag detail`). Call as `host.traceIdentityChange?.(…)`. */

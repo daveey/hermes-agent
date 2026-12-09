@@ -148,6 +148,8 @@ export const $selectionIsListed = computed([$focusedStoredSessionId, $sessions],
 export interface DrawerView {
   activeRuntime: null | string
   focusedIsTile: boolean
+  hostedRuntimeIds?: ReadonlySet<string>
+  hostedStoredIds?: ReadonlySet<string>
   pending: ReadonlyMap<string, string>
   rotated: ReadonlyMap<string, string>
   selectionIsListed: boolean
@@ -156,16 +158,45 @@ export interface DrawerView {
 
 /** True when the focused session's drawer shows `tab`: its own tabs and pins,
  *  plus — for the primary, never under a listed session — the tabs its runtime
- *  opened before its stored id arrived. */
+ *  opened before its stored id arrived, plus tabs owned by any visible
+ *  plugin-hosted chat session. */
 export function drawerShowsTab(tab: PreviewTab, view: DrawerView): boolean {
-  return (
+  if (
     tabVisibleTo(tab, view.sessionId, view.rotated, view.pending) ||
     (!view.focusedIsTile &&
       !view.selectionIsListed &&
       tab.sessionId == null &&
       view.activeRuntime !== null &&
       view.pending.get(tab.id) === view.activeRuntime)
-  )
+  ) {
+    return true
+  }
+
+  if (tab.sessionId != null && view.hostedStoredIds && view.hostedStoredIds.size > 0) {
+    const latestTabSessionId = latestSessionId(tab.sessionId, view.rotated)
+
+    if (latestTabSessionId !== null) {
+      if (view.hostedStoredIds.has(latestTabSessionId)) {
+        return true
+      }
+
+      for (const hostedId of view.hostedStoredIds) {
+        if (latestSessionId(hostedId, view.rotated) === latestTabSessionId) {
+          return true
+        }
+      }
+    }
+  }
+
+  if (tab.sessionId == null && view.hostedRuntimeIds && view.hostedRuntimeIds.size > 0) {
+    const pendingRuntime = view.pending.get(tab.id)
+
+    if (pendingRuntime !== undefined && view.hostedRuntimeIds.has(pendingRuntime)) {
+      return true
+    }
+  }
+
+  return false
 }
 
 export function setPendingRuntime(tabId: string, runtimeId: null | string): void {

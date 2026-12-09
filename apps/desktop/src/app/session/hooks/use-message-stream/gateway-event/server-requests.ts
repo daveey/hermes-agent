@@ -23,6 +23,7 @@ import { type AppearanceValues, applyAppearance, THEME_MODES } from '@/store/app
 import { type ClarifyRequest, normalizeQuestions, setClarifyRequest } from '@/store/clarify'
 import type { ScopedServerRequest } from '@/store/gateway'
 import { dispatchNativeNotification } from '@/store/native-notifications'
+import { hostedSessionProfile, hostedSessionStoredId, isPluginHostedSession } from '@/store/plugin-hosted-sessions'
 import type { PreviewOwner } from '@/store/preview-ownership'
 import {
   setSecretRequest,
@@ -80,14 +81,19 @@ const loadPreviewVault = () => import('@/app/chat/right-rail/preview-vault')
  *  yet has no stored id — the runtime's own pending tabs — never the focused
  *  session's tabs. Only an unscoped request (no id) falls through to the
  *  focused session (undefined). */
-const previewOwnerFor = (sessionId: string): PreviewOwner | undefined =>
-  sessionId
-    ? {
-        profile: previewScopeForRuntime(sessionId),
-        runtimeId: sessionId,
-        sessionId: storedSessionIdForRuntimeId(sessionId)
-      }
-    : undefined
+const previewOwnerFor = (sessionId: string): PreviewOwner | undefined => {
+  if (!sessionId) {
+    return undefined
+  }
+
+  const storedId = storedSessionIdForRuntimeId(sessionId) ?? hostedSessionStoredId(sessionId) ?? null
+
+  return {
+    profile: hostedSessionProfile(sessionId) ?? hostedSessionProfile(storedId) ?? previewScopeForRuntime(sessionId),
+    runtimeId: sessionId,
+    sessionId: storedId
+  }
+}
 
 const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined)
 
@@ -165,16 +171,24 @@ export function requestNamesActiveSession({
     )
 }
 
-/** This window hosts the session: it is the primary view or an open session tile. */
+/** This window hosts the session: it is the primary view, an open session tile,
+ *  or a visible plugin-hosted chat session. */
 export function windowHostsSession(
   sessionId: string,
   activeSessionId: null | string,
   storedIdForRuntimeId?: (runtimeId: string) => string | undefined
 ): boolean {
-  return (
+  if (
     requestNamesActiveSession({ activeSessionId, sessionId, storedIdForRuntimeId }) ||
-    $sessionTiles.get().some(tile => tile.runtimeId === sessionId)
-  )
+    $sessionTiles.get().some(tile => tile.runtimeId === sessionId) ||
+    isPluginHostedSession(sessionId)
+  ) {
+    return true
+  }
+
+  const resolvedStoredId = storedIdForRuntimeId?.(sessionId)
+
+  return Boolean(resolvedStoredId && isPluginHostedSession(resolvedStoredId))
 }
 
 /**
@@ -480,13 +494,19 @@ const previewAct: Handler = ({ deps, isActiveSession, request, sessionId }) => {
 
     const isSessionActive = () => {
       const storedIdForRuntimeId = (runtimeId: string) =>
-        deps.sessionStateByRuntimeIdRef.current.get(runtimeId)?.storedSessionId ?? undefined
+        deps.sessionStateByRuntimeIdRef.current.get(runtimeId)?.storedSessionId ??
+        hostedSessionStoredId(runtimeId) ??
+        undefined
 
-      return requestNamesActiveSession({
-        activeSessionId: deps.activeSessionIdRef.current,
-        sessionId,
-        storedIdForRuntimeId
-      })
+      return (
+        requestNamesActiveSession({
+          activeSessionId: deps.activeSessionIdRef.current,
+          sessionId,
+          storedIdForRuntimeId
+        }) ||
+        isPluginHostedSession(sessionId) ||
+        Boolean(sessionId && isPluginHostedSession(storedIdForRuntimeId(sessionId)))
+      )
     }
 
     const watch = sessionId
@@ -581,7 +601,12 @@ const previewAct: Handler = ({ deps, isActiveSession, request, sessionId }) => {
     return
   }
 
-  if (!isActiveSession) {
+  const canDrivePreview =
+    isActiveSession ||
+    isPluginHostedSession(sessionId) ||
+    Boolean(sessionId && isPluginHostedSession(deps.sessionStateByRuntimeIdRef.current.get(sessionId)?.storedSessionId))
+
+  if (!canDrivePreview) {
     answerValue(request, {
       error: 'The in-app browser only takes actions in the session the user is looking at.',
       success: false
@@ -854,7 +879,9 @@ export function handleServerRequest(
   // re-stamps `storedSessionId` on the same runtime entry). Unknown ids fall
   // through unchanged — they may already be stored ids.
   const storedIdForRuntimeId = (runtimeId: string) =>
-    deps.sessionStateByRuntimeIdRef.current.get(runtimeId)?.storedSessionId ?? undefined
+    deps.sessionStateByRuntimeIdRef.current.get(runtimeId)?.storedSessionId ??
+    hostedSessionStoredId(runtimeId) ??
+    undefined
 
   if (WINDOW_OWNED_REQUESTS.has(request.method)) {
     // Route window.read through the tolerant claim (see windowReadClaimsSession);
