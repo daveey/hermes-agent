@@ -488,6 +488,18 @@ _SWEEP_INTERVAL_S = 3600
 _last_sweep = {}
 
 
+def _has_stale_local_media(cutoff):
+    """Avoid downloading settled admissions when no local bytes could collect."""
+    for path in _media_root().glob('*/*'):
+        try:
+            saved = path.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(saved.st_mode) and saved.st_mtime < cutoff:
+            return True
+    return False
+
+
 def sweep_settled_media(store, *, now=None):
     """At most hourly per store: collect settled native/attachment inputs older than
     ``MEDIA_CACHE_MAX_AGE_HOURS`` whatever the transcript says, as main's age-based document cache
@@ -501,6 +513,8 @@ def sweep_settled_media(store, *, now=None):
         return 0
     _last_sweep[key] = now
     cutoff = now - MEDIA_CACHE_MAX_AGE_HOURS * 3600
+    if not _has_stale_local_media(cutoff):
+        return 0
     stale = {}
     for media in store.admissions.settled_media():
         for reference in media:

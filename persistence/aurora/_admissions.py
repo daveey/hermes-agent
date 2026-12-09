@@ -911,8 +911,10 @@ class AuroraAdmissions(UnsupportedRepository):
 
     def webhook_ingress_payloads(self, *, chat_id: str) -> list[Mapping[str, Any]]:
         out: list[Mapping[str, Any]] = []
-        for raw in self._list_runtime_raw():
-            rec = admission_record(raw)
+        for rec in (
+            rec for sid in self._webhook_session_ids()
+            for rec in self.list(session_id=sid, pending_only=False)
+        ):
             native = rec.payload.get("native_text_v1")
             if not isinstance(native, Mapping) or native.get("automation"):
                 continue
@@ -923,7 +925,8 @@ class AuroraAdmissions(UnsupportedRepository):
                 out.append(rec.payload)
         return out
 
-    def unfinalized_webhook_admissions(self) -> list[str]:
+    def _webhook_session_ids(self, *, open_only: bool = False) -> list[str]:
+        """Scope webhook reads to their sessions, not the full runtime ledger."""
         from ..conversation.sessions import SessionQuery, SessionWindow
         from ._sessions import AuroraSessions
 
@@ -939,15 +942,15 @@ class AuroraAdmissions(UnsupportedRepository):
             ),
             SessionWindow(limit=None),
         )
-        open_webhook_ids = [
+        return [
             str(entry.session.session_id)
             for entry in entries
-            if entry.session.source == "webhook" and entry.session.ended_at is None
+            if entry.session.source == "webhook" and (not open_only or entry.session.ended_at is None)
         ]
-        if not open_webhook_ids:
-            return []
+
+    def unfinalized_webhook_admissions(self) -> list[str]:
         result: list[str] = []
-        for sid in open_webhook_ids:
+        for sid in self._webhook_session_ids(open_only=True):
             for rec in self.list(session_id=sid, pending_only=False):
                 if rec.status is not AdmissionStatus.TERMINAL:
                     continue
