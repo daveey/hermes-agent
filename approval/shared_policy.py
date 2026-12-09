@@ -34,7 +34,21 @@ def warn_shared_approvers(config) -> None:
         open_access = any(is_truthy_value(value) for value in (
             extra.get("allow_all_users"), platform_gate_env("GATEWAY_ALLOW_ALL_USERS"),
             platform_gate_env(allow_all_env) if allow_all_env else ""))
-        shared_scope = any(extra.get(k) for k in ("allowed_roles", "allowed_channels", "group_allowed_chats"))
+        # One admitted chat/role can contain many humans. Use the same declared
+        # chat env as authz_mixin, including bundled fallback before plugin discovery.
+        group_env = authz_field(platform.value, "group_allowed_chats_env", entry)
+        shared_scopes: list[object] = [_coerce_id_list(platform_gate_env(group_env))]
+        shared_scopes.extend(extra.get(k) for k in ("allowed_roles", "allowed_channels", "group_allowed_chats"))
+        if platform.value == "discord":
+            # Discord's live adapter gates read these directly, not via extra.
+            shared_scopes.extend(_coerce_id_list(platform_gate_env(k)) for k in (
+                "DISCORD_ALLOWED_ROLES", "DISCORD_ALLOWED_CHANNELS"))
+        if platform.value == "telegram":
+            # The gateway still honors negative IDs in the legacy sender setting
+            # as whole-chat grants. Do not mistake a single chat for one human.
+            shared_scopes.append(any(uid.startswith("-") for uid in
+                _coerce_id_list(platform_gate_env("TELEGRAM_GROUP_ALLOWED_USERS"))))
+        shared_scope = any(shared_scopes)
         if open_access or shared_scope or "*" in users or len(users) > 1:
             logger.warning(
                 "Shared %s gateway admits multiple users with approvals.approvers=['*']; "

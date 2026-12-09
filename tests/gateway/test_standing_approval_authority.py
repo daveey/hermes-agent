@@ -225,6 +225,34 @@ def test_real_gateway_load_warns_for_other_shared_admission_forms(extra, env, mo
     assert any("admitted members may answer exec approvals" in r.message for r in caplog.records)
 
 
+@pytest.mark.parametrize(("platform", "env_key", "env_value", "warns"), [
+    ("telegram", "TELEGRAM_GROUP_ALLOWED_CHATS", "-100example", True),
+    ("telegram", "TELEGRAM_GROUP_ALLOWED_CHATS", "  ,  ", False),
+    ("telegram", "TELEGRAM_GROUP_ALLOWED_USERS", "-100example", True),
+    ("telegram", "TELEGRAM_GROUP_ALLOWED_USERS", "member", False),
+    ("discord", "DISCORD_ALLOWED_ROLES", "12345", True),
+    ("discord", "DISCORD_ALLOWED_CHANNELS", "12345", True),
+    ("discord", "DISCORD_ALLOWED_ROLES", "  ,  ", False),
+    ("discord", "DISCORD_ALLOWED_CHANNELS", "  ,  ", False),
+    ("discord", "TELEGRAM_GROUP_ALLOWED_CHATS", "-100example", False),
+    ("discord", "TELEGRAM_GROUP_ALLOWED_USERS", "-100example", False),
+    ("telegram", "DISCORD_ALLOWED_ROLES", "12345", False),
+    ("telegram", "DISCORD_ALLOWED_CHANNELS", "12345", False),
+])
+def test_real_gateway_load_shared_env_admission(platform, env_key, env_value, warns, monkeypatch, caplog):
+    """A single group/role/channel can admit many people; it is not a user count."""
+    monkeypatch.setenv(env_key, env_value)
+    cfg = {"approvals": {"approvers": ["*"]},
+           "platforms": {platform: {"enabled": True}}}
+    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    load_gateway_config()
+    warnings = [r.message for r in caplog.records if "admitted members may answer exec approvals" in r.message]
+    assert bool(warnings) is warns
+    if warns:
+        assert len(warnings) == 1
+        assert env_value not in warnings[0], "admission identifiers must not be logged"
+
+
 @pytest.mark.parametrize("verdict", ["approve", "escalate"])
 def test_non_owner_standing_grant_falls_through_to_smart(verdict, monkeypatch):
     cfg = {"approvals": {"mode": "smart", "approvers": [], "approvers_only": True}}
