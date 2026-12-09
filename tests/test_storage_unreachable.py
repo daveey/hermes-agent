@@ -6,7 +6,7 @@ from urllib.error import URLError
 import pytest
 
 from hermes_cli.control_plane import ControlPlaneError
-from persistence.core.errors import CorruptStoreError, DiskFull, StoreContention, StoreUnavailable
+from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CorruptStoreError, DiskFull, StoreContention, StoreUnavailable
 from storage_errors import classify_persistence_error, is_backend_unreachable
 
 
@@ -51,3 +51,28 @@ def test_store_timeout_has_distinct_cause_without_replay_allowance():
     assert not is_backend_unreachable(error)
     assert classify_persistence_error(_wrapped(TimeoutError('timed out'))) == 'store_unavailable'
     assert not is_backend_unreachable(_wrapped(TimeoutError('timed out')))
+
+
+@pytest.mark.parametrize('error', [
+    AuthorityRefusal('storage_unavailable'),
+    'RPC error: AuthorityRefusal: storage_unavailable',
+    ControlPlaneError('409 storage_unavailable'),
+])
+def test_authority_storage_unavailable_is_not_local_disk_or_connection_outage(error):
+    assert classify_persistence_error(error) == 'store_unavailable'
+    assert not is_backend_unreachable(error)
+
+
+def test_authority_storage_cause_survives_message_wrapping_and_stale_network_context():
+    error = AuthorityRefusal('storage_unavailable')
+    assert not isinstance(error, STORE_FAILURES)
+    error.args = ('opaque authority refusal',)
+    error.__cause__ = OSError(errno.ECONNREFUSED, 'socket')
+    assert classify_persistence_error(error) == 'store_unavailable'
+    assert not is_backend_unreachable(error)
+
+
+@pytest.mark.parametrize('reason', ['owner_mismatch', 'ownership_conflict'])
+def test_owner_refusal_is_not_storage_unavailability_or_a_lost_turn_lease(reason):
+    # Ownership covers routing/runtime scope too; the turn-lease copy would assert a takeover.
+    assert classify_persistence_error(AuthorityRefusal(reason)) == 'unknown'

@@ -331,6 +331,9 @@ class AuthorityRefusal(PersistenceError, ValueError):
 
     def __init__(self, reason: str, *, field: str | None = None, detail: str | None = None) -> None:
         self.reason = reason
+        # Diagnostic only: an authority refusal remains outside STORE_FAILURES/retry loops.
+        if reason == "storage_unavailable":
+            self.cause = "store_unavailable"
         self.field = _one_line(field, 80)
         self.detail = _one_line(detail, 160)
         super().__init__(reason)

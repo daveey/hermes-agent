@@ -136,6 +136,8 @@ def is_fts_scoped_corruption_error(exc_or_str) -> bool:
 
 
 _PERSISTENCE_CAUSE_BY_PHRASE = (
+    # Aurora refusals can cross RPC as text without their typed diagnostic cause.
+    (("storage_unavailable",), "store_unavailable"),
     (("turn lease",), "turn_lease"),
     (("closed by compression",), "compression_closed"),
     (("being compressed", "compression lease"), "compression"),
