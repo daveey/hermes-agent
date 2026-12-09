@@ -29,9 +29,11 @@ class ConditionalObservations:
         self._lock = threading.Lock()
         self._max_items = max_items
         self._max_bytes = max_bytes
+        self._closed = False
 
-    def clear(self):
+    def close(self):
         with self._lock:
+            self._closed = True
             self._entries.clear()
             self._bytes = 0
 
@@ -43,6 +45,8 @@ class ConditionalObservations:
     def read(self, send, path, body, kwargs, missing, identity):
         key = json.dumps([identity, path, body, kwargs], sort_keys=True, separators=(',', ':'), ensure_ascii=True)
         with self._lock:
+            if self._closed:
+                raise StoreUnavailable('aurora backend is closed')
             before = self._entries.get(key)
         token = before[0] if before is not None else None
         try:
@@ -81,7 +85,7 @@ class ConditionalObservations:
         size = len(key) + len(raw)
         with self._lock:
             self._drop(key)
-            if size <= self._max_bytes and self._max_items > 0:
+            if not self._closed and size <= self._max_bytes and self._max_items > 0:
                 self._entries[key] = (value['token'], raw)
                 self._bytes += size
                 while len(self._entries) > self._max_items or self._bytes > self._max_bytes:

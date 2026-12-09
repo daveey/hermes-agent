@@ -137,7 +137,7 @@ class AuroraTransport:
 
     def close(self) -> None:
         self._closed = True
-        self._observations.clear()
+        self._observations.close()
 
     def _get_client(self) -> Any:
         if self._closed:
@@ -164,7 +164,8 @@ class AuroraTransport:
     ) -> Optional[dict[str, Any]]:
         if self._closed:
             raise StoreUnavailable('aurora backend is closed')
-        kwargs: dict[str, Any] = dict(query=query, headers=headers, entity=entity, entity_id=entity_id)
+        kwargs: dict[str, Any] = dict(query=dict(query or {}), headers=None if headers is None else dict(headers),
+                                      entity=entity, entity_id=entity_id)
         if (method.upper() == 'POST' and path in ROUTES and isinstance(body, dict)
                 and isinstance(body.get('install_id'), str) and isinstance(body.get('profile_home'), str)):
             client = self._get_client()

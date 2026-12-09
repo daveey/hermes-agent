@@ -1,6 +1,7 @@
 """Fresh conditional transport reads: ownership, bounds, errors and detachment."""
 import copy
-from types import SimpleNamespace
+import threading
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -157,6 +158,42 @@ def test_replaced_underlying_client_and_url_cannot_share_token(peer):
     transport._client = other
     transport.request('POST', PATH, body=OWNER)
     assert other.requests[-1][1]['token'] is None
+
+
+@pytest.mark.parametrize('keyword', ['query', 'headers'])
+def test_mapping_inputs_are_normalized_before_cache_identity(peer, keyword):
+    transport = AuroraTransport(client=peer)
+    mapping = MappingProxyType({'X-Fixture': 'supported'})
+    first = transport.request('POST', PATH, body=OWNER, **{keyword: mapping})
+    assert transport.request('POST', PATH, body=OWNER, **{keyword: dict(mapping)}) == first
+    assert peer.requests[-1][1]['token'] == '1'
+
+
+def test_close_permanently_fences_inflight_cache_insertion(peer):
+    entered, release = threading.Event(), threading.Event()
+    original = peer.request
+    def block(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+    peer.request = block
+    transport = AuroraTransport(client=peer)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(transport.request('POST', PATH, body=OWNER)))
+    thread.start()
+    try:
+        assert entered.wait(5)
+        transport.close()
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive() and results == [peer.value]
+        assert transport._observations._entries == {} and transport._observations._bytes == 0
+        with pytest.raises(PersistenceError):
+            transport.request('POST', PATH, body=OWNER)
+    finally:
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive()
 
 
 def test_runtime_latest_also_revalidates_full_tuple(peer):
