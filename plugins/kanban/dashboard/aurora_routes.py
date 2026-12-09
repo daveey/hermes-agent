@@ -272,10 +272,10 @@ def try_get_board(
     current_step_key: Optional[str],
     done_limit: int = 80,
 ) -> Optional[dict[str, Any]]:
-    # A completed scan is never replayed as a successful read after a remote
-    # failure. HTTP coalescing still joins concurrent identical requests.
+    # Display polling opts into bounded-age SWR; explicit raw inventory readers
+    # remain uncached. Ownership is rechecked before every cache lookup.
     try:
-        cards = get_board_snapshot(board=board)
+        cards = get_board_snapshot(board=board, cached=True)
         if cards is None:
             return None
         return translate_board(

@@ -17,7 +17,7 @@ done cards; `done_limit=0` explicitly returns full done history. Other nonnegati
 integer limits are supported; invalid/negative limits return 422 before reading.
 `done_total` counts all matching done cards and `done_truncated` reports omitted
 history, alongside the done column's `total` and `omitted` fields. This display
-limit applies after filters and does not shorten or cache the cursor traversal.
+limit applies after filters and does not shorten the cursor traversal.
 Archive membership remains uncapped. The same display limit and metadata apply
 to local SQLite boards.
 Cancelled CP cards appear only with archived cards, with `status=archived` and
@@ -29,8 +29,18 @@ refresh. Continuously present cards cannot be skipped by earlier deletion,
 status changes or mutable priority/timestamp ordering. There are at most 200
 pages of at most 500 cards; an unfinished scan, unsupported/malformed cursor,
 nonadvancing ID or remote failure is an error, never a successful partial board,
-an OFFSET retry, a stale successful board replay or a local SQLite fallback.
-Concurrent identical HTTP requests can still share their in-flight read.
+an OFFSET retry or a local SQLite fallback.
+
+Dashboard polling reuses complete raw inventories for 2.5 seconds, then serves
+them while one background refresh runs, up to a hard maximum age of 30 seconds.
+This is display-only SWR: a remote outage can leave an already cached board
+visible within that window, but cannot renew its age. Cold or expired reads
+fail with 503 on remote failure. Ownership/feature checks run before every hit;
+the cache is partitioned by home and CP URL, bounded to four inventories, and
+client writes invalidate it with a generation fence against late refreshes.
+The optional `get_board_snapshot(cached=True)` enables this behavior; the
+default raw reader remains uncached. Display filters/limits run after lookup,
+so cached bounded results cannot truncate a later full-history request.
 
 `source=aurora` identifies this inventory. `latest_event_id=0` is the existing
 sentinel, not an Aurora feed watermark or a SQLite event cursor. This change

@@ -107,7 +107,7 @@ class _FakeAuroraClient:
         return rows[offset : offset + limit]
 
     def list_board_cards(self) -> list[dict[str, Any]]:
-        return self.list_cards(include_terminal=True, limit=500)
+        return self.list_cards(include_terminal=True, limit=len(self.cards))
 
     def list_lanes(self) -> list[dict[str, Any]]:
         return [
@@ -447,8 +447,10 @@ def test_aurora_board_bounds_done_payload_and_cp_queries(aurora_client_env, monk
     assert len(done_col["tasks"]) <= 80
     assert payload.get("done_truncated") is True
 
-    # Every CP page query must carry an explicit positive bounded page limit (<= 500).
-    assert len(calls) >= 1
-    for kw in calls:
-        if kw.get("include_terminal"):
-            assert 1 <= int(kw.get("limit") or 0) <= 500, f"unbounded terminal limit: {kw}"
+    assert payload["done_total"] == 2501
+    assert len(calls) == 1
+    # Cursor transport bounds are covered by the real HTTP board suite. This
+    # adapter fixture checks that display polling does not repeat the inventory.
+    again = client.get("/api/plugins/kanban/board")
+    assert again.status_code == 200
+    assert len(calls) == 1

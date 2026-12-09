@@ -28,6 +28,7 @@ import urllib.parse
 _log = logging.getLogger(__name__)
 
 from hermes_cli import aurora_env
+from hermes_cli.swr_cache import SWRCache
 from hermes_cli import aurora_pytest_guard as _pytest_guard
 from hermes_cli.aurora_kanban_common import (
     TERMINAL_STATUSES,
@@ -56,6 +57,12 @@ _KANBAN_READ_CACHE_TTL_S = 2.5
 CARD_404_TTL_S = _KANBAN_READ_CACHE_TTL_S
 _CARD_404_MAX_ENTRIES = 2048
 _CARD_LIST_CACHE = SingleFlightTTLCache(max_entries=256)
+# Dashboard polling may reuse a complete inventory while refreshing remotely.
+# Keep few entries: unlike the rendered board, this includes all terminal rows.
+_BOARD_SNAPSHOT_CACHE = SWRCache(
+    fresh_ttl_s=2.5, stale_ttl_s=30.0, max_entries=4,
+    should_cache=lambda value: isinstance(value, list), name="aurora_board_snapshot",
+)
 _CARD_DETAIL_CACHE = SingleFlightTTLCache(max_entries=512)
 _CARD_404_CACHE = BoundedTTLCache(max_entries=_CARD_404_MAX_ENTRIES)
 _CARD_STAMP_TTL_S = 5.0
@@ -141,6 +148,7 @@ def invalidate_kanban_cache(card_id: str | None = None) -> None:
     """Evict cached Aurora kanban reads immediately after a write."""
     global _OPEN_CARDS_CACHE
     _CARD_LIST_CACHE.invalidate()
+    _BOARD_SNAPSHOT_CACHE.invalidate()
     if card_id:
         cid = str(card_id)
         _CARD_DETAIL_CACHE.invalidate(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[1] == cid)
@@ -229,13 +237,15 @@ def _board_page(payload: Mapping[str, Any], after: str | None) -> tuple[list[dic
     return page, previous if more else None
 
 
-def get_board_snapshot(*, board: str | None = None) -> list[dict[str, Any]] | None:
+def get_board_snapshot(*, board: str | None = None, cached: bool = False) -> list[dict[str, Any]] | None:
     """Raw dashboard card inventory, or None for a locally owned database.
 
     Selection shares the SQLite ownership fence, including explicit DB pins
     and hardlink/symlink aliases. No database is opened here. The inventory is
     a bounded live keyset traversal, not a cross-request transactional snapshot.
     Remote refusal/unsupported cursors raise; they never authorize local fallback.
+    ``cached=True`` opts display polling into a 2.5s fresh / 30s maximum-age
+    SWR inventory. Ownership is checked even on hits; other readers stay fresh.
     """
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import _paths_refer_to_same_db
@@ -244,7 +254,11 @@ def get_board_snapshot(*, board: str | None = None) -> list[dict[str, Any]] | No
         kanban_db.kanban_db_path(board=board), kanban_db.kanban_home() / "kanban.db",
     ):
         return None
-    return AuroraKanbanClient().list_board_cards()
+    client = AuroraKanbanClient()
+    if not cached:
+        return client.list_board_cards()
+    key = (str(kanban_db.kanban_home()), client.base_url)
+    return _BOARD_SNAPSHOT_CACHE.get_or_compute(key, client.list_board_cards)
 
 
 _ENV_FILE_CACHE = aurora_env._ENV_FILE_CACHE

@@ -12,7 +12,7 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -303,12 +303,60 @@ def test_outage_after_success_and_mid_scan_never_replays(board_env, cp_http, no_
     client, _ = board_env
     cp_http.cards = [card("t_a")]
     assert client.get(URL).status_code == 200
+    ak.invalidate_kanban_cache()  # Display polling intentionally reuses bounded-age inventory.
     cp_http.status = 502
     assert client.get(URL).status_code == 503
     cp_http.status = 200
     cp_http.cards = [card(f"t_{i:04d}") for i in range(501)]
     cp_http.after_page = lambda state, q: setattr(state, "status", 502)
     assert client.get(URL).status_code == 503
+
+
+def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, cp_http, no_sqlite, monkeypatch):
+    client, _ = board_env
+    clock = [100.0]
+    cache = ak._BOARD_SNAPSHOT_CACHE
+    monkeypatch.setattr(cache, "_clock", lambda: clock[0])
+    cp_http.cards = [card(f"t_{i:04d}") for i in range(1001)]
+    assert len(columns(client.get(URL))["ready"]) == 1001
+    initial_reads = len([p for p, _ in cp_http.calls if p == "/v1/cards"])
+    assert initial_reads == 3
+    columns(client.get(URL))
+    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads
+
+    entered, release, finished = Event(), Event(), Event()
+    def after_page(state, query):
+        if "after" not in query:
+            entered.set()
+            assert release.wait(10)
+    cp_http.after_page = after_page
+    original_worker = cache._refresh_worker
+    def worker(*args):
+        try:
+            original_worker(*args)
+        finally:
+            finished.set()
+    monkeypatch.setattr(cache, "_refresh_worker", worker)
+    clock[0] += 3
+    try:
+        assert len(columns(client.get(URL))["ready"]) == 1001
+        assert entered.wait(10)
+        # Polling finishes while remote pagination is still blocked.
+        assert len(columns(client.get(URL))["ready"]) == 1001
+        assert cache.stats()["refreshing"] == 1
+    finally:
+        release.set()
+        assert finished.wait(10)
+    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads + 3
+
+    cp_http.after_page = None
+    cp_http.cards = [card("t_changed")]
+    assert [r["id"] for r in ak.get_board_snapshot()] == ["t_changed"]
+    ak.invalidate_kanban_cache("t_changed")
+    assert [r["id"] for r in columns(client.get(URL))["ready"]] == ["t_changed"]
+    clock[0] += 31
+    cp_http.status = 502
+    assert client.get(URL).status_code == 503  # Expired successes cannot hide failure.
 
 
 @pytest.mark.parametrize("selection", ["pin", "explicit", "active", "scoped"])
