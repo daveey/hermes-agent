@@ -93,6 +93,7 @@ class TestPluginApiRuntimeGate:
             "query_string": b"",
             "headers": [],
             "state": {"token_authenticated": True},
+            "app": SimpleNamespace(state=SimpleNamespace(ui_api_port=None)),
         }
         request = Request(scope)
 
@@ -118,6 +119,7 @@ class TestPluginApiRuntimeGate:
             "query_string": b"",
             "headers": [],
             "state": {"token_authenticated": True},
+            "app": SimpleNamespace(state=SimpleNamespace(ui_api_port=None)),
         }
         request = Request(scope)
 
@@ -143,6 +145,7 @@ class TestPluginApiRuntimeGate:
             "query_string": b"",
             "headers": [],
             "state": {"token_authenticated": True},
+            "app": SimpleNamespace(state=SimpleNamespace(ui_api_port=None)),
         }
         request = Request(scope)
 
