@@ -433,7 +433,10 @@ PARALLEL_TOOL_CALL_GUIDANCE = (
     "read-only commands should be batched into the same assistant turn — the runtime executes independent "
     "calls concurrently, and batching avoids resending the whole conversation on every extra round-trip.\n"
     "Only serialize calls when a later call genuinely depends on an earlier call's result (e.g. you must "
-    "read a file before you can patch it). When in doubt and the calls are independent, batch them."
+    "read a file before you can patch it). When in doubt and the calls are independent, batch them.\n"
+    "When `delegate_task` is available, delegate broad codebase search, log triage, and CI-failure diagnosis "
+    "to short-lived `class:fast` or `class:standard` subagents. Ask for compact `file:line` findings and "
+    "conclusions instead of raw output."
 )
 
 # Execution-discipline guidance for models that abandon partial results, skip prerequisite lookups, answer
