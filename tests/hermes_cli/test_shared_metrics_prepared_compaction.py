@@ -100,7 +100,7 @@ def test_pass_and_splice_outcomes_are_counted_in_the_owning_profile(tmp_path, ma
         spliced.compress(_grow(msgs, 4), current_tokens=spliced.threshold_tokens + 1)
 
         memory = _compressor()
-        _run_pass(memory, msgs, "turn-end")
+        _run_pass(memory, msgs, "tool-batch")
         memory.compress(msgs, current_tokens=memory.threshold_tokens + 1, memory_context="provider note")
 
         moved = _compressor()
@@ -118,7 +118,7 @@ def test_pass_and_splice_outcomes_are_counted_in_the_owning_profile(tmp_path, ma
                  ("pass_started", "tool_batch", "none", "none", "none")]
     assert _events(marks) == sorted([
         *pass_rows, ("used", "none", "none", "none", "none"),
-        ("pass_completed", "turn_end", "none", "none", "none"), ("pass_started", "turn_end", "none", "none", "none"),
+        *pass_rows,
         ("auto_disabled", "none", "provider_context", "none", "none"),
         ("discarded", "none", "provider_context", "none", "none"),
         *pass_rows, ("discarded", "none", "other_session", "none", "none"),
@@ -144,7 +144,7 @@ def test_waste_modes_say_why(monkeypatch, marks):
 
     # A compaction that spliced the prepared summary and then did not commit.
     spliced = _compressor()
-    _run_pass(spliced, msgs, "turn-end")
+    _run_pass(spliced, msgs, "tool-batch")
     spliced.compress(msgs, current_tokens=spliced.threshold_tokens + 1)
     attempt = spliced._last_compression_telemetry
     assert attempt["prepared_summary"] is True

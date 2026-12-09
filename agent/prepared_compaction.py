@@ -1,8 +1,9 @@
 """Opt-in prepared compaction (``compression.prepare_ahead``, default off).
 
 When the provider-reported prompt size comes within ``PREPARE_BAND_RATIO`` of
-the compaction trigger, the turn loop (before a tool batch runs, and at turn
-end) starts ONE background pass. The pass plans the same window
+the compaction trigger, the turn loop starts ONE background pass before a tool
+batch runs. It does not start passes at turn end, after interruption, with at most
+one iteration left, or with at most two minutes remaining in a bounded run. The pass plans the same window
 ``ContextCompressor.compress`` would plan and runs the existing summariser on a
 copy of the compressor and of that window's messages. The live transcript and
 compressor are untouched, so the prompt cache is too.
@@ -44,6 +45,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -212,16 +214,23 @@ def _worker_copy(compressor: Any) -> Any:
     return worker
 
 
-def _blocked_for_platform(agent: Any, origin: str) -> bool:
-    """A turn-end pass in a session that ends with its turn (a cron run, a delegated child, a one-shot) is never
-    used."""
-    if origin != "turn-end":
-        return False
-    if getattr(agent, "platform", None) in ("cron", "subagent") or getattr(agent, "_delegate_depth", 0) > 0:
+def _no_runway(agent: Any, origin: str) -> bool:
+    """Speculate only during confirmed work, with time for the summary to become useful."""
+    # Even interactive agents may be evicted/reset before another turn. Wait until
+    # the next tool batch confirms demand rather than predicting another user turn.
+    if origin == "turn-end" or getattr(agent, "_interrupt_requested", False):
         return True
-    from agent.oneshot_footprint import agent_is_oneshot
-
-    return agent_is_oneshot(agent)  # ``chat -q``: the agent is released right after the reply
+    budget = getattr(agent, "iteration_budget", None)
+    if budget is not None and budget.remaining <= 1:
+        return True  # at most the final response remains; no subsequent tool round
+    seconds = getattr(agent, "run_budget_seconds", None)
+    started = getattr(agent, "_run_budget_started_at", None)
+    if seconds is not None and started is not None:
+        remaining = float(seconds) - (time.time() - float(started))
+        # Observed summary passes take up to ~114s. A two-minute floor avoids
+        # launching one at the run boundary; unset budgets remain unrestricted.
+        return math.isfinite(remaining) and remaining <= 120.0
+    return False
 
 
 class PreparedCompaction:
@@ -387,7 +396,7 @@ class PreparedCompaction:
             or getattr(compressor, "_micro_compact_enabled", False)
         ):
             return True  # another path owns compaction, or history is rewritten every turn
-        if self._needs_provider_context or _blocked_for_platform(agent, origin):
+        if self._needs_provider_context or _no_runway(agent, origin):
             return True
         if compressor.awaiting_real_usage_after_compression or compressor._fallback_compression_streak >= 2:
             return True  # no real usage yet, or the summary model is benched after repeated fallbacks

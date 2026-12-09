@@ -198,6 +198,38 @@ def test_turn_end_pass_skipped_where_the_session_ends_with_the_turn(agent_attrs)
     thread.join(5.0)
 
 
+@pytest.mark.parametrize("attrs", [
+    {"_interrupt_requested": True},
+    {"iteration_budget": SimpleNamespace(remaining=0)},
+    {"iteration_budget": SimpleNamespace(remaining=1)},
+    {"run_budget_seconds": 300, "_run_budget_started_at": 800},
+    {"run_budget_seconds": 300, "_run_budget_started_at": 700},
+])
+def test_terminal_or_trivial_runway_never_starts_a_summary(attrs):
+    cc = _compressor()
+    agent = _agent(cc)
+    for name, value in attrs.items():
+        setattr(agent, name, value)
+    with patch("agent.prepared_compaction.time.time", return_value=1000):
+        assert pc.maybe_prepare(agent, _messages(30), origin="tool-batch") is None
+    assert cc.calls == []
+
+
+def test_interactive_turn_end_waits_for_confirmed_next_turn():
+    cc = _compressor()
+    agent = _agent(cc)
+    assert pc.maybe_prepare(agent, _messages(30), origin="turn-end") is None
+    assert cc.calls == []
+    agent.iteration_budget = SimpleNamespace(remaining=2)
+    agent.run_budget_seconds = 300
+    agent._run_budget_started_at = 900
+    with patch("agent.prepared_compaction.time.time", return_value=1000):
+        thread = pc.maybe_prepare(agent, _messages(30), origin="tool-batch")
+    assert thread is not None
+    thread.join(5.0)
+    assert len(cc.calls) == 1
+
+
 def test_pass_runs_under_the_callers_profile_scope(tmp_path):
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
