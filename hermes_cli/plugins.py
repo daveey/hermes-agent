@@ -127,6 +127,12 @@ VALID_HOOKS: set[str] = {
     # shape as pre/post_api_request plus ``aux_task``; distinct events so turn-scoped
     # ``*_api_request`` subscribers never receive auxiliary traffic (#79733). Observers; fail-open.
     "pre_auxiliary_call", "post_auxiliary_call",
+    # on_compaction_brief: once per cycle before trigger/prompt (prepared or sync).
+    # Kwargs: session_id, platform, session_title, origin, approx_tokens, threshold_tokens.
+    # Return None or instructions:str, framing:reference|handoff, appendix:str|()->str,
+    # quiet:bool, threshold_ratio:float (clamped .5..1). Deferred appendix runs at adoption.
+    # Text is capped/redacted; 2s deadline, invalid/failed directives are ignored with a metric.
+    "on_compaction_brief",
     # transform_api_error_classification: once per failed API call BEFORE
     # agent/error_classifier.classify_api_error(). Kwargs: provider, model, status_code, error_type,
     # error_code, error_message, error_body, error, approx_tokens, context_length, num_messages.
@@ -220,7 +226,7 @@ VALID_HOOKS: set[str] = {
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as
 # the shell-hook allow-list, so these are refused loudly instead of having output silently ignored.
-SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification", "pre_final_gate"}
+SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification", "pre_final_gate", "on_compaction_brief"}
 
 _env_enabled = env_var_enabled  # imported by plugins/memory
 

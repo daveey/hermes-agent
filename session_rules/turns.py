@@ -16,6 +16,7 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from persistence.conversation.messages import CONTENT_JSON_PREFIX, CONTENT_REFUSED_DISPLAY_KIND
+from session_rules.compaction_brief import HANDOFF_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -534,6 +535,7 @@ def _starts_with_summary_prefix(text: str, paraphrased: bool = False) -> bool:
     *paraphrased*) with the bracketed compaction marker followed by compaction
     vocabulary in the opening window (model-paraphrased handoff, #132934)."""
     if text.startswith((
+        HANDOFF_PREFIX,
         SUMMARY_PREFIX,
         LEGACY_SUMMARY_PREFIX,
         *_HISTORICAL_SUMMARY_PREFIXES,

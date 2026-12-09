@@ -1993,6 +1993,37 @@ The kanban lifecycle hooks fire **after** the board DB change commits, so a call
 
 The **API request hooks** are observers for the raw provider request, one level below the per-turn `pre_llm_call` / `post_llm_call` pair: a single turn that calls tools makes several API requests, and these hooks fire around each one. They exist for observability plugins (tracing, cost accounting, latency dashboards). The `request` and `response` kwargs are sanitized, size-capped JSON views of the provider payload (sensitive keys redacted, long strings truncated, SDK objects normalized), and `usage` is a plain token-summary dict. Every payload carries the correlation fields `turn_id`, `api_request_id`, `task_id`, `session_id`, and `api_call_count`, so a plugin can stitch requests, tool calls, and turns together. `api_request_error` fires when a provider call raises and adds `status_code`, `retry_count` / `max_retries`, `retryable`, `reason`, and an `error` dict with `type` and `message`.
 
+### Compaction briefs
+
+`on_compaction_brief` shapes the built-in compressor without changing session identity.
+It receives `session_id`, `platform`, `session_title`, `origin` (`prepared` or `sync`),
+`approx_tokens` and the configured `threshold_tokens`. Return `None` for unchanged behavior,
+or a dict with optional fields:
+
+- `instructions`: additional summarizer instructions, strictly redacted and capped at 4,000 characters.
+- `framing`: `reference` (the default) or `handoff` (an active working brief). The latest user
+  message, system/safety instructions and memory remain authoritative; tools remain active.
+- `appendix`: literal text or a zero-argument callable returning fresh text. Dynamic snapshots
+  MUST use the callable: it runs only at adoption, never while preparing. Text is redacted
+  before clipping to a total 4,000 characters, and is not part of the LLM summary request.
+- `quiet`: boolean; suppress automatic progress lines, not warnings or manual `/compress` output.
+- `threshold_ratio`: finite number clamped to 0.5–1.0; multiplies the configured/capped trigger,
+  never raises it. The prepare-ahead band uses this adjusted trigger.
+
+Trigger and quiet decisions necessarily precede summary generation. The hook runs on a scoped
+worker once per compaction cycle when first needed for a trigger/status decision; its immutable
+policy is reused by the background pass and adoption. If preparation supersedes a synchronous
+trigger preview, it resolves its own `prepared` policy instead of reusing the preview's origin
+and token count. A direct summary request also resolves it
+before building the prompt. After adoption, the next cycle resolves a new policy. Multiple plugins
+combine instructions in registration order, handoff/quiet by OR, and ratios by minimum; text caps
+are aggregate, not per plugin. An invalid directive discards the policy. Exceptions, invalid
+values and a two-second total deadline fail open and record the opt-in
+`hermes.compaction_brief_hook_error.count` metric (no session IDs or callback text). Dynamic
+appendix errors omit only the appendix. Timed-out workers cannot publish late directives; at most
+two brief/appendix workers are retained across the process. This is a native Python hook, not a
+shell hook; isolated plugin hosts can return literal JSON fields, not deferred Python callables.
+
 ### Where each hook fires {#hook-fire-sites}
 
 Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. This table names the function that fires each one, so you can read the exact call and payload. Paths are relative to the repository root. When you add a hook, add its row here in the same change.
@@ -2043,6 +2074,7 @@ Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. 
 | `on_kanban_dispatch_tick` | `hermes_cli/kanban_db.py` `_fire_dispatch_tick_hook` |
 | `gateway_platform_event` | `gateway/run_adapters.py` `GatewayAdapterLifecycleMixin._handle_gateway_platform_event` (events come from the Telegram and Discord adapters) |
 | `pre_command` | `hermes_cli/plugins.py` `fire_pre_command_hook`, called from `cli.py` `HermesCLI.process_command`, `gateway/run_inbound_hooks.py` `GatewayInboundHooksMixin._hm_command_hooks` and `gateway/session_commands.py` |
+| `on_compaction_brief` | `agent/compaction/brief.py` before trigger/status, reused by `agent/prepared_compaction.py` `_run_pass` and `ContextCompressor._generate_summary`; deferred appendix at adoption |
 | `post_compaction` | `agent/compaction_events.py` `fire_post_compaction` |
 | `post_curator_run` | `agent/curator.py` `_notify_post_curator_run` |
 

@@ -117,6 +117,7 @@ class PreparedSummary(_Window):
     call_state: dict[str, Any] = field(default_factory=dict, compare=False)  # _SUMMARY_CALL_STATE after the pass
     telemetry: dict[str, Any] = field(default_factory=dict, compare=False)  # _SUMMARY_CALL_TELEMETRY of the pass
     waited: Optional[float] = field(default=None, compare=False)  # seconds the taking compaction waited on the pass
+    brief: Any = field(default=None, compare=False)  # immutable policy; appendix is not fetched by the pass
 
 
 class _PendingPass:
@@ -240,6 +241,7 @@ class PreparedCompaction:
         # attempt record is emitted.
         self.spliced_attempt_id: Optional[str] = None
         self._boundaries = 0  # discard() calls that dropped something; a wait that spans one was discarded
+        self.brief_generation = 0  # failed/discarded passes release their frozen plugin policy
 
     def _count_unspliced(self) -> None:
         """A summary take() handed out that adopt() never spliced (the compaction aborted or no-opped after
@@ -259,6 +261,7 @@ class PreparedCompaction:
                 pending.cancel(code)  # under the lock: the pass reads its cancel reason after it
             if entry is not None or pending is not None:
                 self._boundaries += 1
+                self.brief_generation += 1
         if entry is not None or pending is not None:
             _record("discarded", reason=code)
         dropped = entry or (pending.window if pending is not None else None)
@@ -318,6 +321,8 @@ class PreparedCompaction:
                     pending.cancel(code if code in _WAIT_CANCEL_REASONS else "superseded")
         if reason is not None or entry is None:
             if entry is not None or pending is not None:
+                with self._lock:
+                    self.brief_generation += 1
                 logger.info("prepared compaction: splice miss session=%s reason=%s", session_id, reason)
                 if reason.code != "discarded_while_waiting":  # the discard() that woke the wait counted it
                     _record("discarded", reason=reason.code, wait_seconds=waited)
@@ -386,6 +391,11 @@ class PreparedCompaction:
             return True
         if compressor.awaiting_real_usage_after_compression or compressor._fallback_compression_streak >= 2:
             return True  # no real usage yet, or the summary model is benched after repeated fallbacks
+        from agent.compaction.brief import begin_cycle
+
+        if compressor.last_prompt_tokens < compressor.threshold_tokens * 0.5 * (1 - PREPARE_BAND_RATIO):
+            return True  # no legal plugin ratio could make a pass eligible yet
+        begin_cycle(compressor, origin="prepared")
         tokens = compressor.last_prompt_tokens
         band_floor = int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO))
         if tokens <= 0 or compressor.threshold_tokens <= 0 or tokens < band_floor:
@@ -399,6 +409,8 @@ class PreparedCompaction:
         """Start the pass when the next compaction is near and none ran yet; returns the started thread.
         Never raises."""
         token: Optional[_PendingPass] = None
+        compressor._brief_platform = getattr(agent, "platform", getattr(compressor, "_brief_platform", ""))
+        compressor._brief_title = getattr(agent, "_session_title_hint", None) or getattr(compressor, "_brief_title", "")
         try:
             self._count_unspliced()
             if self._blocked(agent, compressor, origin):
@@ -476,6 +488,9 @@ class PreparedCompaction:
                 thread_scoped_silence(), aux_interrupt_protection(cancel_event=token.cancelled),
                 aux_progress_hook(token.touch), prompt_reading_hook(token.read),
             ):
+                from agent.compaction.brief import get
+
+                get(worker, origin="prepared")
                 summary = worker._generate_summary(turns, focus_topic=focus)
             if token.cancelled.is_set():
                 logger.info("prepared compaction: pass cancelled session=%s after %.1fs (%s)", window.session_id,
@@ -485,6 +500,7 @@ class PreparedCompaction:
                 entry = PreparedSummary(
                     window.session_id, window.compress_start, window.compress_end, window.identities,
                     summary, worker._previous_summary,
+                    brief=worker._compaction_brief,
                     call_state={name: getattr(worker, name, None) for name in _SUMMARY_CALL_STATE},
                     telemetry={key: telemetry.get(key) for key in _SUMMARY_CALL_TELEMETRY},
                 )
@@ -511,6 +527,7 @@ class PreparedCompaction:
                     if entry is not None:
                         self._entry = entry
                     else:
+                        self.brief_generation += 1
                         self._retry_after = max(
                             worker._summary_failure_cooldown_until, time.monotonic() + _FAILED_PASS_BACKOFF_SECONDS,
                         )
