@@ -84,6 +84,7 @@ import { LocalFilePreview, PreviewEmptyState, PreviewModeSwitcher } from './prev
 import { usePreviewGuestOffscreen } from './preview-guest-offscreen'
 import { type PreviewInputEvent } from './preview-input'
 import { PREVIEW_BROWSER_ATTR, registerPreviewNav } from './preview-nav'
+import { PreviewPasskeyOverlay } from './preview-passkey-modal'
 import { registerPreviewPageReader } from './preview-reader'
 import { watchPreviewDocumentLifecycle } from './preview-script-runner'
 import { RealProfileConsentDialog } from './real-profile-consent-dialog'
@@ -1657,7 +1658,7 @@ export function PreviewPane({
             portal={portal}
             previewContentRef={previewContentRef}
             startConsoleResize={startConsoleResize}
-            usesWebview={usesWebview}
+            usesWebview={usesWebview} webviewRef={webviewRef}
           />
         </div>
       </div>
@@ -1684,7 +1685,8 @@ function PreviewAnnotateAndConsoleOverlays({
   portal,
   previewContentRef,
   startConsoleResize,
-  usesWebview
+  usesWebview,
+  webviewRef
 }: {
   advanced: boolean
   annotate: {
@@ -1709,6 +1711,7 @@ function PreviewAnnotateAndConsoleOverlays({
   previewContentRef: React.RefObject<HTMLDivElement | null>
   startConsoleResize: (event: React.PointerEvent<HTMLDivElement>) => void
   usesWebview: boolean
+  webviewRef: React.RefObject<PreviewWebview | null>
 }) {
   return (
     <>
@@ -1749,6 +1752,7 @@ function PreviewAnnotateAndConsoleOverlays({
           />
         </div>
       )}
+      {usesWebview ? <PreviewPasskeyOverlay webviewRef={webviewRef} /> : null}
     </>
   )
 }

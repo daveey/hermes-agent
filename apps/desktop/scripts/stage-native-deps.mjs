@@ -28,6 +28,7 @@ import {
 import { spawnSync } from 'node:child_process'
 import { isMain } from './utils.mjs'
 import { recordNativeInputs } from './prepared-native-deps.mjs'
+import { buildCableBleScanner } from './build-cable-ble-scanner.mjs'
 import { buildCommandScreenshotMonitor } from './build-command-screenshot-monitor.mjs'
 import { buildHudModifierMonitor, hudModifierBinaryRelativePath } from './build-hud-modifier-monitor.mjs'
 import { parseArgs } from 'node:util'
@@ -824,6 +825,7 @@ export async function prepareDesktopNativeDependencies({ source, out, platform =
   await withProduct(out, async product => {
     stageNodePty({ source, out: product, platform, arch })
     stageGetWindows({ source, out: product, platform, arch })
+    buildCableBleScanner({ source, distDir: product, platform })
     buildCommandScreenshotMonitor({ source, distDir: product, platform })
     buildHudModifierMonitor({ source, distDir: product, platform, arch })
   }, { source })

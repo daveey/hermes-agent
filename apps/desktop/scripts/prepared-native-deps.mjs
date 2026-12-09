@@ -11,9 +11,9 @@ function nativeIdentity(source) {
     fileDigest(path.join(source, 'apps/desktop/package.json')),
     fileDigest(path.join(import.meta.dirname, 'stage-native-deps.mjs')),
     fileDigest(path.join(import.meta.dirname, 'prepared-native-deps.mjs')),
-    ...['build-command-screenshot-monitor.mjs', 'build-hud-modifier-monitor.mjs']
+    ...['build-cable-ble-scanner.mjs', 'build-command-screenshot-monitor.mjs', 'build-hud-modifier-monitor.mjs']
       .map(name => fileDigest(path.join(import.meta.dirname, name))),
-    ...['command-screenshot-monitor.m', 'hud-modifier-gesture.h', 'hud-modifier-gesture.cs',
+    ...['cable-ble-scanner.m', 'command-screenshot-monitor.m', 'hud-modifier-gesture.h', 'hud-modifier-gesture.cs',
       'hud-modifier-monitor.m', 'hud-modifier-monitor-win.cs', 'hud-modifier-monitor-x11.c']
       .map(name => fileDigest(path.join(source, 'apps/desktop/electron/native', name))),
   ])).digest('hex')

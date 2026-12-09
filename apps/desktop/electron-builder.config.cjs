@@ -185,6 +185,8 @@ module.exports = {
       CFBundleName: displayName,
       LSRequiresNativeExecution: true,
       NSAudioCaptureUsageDescription: `${displayName} uses audio capture for voice conversations.`,
+      NSBluetoothAlwaysUsageDescription: `${displayName} uses Bluetooth to verify nearby devices when signing in with a passkey QR code.`,
+      NSBluetoothPeripheralUsageDescription: `${displayName} uses Bluetooth to verify nearby devices when signing in with a passkey QR code.`,
       NSCameraUsageDescription: `${displayName} uses the camera when a plugin or feature you enable requests it.`,
       NSMicrophoneUsageDescription: `${displayName} uses the microphone for voice input and voice conversations.`,
       NSCalendarsUsageDescription: `${displayName} needs access to Calendar to provide requested meeting and scheduling support.`,

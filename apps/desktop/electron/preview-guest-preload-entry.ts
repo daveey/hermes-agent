@@ -16,12 +16,35 @@
 // nothing there.
 
 import { installGuestExternalHandoff } from './preview-guest-preload'
+import { installGuestWebAuthnBridge } from './preview-guest-webauthn'
 
 const electron = require('electron') as {
-  ipcRenderer: { sendToHost(channel: string, ...args: unknown[]): void }
+  ipcRenderer: {
+    invoke(channel: string, ...args: unknown[]): Promise<unknown>
+    sendToHost(channel: string, ...args: unknown[]): void
+  }
+  webFrame: {
+    executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>
+  }
 }
 
 installGuestExternalHandoff({
   addEventListener: (type, listener, capture) => document.addEventListener(type, listener, capture),
   sendToHost: (channel, ...args) => electron.ipcRenderer.sendToHost(channel, ...args)
 })
+
+if (process.platform === 'darwin') {
+  installGuestWebAuthnBridge({
+    executeInMainWorld: code => electron.webFrame.executeJavaScript(code),
+    invoke: (channel, ...args) => electron.ipcRenderer.invoke(channel, ...args),
+    postInitMessage: (token, port) => {
+      window.postMessage({ __hermesWebAuthnInit: token }, '*', [port])
+    },
+    randomToken: () => {
+      const buf = new Uint8Array(16)
+      crypto.getRandomValues(buf)
+
+      return Array.from(buf, b => b.toString(16).padStart(2, '0')).join('')
+    }
+  })
+}

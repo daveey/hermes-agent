@@ -474,6 +474,25 @@ declare global {
       beginPreviewGuestActivity?: (webContentsId: number) => Promise<number>
       endPreviewGuestActivity?: (token: number) => Promise<void>
       executePreviewGuestScript?: (token: number, code: string) => Promise<unknown>
+      onPreviewWebAuthnState?: (
+        callback: (payload: {
+          requestId: string
+          webContentsId: number
+          closed?: boolean
+          kind?: 'get' | 'create'
+          rpId?: string
+          origin?: string
+          qrUrl?: string
+          stage?:
+            | 'qr'
+            | 'bluetooth_off'
+            | 'bluetooth_unauthorized'
+            | 'bluetooth_unsupported'
+            | 'connecting'
+            | 'confirming'
+        }) => void
+      ) => () => void
+      cancelPreviewWebAuthn?: (requestId: string) => Promise<boolean>
       openExternal: (url: string) => Promise<void>
       onExternalOpenFailed?: (callback: (payload: ExternalOpenFailedPayload) => void) => () => void
       /** The free tier's browser challenge (electron/challenge-window.ts): load

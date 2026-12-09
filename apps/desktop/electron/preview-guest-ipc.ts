@@ -1,4 +1,4 @@
-import { BrowserWindow, ipcMain, webContents } from 'electron'
+import { app, BrowserWindow, ipcMain, webContents } from 'electron'
 
 import { notePreviewGuestHidden } from './preview-guest-offscreen'
 import {
@@ -6,6 +6,7 @@ import {
   endPreviewGuestActivity,
   executePreviewGuestScript
 } from './preview-guest-throttle'
+import { registerPreviewWebAuthnIpc } from './preview-webauthn-ipc'
 
 export function registerPreviewGuestIpc(holdWindow: (owner: BrowserWindow) => () => void): void {
   // Kept-alive, off-screen pages must not receive focused-guest gestures.
@@ -44,4 +45,6 @@ export function registerPreviewGuestIpc(holdWindow: (owner: BrowserWindow) => ()
 
     return executePreviewGuestScript(event.sender, token as number, code)
   })
+
+  registerPreviewWebAuthnIpc(ipcMain, { appPath: app.getAppPath() })
 }

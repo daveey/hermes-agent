@@ -453,6 +453,16 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   beginPreviewGuestActivity: webContentsId => ipcRenderer.invoke('hermes:preview-guest-activity:begin', webContentsId),
   endPreviewGuestActivity: token => ipcRenderer.invoke('hermes:preview-guest-activity:end', token),
   executePreviewGuestScript: (token, code) => ipcRenderer.invoke('hermes:preview-guest-activity:script', token, code),
+  onPreviewWebAuthnState: callback => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+      callback(payload as Parameters<typeof callback>[0])
+    }
+
+    ipcRenderer.on('hermes:preview-webauthn:state', listener)
+
+    return () => ipcRenderer.removeListener('hermes:preview-webauthn:state', listener)
+  },
+  cancelPreviewWebAuthn: requestId => ipcRenderer.invoke('hermes:preview-webauthn:cancel', requestId),
   syncPreviewSignins: request => ipcRenderer.invoke('hermes:preview-signins:sync', request),
   migratePreviewSigninsForProfile: (request: { oldProfile: string; newProfile: string }) =>
     ipcRenderer.invoke('hermes:preview-signins:profile-renamed', request),
