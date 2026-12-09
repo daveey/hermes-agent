@@ -367,6 +367,10 @@ class GatewayConnection:
             self._live = None
 
     def _put_loss(self, error):
+        # A waiter can reconnect as soon as the loss is queued, before _main's
+        # finally runs. Never hand it the client whose event pump just stopped.
+        self._live = None
+        self.client = None
         error.connection_epoch = self.epoch
         self.events.put(error)
 

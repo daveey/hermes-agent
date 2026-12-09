@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -47,6 +48,42 @@ def test_disconnect_reconciles_same_admission(pending):
         assert all(params["admission_id"] == "adm-1" for method, params in calls if method == "prompt.receipt")
         assert len(clients) == 2
     finally:
+        connection.close()
+
+
+def test_disconnect_retires_client_before_notifying_waiters():
+    published, release = threading.Event(), threading.Event()
+    clients = []
+
+    class Connection(GatewayConnection):
+        def _put_loss(self, error):
+            super()._put_loss(error)
+            published.set()
+            assert release.wait(5), "test did not release connection teardown"
+
+    @asynccontextmanager
+    async def connect():
+        client = FakeClient([])
+        clients.append(client)
+        yield client
+
+    connection = Connection(connect=connect)
+    try:
+        connection.start(5)
+        first = connection.client
+        connection.loop.call_soon_threadsafe(first.events.put_nowait, GatewayClientError(DISCONNECTED))
+        assert published.wait(5)
+        # The failed pump is still inside teardown: no caller may reuse its client.
+        assert connection.events.get(timeout=5).args == (DISCONNECTED,)
+        with pytest.raises(GatewayClientError, match="timed out"):
+            connection.start(0.05)
+        assert connection.client is None and connection._live is None
+        release.set()
+        connection.start(5)
+        assert connection.client is clients[1] and connection.client is not first
+        assert connection.epoch == 2
+    finally:
+        release.set()
         connection.close()
 
 
