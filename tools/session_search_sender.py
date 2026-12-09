@@ -21,7 +21,8 @@ def owns_session(meta, authority) -> bool:
             and origin.get("chat_type") == "dm"
             and not origin.get("shared_session")
             and str(origin.get("scope_id") or "") == authority.scope_id
-            and (meta.transport_profile or "default") == authority.transport_profile)
+            and (meta.transport_profile == authority.transport_profile
+                 or (meta.transport_profile is None and authority.standalone_transport)))
 
 
 def search(persistence, *, query, session_id, around_message_id, window, limit, role_filter, sort,

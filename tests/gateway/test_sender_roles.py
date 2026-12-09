@@ -100,8 +100,9 @@ def test_unbound_messaging_is_member_but_native_local_stays_owner():
 def test_anonymous_actor_never_enters_principal_alias_resolution(monkeypatch):
     def unexpected(*args):
         pytest.fail("anonymous input must not be passed to platform principal resolution")
-    monkeypatch.setattr("gateway.authz_mixin._principal_matches_allowlist", unexpected)
-    assert for_source(runner_for(allow_owner_from=["owner-id"]), source_for(uid="")).role == "member"
+    monkeypatch.setattr("gateway.sender_roles.policy._whatsapp_principal_matcher", unexpected)
+    assert for_source(runner_for(Platform.WHATSAPP, allow_owner_from=["owner-id"]),
+                      source_for(Platform.WHATSAPP, uid="")).role == "member"
 
 
 def test_platform_config_shapes_and_explicit_actor_override():

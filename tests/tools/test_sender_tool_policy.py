@@ -17,7 +17,7 @@ from tools.session_search_tool import session_search
 
 @contextmanager
 def sender(role="member", **kw):
-    authority = SenderAuthority(role=role, platform="discord", user_id="member-id", **kw)
+    authority = SenderAuthority(role=role, platform="discord", user_id="member-id", standalone_transport=True, **kw)
     tokens = set_session_vars(platform="discord", sender_authority=authority)
     try:
         yield authority

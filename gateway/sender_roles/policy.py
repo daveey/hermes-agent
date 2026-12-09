@@ -7,8 +7,8 @@ from functools import partial, wraps
 from typing import Literal
 
 from gateway.config import Platform
-from gateway.session_identity import identity_of
-from gateway.slash_access import _coerce_id_list, policy_for_runner_source
+from gateway.session_identity import identity_of, receiving_bridge_home
+from gateway.slash_access import _coerce_id_list, _whatsapp_principal_matcher, policy_for_runner_source
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,8 @@ class SenderAuthority:
     user_id: str = ""
     scope_id: str = ""
     transport_profile: str = "default"
+    # Only a resolved standalone gateway can explain a NULL persisted receiving transport.
+    standalone_transport: bool = False
 
 
 def for_source(runner, source, *, actor_id=None) -> SenderAuthority:
@@ -26,7 +28,8 @@ def for_source(runner, source, *, actor_id=None) -> SenderAuthority:
     identity = identity_of(source)
     transport = identity.transport_profile if identity is not None else (getattr(source, "profile", None) or "default")
     authority = SenderAuthority(platform=source.platform.value, user_id=uid,
-                                scope_id=str(getattr(source, "scope_id", None) or ""), transport_profile=transport)
+                                scope_id=str(getattr(source, "scope_id", None) or ""), transport_profile=transport,
+                                standalone_transport=identity is not None and not identity.multiplexed)
     if source.platform == Platform.LOCAL:
         return replace(authority, role="owner")
     if not uid:
@@ -40,9 +43,10 @@ def for_source(runner, source, *, actor_id=None) -> SenderAuthority:
     extra = getattr(platform_config, "extra", None)
     extra = extra if isinstance(extra, dict) else platform_config if isinstance(platform_config, dict) else {}
     owners = _coerce_id_list(extra.get("allow_owner_from"))
-    # Reuse the platform's immutable-principal/verified WhatsApp alias comparison, never allow_from.
-    from gateway.authz_mixin import _principal_matches_allowlist
-    if _principal_matches_allowlist(source, uid, set(owners)):
+    # A phone and LID with identical digits are different principals without a bridge mapping.
+    owner_matches = (_whatsapp_principal_matcher(receiving_bridge_home(source))(uid, frozenset(owners))
+                     if source.platform in (Platform.WHATSAPP, Platform.WHATSAPP_CLOUD) else uid in owners)
+    if owner_matches:
         return replace(authority, role="owner")
     admins = policy_for_runner_source(runner, source)
     if admins.enabled and admins.is_admin(uid):
