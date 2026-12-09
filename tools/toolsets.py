@@ -505,6 +505,20 @@ def tool_selection_key(enabled: Optional[list[str]], disabled: Optional[list[str
     return frozenset(enabled) if enabled is not None else None, frozenset(disabled or ())
 
 
+def _harness_extensions(selected: list[str], config: dict) -> list[str]:
+    """Keep canonical MCP selections even when a bare server name is also a stock toolset."""
+    registry = _registry()
+    configured = enabled_mcp_server_names(config)
+    result = [name for name in selected if name not in BUILTIN_TOOLSET_NAMES or name == "kanban"]
+    for name in selected:
+        target = registry.get_toolset_alias_target(name) if registry is not None else None
+        if target and target != name:
+            result.append(target)
+        elif name in configured and name in BUILTIN_TOOLSET_NAMES:
+            result.append(f"mcp-{name}")
+    return result
+
+
 def harness_toolsets(profile: str, enabled: Optional[list[str]], config: dict, platform: Optional[str]) -> Optional[list[str]]:
     """Slim the stock surface, retaining selected plugin/MCP and Kanban capabilities.
 
@@ -522,7 +536,7 @@ def harness_toolsets(profile: str, enabled: Optional[list[str]], config: dict, p
     # have an explicit capability contract, not the default coding surface.
     if "terminal" not in stock_tools:
         return selected
-    result = [name for name in selected if name not in BUILTIN_TOOLSET_NAMES or name == "kanban"]
+    result = _harness_extensions(selected, config)
     result.append("frontier_minimal")
     return list(dict.fromkeys(result))
 

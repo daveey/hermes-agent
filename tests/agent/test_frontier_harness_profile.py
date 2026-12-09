@@ -21,6 +21,26 @@ def test_preset_has_only_shell_and_pruning():
     assert "read_file" in toolsets.resolve_toolset("coding")
 
 
+@pytest.mark.parametrize("connected", [False, True])
+def test_mcp_server_named_like_stock_toolset_survives_slimming(connected, monkeypatch):
+    from tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    if connected:
+        registry.register(
+            name="mcp__web__ping", toolset="mcp-web", handler=lambda *a, **kw: "{}",
+            schema={"name": "mcp__web__ping", "description": "Ping", "parameters": {"type": "object"}},
+        )
+        registry.register_toolset_alias("web", "mcp-web")
+    monkeypatch.setattr("tools.registry.registry", registry)
+    config = {"mcp_servers": {"web": {"command": "test"}}}
+    selected = toolsets.harness_toolsets("frontier_minimal", ["coding", "web"], config, "cli")
+    assert set(selected) == {"frontier_minimal", "mcp-web"}
+    names = toolsets._select_tool_names(selected, None, True)
+    assert "web_search" not in names
+    assert ("mcp__web__ping" in names) == connected
+
+
 @pytest.mark.parametrize("enabled", [None, [], ["safe"], ["coding", "kanban", "mcp-acme"]])
 def test_standard_selection_unchanged(enabled):
     assert toolsets.harness_toolsets("standard", enabled, {}, "cli") is enabled
