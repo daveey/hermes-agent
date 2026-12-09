@@ -171,3 +171,46 @@ def test_poller_get_card_reuses_stamp_cache_and_refreshes_on_mutation():
     cli.get_card("t_stamp_1")
     assert cli.gets == 3
 
+
+def test_multi_page_panel_reuses_details_despite_terminal_listing_pressure():
+    cards = {
+        f"t_display_{i}": {"id": f"t_display_{i}", "status": "blocked", "version": 1, "lane": "display"}
+        for i in range(700)
+    }
+    cards.update({
+        f"t_history_{i}": {"id": f"t_history_{i}", "status": "done", "version": 1, "lane": "history"}
+        for i in range(1400)
+    })
+
+    class PagedClient(_ExternalBoardClient):
+        def _request(self, method, path, *, query=None, body=None):
+            if method == "GET" and path == "/v1/cards":
+                assert query is not None
+                rows = [dict(c) for c in self.cards.values() if c["lane"] == query["lane"]]
+                start = query.get("offset", 0)
+                return {"cards": rows[start:start + query["limit"]]}
+            return super()._request(method, path, query=query, body=body)
+
+    cli = PagedClient(cards)
+    with poller_reads():
+        for _ in range(2):
+            # Revalidate lists after the ordinary detail/list TTLs expire.
+            ak._CARD_DETAIL_CACHE.invalidate()
+            ak._CARD_LIST_CACHE.invalidate()
+            for offset in (0, 500):
+                cli.list_cards(lane="display", limit=500, offset=offset)
+            for offset in (0, 500, 1000):
+                cli.list_cards(lane="history", include_terminal=True, limit=500, offset=offset)
+            for i in range(700):
+                assert cli.get_card(f"t_display_{i}")["card"]["version"] == 1
+        assert cli.gets == 700, "unchanged multi-page boards must not cyclically refetch every detail"
+
+        cards["t_display_0"]["version"] = 2
+        ak._CARD_DETAIL_CACHE.invalidate()
+        ak._CARD_LIST_CACHE.invalidate()
+        cli.list_cards(lane="display", limit=500)
+        assert cli.get_card("t_display_0")["card"]["version"] == 2
+        assert cli.gets == 701
+
+    cli.get_card("t_display_0")
+    assert cli.gets == 702, "fresh lifecycle readers must remain uncached"

@@ -68,8 +68,11 @@ _CARD_DETAIL_CACHE = SingleFlightTTLCache(max_entries=512)
 _CARD_404_CACHE = BoundedTTLCache(max_entries=_CARD_404_MAX_ENTRIES)
 _CARD_STAMP_TTL_S = 5.0
 _CARD_STAMP_DETAIL_TTL_S = 120.0
-_CARD_STAMP_CACHE = BoundedTTLCache(max_entries=1024)
-_CARD_STAMP_DETAIL_CACHE = BoundedTTLCache(max_entries=512)
+_CARD_STAMP_CACHE = BoundedTTLCache(max_entries=4096)
+# A display pass can hydrate more than one 500-row page. A smaller detail
+# cache cyclically evicts every entry before the next pass, even at unchanged
+# list stamps. Keep two pages plus headroom; retain the existing TTL bounds.
+_CARD_STAMP_DETAIL_CACHE = BoundedTTLCache(max_entries=1024)
 # Panel link hydration (wait targets / parent refs) only renders cosmetic UI metadata;
 # caching 404s for 60s avoids hammering CP for deleted or malformed referenced card IDs
 # while keeping direct get_card() CARD_404_TTL_S <= _KANBAN_READ_CACHE_TTL_S.
