@@ -972,8 +972,6 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     systemd can auto-restart). ``replace`` kills any existing instance first (avoids restart-loop
     deadlocks); ``force`` starts without consulting the host owner at all; ``idle_exit`` arms the
     unmanaged idle exit (``gateway.run_idle_exit``) for a client-started daemon."""
-    from gateway.quota_readiness import enforce_quota_readiness
-    enforce_quota_readiness()  # typed refusal before config, takeover or serving work
     from gateway.run import (
         GatewayRunner,
         _enable_multiplex_log_routing,
