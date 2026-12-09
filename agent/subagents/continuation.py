@@ -239,7 +239,16 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
     if spec is None:
         return tool_error(err or _NOT_FOUND.format(sid=sid))
     try:
-        result, err = _start(sid, text, spec, parent_agent, background, record, "auto" if auto else "continue")
+        with contextlib.ExitStack() as scope:
+            if auto and record is not None:
+                # Only the scheduler's freshly claimed durable row can restore commissioning custody.
+                # Bind before building/dispatching: the worker copies this context into its own thread.
+                from gateway.sender_roles.policy import SenderAuthority
+                from gateway.session_context import sender_authority_scope
+                saved = record.get("sender_authority")
+                if saved is not None:
+                    scope.enter_context(sender_authority_scope(SenderAuthority(**saved), None))
+            result, err = _start(sid, text, spec, parent_agent, background, record, "auto" if auto else "continue")
     except Exception as exc:
         logger.warning("delegate_task continue of %s failed before dispatch", sid, exc_info=True)
         result, err = None, f"Could not continue subagent '{sid}': {exc}"

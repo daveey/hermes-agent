@@ -153,3 +153,88 @@ def test_durable_restart_preserves_owner_control_and_refuses_other_principal(tmp
         assert [row["subagent_id"] for row in auto_resume.waiting_entries(parent)] == [run.subagent_id]
         claimed, error = resumable.claim(parent, run.subagent_id)
         assert claimed is not None and error is None
+
+
+@pytest.mark.parametrize("authority", [OWNER, replace(OWNER, role="member", user_id="member-id")])
+def test_gateway_automatic_replay_keeps_commissioning_authority_in_actual_worker(tmp_path, authority):
+    from dataclasses import asdict
+    from unittest.mock import patch
+
+    from agent.subagents import auto_resume
+    from agent.subagents.spawn import delegate_task
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from tests.tools.test_delegate_auto_resume import _AlwaysLimited, _enable, _repo, _settled
+    from tests.tools.test_delegate_auto_resume_route import KEY, _runner, _start
+    from tests.tools.test_delegate_continue import _parent
+    from tests.tools.test_delegate_resumable import _db_rows
+    from tools.terminal_tool import record_session_cwd
+
+    _enable()
+    parent, model = _parent(), _AlwaysLimited()
+    parent._current_task_id = "parent-task"
+    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
+    tokens = set_session_vars(platform="discord", chat_id="42", chat_type="dm", session_key=KEY,
+                              session_id=parent.session_id, sender_authority=authority)
+    try:
+        with patch("run_agent.AIAgent", side_effect=model):
+            first = json.loads(delegate_task(tasks=[{"goal": "fixture task"}], background=True, parent_agent=parent))
+            _settled(first["delegation_id"])
+        sid = first["subagent_ids"][0]
+    finally:
+        clear_session_vars(tokens)
+    assert _db_rows(parent)[sid][2]["sender_authority"] == asdict(authority)
+    entered, release = threading.Event(), threading.Event()
+    observed = []
+
+    def resumed_model(**kwargs):
+        child = model(**kwargs)
+        run = child.run_conversation.side_effect
+
+        def turn(*args, **kw):
+            observed.append(current_sender_authority())
+            entered.set()
+            assert release.wait(10), "test must release the actual resumed child"
+            return run(*args, **kw)
+        child.run_conversation.side_effect = turn
+        return child
+
+    factory, start = _start(_runner(), resumed_model, [])
+    delegation_id = None
+    try:
+        # No verified turn exists on the scheduler. Routing alone must not replace its child's principal.
+        with patch("run_agent.AIAgent", side_effect=factory):
+            assert auto_resume.tick(start, capacity=3) == [sid]
+            assert entered.wait(10)
+            live = registry._active_subagents[sid]
+            delegation_id = live["delegation_id"]
+            assert observed == [authority]
+            assert live["sender_authority"] == asdict(authority)
+            assert _db_rows(parent)[sid][2]["sender_authority"] == asdict(authority)
+            with sender_authority_scope(authority, None):
+                assert registry._owns_subagent_record(live, parent)
+            with sender_authority_scope(replace(authority, user_id="foreign-id"), None):
+                assert not registry._owns_subagent_record(live, parent)
+    finally:
+        release.set()
+        if delegation_id is not None:
+            _settled(delegation_id)
+    assert _db_rows(parent)[sid][2]["sender_authority"] == asdict(authority)
+
+
+@pytest.mark.parametrize("auto, record", [(False, {"sender_authority": {"role": "owner"}}),
+                                        (True, None), (True, {"sender_authority": None})])
+def test_unstamped_or_manual_continue_does_not_replace_current_authority(monkeypatch, auto, record):
+    from agent.subagents import continuation
+
+    parent = SimpleNamespace()
+    monkeypatch.setattr(continuation, "_refusal", lambda parent: None)
+    monkeypatch.setattr(continuation, "_claim", lambda *args: ({}, record, None))
+
+    def start(*args):
+        assert current_sender_authority() == OWNER
+        return '{"status": "dispatched"}', None
+    monkeypatch.setattr(continuation, "_start", start)
+    with sender_authority_scope(OWNER, None):
+        out = json.loads(continuation.continue_subagent("fixture", "next", parent, background=True, auto=auto))
+        assert out == {"status": "dispatched"}
+        assert current_sender_authority() == OWNER
