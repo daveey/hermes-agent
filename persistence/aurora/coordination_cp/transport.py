@@ -46,6 +46,14 @@ class PhysicalTransport:
         if path.startswith('/v1/coordination/'):
             if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, body=body, query=query, **kwargs)
+        elif ((path == '/v1/state/session-receipts' and method == 'GET')
+                or path.startswith('/v1/state/session-receipts/')
+                and bool(path[len('/v1/state/session-receipts/'):])
+                and '/' not in path[len('/v1/state/session-receipts/'):]
+                and method in ('GET', 'PUT', 'DELETE')):
+            fields = query if method == 'GET' else body
+            if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
+                return self._transport.request(method, path, body=body, query=query, **kwargs)
         elif path == '/v1/usage/totals' and method == 'GET' and isinstance(query, dict):
             if all(query.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, query=query, **kwargs)

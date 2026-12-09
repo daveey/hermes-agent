@@ -1,0 +1,66 @@
+"""Per-session relational receipt configuration, separate from execution leases.
+
+No whole-home graph, local SQLite, inferred policy or execution replay. Callers
+must not retry writes after an unknown acknowledgement; read back explicitly.
+This adapter is additive until the complete binding lifecycle selects it.
+"""
+from __future__ import annotations
+
+from ...core.errors import PermanentStoreError
+from .._transport import quote
+
+PREFIX = '/v1/state/session-receipts'
+
+
+class RelationalReceipts:
+    def __init__(self, transport, owner):
+        self.transport, self.owner = transport, owner
+
+    @staticmethod
+    def _raw(result):
+        if (not isinstance(result, dict) or result.keys() != {'receipt'}
+                or not isinstance(result['receipt'], str) or not result['receipt']):
+            raise PermanentStoreError('Invalid relational receipt observation')
+        return result['receipt']
+
+    def read(self, session_id: str) -> str | None:
+        result = self.transport.request('GET', PREFIX + '/' + quote(session_id), query=self.owner.wire())
+        return None if result is None else self._raw(result)
+
+    def publish(self, session_id: str, receipt: str, *, expected_receipt: str | None = None) -> bool:
+        body = {**self.owner.wire(), 'receipt': receipt, 'expected_receipt': expected_receipt}
+        result = self.transport.request('PUT', PREFIX + '/' + quote(session_id), body=body)
+        if (not isinstance(result, dict) or result.keys() != {'receipt', 'created'}
+                or result['receipt'] != receipt or type(result['created']) is not bool):
+            raise PermanentStoreError('Invalid relational receipt publication acknowledgement')
+        return result['created']
+
+    def delete(self, session_id: str, *, expected_receipt: str) -> bool:
+        result = self.transport.request('DELETE', PREFIX + '/' + quote(session_id),
+            body={**self.owner.wire(), 'expected_receipt': expected_receipt})
+        if (not isinstance(result, dict) or result.keys() != {'deleted'}
+                or type(result['deleted']) is not bool):
+            raise PermanentStoreError('Invalid relational receipt deletion acknowledgement')
+        return result['deleted']
+
+    def page(self, *, after: str | None = None, limit: int = 50) -> tuple[list[tuple[str, str]], str | None]:
+        query = {**self.owner.wire(), 'limit': limit}
+        if after is not None:
+            query['after'] = after
+        result = self.transport.request('GET', PREFIX, query=query)
+        if (not isinstance(result, dict) or result.keys() != {'items', 'next_cursor'}
+                or not isinstance(result['items'], list) or len(result['items']) > limit):
+            raise PermanentStoreError('Invalid relational receipt page')
+        items = []
+        previous = after or ''
+        for row in result['items']:
+            if (not isinstance(row, dict) or row.keys() != {'session_id', 'receipt'}
+                    or not isinstance(row['session_id'], str) or row['session_id'] <= previous
+                    or not isinstance(row['receipt'], str) or not row['receipt']):
+                raise PermanentStoreError('Invalid relational receipt page row')
+            previous = row['session_id']
+            items.append((previous, row['receipt']))
+        cursor = result['next_cursor']
+        if cursor is not None and (not items or cursor != previous or len(items) != limit):
+            raise PermanentStoreError('Invalid relational receipt page cursor')
+        return items, cursor
