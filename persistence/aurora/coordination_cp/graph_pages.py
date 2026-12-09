@@ -9,7 +9,7 @@ import copy
 import json
 import time
 
-from ...core.errors import PermanentStoreError, StoreUnavailable
+from ...core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable
 from .._worker_graph_rows import DOMAINS, TABLES, bad, snapshots
 
 
@@ -33,8 +33,13 @@ def read(transaction):
         for _ in range(10000):
             if time.monotonic() >= deadline:
                 raise StoreUnavailable('Aurora paginated graph read deadline exceeded')
-            page = transaction.client.call('worker-graph/page', graph=kind(transaction),
-                table=table.domain + '.' + table.label, after=after, expected_revisions=revisions, limit=256)
+            try:
+                page = transaction.client.call('worker-graph/page', graph=kind(transaction),
+                    table=table.domain + '.' + table.label, after=after, expected_revisions=revisions, limit=256)
+            except AuthorityRefusal as exc:
+                if revisions is not None:
+                    exc.graph_page_conflict = True
+                raise
             if time.monotonic() >= deadline:
                 raise StoreUnavailable('Aurora paginated graph read deadline exceeded')
             if page.keys() != {'revisions', 'rows', 'next'}:

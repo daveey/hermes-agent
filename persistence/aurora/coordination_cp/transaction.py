@@ -195,7 +195,7 @@ class GraphTransaction(Generic[S]):
                     exc.coordination_retry_safe = True
                     raise
                 except AuthorityRefusal as exc:
-                    if self.paginated and retry_conflict(exc, attempt):
+                    if self.paginated and getattr(exc, 'graph_page_conflict', False) and retry_conflict(exc, attempt):
                         continue
                     if exc.reason in {'storage_unavailable', 'revision_conflict'}:
                         exc.coordination_retry_safe = True
