@@ -925,7 +925,6 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # Skills are runtime-mutable, so the index leads the volatile band: on a longest-prefix
     # backend an unchanged index stays inside the reused prefix; a changed one re-prefills from here.
     memory_blocks = _memory_parts(agent)
-    agent._rendered_memory_blocks = tuple(memory_blocks)
     volatile_parts: list[str] = [skills_prompt, *memory_blocks]
     # Plugin sections are confined to one coarse anchor in the volatile tail so
     # a resumed process can reconstruct the stable prefix without re-running plugins.
@@ -940,6 +939,15 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
         # Embedder hints are prose too; reserve the delimiter for the renderer.
         environment_hints = environment_hints.replace(_pb.RUNTIME_ENVIRONMENT_HEADING, "> " + _pb.RUNTIME_ENVIRONMENT_HEADING)
         volatile_parts.append(f"{_pb.RUNTIME_ENVIRONMENT_HEADING}\n\n{environment_hints}\n\n{_pb.RUNTIME_ENVIRONMENT_END}")
+    # Preserve fragment identity for diagnostics: quoted markers or identical
+    # memory text in persona/plugin prose must not be subtracted from that prose.
+    match = re.search(r"<available_skills>.*?</available_skills>", skills_prompt, re.DOTALL)
+    index = match.group(0) if match else ""
+    agent._rendered_context_components = {
+        "skills": index, "memory": _join_tier([*memory_blocks]),
+        "system_prompt": _join_tier([*stable_parts, skills_prompt.replace(index, "", 1) if index else skills_prompt,
+                                    *volatile_parts[1 + len(memory_blocks):]]),
+    }
     return {"stable": _join_tier(stable_parts), "context": _join_tier(context_parts), "volatile": _join_tier(volatile_parts)}
 
 

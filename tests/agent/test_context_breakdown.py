@@ -64,7 +64,7 @@ def test_external_memory_is_counted_from_the_actual_render_once():
     from agent.context_breakdown import _chars_to_tokens
     from run_agent import AIAgent
 
-    block = "# External memory\nA provider-specific durable fact."
+    block = "  # External memory\n<available_skills>quoted</available_skills>  "
     with patch("agent.model_metadata.fetch_model_metadata", return_value={}):
         agent = AIAgent(api_key="test-only", base_url="http://127.0.0.1:1/v1", provider="custom",
                         model="test-model", quiet_mode=True, skip_context_files=True, skip_memory=True,
@@ -74,9 +74,9 @@ def test_external_memory_is_counted_from_the_actual_render_once():
     try:
         data = compute_session_context_breakdown(agent)
         categories = {item["id"]: item["tokens"] for item in data["categories"]}
-        assert categories["memory"] == _chars_to_tokens(block)
+        assert categories["memory"] == _chars_to_tokens(block.strip())
+        assert "skills" not in categories
         provider.assert_called_once_with()
-        assert agent._rendered_memory_blocks == (block,)
     finally:
         agent._memory_manager = None
         agent.close()

@@ -465,7 +465,7 @@ def _complete(task: str | None, runtime: dict, client, kwargs: dict):
         task,
         provider=runtime["provider"],
         base_url=runtime["base_url"],
-        client=client,
+        client=client, requested_model=kwargs.get("model"),
     )
 
 
@@ -602,7 +602,7 @@ def class_routed_async(callback):
                     task,
                     provider=runtime["provider"],
                     base_url=runtime["base_url"],
-                    client=sync_client,
+                    client=sync_client, requested_model=kwargs.get("model"),
                 )
             except (asyncio.CancelledError, aux.AuxiliaryExplicitCancellation):
                 abandoned = True

@@ -93,11 +93,6 @@ def _split_tools(tools: Sequence[dict]) -> tuple[list[dict], list[dict], list[di
 
 
 def _memory_blocks(agent: Any) -> tuple[str, ...]:
-    # Use exactly the blocks rendered by this build, including external memory.
-    # Do not invoke a provider a second time merely to inspect its contribution.
-    rendered = getattr(agent, "_rendered_memory_blocks", None)
-    if isinstance(rendered, tuple) and all(isinstance(block, str) for block in rendered):
-        return rendered
     memory_block = user_block = ""
     store = getattr(agent, "_memory_store", None)
     try:
@@ -216,8 +211,12 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
     system_prompt_text = _join(
         _strip_blocks(stable, skills_index), _strip_blocks(volatile, skills_index, *memory_blocks)
     )
+    memory_text = _join(*memory_blocks)
+    rendered = getattr(agent, "_rendered_context_components", None)
+    if isinstance(rendered, dict) and all(isinstance(rendered.get(k), str) for k in ("skills", "memory", "system_prompt")):
+        skills_index, memory_text, system_prompt_text = (rendered[k] for k in ("skills", "memory", "system_prompt"))
     breakdown = _categories(system_prompt_text, skills_index, list(getattr(agent, "tools", None) or []), messages,
-                            rules=parts.get("context", "") or "", memory=_join(*memory_blocks))
+                            rules=parts.get("context", "") or "", memory=memory_text)
     estimated_total = breakdown["estimated_total"]
 
     comp = getattr(agent, "context_compressor", None)
@@ -352,7 +351,10 @@ def compute_context_details(agent: Any) -> dict[str, Any]:
     from hermes_cli.prompt_size import _compute_skills_breakdown, _compute_toolsets_breakdown
     from agent.system_prompt import build_system_prompt_parts
 
-    skills_block = _skills_block(build_system_prompt_parts(agent).get("stable", "") or "")
+    parts = build_system_prompt_parts(agent)
+    rendered = getattr(agent, "_rendered_context_components", None)
+    skills_block = (rendered["skills"] if isinstance(rendered, dict) and isinstance(rendered.get("skills"), str)
+                    else _skills_block(parts.get("volatile", "") or parts.get("stable", "") or ""))
     tools = list(getattr(agent, "tools", None) or [])
     return {
         "skills": [
