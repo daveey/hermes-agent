@@ -55,5 +55,21 @@ class IterationBudget:
         with self._lock:
             return max(0, self.max_total - self._used)
 
+    def snapshot(self) -> dict[str, int]:
+        """Capture one coherent budget without replenishing used iterations."""
+        with self._lock:
+            return {"max_total": self.max_total, "used": self._used}
+
+    @classmethod
+    def from_snapshot(cls, value: dict[str, int]) -> IterationBudget:
+        """Restore a bounded JSON checkpoint, never a lock or a live object."""
+        if (not isinstance(value, dict) or set(value) != {"max_total", "used"}
+                or any(type(v) is not int for v in value.values())
+                or not 0 <= value["used"] <= value["max_total"]):
+            raise ValueError("invalid iteration budget checkpoint")
+        result = cls(value["max_total"])
+        result._used = value["used"]
+        return result
+
 
 __all__ = ["IterationBudget"]
