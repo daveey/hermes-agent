@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from agent.context_compressor import ContextCompressor
+from agent.update_checkpoint.runtime_values import content, validate_runtime
 
 
 def count(value: Any) -> bool:
@@ -13,6 +14,10 @@ def count(value: Any) -> bool:
 
 
 def validate_loop(loop: dict[str, Any]) -> None:
+    if any(not content(loop[name]) for name in ("user_message", "original_user_message")):
+        raise ValueError("invalid original request content")
+    if loop["system_message"] is not None and type(loop["system_message"]) is not str:
+        raise ValueError("invalid system message")
     counters = ("max_compression_attempts", "api_call_count", "codex_ack_continuations", "length_continue_retries",
                 "restart_count", "_outer_error_count", "truncated_tool_call_retries", "compression_attempts")
     flags = ("_should_review_memory", "_preflight_compression_blocked", "interrupted", "failed",
@@ -40,6 +45,7 @@ def validate_loop(loop: dict[str, Any]) -> None:
 
 
 def validate_agent(saved: dict[str, Any], loop: dict[str, Any]) -> set[str]:
+    validate_runtime(saved)
     if not {"max_iterations", "tools"} <= saved.keys() or not count(saved["max_iterations"]):
         raise ValueError("missing iteration limit or tools")
     if loop["api_call_count"] > saved["max_iterations"]:

@@ -30,6 +30,23 @@ def fixture():
                             _tool_guardrails=ToolCallGuardrailController(), context_compressor=SimpleNamespace(context_length=10000),
                             _run_budget_started_at=123.0, _turn_meter_request_id="original-turn:api:1",
                             session_api_calls=1, _cached_system_prompt="exact system", _delivered_interim_texts={"already shown"})
+    # Complete explicit runtime: nullable cells are present, never inherited
+    # silently from a replacement. Keep the real driver fixture as a separate
+    # constructor/producer compatibility proof.
+    from agent.update_checkpoint.runtime_values import BOOL_FIELDS, COUNT_FIELDS, TEXT_FIELDS
+    defaults = {**dict.fromkeys(BOOL_FIELDS, False), **dict.fromkeys(COUNT_FIELDS, 0), **dict.fromkeys(TEXT_FIELDS),
+                "max_tokens": None, "reasoning_config": None, "runtime_capabilities": {}, "request_overrides": {},
+                "_cache_ttl": None, "enabled_toolsets": None, "disabled_toolsets": None, "_delegation_backend": "default",
+                "run_budget_seconds": None, "_run_budget_started_at": None, "_last_turn_usage": None,
+                "_usage_anchor": None, "_turn_base_usage_anchor": None, "_current_api_request_id": "original-turn:api:1",
+                "session_estimated_cost_usd": 0.0, "session_cost_status": "unknown", "session_cost_source": "unknown",
+                "_turn_file_mutation_paths": set(), "_delivered_interim_texts": set(), "_turn_failed_file_mutations": {},
+                "_turn_tool_tally": {"attempted": 1, "refused": 0, "refused_names": []}, "_persist_user_message_idx": 2,
+                "_persist_user_message_override": None, "_persist_user_message_timestamp": None, "_turn_author": None,
+                "_current_turn_timestamp": 100.0, "_current_turn_id": state.turn_id}
+    for name, value in defaults.items():
+        if not hasattr(agent, name):
+            setattr(agent, name, value)
     agent.iteration_budget.consume()
     signature = ToolCallSignature.from_call("read_file", {"path": "original"})
     agent._tool_guardrails._exact_failure_counts[signature] = 2

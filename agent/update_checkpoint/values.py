@@ -52,5 +52,7 @@ def decode(value: Any) -> Any:
     if tag in factories and len(value) == 3 and value[2] is None:
         return factories[tag](decode(item) for item in items)
     if tag == "deque" and len(value) == 3 and (value[2] is None or type(value[2]) is int and value[2] >= 0):
+        if type(items) is not list or value[2] is not None and len(items) > value[2]:
+            raise ValueError("checkpoint deque would lose history")
         return deque((decode(item) for item in items), maxlen=value[2])
     raise ValueError("invalid checkpoint tag")

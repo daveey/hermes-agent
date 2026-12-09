@@ -129,8 +129,12 @@ def _check_boundary(agent: Any, state: Any, *, budget: IterationBudget | None = 
 def capture(agent: Any, state: Any) -> dict[str, Any]:
     """Freeze exact loop state without capturing process identities or secrets."""
     loop = _selected(state, LOOP_FIELDS)
+    saved = _selected(agent, AGENT_FIELDS)
+    # This meter cell is lazy when metering is disabled; never inherit it from
+    # a replacement that happened to execute another turn first.
+    saved.setdefault("_turn_meter_cost_complete", True)
     validate_loop(loop)
-    validate_agent(_selected(agent, AGENT_FIELDS), loop)
+    validate_agent(saved, loop)
     validate_guard(_selected(agent._tool_guardrails, GUARD_FIELDS))
     _check_boundary(agent, state)
     compressor = _selected(agent.context_compressor, COMPRESSOR_FIELDS)
@@ -143,7 +147,7 @@ def capture(agent: Any, state: Any) -> dict[str, Any]:
     result = {
         "version": 2, "phase": "next_iteration", "session_id": agent.session_id,
         "route": encode(_selected(agent, ROUTE_FIELDS)),
-        "loop": encode(_selected(state, LOOP_FIELDS)), "agent": encode(_selected(agent, AGENT_FIELDS)),
+        "loop": encode(loop), "agent": encode(saved),
         "history": history, "budget": agent.iteration_budget.snapshot(),
         "guard": encode(_selected(agent._tool_guardrails, GUARD_FIELDS)),
         "todo": capture_todo(agent),

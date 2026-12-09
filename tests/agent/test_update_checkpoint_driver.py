@@ -13,6 +13,15 @@ from run_agent import AIAgent
 from agent import conversation_loop as loop
 from agent.update_checkpoint.state import capture, restore
 from agent.turn_loop.driver import drive_turn_loop
+from agent.relay_runtime import HOST_REGISTRY, NoopRelayRuntime
+
+
+@pytest.fixture(autouse=True)
+def isolated_turns(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    relay = NoopRelayRuntime(profile_key="checkpoint-test", reason="controlled offline test")
+    monkeypatch.setattr(HOST_REGISTRY, "for_profile", lambda *args, **kwargs: relay)
 
 
 class CapturedPostTool(BaseException):
