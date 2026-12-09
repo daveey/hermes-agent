@@ -7,6 +7,20 @@ outcomes. Same-name profiles in distinct physical homes remain distinct owners;
 canonical session IDs and existing gateway epoch allocation are unchanged.
 No constructor or reader provisions readiness or allocates a gateway epoch.
 
+Required invariant for a primary home: `HERMES_AURORA_PRIMARY` selects Aurora
+for bindings, coordination and runtime admissions together. The legacy
+`HERMES_AURORA_PHYSICAL_OWNER=0` rollback flag must not select a local receipt
+store inside that home. Selection resolves the requested profile's configuration
+and inherited root, with process settings taking precedence. Non-primary homes
+retain their existing explicit rollback behavior.
+
+The canonical exact-key receipt reader is
+`/v1/coordination/runtime/bindings/receipt/read`; a missing or refused canonical
+receipt does not authorize a SQLite fallback or policy reconstruction from a
+session row. This selector alone does not reconcile pre-existing local receipts,
+qualify typed-legacy delivery, or authorize deployment. Those remain end-to-end
+acceptance requirements, not evidence supplied by the backend selection tests.
+
 Existing CP repository reducers are assembled by coordination_cp/assembly.py.
 Graph writes preserve the allocated epoch instead of promoting authority from
 caller arguments. Metadata, coordination, routing, bindings, workers and hosted

@@ -39,8 +39,29 @@ __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"
 _DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 
 
+def _aurora_primary(scope: ProfileScope | None) -> bool:
+    """Resolve primary selection for the requested home, not the launch profile."""
+    from hermes_cli import aurora_env
+    from hermes_constants import get_default_hermes_root
+
+    sources: list[typing.Mapping[str, str]] = [os.environ]
+    if scope is None:
+        sources.append(aurora_env.load_aurora_env_file())
+    else:
+        root = get_default_hermes_root(home=scope.profile_dir)
+        for home in dict.fromkeys((scope.profile_dir, root)):
+            for filename in ("aurora-cp.env", ".env"):
+                sources.append(aurora_env.load_profile_aurora_env(home, filename))
+    for source in sources:
+        if "HERMES_AURORA_PRIMARY" in source:
+            return source["HERMES_AURORA_PRIMARY"].strip().lower() in aurora_env.TRUTHY
+    return False
+
+
 def _physical_owner_disabled(scope: ProfileScope | None = None) -> bool:
-    """Return True when HERMES_AURORA_PHYSICAL_OWNER explicitly opts out of physical-owner assembly."""
+    """The legacy rollback selector cannot introduce SQLite into a primary home."""
+    if _aurora_primary(scope):
+        return False
     raw = os.environ.get("HERMES_AURORA_PHYSICAL_OWNER")  # health: allow HX002 -- temporary production rollback gate for B3 physical-owner cutover via systemd EnvironmentFile or aurora-cp.env
     if raw is not None and raw.strip() != "":
         return raw.strip().lower() in _DISABLED_VALUES
