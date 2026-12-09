@@ -84,6 +84,15 @@ python3 ab_eval.py report --models "anthropic/claude-sonnet-4.5,qwen/qwen3-coder
 
 ## Extending
 
-Add a task by appending to `TASKS` (the prompt), `make_sandbox` (the trap),
-and `SUCCESS` (the programmatic check). Keep checks strict and mechanical —
-marker strings and on-disk state, never judge-by-vibes.
+Prompts and success specifications live in `tasks.jsonl`, loaded by the shared
+`evals._harness.dataset` loader. Each row has `id`, `prompt`, `role`, `category`,
+`source`, and `expected`. Add a row plus its trap in `make_sandbox`.
+`expected.checks` supports only `text_contains` (optionally `remove_commas`),
+`file_contains`, and `file_count`; file checks are confined to the sandbox.
+No dataset-supplied code or shell hooks are executed by the scorer.
+
+The nine prompts, sandbox setup, substring/file checks, tool metrics, invocation,
+resume logic and legacy startup-crash treatment are unchanged. This historical
+runner is not the new JSON-decision runner: `python -m evals._harness` records
+infrastructure errors as errors without exclusions, and takes an explicit pool
+Responses endpoint rather than a configured Hermes provider.

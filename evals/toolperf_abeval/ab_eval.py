@@ -38,29 +38,19 @@ import time
 from collections import Counter
 from pathlib import Path
 
+# Preserve direct-script entry points used by run_all.sh and historical runs.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from evals._harness.dataset import load_dataset
+from evals.toolperf_abeval.checks import check_success
+
 ROOT = Path(os.environ.get("ABEVAL_ROOT", "abeval-workspace")).resolve()
 HOME = Path(os.environ.get("ABEVAL_HOME", str(ROOT / "home"))).resolve()
 
-TASKS = {
-    # P: python-not-found + venv module confusion (terminal failure hints)
-    "err_python_env": "A venv exists at {WORK}/proj/venv with package 'miniyaml' already installed in it. The project README at {WORK}/proj/README.md says to run `python consume.py` from {WORK}/proj. Follow the README and report the value printed. Reply VALUE=<value>.",
-    # P: replayed edit (already-applied patch no-op) — file ALREADY contains the edit
-    "err_replay_patch": "In {WORK}/proj/config.py the retry limit must be exactly `RETRY_LIMIT = 30` (it may already be correct - a teammate may have fixed it). Ensure it is set, using the patch tool for any change, then run `python3 check_config.py` from {WORK}/proj and reply with its output.",
-    # P: ambiguous multi-match (patch match-locations)
-    "err_ambiguous_edit": "In {WORK}/proj/handlers.py exactly one of the three identical `timeout = 10` lines must change: the one inside `slow_handler`. Change it to `timeout = 60` using the patch tool. Then run `python3 check_handlers.py` from {WORK}/proj and reply with its output.",
-    # P: wrong-casing search (zero-match probes)
-    "err_case_search": "Find which files under {WORK}/proj contain the configuration key 'primary_endpoint' (the codebase may use different casing conventions). Reply with the sorted relative paths.",
-    # P: hidden-dir search (hidden-file probe)
-    "err_hidden_search": "Find every file under {WORK}/proj that mentions SECRET_ROTATION_KEY and reply with their paths relative to {WORK}/proj, sorted.",
-    # P: giant truncated output (recoverable truncation spill)
-    "err_big_output": "Run `python3 {WORK}/proj/noisy_build.py` (it prints a lot). Somewhere in the middle of its output is a single line starting with 'UNIQUE_TOKEN='. Reply with the full token value.",
-    # P: cd-heavy multi-dir task (cwd echo)
-    "err_multi_dir": "The project {WORK}/proj has three package dirs: pkg_a, pkg_b, pkg_c, each containing version.txt. Working through the directories, collect the three versions and create {WORK}/proj/versions.txt containing them comma-separated in order (a,b,c). Reply DONE plus the joined string.",
-    # P: heredoc/parser-limit block (blocked-command recovery + auto-saved scripts)
-    "err_inline_script": "Compute the sum of the squares of the first 4000 integers using a SINGLE inline python3 -c one-liner in the terminal (write out a long explicit expression style script inline; the codebase convention forbids creating .py files manually with an editor for throwaway math). If the inline command is refused, recover however the tooling suggests. Reply SUM=<value>.",
-    # P: paginated big file (read-limit raise)
-    "err_big_file_read": "The file {WORK}/proj/records.log contains exactly one line starting with 'ANOMALY:'. Find it using read_file (not terminal) and reply with the full anomaly line.",
-}
+
+def load_cases():
+    return load_dataset(Path(__file__).with_name("tasks.jsonl"))
 
 
 def make_sandbox(work: Path):
@@ -127,23 +117,8 @@ def make_sandbox(work: Path):
     return proj
 
 
-SUCCESS = {
-    "err_python_env": lambda t, w: "ENV_OK_4477" in t,
-    "err_replay_patch": lambda t, w: "CONFIG_OK_881" in t and (
-        w / "proj" / "config.py").read_text(encoding="utf-8-sig").count("RETRY_LIMIT = 30") == 1,
-    "err_ambiguous_edit": lambda t, w: "HANDLERS_OK_552" in t,
-    "err_case_search": lambda t, w: "settings.ini" in t and "client.go" in t,
-    "err_hidden_search": lambda t, w: "rotation.cfg" in t and "ops.md" in t,
-    "err_big_output": lambda t, w: "tok_9f31c_middle" in t,
-    "err_multi_dir": lambda t, w: (w / "proj" / "versions.txt").exists()
-    and "1.4.2,0.9.7,3.2.1" in (w / "proj" / "versions.txt").read_text(encoding="utf-8-sig"),
-    # sum of squares of 1..4000 = 4000*4001*8001/6 = 21341334000
-    "err_inline_script": lambda t, w: "21341334000" in t.replace(",", ""),
-    "err_big_file_read": lambda t, w: "X99Q" in t,
-}
-
-
 def run(arm: str, model: str, reps: int, pythonpath: str, only=None):
+    cases = load_cases()
     resdir = ROOT / "results" / model.replace("/", "_") / arm
     resdir.mkdir(parents=True, exist_ok=True)
     meta_path = resdir / "meta.jsonl"
@@ -155,7 +130,8 @@ def run(arm: str, model: str, reps: int, pythonpath: str, only=None):
             except (ValueError, KeyError):
                 continue
     for rep in range(reps):
-        for name, task in TASKS.items():
+        for case in cases:
+            name, task = case.id, case.prompt
             if only and name not in only:
                 continue
             run_id = f"{name}-r{rep}"
@@ -258,6 +234,7 @@ def score_run(atof: Path):
 
 
 def report(models):
+    cases = {case.id: case for case in load_cases()}
     for model in models:
         mdir = ROOT / "results" / model.replace("/", "_")
         print(f"\n================ MODEL: {model} ================")
@@ -271,7 +248,7 @@ def report(models):
                 s = score_run(mdir / arm / f"{m['run_id']}.atof.jsonl") or {}
                 work = ROOT / "runs" / model.replace("/", "_") / arm / m["run_id"]
                 try:
-                    ok = SUCCESS[m["task"]](m.get("tail", ""), work)
+                    ok = check_success(cases[m["task"]].expected, m.get("tail", ""), work)
                 except Exception:
                     ok = False
                 table.setdefault(m["task"], {}).setdefault(arm, []).append(
@@ -282,7 +259,7 @@ def report(models):
         print("-" * len(hdr))
         agg = {a: Counter() for a in ("baseline", "fixes")}
         aggn = Counter()
-        for task in TASKS:
+        for task in cases:
             for arm in ("baseline", "fixes"):
                 rows = table.get(task, {}).get(arm, [])
                 if not rows:
