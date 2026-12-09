@@ -106,7 +106,12 @@ VALIDATORS = {**{key: lambda v: type(v) is bool for key in BOOL_FIELDS},
               "max_tokens": lambda v: v is None or count(v) and v > 0,
               "reasoning_config": reasoning,
               "runtime_capabilities": lambda v: type(v) is dict and all(type(k) is str and type(x) is bool for k, x in v.items()),
-              "request_overrides": json_map, "_cache_ttl": lambda v: v is None or type(v) is str and v in {"5m", "1h"},
+              # Overrides merge after request assembly and may replace messages,
+              # tools or route fields (including via provider-specific bodies).
+              # The initial generic-chat checkpoint scope excludes them rather
+              # than pretending arbitrary JSON is an immutable request schema.
+              "request_overrides": lambda v: type(v) is dict and not v,
+              "_cache_ttl": lambda v: v is None or type(v) is str and v in {"5m", "1h"},
               "tools": lambda v: type(v) is list and json_value(v),
               "enabled_toolsets": lambda v: v is None or strings(v), "disabled_toolsets": lambda v: v is None or strings(v),
               "_delegation_backend": lambda v: type(v) is str,
