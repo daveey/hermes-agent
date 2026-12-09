@@ -53,6 +53,8 @@ def _add_server_runtime_args(parser) -> None:
 def _configure_serve_parser(parser, *, cmd_dashboard: Callable) -> None:
     """Canonical ``serve`` arguments; shared by the full tree and Desktop's lean hot-path parser."""
     _add_server_runtime_args(parser)
+    parser.add_argument("--warm-sidebar", action="store_true",
+                        help="Wait for read-only sidebar snapshots before accepting connections")
     # Redundant (serve is always headless) but accepted so legacy callers don't error.
     parser.add_argument("--no-open", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(

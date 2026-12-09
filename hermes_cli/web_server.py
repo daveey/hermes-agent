@@ -1652,6 +1652,7 @@ def _start_server_runtime(
     ssh_lock_path: Optional[Path] = None,
     external_supervisor: bool = False,
     ui_api_port: Optional[int] = None,
+    warm_sidebar: bool = False,
 ):
     """Start the web UI server.
 
@@ -1694,6 +1695,7 @@ def _start_server_runtime(
     from hermes_cli.ui_api.proxy import validate_ui_api_port
     validate_ui_api_port(ui_api_port, host=host, listen_port=port)
     app.state.ui_api_port = ui_api_port
+    app.state.warm_sidebar = warm_sidebar
 
     # host_header_middleware validates Host against this (DNS rebinding,
     # GHSA-ppp5-vxwm-4cf7).

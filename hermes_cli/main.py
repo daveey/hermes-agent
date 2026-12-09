@@ -2452,7 +2452,7 @@ def cmd_dashboard(args):
         headless=_headless_backend,
         isolated=getattr(args, "isolated", False),
         ssh_session_token=_ssh_session_token,
-        ssh_owner_nonce=_ssh_owner_nonce,
+        ssh_owner_nonce=_ssh_owner_nonce, warm_sidebar=getattr(args, "warm_sidebar", False),
         start_mcp_discovery_after_bind=_mcp_discovery_after_bind,
         ssh_lock_path=Path(_token_file).parent / BACKEND_LOCK_NAME if _token_file else None,  # Desktop's lock
         external_supervisor=getattr(args, "external_supervisor", False))

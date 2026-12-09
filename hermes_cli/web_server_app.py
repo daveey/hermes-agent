@@ -255,4 +255,25 @@ async def http_lifespan(app: FastAPI):
 async def app_lifespan(app: FastAPI):
     lifespan = http_lifespan if getattr(app.state, "gateway_runner", None) is not None else standalone_lifespan
     async with lifespan(app):
+        if getattr(app.state, "warm_sidebar", False):
+            # Uvicorn does not report startup complete or accept HTTP until these
+            # real readers finish. The supervisor's existing readiness deadline
+            # still bounds cold CP reads; no canary timer or lock is changed.
+            await asyncio.to_thread(_warm_sidebar_snapshots)
         yield
+
+
+def _warm_sidebar_snapshots() -> None:
+    from hermes_cli.web_routers.profiles import get_profiles_projects_tree
+    from hermes_cli.web_routers.sessions import get_sessions
+
+    # Warm the full preview used by native acceptance, not an empty/short probe.
+    # Tree has a longer stale TTL, so build it first and sessions last.
+    tree = get_profiles_projects_tree(preview_limit=2000, session_limit=2000, profile=None)
+    if tree.get("errors"):
+        raise RuntimeError("Sidebar startup tree read failed")
+    page = get_sessions(limit=100, offset=0, min_messages=0, archived="exclude", order="created",
+                        source=None, sources=None, exclude_sources=None, cwd_prefix=None,
+                        full=False, profile=None)
+    if page.get("storage"):
+        raise RuntimeError("Sidebar startup session store is unavailable")

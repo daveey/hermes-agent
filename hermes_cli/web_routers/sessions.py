@@ -21,7 +21,7 @@ from fastapi.responses import StreamingResponse
 
 from hermes_cli.session_listing import stamp_automated, subagent_listing_scope
 from hermes_cli.swr_cache import SWRCache
-from hermes_cli.web_deps import late
+from hermes_cli.web_deps import LateState, late
 from hermes_constants import get_hermes_home
 from hermes_cli.web_routers.session_notices import router as notices_router
 from hermes_cli.web_server_gateway import _strip_session_list_rows
@@ -53,12 +53,19 @@ _SESSION_STATS_SWR_CACHE = SWRCache(
 )
 
 
+_app = LateState("app")
+_SESSION_LIST_SWR_CACHE = SWRCache(
+    fresh_ttl_s=5.0, stale_ttl_s=60.0, max_entries=32,
+    should_cache=lambda result: not result.get("storage"), name="session_list")
+
+
 def invalidate_session_stats_cache() -> None:
     _SESSION_STATS_SWR_CACHE.invalidate()
+    _SESSION_LIST_SWR_CACHE.invalidate()
 
 
 def _invalidate_session_caches() -> None:
-    _SESSION_STATS_SWR_CACHE.invalidate()
+    invalidate_session_stats_cache()
     try:
         from hermes_cli.web_routers.profiles import invalidate_profile_caches
         invalidate_profile_caches()
@@ -232,12 +239,30 @@ def get_sessions(
     archived: str = "exclude", order: str = "created", source: str | None = None, sources: str | None = None,
     exclude_sources: str | None = None, cwd_prefix: str | None = None, full: bool = False,
     profile: Optional[str] = None):
-    """List sessions.
+    """List sessions; opt-in startup snapshots use the same scoped read as cold requests."""
+    params = dict(limit=limit, offset=offset, min_messages=min_messages, archived=archived,
+                  order=order, source=source, sources=sources, exclude_sources=exclude_sources,
+                  cwd_prefix=cwd_prefix, full=full, profile=profile)
+    compute = lambda: _compute_sessions(
+        limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
+        source=source, sources=sources, exclude_sources=exclude_sources, cwd_prefix=cwd_prefix,
+        full=full, profile=profile)
+    if full or not getattr(_app.state, "warm_sidebar", False):
+        return compute()
+    key = (str(get_hermes_home()), *params.values())
+    result = _SESSION_LIST_SWR_CACHE.get_or_compute(key, compute)
+    now = time.time()
+    for row in result["sessions"]:
+        row["is_active"] = _is_active(row, now)
+    return result
 
-    ``order=recent`` sorts by latest activity across the compression chain, so
-    a long-running chat stays on page one after it auto-compresses onto a fresh
-    id.  Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``.
-    """
+
+def _compute_sessions(
+    limit: int, offset: int, min_messages: int, archived: str, order: str,
+    source: str | None, sources: str | None, exclude_sources: str | None,
+    cwd_prefix: str | None, full: bool, profile: Optional[str],
+):
+    """Produce a read-only session page (no cache and no startup side effects)."""
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(
             status_code=400, detail="archived must be one of: exclude, only, include")
@@ -324,7 +349,7 @@ def get_sessions(
             raise HTTPException(status_code=500, detail="Internal server error") from exc
         _log.error("GET /api/sessions: state.db at %s is corrupt: %s", db_path, exc)
         raise HTTPException(status_code=503, detail=dict(CORRUPT_STORE_DETAIL)) from exc
-    except Exception:
+    except Exception:  # health: allow BLE001 -- HTTP read boundary logs traceback and sanitizes unexpected store errors
         _log.exception("GET /api/sessions failed")
         raise HTTPException(status_code=500, detail="Internal server error")
 
