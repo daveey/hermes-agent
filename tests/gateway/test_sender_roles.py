@@ -207,6 +207,16 @@ async def test_off_turn_commands_bind_the_invoker_and_restore_opener(command, mo
         assert current_sender_authority().role == "owner"
 
 
+def test_off_turn_scope_observes_revoked_actor():
+    from gateway.session_context import sender_authority_scope
+    event = MessageEvent(source=source_for(uid="member-id"), text="/refine")
+    authority = for_event(runner_for(), event)
+    with sender_authority_scope(authority, event):
+        assert current_sender_authority().user_id == "member-id"
+        event.user_id = ""
+        assert current_sender_authority().user_id == ""
+
+
 @pytest.mark.asyncio
 async def test_turn_text_and_busy_text_carry_verified_role(monkeypatch):
     runner = runner_for(allow_owner_from=["owner-id"])
