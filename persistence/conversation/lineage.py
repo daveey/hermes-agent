@@ -96,8 +96,22 @@ class LineageRepository(Protocol):
         """The live end of the session's compression chain, preferring at each step a continuation that compressed again, then an open one, then the most recently active; the input when nothing continued it."""
         ...
 
+    def tips(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, SessionId]:
+        """Forward compression tips for the requested IDs; unknown IDs map to themselves.
+        Implementations may share read observations within this call, never across calls."""
+        ...
+
     def lineage(self, session_id: SessionId) -> tuple[SessionId, ...]:
         """The compression lineage holding the session, root first through its oldest continuations; ``()`` for an unknown id, ``(session_id,)`` for a fork child or when the session is off the walked chain."""
+        ...
+
+    def owned_lineages(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, tuple[SessionId, ...]]:
+        """Membership followed by compression lineage for the addressed store's sessions.
+
+        Missing/foreign members are absent; a member deleted between the observations may
+        have an empty lineage. This is read preparation, not mutation or routing authority.
+        Implementations may share observations within this call, never across calls.
+        """
         ...
 
     def chain(self, session_id: SessionId) -> tuple[SessionId, ...]:

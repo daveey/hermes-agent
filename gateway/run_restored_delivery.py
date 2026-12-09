@@ -63,14 +63,30 @@ def restored_session_authority(runner: Any, entry: Any, source: Any, *, expected
     another served home's store. Only a membership owner_mismatch is ineligible;
     real storage failures and all subsequent custody refusals remain fail-closed.
     """
+    from gateway.session_persistence import authority_persistence
+    from persistence.core.errors import AuthorityRefusal
+
+    authority = routed_session_authority(runner, source, expected=expected)
+    if authority is None:
+        return None
+    try:
+        owned = authority_persistence(authority).sessions.owns_session(entry.session_id)
+    except AuthorityRefusal as exc:
+        if exc.reason != 'owner_mismatch':
+            raise
+        logger.warning("Skipping restored route %s: routed store does not own the session", entry.session_id)
+        return None
+    return authority if owned else None
+
+
+def routed_session_authority(runner: Any, source: Any, *, expected=None):
+    """Resolve only the routed home. Caller MUST verify physical membership before use."""
     if source is None:
         return None
     from gateway.profile_routing import ProfileRouteRejected
     from gateway.session_authorities import authority_for_home
-    from gateway.session_persistence import authority_persistence
     from hermes_constants import get_hermes_home_override
     from hermes_scope import push_state
-    from persistence.core.errors import AuthorityRefusal
 
     try:
         # A bare historical origin means the launch home, not the secondary
@@ -85,11 +101,4 @@ def restored_session_authority(runner: Any, entry: Any, source: Any, *, expected
     if (authority is None or getattr(authority, 'retiring', False)
             or (expected is not None and authority is not expected)):
         return None
-    try:
-        owned = authority_persistence(authority).sessions.owns_session(entry.session_id)
-    except AuthorityRefusal as exc:
-        if exc.reason != 'owner_mismatch':
-            raise
-        logger.warning("Skipping restored route %s: routed store does not own the session", entry.session_id)
-        return None
-    return authority if owned else None
+    return authority

@@ -118,6 +118,9 @@ class SQLiteLineageRepository:
         with refusals(holder, session_id):
             return SessionId(get_compression_tip(holder, session_id) or session_id)
 
+    def tips(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, SessionId]:
+        return {sid: self.tip(sid) for sid in dict.fromkeys(session_ids)}
+
     def lineage(self, session_id: SessionId) -> tuple[SessionId, ...]:
         holder = self._store.holder()
         with refusals(holder, session_id):
@@ -127,6 +130,12 @@ class SQLiteLineageRepository:
         holder = self._store.holder()
         with refusals(holder, session_id):
             return tuple(SessionId(sid) for sid in get_compression_chain(holder, session_id))
+
+    def owned_lineages(self, session_ids: Sequence[SessionId]) -> Mapping[SessionId, tuple[SessionId, ...]]:
+        from .sessions import SQLiteSessionRepository
+        sessions = SQLiteSessionRepository(self._store)
+        return {sid: self.lineage(sid) for sid in dict.fromkeys(session_ids)
+                if sessions.owns_session(sid)}
 
     def conversation_root(self, session_id: SessionId) -> SessionId:
         holder = self._store.holder()

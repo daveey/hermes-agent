@@ -430,6 +430,31 @@ class AuroraLineage(UnsupportedRepository):
             return lineage_ids
         return (session_id,)
 
+    def tips(self, session_ids):
+        ids = tuple(dict.fromkeys(session_ids))
+        if not ids:
+            return {}
+        if self._ctx.coordination_owner is not None:
+            identity = SessionIdentity(self._ctx, ids[0])
+            return {sid: identity.tip(sid) for sid in ids}
+        return {sid: self.tip(sid) for sid in ids}
+
+    def owned_lineages(self, session_ids):
+        ids = tuple(dict.fromkeys(session_ids))
+        if not ids:
+            return {}
+        if self._ctx.coordination_owner is not None:
+            # Both observations are owner/readiness fenced. Share their detached values
+            # only for this call; never turn a startup read cut into a durable cache.
+            membership = SessionIdentity(self._ctx, ids[0])
+            owned = [sid for sid in ids if membership.owns(sid)]
+            if not owned:
+                return {}
+            records = SessionRecords(self._ctx, owned[0])
+            return {sid: records.lineage(sid) for sid in owned}
+        sessions = self._sessions()
+        return {sid: self.lineage(sid) for sid in ids if sessions.owns_session(sid)}
+
     def conversation_root(self, session_id: SessionId) -> SessionId:
         if self._ctx.coordination_owner is not None:
             return SessionIdentity(self._ctx, session_id).conversation_root(session_id)

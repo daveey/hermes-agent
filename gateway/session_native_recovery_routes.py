@@ -22,6 +22,28 @@ def bounded_native_reads(read, items):
         return [future.result() for future in futures]
 
 
+def native_route_owners(runner, authority, entries):
+    """One membership/lineage observation for this home's route snapshot, if supported.
+
+    Resolve homes first: a shared routing index must never probe another home's IDs.
+    Selected routing keeps its existing per-session store and identity semantics.
+    The result is preparation only; native sender/route authorization still follows.
+    """
+    from gateway.run_restored_delivery import routed_session_authority
+    from gateway.session_store_binding import selected_routing
+    if selected_routing(authority) is not None:
+        return None
+    store = authority_persistence(authority)
+    read = getattr(getattr(store, 'lineage', None), 'owned_lineages', None)
+    if not callable(read):
+        return None  # older repository adapters retain the bounded scalar path
+    routed = [(entry.session_key, entry.session_id) for entry in entries
+              if routed_session_authority(runner, entry.origin, expected=authority) is not None]
+    lineages = read([sid for _, sid in routed])
+    return {(key, sid): lineage[0] if lineage else sid
+            for key, sid in routed if (lineage := lineages.get(sid)) is not None}
+
+
 async def joined_native_read(authority, read, *args):
     """Cancellation cannot retire a store while its blocking preparation still uses it."""
     from gateway.session_runtime_workers import track_mutation
@@ -37,6 +59,21 @@ async def joined_native_read(authority, read, *args):
             except asyncio.CancelledError:
                 continue
         raise
+
+
+def native_recovery_targets(authority, ids):
+    """Share forward-tip metadata for validation; selected stores keep scalar addressing."""
+    from gateway.session_store_binding import selected_routing
+    if selected_routing(authority) is not None:
+        return None
+    store = authority_persistence(authority)
+    read = getattr(getattr(store, 'lineage', None), 'tips', None)
+    if not callable(read):
+        return None
+    try:
+        return read(ids)
+    except AuthorityRefusal as exc:
+        return dict.fromkeys(ids, exc)  # retain the per-session validation refusal outcome
 
 
 def _latest_native(authority: Any, owner: str) -> Any:

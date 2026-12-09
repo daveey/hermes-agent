@@ -175,6 +175,14 @@ class InMemoryLineageRepository:
             current = following
         return tuple(SessionId(sid) for sid in walked) if session_id in walked else (session_id,)
 
+    def tips(self, session_ids):
+        return {sid: self.tip(sid) for sid in dict.fromkeys(session_ids)}
+
+    def owned_lineages(self, session_ids):
+        table = _sessions_table(self._backend, self._backend.scope)
+        return {sid: self.lineage(sid) for sid in dict.fromkeys(session_ids)
+                if str(sid) in table and table[str(sid)].get('profile_name') in (None, self._backend.owner_profile)}
+
     def conversation_root(self, session_id: SessionId) -> SessionId:
         scope = self._backend.scope
         table = _sessions_table(self._backend, scope)

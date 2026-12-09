@@ -76,8 +76,9 @@ async def test_cancelled_native_scan_joins_readers_without_publication(recovery,
 
 
 @pytest.mark.parametrize('queued_kind', ['native', 'viewer'])
+@pytest.mark.parametrize('batch_targets', [False, True])
 @pytest.mark.asyncio
-async def test_native_validation_prefetches_rows_off_loop_but_checks_every_queued_sender(monkeypatch, queued_kind):
+async def test_native_validation_prefetches_rows_off_loop_but_checks_every_queued_sender(monkeypatch, queued_kind, batch_targets):
     from gateway.session_authority import SessionAuthority
 
     marker = ContextVar('native_batch_fixture', default=None)
@@ -104,6 +105,14 @@ async def test_native_validation_prefetches_rows_off_loop_but_checks_every_queue
 
     authority.persistence = SimpleNamespace(admissions=SimpleNamespace(list=rows))
     authority.physical_target = lambda ref: ref.session_id + '-tip'
+    target_reads = []
+    if batch_targets:
+        def tips(ids):
+            assert threading.get_ident() != loop_thread and marker.get() == 'owner'
+            target_reads.append(tuple(ids))
+            return {sid: sid + '-tip' for sid in ids}
+        authority.persistence.lineage = SimpleNamespace(tips=tips)
+        authority.physical_target = lambda ref: pytest.fail('per-route forward-tip scan')
     authority._require_admission_open = lambda: None
     authority._schedule = lambda ref: schedules.append((ref.session_id, threading.get_ident()))
     monkeypatch.setattr('gateway.session_authority.admission_row', lambda row: row)
@@ -130,3 +139,4 @@ async def test_native_validation_prefetches_rows_off_loop_but_checks_every_queue
         assert checks == [(sid, sid + '-tip', loop_thread) for sid in ('a', 'b')]
         assert viewer_checks == [('a', loop_thread), ('b', loop_thread)]
     assert schedules == [('a', loop_thread), ('b', loop_thread)]
+    assert target_reads == ([('a', 'b')] if batch_targets else [])

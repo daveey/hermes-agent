@@ -243,8 +243,14 @@ def release_unknown_turn_markers(runner):
             if not unknown:
                 continue
             owns = getattr(getattr(persistence, 'sessions', None), 'owns_session', None)
-            for entry in store.list_sessions():
-                if not entry.active_turn_token:
+            entries = [entry for entry in store.list_sessions() if entry.active_turn_token]
+            from gateway.session_native_recovery_routes import native_route_owners
+            owners = (native_route_owners(runner, authority, entries)
+                      if resolve_home and all(entry.origin is not None for entry in entries) else None)
+            for entry in entries:
+                if owners is not None:
+                    if owners.get((entry.session_key, entry.session_id)) in unknown:
+                        store.clear_turn_active(entry.session_key, entry.active_turn_token)
                     continue
                 if resolve_home and entry.origin is not None:
                     if restored_session_authority(runner, entry, entry.origin, expected=authority) is None:
@@ -695,7 +701,7 @@ def _native_recovery_bindings(runner, authority):
     remain in the original binding order.
     """
     from gateway.session_authorities import owner_scope
-    from gateway.session_native_recovery_routes import bounded_native_reads, recovered_native_source
+    from gateway.session_native_recovery_routes import bounded_native_reads, native_route_owners, recovered_native_source
     from gateway.run_restored_delivery import restored_session_authority
     from gateway.session_persistence import authority_persistence
     from persistence.core.errors import StoreUnavailable
@@ -705,18 +711,23 @@ def _native_recovery_bindings(runner, authority):
         pending = store.admissions.pending_targets(statuses=frozenset({'queued', 'unknown'}))
         if not pending:
             return pending, []
+        entries = runner.session_store.list_sessions()
+        owners = native_route_owners(runner, authority, entries)
 
         def bind(entry):
-            if (entry.origin is None or
-                    restored_session_authority(runner, entry, entry.origin, expected=authority) is None):
-                return None
-            owner = authority.logical_owner(entry.session_id)
+            if owners is None:
+                if (entry.origin is None or
+                        restored_session_authority(runner, entry, entry.origin, expected=authority) is None):
+                    return None
+                owner = authority.logical_owner(entry.session_id)
+            else:
+                owner = owners.get((entry.session_key, entry.session_id))
             if owner not in pending:
                 return None
             origin = recovered_native_source(runner, authority, entry, owner)
             return owner, origin, runner._adapter_for_source(origin)
 
-        bindings = [item for item in bounded_native_reads(bind, runner.session_store.list_sessions())
+        bindings = [item for item in bounded_native_reads(bind, entries)
                     if item is not None]
     return pending, bindings
 

@@ -116,8 +116,8 @@ async def test_two_profile_native_recovery_keeps_scope_routes_and_one_drain(tmp_
         monkeypatch.setattr(runner.session_store, 'list_sessions',
                             record_read('routes', runner.session_store.list_sessions))
         for authority in runner.session_authorities:
-            monkeypatch.setattr(authority, 'logical_owner',
-                                record_read('lineage', authority.logical_owner, authority.profile_id))
+            monkeypatch.setattr(authority.persistence.lineage, 'owned_lineages',
+                                record_read('lineage', authority.persistence.lineage.owned_lineages, authority.profile_id))
             monkeypatch.setattr(authority.persistence.admissions, 'pending_targets',
                                 record_read('admissions', authority.persistence.admissions.pending_targets,
                                             authority.profile_id))

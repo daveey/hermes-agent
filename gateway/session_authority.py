@@ -749,11 +749,11 @@ class SessionAuthority:
         """Bind only server-observed native routes; unknown work stays paused."""
         from collections import Counter
         from gateway.session_envelope import check_native_route
-        from gateway.session_native_recovery_routes import bounded_native_reads, joined_native_read
+        from gateway.session_native_recovery_routes import bounded_native_reads, joined_native_read, native_recovery_targets
         bindings = list(bindings)
         counts = Counter(sid for sid, _, _ in bindings)
 
-        def prepare(sid):
+        def prepare(sid, targets):
             try:
                 if counts[sid] != 1:
                     raise AuthorityRefusal('admission_conflict')
@@ -761,11 +761,18 @@ class SessionAuthority:
                     session_id=sid, pending_only=False)]
                 if not any('native_text_v1' in row['payload'] for row in rows):
                     raise AuthorityRefusal('not_found')
-                return rows, self.physical_target(SessionRef(self.profile_id, sid))
+                target = targets[sid] if targets is not None else self.physical_target(SessionRef(self.profile_id, sid))
+                if isinstance(target, AuthorityRefusal):
+                    raise target
+                return rows, target
             except AuthorityRefusal as exc:
                 return exc
 
-        prepared = dict(zip(counts, await joined_native_read(self, bounded_native_reads, prepare, counts)))
+        def prepare_all():
+            targets = native_recovery_targets(self, tuple(counts))
+            return bounded_native_reads(lambda sid: prepare(sid, targets), counts)
+
+        prepared = dict(zip(counts, await joined_native_read(self, prepare_all)))
         results = {}
         for sid, available_source, adapter in bindings:
             try:
