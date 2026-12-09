@@ -452,7 +452,7 @@ def _fit_archive(live_rows, display):
 async def prepare_history(authority, ref):
     """``local_history``'s lineage read, off the owner loop; the locked part re-reads only the live tip."""
     target = transcript_target(authority, ref)
-    return target, await asyncio.to_thread(display_rows, authority_persistence(authority), target)
+    return target, await asyncio.to_thread(display_rows, authority_persistence(authority, ref.session_id), target)
 
 
 def omitted_history_state(store, target):
@@ -508,7 +508,7 @@ def local_history(authority, ref, prepared=None):
     compaction since then re-reads the lineage here. When the byte budget left older archived rows out
     (``display_rows``), the first row carries ``archived_truncated: true``.
     """
-    store = authority_persistence(authority)
+    store = authority_persistence(authority, ref.session_id)
     target = transcript_target(authority, ref)
     read_live, display, truncated = (prepared[1] if prepared is not None and prepared[0] == target
                                      else display_rows(store, target))
@@ -603,7 +603,10 @@ def local_receipt_ids(authority):
     """The receipts boot restores: an open row (or one compressed away, for its catch-up), unsettled input
     or a stored close. An ended session keeps its receipt and stays resumable; ``authorize`` restores it
     on first touch, so the live registry no longer grows with every session ever opened (#143547 LC-36)."""
-    return authority_persistence(authority).bindings.boot_session_ids()
+    from gateway.session_store_binding import selected_routing
+    selection = selected_routing(authority)
+    ids = list(authority_persistence(authority).bindings.boot_session_ids())
+    return list(dict.fromkeys([*ids, *(selection.selected if selection is not None else ())]))
 
 
 def recover_local_sessions(authority, *, schedule=False):

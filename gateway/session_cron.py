@@ -48,7 +48,10 @@ async def _admit_local_delivery(authority, chat_id, text, metadata):
     from gateway.session_route_recovery import mountable, restore_routed_session
     with owner_scope(authority):
         live = authority.sessions.get(chat_id)
-        if live is None and mountable(authority, chat_id):
+        from gateway.session_store_binding import is_selected
+        if is_selected(authority, chat_id):
+            restore_for_delivery(authority, chat_id)
+        elif live is None and mountable(authority, chat_id):
             # A messaging conversation a reminder set from the app names (gateway/session_detached.py),
             # not mounted (a restart): it mounts off the chat, or on it when the chat names it again.
             restore_routed_session(authority, chat_id)

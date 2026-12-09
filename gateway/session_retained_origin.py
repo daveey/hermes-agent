@@ -7,23 +7,32 @@ from dataclasses import asdict
 
 from gateway.session import SessionEntry
 from gateway.session_persistence import authority_persistence
+from gateway.session_store_binding import epoch_for, is_selected, selected_routing
 from persistence.core.errors import AuthorityRefusal
 
 
 def prepare(authority, sid):
-    store = authority_persistence(authority)
+    store = authority_persistence(authority, sid)
     read = getattr(store.bindings, 'retained_origin', None)
     if read is None:
         return None
-    retained = read(sid, epoch=authority.epoch)
+    selection = selected_routing(authority) if is_selected(authority, sid) else None
+    kwargs = {'source': selection.source} if selection is not None else {}
+    retained = read(sid, epoch=epoch_for(authority, sid), **kwargs)
     if retained is None:
+        if selection is not None:
+            raise AuthorityRefusal('owner_mismatch', field='selected_retained_origin')
         return None
     binding = retained.binding
     from gateway.session_local_recovery import local_source
     source = local_source(authority, sid, binding.principal_id)
     sessions = authority.runner.session_store
     route = sessions._generate_session_key(source)
-    entry = SessionEntry.from_dict(binding.entry)
+    if selection is not None:
+        import json
+        entry = SessionEntry.from_dict(json.loads(selection.load()[route]))
+    else:
+        entry = SessionEntry.from_dict(binding.entry)
     if (binding.route != route or entry.session_key != route or entry.session_id != sid
             or entry.origin is None or entry.origin.to_dict() != source.to_dict()):
         raise AuthorityRefusal('storage_unavailable', field='retained_origin_identity')
@@ -55,8 +64,10 @@ def warm_target(authority, sid):
     live = authority.sessions[sid]
     if not live.retained_origin:
         raise AuthorityRefusal('owner_mismatch', field='retained_origin_view')
-    store = authority_persistence(authority)
-    view = store.bindings.retained_origin_view(sid, epoch=authority.epoch)
+    store = authority_persistence(authority, sid)
+    selection = selected_routing(authority) if is_selected(authority, sid) else None
+    kwargs = {'source': selection.source} if selection is not None else {}
+    view = store.bindings.retained_origin_view(sid, epoch=epoch_for(authority, sid), **kwargs)
     binding = view.binding
     from gateway.session_local_recovery import local_adapter, local_source
     source = local_source(authority, sid, binding.principal_id)

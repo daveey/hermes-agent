@@ -265,7 +265,10 @@ def admission_owner(authority, session_id):
     sid = authority.logical_owner(session_id)
     if not sid:
         return sid
-    return authority_persistence(authority).bindings.lineage_owner(sid)
+    from gateway.session_store_binding import is_selected
+    if is_selected(authority, sid):
+        return sid
+    return authority_persistence(authority, sid).bindings.lineage_owner(sid)
 
 
 def holds_admission(authority, session_id) -> bool:
@@ -274,7 +277,7 @@ def holds_admission(authority, session_id) -> bool:
     closed for that entry instead of stopping the boot or resuming a turn that FIFO may own."""
     from gateway.session_persistence import authority_persistence
     try:
-        return authority_persistence(authority).admissions.has_pending(
+        return authority_persistence(authority, session_id).admissions.has_pending(
             session_ids=(session_id, admission_owner(authority, session_id)))
     except Exception as exc:
         if not getattr(authority, 'retiring', False):

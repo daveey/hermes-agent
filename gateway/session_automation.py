@@ -14,6 +14,7 @@ from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
+from gateway.session_store_binding import epoch_for, is_selected
 from persistence.authority.admissions import GateRefusal
 from persistence.core.errors import AuthorityRefusal
 from session_rules.automation import automation_descriptor as _descriptor
@@ -57,7 +58,7 @@ def completion_admission(runner, event):
     if entry is None:
         return None
     identity = producer_identity(runner, event)
-    rows = authority_persistence(authority).admissions.list(session_id=_route_owner(authority, entry), pending_only=False)
+    rows = authority_persistence(authority, _route_owner(authority, entry)).admissions.list(session_id=_route_owner(authority, entry), pending_only=False)
     for row in rows:
         descriptor = row.payload.get('local_automation_v1') or row.payload.get('native_text_v1', {}).get('automation', {})
         if identity in descriptor.get('identities', [descriptor.get('identity')]):
@@ -101,7 +102,7 @@ def _replaced_tick_claimed(runner, prepared):
     from gateway.session_authorities import active_authority
     replaced = prepared.get('_replaces')
     authority = active_authority(runner) if replaced else None
-    row = authority and authority_persistence(authority).admissions.get(admission_id=replaced)
+    row = authority and authority_persistence(authority, admission_id=replaced).admissions.get(admission_id=replaced)
     return bool(row) and row.status != 'queued'
 
 
@@ -153,7 +154,7 @@ def _waiting_completion(authority, evt, event):
     if entry is None:
         return None
     from gateway.session_authority import admission_row
-    queued = [row for row in authority_persistence(authority).admissions.list(session_id=_route_owner(authority, entry))
+    queued = [row for row in authority_persistence(authority, _route_owner(authority, entry)).admissions.list(session_id=_route_owner(authority, entry))
               if row.status == 'queued']
     process = str(evt.get('session_id') or '')
     skip = []
@@ -219,7 +220,7 @@ async def prepare_heartbeat(runner, event):
         logger.debug("Dropped heartbeat %s of process %s: its completion is already admitted",
                      event.get('event_id'), process)
         return None
-    store = authority_persistence(authority)
+    store = authority_persistence(authority, owner)
     if await asyncio.to_thread(store.admissions.find, principal_id='automation:' + entry.session_key,
                                session_id=owner, request_id=producer_identity(runner, event)):
         return None  # a retry of a tick already admitted (its acknowledgement lost)
@@ -261,7 +262,7 @@ async def withdraw_process_ticks(runner, event):
             [producer_identity(runner, event), *(event.get('_automation_identities') or ())])
             if identity[0] == 'completion' and len(identity) > 1}
         pending = await asyncio.to_thread(
-            authority_persistence(authority).admissions.list, session_id=_route_owner(authority, entry))
+            authority_persistence(authority, _route_owner(authority, entry)).admissions.list, session_id=_route_owner(authority, entry))
         for row in pending:
             if any(_queued_tick(row, process, entry.session_key) for process in finished):
                 await _withdraw(authority, row)
@@ -289,7 +290,7 @@ def _process_completed(runner, authority, owner, event):
     if completion is None:
         return False
     identity = json.dumps(completion, separators=(',', ':'))
-    store = authority_persistence(authority)
+    store = authority_persistence(authority, owner)
     if store.admissions.match(session_id=owner, request_id=identity):
         return True
     for row in store.admissions.list(session_id=owner, pending_only=False):
@@ -370,7 +371,7 @@ def _owner(runner, event, authority):
     expected = event.metadata.get('gateway_session_id')
     # A completed child may follow compression, and a process a subagent started its parent
     # conversation, but never /new or an unrelated resume.
-    if not expected or not _owned_by(authority_persistence(authority), expected, entry.session_id):
+    if not expected or not _owned_by(authority_persistence(authority, expected), expected, entry.session_id):
         raise AuthorityRefusal('admission_conflict')
     return entry
 
@@ -439,7 +440,7 @@ def committed_route_envelope(authority, entry, *, human_only=False, user_id=None
     automation wake's own envelope, so a reused route cannot launder a sender through it;
     ``user_id`` keeps a shared route's wake on the producer's own authenticated sender."""
     # Admissions belong to the logical root; ``entry.session_id`` is only the transcript tip.
-    prior = authority_persistence(authority).admissions.list(session_id=authority.logical_owner(entry.session_id),
+    prior = authority_persistence(authority, authority.logical_owner(entry.session_id)).admissions.list(session_id=authority.logical_owner(entry.session_id),
                                                              pending_only=False)
     for row in reversed(prior):
         envelope = row.payload.get('native_text_v1')
@@ -692,7 +693,7 @@ def check_local_automation(authority, ref, row, *, route=None):
         raise AuthorityRefusal('permission_denied')
     entry = route_entry(authority, route)
     if (entry is None or entry.suspended or (entry.session_id != descriptor['target']
-            and authority_persistence(authority).lineage.tip(descriptor['target']) != entry.session_id)):
+            and authority_persistence(authority, ref.session_id).lineage.tip(descriptor['target']) != entry.session_id)):
         raise AuthorityRefusal('admission_conflict')
 
 
@@ -725,6 +726,12 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     from gateway.session_authority import LiveSession
     sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
     ref = SessionRef(authority.profile_id, sid)
+    if is_selected(authority, sid):
+        from gateway.session_completion_notes import _ALWAYS_NOTED, _noted_descriptor, _producer
+        descriptor = _noted_descriptor({'payload': payload})
+        if (descriptor is None or _producer(descriptor['identity']) not in _ALWAYS_NOTED
+                or descriptor.get('wakes_parent') or descriptor.get('resumes_parent')):
+            raise AuthorityRefusal('permission_denied', field='retained_origin_note_only')
     source, envelope = event.source, payload.get('native_text_v1')
     if envelope is not None and 'relay' in envelope['provenance']:
         # A restored origin carries no relay trust: bind the source the snapshot verified, or the
@@ -741,7 +748,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             if replaced:  # cancelled in the committed write; an exact replay cancels nothing
                 authority._settle_cancelled(ref, replaces)
             return admitted(row)
-    store, payload = authority_persistence(authority), deepcopy(payload)
+    store, payload = authority_persistence(authority, ref.session_id), deepcopy(payload)
     from persistence.authority.admissions import QueuedFold
 
     def admit():
@@ -753,7 +760,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         if gate is None and replay is not None and replay.existing_only:
             gate = _EXISTING_ONLY
         row, created = store.admissions.admit(
-            epoch=authority.epoch, principal_id='automation:' + entry.session_key, session_id=ref.session_id,
+            epoch=epoch_for(authority, ref.session_id), principal_id='automation:' + entry.session_key, session_id=ref.session_id,
             request_id=identity, payload=payload, gate=gate,
             supersedes=replaces if fold is None else None,
             fold=None if fold is None else QueuedFold(replaces, frozenset(fold)))

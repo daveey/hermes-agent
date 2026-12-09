@@ -78,13 +78,22 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
     """Every live session *actor* may read, with its handle, picker row and closed-and-unviewed verdict."""
     from gateway.session_local_close import closed_idle_unviewed
     from gateway.session_persistence import authority_persistence
+    from gateway.session_store_binding import epoch_for
     entries = []
     snapshot = tuple(authority.sessions)
     for start in range(0, len(snapshot), LISTING_BATCH):
         batch = [sid for sid in snapshot[start:start + LISTING_BATCH] if _readable(authority, actor, sid)]
         if not batch:
             continue
-        rows, pending = await asyncio.to_thread(_store_facts, authority_persistence(authority), batch)
+        groups = {}
+        for sid in batch:
+            store = authority_persistence(authority, sid)
+            groups.setdefault(id(store), (store, []))[1].append(sid)
+        rows, pending = {}, {}
+        for store, ids in groups.values():
+            part_rows, part_pending = await asyncio.to_thread(_store_facts, store, ids)
+            rows.update(part_rows)
+            pending.update(part_pending)
         if authority.retiring or authority.retired:
             return []  # parked or unserved during the read: nothing here is this profile's to list any more
         for sid in batch:
@@ -93,7 +102,7 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
                 continue  # retired during the read, or its row was deleted (``_handle``'s not_found)
             masked = _masked_pending(live, pending.get(sid, []))
             state = _execution_state(masked)
-            handle = SessionHandle(SessionRef(authority.profile_id, sid), authority.instance_id, authority.epoch,
+            handle = SessionHandle(SessionRef(authority.profile_id, sid), authority.instance_id, epoch_for(authority, sid),
                                    row['runtime_revision'], row['runtime_generation'], state)
             entries.append(LiveEntry(sid, live, handle, row, masked,
                                      closed_idle_unviewed(live, state, row['target_ended_at'])))

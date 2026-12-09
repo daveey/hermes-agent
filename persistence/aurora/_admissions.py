@@ -100,7 +100,7 @@ class AuroraAdmissions(UnsupportedRepository):
 
     # ── internal helpers ──
 
-    def _get_raw(self, admission_id: str) -> Optional[dict[str, Any]]:
+    def _get_raw(self, admission_id: str, *, label_only: bool = False) -> Optional[dict[str, Any]]:
         ctx: Context = self._ctx
         if ctx.coordination_owner is not None:
             from ._runtime_physical import admissions
@@ -109,7 +109,7 @@ class AuroraAdmissions(UnsupportedRepository):
             return rows[0] if rows else None
         out = ctx.transport.request(
             "GET", f"/v1/admissions/{quote(admission_id)}",
-            query={"profile_name": ctx.profile},
+            query={"profile_name": ctx.profile, **({"label_only": "true"} if label_only else {})},
             entity="admission", entity_id=str(admission_id),
         )
         if not out:
@@ -833,6 +833,17 @@ class AuroraAdmissions(UnsupportedRepository):
 
     def get(self, *, admission_id: str) -> AdmissionRecord | None:
         raw = self._get_raw(admission_id)
+        return admission_record(raw) if raw is not None else None
+
+    def get_label(self, *, admission_id: str) -> AdmissionRecord | None:
+        """Explicit label-only observation for mixed-authority id resolution.
+
+        The legacy global ID GET is not proof of label custody. Never turn its
+        physical row into a second candidate or grant a label write from it.
+        """
+        if self._ctx.coordination_owner is not None:
+            raise AuthorityRefusal("owner_mismatch", field="label_admission")
+        raw = self._get_raw(admission_id, label_only=True)
         return admission_record(raw) if raw is not None else None
 
     def latest_admission(self, *, session_id: str, payload_marker: str) -> AdmissionRecord | None:

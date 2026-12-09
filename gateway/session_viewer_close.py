@@ -29,7 +29,11 @@ logger = logging.getLogger(__name__)
 
 
 def _physical_target(authority, session_id):
-    store = authority_persistence(authority)
+    from gateway.session_store_binding import is_selected
+    if is_selected(authority, session_id):
+        from gateway.session_retained_origin import warm_target
+        return warm_target(authority, session_id)
+    store = authority_persistence(authority, session_id)
     try:
         return store.bindings.receipt(session_id).current_target
     except (AuthorityRefusal, KeyError, TypeError):

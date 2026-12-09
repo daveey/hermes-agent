@@ -5,6 +5,7 @@ import logging
 from gateway.config import Platform
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
+from gateway.session_store_binding import is_selected
 from persistence.core.errors import AuthorityRefusal, StoreUnavailable, TransientStoreError
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ def _prepare(authority, schedule):
                 snapshot = _route_snapshot(store, route)
                 stray = snapshot is not None and _stray_route_target(authority, receipt, snapshot[0])
             prepared[sid] = item, (snapshot, stray)
-            pending[sid] = authority_persistence(authority).admissions.list(session_id=sid)
+            pending[sid] = authority_persistence(authority, sid).admissions.list(session_id=sid)
         except _CatchUpPending:
             retry.append(sid)
         except _ReceiptRefused:
@@ -41,7 +42,8 @@ def _prepare(authority, schedule):
         except AuthorityRefusal as exc:
             logger.warning('Local session %s paused: %s', sid, exc.reason)
     closes = persisted_closes(authority) if schedule else {}
-    orphans = [sid for sid, rows in pending.items() if not any(r.status == 'unknown' for r in rows)]
+    orphans = [sid for sid, rows in pending.items()
+               if not is_selected(authority, sid) and not any(r.status == 'unknown' for r in rows)]
     delays = startup_orphan_delays(authority, orphans) if schedule else {}
     return prepared, pending, closes, delays, retry
 
@@ -85,6 +87,8 @@ def _publish_closes(authority, published, pending, closes, delays, previous_clos
         unknown = any(row.status == 'unknown' for row in rows)
         if rows and not unknown:
             authority._schedule(SessionRef(authority.profile_id, sid))
+        if is_selected(authority, sid):
+            continue  # deterministic FIFO only; no resume, close or retirement writer
         live = authority.sessions[sid]
         from gateway.session_persistence_recovery import schedule_restored_resume
         schedule_restored_resume(authority, live, SessionRef(authority.profile_id, sid))

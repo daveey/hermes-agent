@@ -24,6 +24,8 @@ spend that limit: successful results and process exits, whatever their exit code
 import json
 from functools import partial
 
+from gateway.session_store_binding import epoch_for
+
 # ``_completion_delivery_identity`` kinds: an async delegation's result, a background process's exit
 # and its watch-pattern notices.
 _NOTED_PRODUCERS = frozenset({'async_delegation', 'completion', 'watch_match', 'watch_disabled'})
@@ -141,13 +143,15 @@ async def note_if_unviewed(authority, ref, row):
                      if key in descriptor})
     target = _physical_target(authority, ref.session_id)
     # Keyed by its admission: a claim is never replayed, and this keeps a write retry exact.
-    messages = authority_persistence(authority).messages
+    messages = authority_persistence(authority, ref.session_id).messages
     append_claimed = getattr(messages, 'append_claimed_completion_note', None)
     if append_claimed is not None:
         write = partial(append_claimed, target, row['admission_id'], row['payload']['text'],
                         descriptor.get('display_kind', 'internal_notification'), metadata,
-                        epoch=authority.epoch, generation=row['generation'], claimed_session_id=row['target_session_id'])
+                        epoch=epoch_for(authority, ref.session_id), generation=row['generation'], claimed_session_id=row['target_session_id'])
     else:
+        from gateway.session_store_binding import require_unselected
+        require_unselected(authority, ref.session_id)  # no unclaimed physical note fallback
         write = partial(messages.append_completion_note, target, row['admission_id'], row['payload']['text'],
                         descriptor.get('display_kind', 'internal_notification'), metadata)
     await tracked_write(authority, write)

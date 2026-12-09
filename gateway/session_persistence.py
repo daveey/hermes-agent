@@ -34,8 +34,14 @@ _SESSIONS_JSON_README = (
 )
 
 
-def authority_persistence(authority):
-    """*authority*'s storage interface handle, the one it was built with."""
+def authority_persistence(authority, session_id=None, *, admission_id=None):
+    """Resolve an explicitly addressed store; an omitted address retains the default."""
+    if admission_id is not None:
+        from gateway.session_store_binding import for_admission
+        return for_admission(authority, admission_id).persistence
+    if session_id is not None:
+        from gateway.session_store_binding import for_session
+        return for_session(authority, session_id).persistence
     return authority.persistence
 
 

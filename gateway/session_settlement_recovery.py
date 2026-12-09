@@ -3,6 +3,7 @@ import asyncio
 import logging
 
 from gateway.session_persistence import authority_persistence
+from gateway.session_store_binding import epoch_for, release_media
 from gateway.session_producer_lifecycle import drop_producer_turn
 from persistence.core.errors import (
     STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreContention, StoreReplaced, StoreUnavailable,
@@ -27,8 +28,8 @@ async def _retry_storage_read(fn, *args, label: str, **kwargs):
 def _mark_unknown(authority, row):
     # A steer it carried is never replayed: interrupted if delivered, else queued again.
     transfers = _transfers(authority, authority.sessions.get(row['target_session_id']), row)
-    return authority_persistence(authority).admissions.mark_unknown(
-        epoch=authority.epoch, admission_id=row['admission_id'], generation=row['generation'], transfers=transfers)
+    return authority_persistence(authority, row['target_session_id']).admissions.mark_unknown(
+        epoch=epoch_for(authority, row['target_session_id']), admission_id=row['admission_id'], generation=row['generation'], transfers=transfers)
 
 
 def _transfers(authority, live, row):
@@ -168,8 +169,7 @@ def gateway_refusal_boundary(captured, outcome):
 def _release_media(authority, admission_id):
     """Terminal media cleanup: its own write txn after publication, never under the stream lock."""
     try:
-        from gateway.session_ingress_media import release_admission_media
-        release_admission_media(authority_persistence(authority), admission_id)
+        release_media(authority, admission_id)
     except Exception:
         logger.exception('Terminal media cleanup failed for admission %s', admission_id)
 
@@ -196,7 +196,7 @@ def commit_and_publish(authority, live, ref, row, response, outcome, captured, s
     transfers = _transfers(authority, live, row)
     try:
         settlement['settled'], settlement['response'] = finish_result(
-            authority_persistence(authority), epoch=authority.epoch, row=row, response=response, outcome=outcome,
+            authority_persistence(authority, row['target_session_id']), epoch=epoch_for(authority, row['target_session_id']), row=row, response=response, outcome=outcome,
             result=captured, prepared=prepared, transfers=transfers)
         with live.event_stream.lock:
             live.settling.pop(admission_id, None)
@@ -282,7 +282,7 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                     return False
                 # Discard can race the off-loop recovery stamp; its terminal decision wins.
                 from gateway.session_authority import admission_row
-                store = authority_persistence(authority)
+                store = authority_persistence(authority, row['target_session_id'])
                 current_record = await _retry_storage_read(
                     store.admissions.get, admission_id=admission_id,
                     label=f'Post-recovery lookup for admission {admission_id}',

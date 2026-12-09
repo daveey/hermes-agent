@@ -505,7 +505,7 @@ async def transcript(connection, ref, params):
     authority = connection.authority
 
     def read():
-        store = authority_persistence(authority)
+        store = authority_persistence(authority, ref.session_id)
         return {'session_id': ref.session_id, **read_transcript(
             store, target, store.lineage.resume_lineage_ids(target), binding, held, limit,
             profile_home=authority.profile_id, inline_images=inline_images)}
