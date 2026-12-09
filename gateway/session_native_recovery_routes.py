@@ -1,5 +1,7 @@
 """Rebuild queued native routes from currently verified connector provenance."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import logging
 from typing import Any
 
@@ -11,6 +13,30 @@ logger = logging.getLogger(__name__)
 
 # Background retries of a late connection's durable recovery (seconds before each attempt).
 _RECOVERY_RETRY_DELAYS = (5, 30, 120, 300)
+
+
+def bounded_native_reads(read, items):
+    """Ordered, profile-bound reads; join every reader before releasing its store."""
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix='native-recovery') as pool:
+        futures = [pool.submit(copy_context().run, read, item) for item in items]
+        return [future.result() for future in futures]
+
+
+async def joined_native_read(authority, read, *args):
+    """Cancellation cannot retire a store while its blocking preparation still uses it."""
+    from gateway.session_runtime_workers import track_mutation
+
+    task = track_mutation(authority, asyncio.to_thread(read, *args))
+    completion = asyncio.gather(task, return_exceptions=True)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not completion.done():
+            try:
+                await asyncio.shield(completion)
+            except asyncio.CancelledError:
+                continue
+        raise
 
 
 def _latest_native(authority: Any, owner: str) -> Any:

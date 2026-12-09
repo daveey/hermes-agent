@@ -688,16 +688,14 @@ async def recover_gateway_native_sessions(runner):
 def _native_recovery_bindings(runner, authority):
     """An authority's queued rows and the live routes that can carry them.
 
-    A store read per profile: the admission scan, the route list, routed physical membership,
-    one lineage walk per owned route (``logical_owner``) and the newest native admission that names
-    the route's verified receiving bot (``recovered_native_source``). It runs in a worker thread --
-    a large or slow profile store must not park the loop past the startup watchdog, whose exit 75
-    restarts into the same pass
-    (#148023). Only reads happen here; the sources it restores are fresh copies, and the adapter
-    egress caches are primed on the loop (``_prime_recovered_egress``).
+    One pending scan per profile, then bounded routed membership, lineage and newest-native
+    admission reads. The whole pool is joined off-loop before egress caches are primed on
+    the owner loop (``_prime_recovered_egress``). No route is admitted by the shared index
+    alone, and only read preparation overlaps: live publication and sender reauthorization
+    remain in the original binding order.
     """
     from gateway.session_authorities import owner_scope
-    from gateway.session_native_recovery_routes import recovered_native_source
+    from gateway.session_native_recovery_routes import bounded_native_reads, recovered_native_source
     from gateway.run_restored_delivery import restored_session_authority
     from gateway.session_persistence import authority_persistence
     from persistence.core.errors import StoreUnavailable
@@ -707,11 +705,19 @@ def _native_recovery_bindings(runner, authority):
         pending = store.admissions.pending_targets(statuses=frozenset({'queued', 'unknown'}))
         if not pending:
             return pending, []
-        bindings = [(owner, origin, runner._adapter_for_source(origin))
-                    for entry in runner.session_store.list_sessions() if entry.origin is not None
-                    if restored_session_authority(runner, entry, entry.origin, expected=authority) is not None
-                    for owner in [authority.logical_owner(entry.session_id)] if owner in pending
-                    for origin in [recovered_native_source(runner, authority, entry, owner)]]
+
+        def bind(entry):
+            if (entry.origin is None or
+                    restored_session_authority(runner, entry, entry.origin, expected=authority) is None):
+                return None
+            owner = authority.logical_owner(entry.session_id)
+            if owner not in pending:
+                return None
+            origin = recovered_native_source(runner, authority, entry, owner)
+            return owner, origin, runner._adapter_for_source(origin)
+
+        bindings = [item for item in bounded_native_reads(bind, runner.session_store.list_sessions())
+                    if item is not None]
     return pending, bindings
 
 
@@ -731,10 +737,11 @@ def _prime_recovered_egress(bindings):
 async def recover_profile_native_sessions(runner, authority):
     """Bind one authority's queued native rows to the adapters connected now."""
     from gateway.session_authorities import owner_scope
-    pending, bindings = await asyncio.to_thread(_native_recovery_bindings, runner, authority)
+    from gateway.session_native_recovery_routes import joined_native_read
+    pending, bindings = await joined_native_read(authority, _native_recovery_bindings, runner, authority)
     from gateway.session_detached import recover_detached_sessions
-    # Recovery still performs per-session validation reads; egress priming, live-session
-    # publication and task creation stay on the owner loop, under the same scope as the scan.
+    # Validation reads are bounded off-loop; authorization, egress priming, live-session
+    # publication and task creation remain on the owner loop under the scan's scope.
     with owner_scope(authority):
         _prime_recovered_egress(bindings)
         outcome = await authority.recover_native_sessions(bindings)

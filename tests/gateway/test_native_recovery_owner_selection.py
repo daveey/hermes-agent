@@ -70,9 +70,11 @@ async def test_native_recovery_verifies_only_its_routed_membership_before_lineag
     authority = r.authorities[r.root]
     out = await recover_profile_native_sessions(r.runner, authority)
     assert out == {'queued': 'scheduled', 'unknown': 'unknown_execution'}
-    assert r.calls == [('owns', r.root, 'foreign'), ('owns', r.root, 'absent'),
+    assert sorted(r.calls) == sorted([('owns', r.root, 'foreign'), ('owns', r.root, 'absent'),
                        ('owns', r.root, 'queued-tip'), ('lineage', r.root, 'queued-tip'),
-                       ('owns', r.root, 'unknown'), ('lineage', r.root, 'unknown')]
+                       ('owns', r.root, 'unknown'), ('lineage', r.root, 'unknown')])
+    for sid in ('queued-tip', 'unknown'):
+        assert r.calls.index(('owns', r.root, sid)) < r.calls.index(('lineage', r.root, sid))
     bindings = authority.recover_native_sessions.call_args.args[0]
     assert [(sid, source.chat_id, adapter) for sid, source, adapter in bindings] == [
         ('queued', 'queued-tip', r.adapter), ('unknown', 'unknown', r.adapter)]
@@ -87,8 +89,11 @@ async def test_secondary_recovery_never_probes_root_routes(recovery):
     # The other secondary row is an authentic routed member for this test.
     authority.logical_owner = lambda sid: r.calls.append(('lineage', r.secondary, sid)) or sid
     await recover_profile_native_sessions(r.runner, authority)
-    assert r.calls == [('owns', r.secondary, 'other-secondary'), ('lineage', r.secondary, 'other-secondary'),
-                       ('owns', r.secondary, 'queued'), ('lineage', r.secondary, 'queued')]
+    assert sorted(r.calls) == sorted([
+        ('owns', r.secondary, 'other-secondary'), ('lineage', r.secondary, 'other-secondary'),
+        ('owns', r.secondary, 'queued'), ('lineage', r.secondary, 'queued')])
+    for sid in ('other-secondary', 'queued'):
+        assert r.calls.index(('owns', r.secondary, sid)) < r.calls.index(('lineage', r.secondary, sid))
     assert [sid for sid, _, _ in authority.recover_native_sessions.call_args.args[0]] == ['queued']
 
 

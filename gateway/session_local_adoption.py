@@ -7,6 +7,8 @@ socket's first read) commit the catch-up in a worker first, and the restore that
 A restore reached synchronously on the loop hands it to a tracked worker (``schedule_adoption``).
 """
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import logging
 from functools import partial
 
@@ -54,6 +56,10 @@ async def adopt_before_restore(authority, sid, *, tracked=True):
 
     ``tracked=False``: an authority still being built, not yet published for retirement to join."""
     receipt = await asyncio.to_thread(_due, authority, sid)
+    return await _commit_due(authority, sid, receipt, tracked=tracked)
+
+
+async def _commit_due(authority, sid, receipt, *, tracked):
     if receipt is None:
         return True
     write = partial(_adopt, authority, sid, receipt)
@@ -69,11 +75,21 @@ async def adopt_before_restore(authority, sid, *, tracked=True):
     return True
 
 
-async def adopt_local_compressions(authority, *, tracked=False):
-    """Boot and hot-profile recovery: every receipt's due catch-up, before ``recover_local_sessions``."""
+def _due_receipts(authority):
     from gateway.session_local_recovery import local_receipt_ids
-    for sid in await asyncio.to_thread(local_receipt_ids, authority):
-        await adopt_before_restore(authority, sid, tracked=tracked)
+
+    ids = list(local_receipt_ids(authority))
+    # Preparation is shielded/joined by session_local_startup before an unpublished
+    # authority can unwind or a published authority can retire. No writes in this pool.
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix='local-adoption') as pool:
+        futures = [pool.submit(copy_context().run, _due, authority, sid) for sid in ids]
+        return [(sid, future.result()) for sid, future in zip(ids, futures)]
+
+
+async def adopt_local_compressions(authority, *, tracked=False):
+    """Boot: parallel read-only due checks, then the unchanged ordered CAS writes."""
+    for sid, receipt in await asyncio.to_thread(_due_receipts, authority):
+        await _commit_due(authority, sid, receipt, tracked=tracked)
 
 
 def schedule_adoption(authority, sid, receipt):
