@@ -9,6 +9,16 @@ from agent.context_compressor import ContextCompressor
 from agent.update_checkpoint.runtime_values import content, validate_runtime
 
 
+def validate_message(row: Any) -> None:
+    if type(row) is not dict or type(row.get("role")) is not str or row["role"] not in {"user", "assistant", "tool", "system"}:
+        raise ValueError("invalid message role")
+    body = row.get("content")
+    if not content(body) and not (row["role"] == "assistant" and body is None):
+        raise ValueError("invalid message content")
+    if row["role"] == "tool" and (type(row.get("tool_call_id")) is not str or not row["tool_call_id"]):
+        raise ValueError("invalid tool message identity")
+
+
 def count(value: Any) -> bool:
     return type(value) is int and value >= 0
 
@@ -35,8 +45,8 @@ def validate_loop(loop: dict[str, Any]) -> None:
     if (type(messages) is not list or not messages or any(type(row) is not dict for row in messages)
             or type(index) is not int or not 0 <= index < len(messages) or messages[index].get("role") != "user"):
         raise ValueError("invalid original request position")
-    if any(row.get("role") not in {"user", "assistant", "tool", "system"} for row in messages):
-        raise ValueError("invalid message role")
+    for row in messages:
+        validate_message(row)
     if messages[index].get("content") not in (loop["user_message"], loop["original_user_message"]):
         raise ValueError("original request anchor mismatch")
     pressure = loop["_last_preflight_pressure"]
@@ -63,6 +73,10 @@ def validate_agent(saved: dict[str, Any], loop: dict[str, Any]) -> set[str]:
         name = tool["function"].get("name")
         if type(name) is not str or not name:
             raise ValueError("invalid saved tool name")
+        function = tool["function"]
+        if ("parameters" in function and type(function["parameters"]) is not dict
+                or "description" in function and type(function["description"]) is not str):
+            raise ValueError("invalid saved tool schema body")
         names.append(name)
     if len(names) != len(set(names)):
         raise ValueError("duplicate saved tools")

@@ -15,7 +15,7 @@ from agent.iteration_budget import IterationBudget
 from agent.tool_guardrails import ToolCallGuardrailController
 from agent.update_checkpoint.guard import validate_guard
 from agent.update_checkpoint.todo import capture_todo, restore_todo
-from agent.update_checkpoint.validation import compressor_install, decoded_view, destination_storage, validate_agent, validate_loop
+from agent.update_checkpoint.validation import compressor_install, decoded_view, destination_storage, validate_agent, validate_loop, validate_message
 from agent.update_checkpoint.values import decode, encode
 
 # Per-iteration SDK objects, callbacks, locks and credentials are deliberately absent.
@@ -198,12 +198,13 @@ def restore(agent: Any, payload: dict[str, Any], state_type: type) -> Any:
         if type(entry) is not list or len(entry) != 2:
             raise ValueError("invalid history entry")
         tag, item = entry
-        if tag == "ref" and type(item) is int and 0 <= item < len(messages):
+        if tag == "ref" and type(item) is int and 0 <= item < loop["current_turn_user_idx"]:
             history.append(messages[item])
         elif tag == "row":
             row = decode(item)
             if type(row) is not dict:
                 raise ValueError("invalid history row")
+            validate_message(row)
             history.append(row)
         else:
             raise ValueError("invalid history reference")

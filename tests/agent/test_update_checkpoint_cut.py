@@ -64,7 +64,7 @@ def test_real_tool_batch_unwinds_without_terminal_turn_or_facade_settlement(monk
         effects.append("read")
         # Actual request arrives while the original tool step is active.
         agent._update_pause_request = PauseRequest("update", "original-request")
-        return f"completed result {len(effects)}"
+        return f"completed result {args[1]['path']}"
 
     def flush(messages, history=None):
         flushes.append([row.copy() for row in messages])
@@ -89,8 +89,8 @@ def test_real_tool_batch_unwinds_without_terminal_turn_or_facade_settlement(monk
     assert [r["tool_call_id"] for r in saved["messages"] if r["role"] == "tool"] == ["original-tool-0", "original-tool-1"]
     assert len(effects) == 2
     assert agent.client.chat.completions.create.call_count == 1
-    assert flushes[-1][-2:][0]["content"] == "completed result 1"
-    assert flushes[-1][-1]["content"] == "completed result 2"
+    assert flushes[-1][-2:][0]["content"] == "completed result 0"
+    assert flushes[-1][-1]["content"] == "completed result 1"
     finish_calls.assert_not_called()
     end_turn.assert_not_called()
     release.assert_not_called()

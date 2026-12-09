@@ -53,7 +53,13 @@ def checkpoint_after_tool(agent: Any, state: Any) -> None:
         capture(agent, state)  # Validate eligibility BEFORE any extra write.
     except ValueError:
         return
-    if agent._flush_messages_to_session_db(state.messages, state.conversation_history) is not True:
+    try:
+        flushed = agent._flush_messages_to_session_db(state.messages, state.conversation_history)
+    except (OSError, RuntimeError, ValueError):
+        # An optional checkpoint flush is not another provider attempt. Keep
+        # the original loop's budget and completed tool batch unchanged.
+        return
+    if flushed is not True:
         return
     try:
         # Flush can set persisted markers, adopt a session, or observe recent
