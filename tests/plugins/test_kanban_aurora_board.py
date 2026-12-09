@@ -422,7 +422,9 @@ def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, 
         release.set()
         assert finished.wait(10)
     assert [r["id"] for r in columns(client.get(URL))["ready"]] == ["t_after_write"]
-    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads + 4
+    # Old flight: its captured first open page, one now-empty continuation,
+    # and one done query. New generation: one open and one done query.
+    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads + 5
 
     cp_http.after_page = None
     cp_http.cards = [card("t_changed")]
