@@ -87,20 +87,20 @@ def discovery_problems(tools_dir: Path, listed: Iterable[str]) -> list[str]:
 
 
 def _description_lead(desc: ast.AST | None, symbols: dict[str, ast.expr]) -> str:
-    pending, lead, seen = [desc], [], set()
+    pending, lead = [(desc, frozenset())], []
     while pending:
-        desc = pending.pop()
+        desc, seen = pending.pop()
         if id(desc) in seen:
             break
-        seen.add(id(desc))
+        seen = seen | {id(desc)}
         if isinstance(desc, ast.Constant) and isinstance(desc.value, str):
             lead.append(desc.value)
         elif isinstance(desc, ast.Name):
-            pending.append(symbols.get(desc.id))
+            pending.append((symbols.get(desc.id), seen))
         elif isinstance(desc, ast.BinOp) and isinstance(desc.op, ast.Add):
-            pending.extend((desc.right, desc.left))
+            pending.extend(((desc.right, seen), (desc.left, seen)))
         elif isinstance(desc, ast.JoinedStr):
-            pending.extend(reversed(desc.values))
+            pending.extend((part, seen) for part in reversed(desc.values))
         else:  # Dynamic suffixes cannot shorten the literal first sentence.
             break
     return "".join(lead)
@@ -108,7 +108,7 @@ def _description_lead(desc: ast.AST | None, symbols: dict[str, ast.expr]) -> str
 
 def schema_problems(tools_dir: Path, schema_dir: Path) -> list[str]:
     """Fast static preflight; runtime tests additionally cover computed/dynamic schemas."""
-    names = set()
+    names, descriptions = set(), []
     toolsets = tools_dir / "toolsets.py"
     if toolsets.is_file():
         for node in ast.walk(ast.parse(toolsets.read_text(encoding="utf-8-sig"))):
@@ -117,14 +117,14 @@ def schema_problems(tools_dir: Path, schema_dir: Path) -> list[str]:
                 value = node.args[1]
             if isinstance(value, (ast.List, ast.Tuple)):
                 names.update(n.value for n in value.elts if isinstance(n, ast.Constant) and isinstance(n.value, str))
-    descriptions = []
     for path in tools_dir.rglob("*.py"):
         source = path.read_text(encoding="utf-8-sig")
         if "description" not in source and "_schema" not in source:
             continue
         tree = ast.parse(source)
         symbols = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
-        for node in ast.walk(tree):
+        roots = [s for s in tree.body if isinstance(s, (ast.Assign, ast.AnnAssign)) or "schema" in getattr(s, "name", "")]
+        for node in (n for root in roots for n in ast.walk(root)):
             if isinstance(node, ast.Dict):
                 fields = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
                 name, desc = fields.get("name"), fields.get("description")

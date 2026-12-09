@@ -59,7 +59,7 @@ def test_schema_preflight_catches_clipped_catalog_and_missing_tool_names(tmp_pat
     forms = {
         "dict": f"SCHEMA = {{'name': 'terminal', 'description': {desc!r}, 'parameters': {{}}}}",
         "builder": f"SCHEMA = _schema('terminal', {desc!r}, {{}}, [])",
-        "named": f"DESC = {desc!r}\nSCHEMA = {{'name': 'terminal', 'description': DESC, 'parameters': {{}}}}",
+        "named": f"DESC = {desc[:55]!r}\nSCHEMA = {{'name': 'terminal', 'description': DESC + DESC, 'parameters': {{}}}}",
         "concat": f"SCHEMA = {{'name': 'terminal', 'description': {desc!r} + suffix, 'parameters': {{}}}}",
         "fstring": f"SCHEMA = {{'name': 'terminal', 'description': f'{desc} {{suffix}}', 'parameters': {{}}}}",
     }
