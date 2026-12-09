@@ -51,7 +51,7 @@ from session_rules.session_ids import new_session_id as mint_session_id
 from agent.conversation_compression_watermark import held_archive_watermark, held_history_predates_commit
 from agent.conversation_compression_store import (
     _active_watermark, _capture_authoritative_cooldown_under_lease, _parent_deliberately_ended, _read_conversation,
-    _reopen_orphaned_parent, _rollback_durable_cooldown, _session_was_rotated_by_compression,
+    _reopen_orphaned_parent, _rollback_durable_cooldown, _session_was_rotated_by_compression, persist_compacted_prompt,
 )
 
 logger = logging.getLogger(__name__)
@@ -3602,9 +3602,8 @@ def _commit_compaction(
                 # Rotation-independent signal; the gateway reads this (not an id diff) to
                 # re-baseline transcript handling.
                 compacted_in_place = True
-                # In-place still updates the current row's prompt; rotation published it atomically above.
-                (store.sessions if store is not None else agent._session_db).update_system_prompt(
-                    agent.session_id, new_system_prompt)
+                # The transcript is already durable; a separate prompt write cannot uncommit it.
+                persist_compacted_prompt(store, agent._session_db, agent.session_id, new_system_prompt)
                 agent._last_flushed_db_idx = 0
             else:
                 # Bind old_session_id first: it is the rollback key in the handler below.

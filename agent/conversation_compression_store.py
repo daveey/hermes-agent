@@ -149,6 +149,23 @@ def _reopen_orphaned_parent(session_db: Any, session_id: str, store: Any = None)
         logger.warning("orphaned compression session reopen failed for %s: %s", session_id, exc)
 
 
+def persist_compacted_prompt(store: Any, session_db: Any, session_id: str, prompt: str) -> None:
+    """A failed prompt write cannot undo an acknowledged in-place transcript commit.
+
+    In Aurora rollback mode the transcript endpoint can commit while the following
+    ownerless prompt PATCH refuses a physically owned row. Preserve that refusal,
+    without misreporting the transcript as unindexed or arming a split cooldown.
+    Never replay an unknown prompt-write outcome or claim/reassign ownership here.
+    """
+    try:
+        (store.sessions if store is not None else session_db).update_system_prompt(session_id, prompt)
+    except Exception as exc:  # health: allow BLE001 -- post-commit adapter boundary; report any prompt failure without undoing durable transcript success
+        logger.warning(
+            "compacted transcript committed; system prompt update failed (session=%s): %s",
+            session_id, exc, exc_info=True,
+        )
+
+
 def _parent_deliberately_ended(session_db: Any, session_id: str, store: Any = None) -> bool:
     """True when the parent row was ended by a non-automatic reason. Fails OPEN: an
     unreadable row must not turn a cheap guard into a new way to lose compression."""

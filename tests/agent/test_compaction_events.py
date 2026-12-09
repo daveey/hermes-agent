@@ -20,7 +20,7 @@ from agent.context_compressor import ContextCompressor
 from agent.conversation_compression import CompressionCommitFence, compress_context
 from agent.conversation_compression_checkpoint import CompressionCheckpointUnavailable
 from agent.transports.codex_app_server_session import TurnResult
-from tests.fixtures.storage_seed import seed_session
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 SECRET = "TOPSECRET_TRANSCRIPT_TEXT"
@@ -426,32 +426,58 @@ def test_rotation_publishes_after_the_split_with_the_attempts_own_session(publis
     assert payload["tokens_after"] is not None and payload["method"] == "llm_summary"
 
 
-def test_a_split_that_fails_after_rewriting_history_is_still_a_compaction(published):
-    """The in-place commit stored the compacted transcript, then a later bookkeeping write failed: the model
-    sees the compacted history next, so Relay must reset freshness, and the record says what failed."""
+@pytest.mark.parametrize("prompt_error", ["owner_mismatch", "disk_full"])
+def test_committed_archive_survives_prompt_write_failure(published, caplog, prompt_error, tmp_path):
+    """Rollback-mode Aurora can commit /compact, then refuse the ownerless prompt PATCH.
+
+    That is a prompt persistence failure, not an unindexed transcript or a reason to re-arm cooldown.
+    """
+    from persistence.core.errors import AuthorityRefusal
     from run_agent import AIAgent
 
-    with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
-        db = storage_handle(Path(tmpdir))
-        seed_session(db, "in-place-session", "cli", model="test/model")
+    sid = "local-committed-compaction"
+    error = AuthorityRefusal("owner_mismatch") if prompt_error == "owner_mismatch" else OSError("disk full")
+    with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+        db = storage_handle(tmp_path)
+        seed_session(db, sid, "cli", model="test/model")
+        seed_messages(db, sid, *_messages())
         agent = AIAgent(
             api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
-            persistence=db, session_id="in-place-session", skip_context_files=True, skip_memory=True,
+            persistence=db, session_id=sid, skip_context_files=True, skip_memory=True,
         )
         agent.compression_in_place = True
         agent.context_compressor.tail_token_budget = 10
+        agent.context_compressor._record_compression_failure_cooldown(600, "prior failure")
         with patch.object(agent.context_compressor, "_generate_summary", return_value="SANITIZED SUMMARY"), \
-                patch.object(type(db.sessions), "update_system_prompt", side_effect=OSError("disk full")):
-            compressed, _ = agent._compress_context(_messages(), "sys", approx_tokens=80_000, trigger="pre_api")
+                patch.object(type(db.sessions), "update_system_prompt", side_effect=error) as prompt_write, \
+                caplog.at_level(logging.INFO, logger="agent.conversation_compression"):
+            compressed, _ = agent._compress_context(
+                _messages(), "sys", approx_tokens=80_000, trigger="pre_api", force=True,
+            )
+        prompt_write.assert_called_once()
+        assert agent._last_compaction_in_place is True
+        assert agent.context_compressor._summary_failure_cooldown_until == 0
+        assert db.messages.read_compression_cooldown_snapshot(sid).until is None
+        assert db.messages.read_compression_cooldown_snapshot(sid).error is None
+        # A fresh read sees the committed generation, not the original bloated transcript.
+        resumed = db.messages.read_conversation(sid)
+        assert any("SANITIZED SUMMARY" in (row.content or "") for row in resumed)
+        assert len(resumed) == len(compressed) < len(_messages())
         agent.close()
 
-    assert len(compressed) < len(_messages())
     [(_sid, name, payload)] = published
     assert name == "compaction"
     assert (payload["outcome"], payload["failure_class"], payload["split_status"]) == (
-        "committed", "session_split_failed", "failed_not_indexed",
+        "committed", "none", "in_place_committed",
     )
-    assert (payload["in_place"], payload["session_rotated"], payload["cache_break"]) == (None, None, True)
+    assert (payload["in_place"], payload["session_rotated"], payload["cache_break"]) == (True, False, True)
+    attempts = [json.loads(record.message.split("telemetry: ", 1)[1]) for record in caplog.records
+                if "context compression attempt telemetry: " in record.message]
+    assert [(item["commit_status"], item["split_status"], item["failure_class"]) for item in attempts] == [
+        ("committed", "in_place_committed", None),
+    ]
+    assert "compacted transcript committed; system prompt update failed" in caplog.text
+    assert "Session DB compression split failed" not in caplog.text
 
 
 def test_an_in_place_engine_whose_split_fails_after_the_archive_is_still_a_compaction(published):
@@ -487,6 +513,6 @@ def test_an_in_place_engine_whose_split_fails_after_the_archive_is_still_a_compa
 
     assert compressed is messages and len(compressed) < len(_messages())
     [(_sid, name, payload)] = published
-    assert (name, payload["outcome"], payload["split_status"]) == ("compaction", "committed", "failed_not_indexed")
+    assert (name, payload["outcome"], payload["split_status"]) == ("compaction", "committed", "in_place_committed")
     # The candidate's counts are replaced by the transcript that survived.
     assert payload["messages_after"] == len(compressed)

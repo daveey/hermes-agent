@@ -298,6 +298,13 @@ text, the focus topic or error messages.
   `session_ownership_unreadable` / `cooldown_state_unreadable` (`aborted`)
   mean that state could not be read. `empty_transcript` (`aborted`) means the
   engine returned no messages, so nothing was committed.
+  An acknowledged in-place transcript archive reports `in_place_committed` even
+  if the separate system-prompt write subsequently fails. That failure logs
+  `compacted transcript committed; system prompt update failed`; it does not
+  undo the archive or re-arm the compression split cooldown. On Aurora rollback
+  clients, an ownerless prompt PATCH can be refused for a physically owned row
+  after `/compact` succeeded. Do not re-claim ownership or replay the archive
+  to repair that independent prompt write.
 - `attempt_id` names this attempt and `session_id` the session it started
   in, even when the attempt then adopts a rotated child session or unwinds
   after a newer attempt (a stall fallback) has begun. An attempt
