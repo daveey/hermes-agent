@@ -1118,7 +1118,10 @@ def _merge_profile_tree(
 def _compute_profiles_projects_tree(
     preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None,
 ) -> dict[str, Any]:
-    from tui_gateway import server as gateway_server
+    from tui_gateway import methods_projects
+    # Preserve an already-running gateway's collaborators, without booting one
+    # merely to answer a stateless storage read.
+    tree_builder = sys.modules.get("tui_gateway.server", methods_projects)
     merged: dict[str, dict[str, Any]] = {}
     scoped_session_ids: list[str] = []
     errors: list[dict[str, str]] = []
@@ -1126,7 +1129,7 @@ def _compute_profiles_projects_tree(
     for name, home in _scoped_profile_targets("GET /api/profiles/projects/tree", profile):
         def _read(store, name=name, home=home):
             with _hermes_home_scope(home):
-                tree, _active_id = gateway_server._build_project_tree(
+                tree, _active_id = tree_builder._build_project_tree(
                     None, preview_limit=preview_limit, hydrate=False, session_limit=session_limit,
                     include_discovered=False, persistence=store)
                 _merge_profile_tree(merged, tree["projects"], name, preview_limit)

@@ -891,7 +891,7 @@ def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
     collapse the dashboard's bursty duplicate fetches.
     """
     from hermes_cli.web_server_memory import _discover_memory_provider_statuses, _normalize_memory_provider_name
-    from hermes_cli.web_server import _get_dashboard_plugins
+    from hermes_cli.ui_api.runtime import dashboard_plugins as _get_dashboard_plugins
     from hermes_cli.config import get_hermes_home, load_config
     from hermes_constants import hermes_home_key
 
@@ -1074,8 +1074,8 @@ async def _plugin_api_request_refused(name: str) -> bool:
     keeps its router mounted until restart, so every request is checked again. An unknown name
     counts as a user plugin (safe default: refused).
     """
-    from hermes_cli.web_server import _get_dashboard_plugins
     from hermes_cli.web_server_plugin_profiles import rescanned_plugin, secondary_profile_home
+    from hermes_cli.ui_api.runtime import dashboard_plugins as _get_dashboard_plugins
     plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == name), None)
     home = secondary_profile_home()
     if plugin is None and home is not None:  # installed since the last scan (rate-limited per name)
@@ -1213,7 +1213,7 @@ def _hosted_plugin_for_request(name: str) -> Optional[tuple]:
     every request."""
     from hermes_cli.plugin_isolation import refuse_moved_plugin_dir, requested_plugin_host
     from hermes_cli.plugins_cmd import _get_disabled_set, _get_enabled_set
-    from hermes_cli.web_server import _get_dashboard_plugins
+    from hermes_cli.ui_api.runtime import dashboard_plugins as _get_dashboard_plugins
 
     def hosted_copy(plugins: list) -> Optional[dict]:
         return next((p for p in plugins if p.get("name") == name and p.get("_api_file")
@@ -1247,7 +1247,8 @@ def _mount_plugin_api_routes():
     plugin's Python code would execute at dashboard startup — a code execution vector that bypasses the
     user's intent. (#46435, GHSA-mcfc-hp25-cjv7)
     """
-    from hermes_cli.web_server import _get_dashboard_plugins, app
+    from hermes_cli.ui_api.runtime import dashboard_app, dashboard_plugins as _get_dashboard_plugins
+    app = dashboard_app()
     try:
         from hermes_cli.plugins_cmd import _get_enabled_set, _get_disabled_set
         enabled_set = _get_enabled_set()
@@ -1278,7 +1279,8 @@ def _try_hot_mount_plugin_api(name: str) -> bool:
     if not name or any(c in name for c in "/\\{}") or name == "..":
         return False
     from hermes_cli.plugins_cmd import _get_disabled_set, _get_enabled_set
-    from hermes_cli.web_server import _get_dashboard_plugins, app
+    from hermes_cli.ui_api.runtime import dashboard_app, dashboard_plugins as _get_dashboard_plugins
+    app = dashboard_app()
     from hermes_cli.web_server_plugin_profiles import plugin_api_path, secondary_plugin, secondary_profile_home
     # A secondary profile reaches this router only for its own bundled copy (Hermes code), and its
     # own lists decide that one (PLG-3).
@@ -1328,7 +1330,8 @@ class _PluginApiHotMount:
     """
 
     async def __call__(self, scope, receive, send) -> None:
-        from hermes_cli.web_server import app
+        from hermes_cli.ui_api.runtime import dashboard_app
+        app = dashboard_app()
         from hermes_cli.web_server_plugin_profiles import plugin_request_scope
         name = str(scope.get("path_params", {}).get("name", ""))
         with plugin_request_scope(scope):  # a ``?profile=`` selection decides its own cold mount (PLG-3)

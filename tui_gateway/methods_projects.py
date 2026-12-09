@@ -3,12 +3,25 @@ Bodies are rebound onto server.py's globals at install (method_ctx.bind_module).
 
 from __future__ import annotations
 
+import contextlib
+import json
+import logging
+import os
+
+from hermes_cli.config_effective import load_user_config_effective as _load_cfg
 from hermes_cli.session_listing import (
     INTERACTIVE_SIDEBAR_SOURCES as _PROJECT_TREE_SOURCES,
     MESSAGING_SIDEBAR_SOURCES as _MESSAGING_SESSION_SOURCES,
 )
 
 from .method_ctx import HandlerRegistry, bind_module
+from . import git_probe
+from .store_handles import _persistence_for
+
+# The storage-backed tree builder is also called by the stateless UI listener.
+# These collaborators are explicit so that read path needs no server singleton;
+# register() still binds RPC callers to the gateway's own collaborators.
+logger = logging.getLogger(__name__)
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -498,4 +511,4 @@ def _build_project_tree(
 
 def register(server) -> None:
     """Publish this module's helpers + handlers onto ``server``, rebound to its globals."""
-    bind_module(globals(), server, skip=("_",))
+    bind_module(globals(), server, skip=("_", "_load_cfg"))

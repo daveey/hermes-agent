@@ -8,6 +8,9 @@ description: "How hermes_cli is shaped: slash dispatch, config loaders, the skin
 
 Companion to `hermes_cli/AGENTS.md` (the rules) — this page holds the longer explanations.
 
+The independently restartable Desktop/plugin HTTP entrypoint is documented in
+[Stateless Desktop HTTP listener](stateless-ui-api.md).
+
 ## Project store
 
 `hermes_cli.projects_db.connect()` selects Aurora when the existing

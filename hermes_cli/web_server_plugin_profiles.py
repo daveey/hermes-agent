@@ -151,7 +151,8 @@ def _in_process_api_file(name: str) -> Optional[Path]:
     mounted (a hosted forward route has none here), else the copy the first request would mount,
     the launch profile's discovery entry."""
     import sys
-    from hermes_cli.web_server import _get_dashboard_plugins, app
+    from hermes_cli.ui_api.runtime import dashboard_app, dashboard_plugins as _get_dashboard_plugins
+    app = dashboard_app()
     from hermes_cli.web_server_dashboard import _launch_profile_scope, _plugin_api_mounted
     if _plugin_api_mounted(app, name):
         file = getattr(sys.modules.get(f"hermes_dashboard_plugin_{name}"), "__file__", None)
