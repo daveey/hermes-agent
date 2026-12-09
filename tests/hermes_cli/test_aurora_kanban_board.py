@@ -35,6 +35,9 @@ def test_terminal_and_continuation_decode():
     {"cards": [{"id": 1, "status": "done"}]},
     {"cards": [{"id": ["t_a"], "status": "done"}]},
     {"cards": [{"id": "t_a", "status": "done"}] * 2, "total": 2},
+    {"cards": [], "total": 2500},
+    {"has_more": True, "total": 2},
+    {"next_cursor": "unexpected"},
 ])
 def test_recent_done_refuses_malformed_metadata(monkeypatch, patch):
     client = ak.AuroraKanbanClient("http://127.0.0.1:1", api_token="fixture")
@@ -51,3 +54,28 @@ def test_recent_done_refuses_cross_page_duplicate(monkeypatch):
     monkeypatch.setattr(client, "_request", lambda *a, **kw: payload)
     with pytest.raises(ak.AuroraKanbanError, match="repeats card IDs"):
         client.list_board_done_cards(done_limit=3)
+
+
+@pytest.mark.parametrize("second", [
+    {"cards": [{"id": "t_b", "status": "done"}], "has_more": False, "total": 2},
+    {"cards": [], "has_more": False, "total": 3},
+    {"cards": [{"id": "t_b", "status": "done"}], "has_more": True, "total": 3},
+])
+def test_recent_done_refuses_inconsistent_continuation(monkeypatch, second):
+    client = ak.AuroraKanbanClient("http://127.0.0.1:1", api_token="fixture")
+    pages = iter([
+        {"cards": [{"id": "t_a", "status": "done"}], "has_more": True,
+         "total": 3, "next_cursor": "first"}, second,
+    ])
+    monkeypatch.setattr(client, "_request", lambda *a, **kw: next(pages))
+    with pytest.raises(ak.AuroraKanbanError):
+        client.list_board_done_cards(done_limit=2)
+
+
+def test_recent_done_validates_cursor_even_at_requested_bound(monkeypatch):
+    client = ak.AuroraKanbanClient("http://127.0.0.1:1", api_token="fixture")
+    monkeypatch.setattr(client, "_request", lambda *a, **kw: {
+        "cards": [{"id": "t_a", "status": "done"}], "has_more": True, "total": 2,
+    })
+    with pytest.raises(ak.AuroraKanbanError, match="continuation is malformed"):
+        client.list_board_done_cards(done_limit=1)

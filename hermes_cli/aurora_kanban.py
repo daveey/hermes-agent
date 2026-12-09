@@ -620,13 +620,20 @@ class AuroraKanbanClient(_BaseAuroraClient):
             seen_ids.update(page_ids)
             if after is None:
                 total = count
+            elif count != total:
+                raise AuroraKanbanError(503, "Aurora recent done total changed during traversal")
             cards.extend(page)
+            cursor = payload.get("next_cursor")
+            if more:
+                if not page or not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                    raise AuroraKanbanError(503, "Aurora recent done continuation is malformed")
+                if count <= len(cards):
+                    raise AuroraKanbanError(503, "Aurora recent done continuation contradicts total")
+                seen_cursors.add(cursor)
+            elif cursor is not None or count != len(cards):
+                raise AuroraKanbanError(503, "Aurora recent done terminal page contradicts total")
             if not more or len(cards) >= done_limit:
                 return {"cards": cards, "total": total}
-            cursor = payload.get("next_cursor")
-            if not page or not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
-                raise AuroraKanbanError(503, "Aurora recent done continuation is malformed")
-            seen_cursors.add(cursor)
             after = cursor
         raise AuroraKanbanError(503, "Aurora recent done exceeds the dashboard read budget")
 
