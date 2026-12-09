@@ -125,28 +125,34 @@ def test_result_chunks_round_trip_and_raw_receipt_boundary(cp):
                                 'final_response': 'exact reply'}, 'admission_id': 'a'}, ensure_ascii=False)
     results = cp.client.receipts.results
     stored = results.store(text)
-    assert len(stored.encode()) < 2048 and RESULT_TAG in json.loads(stored)
+    assert len(stored.encode()) < 2048 and stored.startswith(RESULT_TAG)
     cold = ResultStorage(Snapshots(cp.client.transport))
     assert cold.load(stored) == text
     row = {'key': RESULT_PREFIX + 'a', 'value': text}
     assert cp.client.receipts.rows(cp.client.receipts.rows(row, write=True), write=False) == row
     assert results.store('{"legacy": true}') == '{"legacy": true}'
     collision = json.dumps({RESULT_TAG: {'caller': 'literal'}})
+    assert results.load(collision) == collision
     assert results.load(results.store(collision)) == collision
+    historical = '{"_aurora_result_snapshot_v1":{"caller":"literal"}}'
+    assert results.load(historical) == historical
+    manifest_literal = json.dumps({'_aurora_result_snapshot_v1': {
+        'chunks': ['f' * 64], 'byte_size': 200000, 'sha256': '0' * 64}})
+    assert results.load(manifest_literal) == manifest_literal
 
 
 @pytest.mark.parametrize('mutation', ['hash', 'size', 'chunk_type', 'count', 'missing'])
 def test_result_corruption_fails_closed(cp, mutation):
     results = cp.client.receipts.results
-    saved = json.loads(results.store(json.dumps({'reply': 'x' * 200000})))
-    ref = saved[RESULT_TAG]
+    saved = results.store(json.dumps({'reply': 'x' * 200000}))
+    ref = json.loads(saved[len(RESULT_TAG):])
     if mutation == 'hash': ref['sha256'] = '0' * 64
     if mutation == 'size': ref['byte_size'] -= 1
     if mutation == 'chunk_type': ref['chunks'] = [42]
     if mutation == 'count': ref['chunks'] *= 300
     if mutation == 'missing': ref['chunks'] = ['f' * 64]
     with pytest.raises(PersistenceError):
-        ResultStorage(Snapshots(cp.client.transport)).load(json.dumps(saved))
+        ResultStorage(Snapshots(cp.client.transport)).load(RESULT_TAG + json.dumps(ref))
 
 
 def test_snapshot_cache_is_detached_and_bounded(cp, monkeypatch):
@@ -169,5 +175,14 @@ def test_original_cut_tokens_and_metadata_are_not_rewritten(cp):
             'cut': 'opaque-cut', 'metadata': {'entries': [{'key': POLICY_PREFIX + 's', 'value': raw}]}}
     stored = cp.client.receipts.request('worker-graph/replace', copy.deepcopy(body))
     assert stored['cut'] == body['cut'] and stored['metadata'] == body['metadata']
-    assert stored['original'] != body['original']
+    assert stored['original'] == body['original']
     assert cp.client.receipts.response('original/read', stored) == body
+
+
+def test_opaque_inline_spelling_and_duplicate_labels_survive_full_graph_round_trip(cp):
+    text = '{ "policy": {"config_json":"first", "config_json":"last"}, "session_id":"s" }'
+    row = {'key': POLICY_PREFIX + 's', 'value': text}
+    graph = {'authority': {'receipts': [row]}}
+    assert cp.client.receipts.response('worker-graph/read', copy.deepcopy(graph)) == graph
+    assert cp.client.receipts.request('worker-graph/replace', copy.deepcopy(graph)) == graph
+    assert cp.snapshot_calls == []

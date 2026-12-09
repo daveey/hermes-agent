@@ -1,6 +1,5 @@
 """Public Aurora settlement and unknown resolution keep bounded durable results."""
 import copy
-import json
 from pathlib import Path
 
 import pytest
@@ -59,7 +58,7 @@ def test_settle_and_new_handle_replay_preserve_entire_result(runtime):
     repo, wire, ctx, graph = runtime
     original = result()
     repo.settle(epoch=1, admission_id='a', generation=2, outcome='completed', result=original)
-    assert RESULT_TAG in json.loads(wire.row['result'])
+    assert wire.row['result'].startswith(RESULT_TAG)
     assert len(wire.row['result'].encode()) < 2048
     assert graph.snapshot_calls and all(method == 'PUT' for method, _ in graph.snapshot_calls)
     assert len(wire.calls) == 1 and wire.calls[0][:2] == ('PATCH', '/v1/admissions/a')
@@ -73,7 +72,7 @@ def test_unknown_captured_result_uses_same_codec(runtime):
     wire.row['status'] = 'unknown'
     captured = CapturedResult(outcome='completed', result=result())
     repo.resolve_unknown(epoch=1, admission_id='a', generation=2, captured=captured)
-    assert RESULT_TAG in json.loads(wire.row['result'])
+    assert wire.row['result'].startswith(RESULT_TAG)
     assert AuroraAdmissions(ctx).settled_result(admission_id='a').result == captured.result
 
 

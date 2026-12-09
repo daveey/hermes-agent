@@ -17,7 +17,7 @@ from .receipt_retirement import AUDIT_PREFIX
 INLINE_RESULT_BYTES = 128 * 1024
 MAX_RESULT_BYTES = 64 * 1024 * 1024
 CHUNK_CHARS = 256 * 1024
-RESULT_TAG = '_aurora_result_snapshot_v1'
+RESULT_TAG = 'aurora-result-snapshot-v1:'
 
 
 class ResultStorage:
@@ -30,28 +30,19 @@ class ResultStorage:
         encoded = text.encode('utf-8')
         if len(encoded) > MAX_RESULT_BYTES:
             raise StoreUnavailable('Aurora admission result exceeds 64 MiB storage budget')
-        # Escape a caller's envelope-looking object by snapshotting it too.
-        try:
-            value = json.loads(text)
-        except (TypeError, ValueError):
-            value = None
-        if len(encoded) <= INLINE_RESULT_BYTES and not (isinstance(value, dict) and RESULT_TAG in value):
+        # Every valid legacy result is JSON. This non-JSON wire prefix cannot
+        # collide with a caller's arbitrary JSON keys, unlike an object marker.
+        if len(encoded) <= INLINE_RESULT_BYTES:
             return text
         chunks = [self.snapshots.put(text[i:i + CHUNK_CHARS]) for i in range(0, len(text), CHUNK_CHARS)]
-        return canonical({RESULT_TAG: {'chunks': chunks, 'byte_size': len(encoded),
-            'sha256': hashlib.sha256(encoded).hexdigest()}}).decode('utf-8')
+        return RESULT_TAG + canonical({'chunks': chunks, 'byte_size': len(encoded),
+            'sha256': hashlib.sha256(encoded).hexdigest()}).decode('utf-8')
 
     def load(self, text):
-        if text is None:
-            return None
-        try:
-            value = json.loads(text)
-        except (TypeError, ValueError):
+        if text is None or not text.startswith(RESULT_TAG):
             return text
         try:
-            if not isinstance(value, dict) or value.keys() != {RESULT_TAG}:
-                return text
-            ref = value[RESULT_TAG]
+            ref = json.loads(text[len(RESULT_TAG):])
             if (not isinstance(ref, dict) or ref.keys() != {'chunks', 'byte_size', 'sha256'}
                     or type(ref['byte_size']) is not int or not 0 < ref['byte_size'] <= MAX_RESULT_BYTES
                     or not isinstance(ref['chunks'], list) or not 1 <= len(ref['chunks']) <= 256):
@@ -69,7 +60,6 @@ class ResultStorage:
             if (size != ref['byte_size']
                     or hashlib.sha256(restored.encode('utf-8')).hexdigest() != ref['sha256']):
                 raise ValueError('result integrity')
-            # Decode exactly once: a caller's envelope-like result is literal.
             return restored
         except (TypeError, ValueError, UnicodeError, OverflowError, RecursionError) as exc:
             raise StoreUnavailable('Invalid Aurora admission result snapshot') from exc
@@ -121,7 +111,8 @@ class ReceiptStorage:
             if key.startswith(RESULT_PREFIX):
                 return dict(value, value=self.results.store(text) if write else self.results.load(text))
             return value
-        return {key: item if key == 'metadata' else self.rows(item, write=write) for key, item in value.items()}
+        return {key: item if key == 'metadata' or write and key == 'original'
+                else self.rows(item, write=write) for key, item in value.items()}
 
     def request(self, path, body):
         value = self.rows(body, write=True)

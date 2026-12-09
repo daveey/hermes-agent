@@ -274,7 +274,7 @@ class CPBindings(BindingSessions):
             return {owner: tuple(pair) for owner, pair in handed.items()}
         def reduce(state):
             check_epoch(state, epoch, write=True)
-            if self._transaction.client.receipts is not None:
+            if getattr(self._transaction.client, 'receipts', None) is not None:
                 from .receipt_retirement import retire_deleted
 
                 retire_deleted(state)
