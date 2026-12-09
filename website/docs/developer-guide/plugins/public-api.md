@@ -57,7 +57,8 @@ with a name allows that one name only.
 | `gateway.status` | whole module | developer-guide / plugins docs |
 | `hermes_cli.auth_oauth_pkce_plugin` | whole module | developer-guide / plugins docs |
 | `hermes_cli.config` | whole module | developer-guide / plugins docs |
-| `hermes_cli.aurora_kanban` | `get_board_snapshot`, `get_board_display_snapshot` | developer-guide / plugins docs |
+| `hermes_cli.aurora_kanban` | `get_board_snapshot` | developer-guide / plugins docs |
+| `hermes_cli.aurora_kanban` | `get_board_display_snapshot` | developer-guide / plugins docs |
 | `hermes_cli.aurora_kanban` | `AuroraKanbanError` | developer-guide / plugins docs |
 | `hermes_cli.plugin_events` | whole module | developer-guide / plugins docs |
 | `hermes_cli.plugin_provider_requests` | whole module | developer-guide / plugins docs |

@@ -32,6 +32,9 @@ def test_terminal_and_continuation_decode():
 @pytest.mark.parametrize("patch", [
     {"cards": {}}, {"cards": [None]}, {"cards": [{"id": "t_a", "status": "archived"}]},
     {"total": None}, {"total": True}, {"total": -1}, {"total": 0}, {"has_more": 1},
+    {"cards": [{"id": 1, "status": "done"}]},
+    {"cards": [{"id": ["t_a"], "status": "done"}]},
+    {"cards": [{"id": "t_a", "status": "done"}] * 2, "total": 2},
 ])
 def test_recent_done_refuses_malformed_metadata(monkeypatch, patch):
     client = ak.AuroraKanbanClient("http://127.0.0.1:1", api_token="fixture")
@@ -39,3 +42,12 @@ def test_recent_done_refuses_malformed_metadata(monkeypatch, patch):
     monkeypatch.setattr(client, "_request", lambda *a, **kw: payload)
     with pytest.raises(ak.AuroraKanbanError):
         client.list_board_done_cards(done_limit=80)
+
+
+def test_recent_done_refuses_cross_page_duplicate(monkeypatch):
+    client = ak.AuroraKanbanClient("http://127.0.0.1:1", api_token="fixture")
+    payload = {"cards": [{"id": "t_a", "status": "done"}], "has_more": True,
+               "total": 3, "next_cursor": "opaque-first"}
+    monkeypatch.setattr(client, "_request", lambda *a, **kw: payload)
+    with pytest.raises(ak.AuroraKanbanError, match="repeats card IDs"):
+        client.list_board_done_cards(done_limit=3)

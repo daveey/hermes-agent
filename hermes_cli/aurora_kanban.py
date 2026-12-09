@@ -598,6 +598,7 @@ class AuroraKanbanClient(_BaseAuroraClient):
         cards: list[dict[str, Any]] = []
         after = None
         seen_cursors: set[str] = set()
+        seen_ids: set[str] = set()
         total = 0
         for _ in range(200):
             limit = min(500, done_limit - len(cards))
@@ -610,8 +611,13 @@ class AuroraKanbanClient(_BaseAuroraClient):
             page, more, count = payload.get("cards"), payload.get("has_more"), payload.get("total")
             if (not isinstance(page, list) or len(page) > limit or type(more) is not bool
                     or type(count) is not int or count < len(page)
-                    or any(not isinstance(c, dict) or not c.get("id") or c.get("status") != "done" for c in page)):
+                    or any(not isinstance(c, dict) or not isinstance(c.get("id"), str)
+                           or not c["id"] or c.get("status") != "done" for c in page)):
                 raise AuroraKanbanError(503, "Aurora recent done page or total is malformed")
+            page_ids = {c["id"] for c in page}
+            if len(page_ids) != len(page) or seen_ids.intersection(page_ids):
+                raise AuroraKanbanError(503, "Aurora recent done page repeats card IDs")
+            seen_ids.update(page_ids)
             if after is None:
                 total = count
             cards.extend(page)
