@@ -13,6 +13,7 @@ import threading
 import time
 import typing
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -30,6 +31,7 @@ from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
 from ._transport import AuroraTransport
 from .coordination_cp.transaction import Owner
+from .coordination_cp.transport import PhysicalTransport
 
 __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"]
 
@@ -181,6 +183,12 @@ class AuroraStore:
                 coordination_owner=None,
             )
             self.health = AuroraStorageHealth(scope, backend.transport, context=None)
+            # Rollback controls execution/coordination assembly, not permission
+            # to list or mutate another physical home's sessions by label.
+            owner = backend.existing_owner(scope)
+            sessions_ctx = ctx if owner is None else replace(
+                ctx, transport=PhysicalTransport(backend.transport, owner), coordination_owner=owner,
+            )
             for name, protocol in typing.get_type_hints(PersistenceStore).items():
                 if name in _FACTS:
                     continue
@@ -189,7 +197,7 @@ class AuroraStore:
                 elif name in LOCAL_SERVED:
                     repository = LOCAL_SERVED[name](backend.local(scope))
                 elif name in _SERVED:
-                    repository = _SERVED[name](ctx)
+                    repository = _SERVED[name](sessions_ctx if name == 'sessions' else ctx)
                 else:
                     repository = _unsupported(name, protocol, ctx)
                 setattr(self, name, repository)
@@ -310,6 +318,10 @@ class AuroraBackend:
         """
         if _physical_owner_disabled(scope):
             return None
+        return self.existing_owner(scope)
+
+    def existing_owner(self, scope: ProfileScope) -> Owner | None:
+        """Read retained home identity independently of execution rollout; never mint."""
         from hermes_constants import get_default_hermes_root
 
         root = get_default_hermes_root(home=scope.profile_dir).resolve()

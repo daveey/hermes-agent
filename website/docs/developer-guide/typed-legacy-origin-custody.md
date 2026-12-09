@@ -118,6 +118,29 @@ epoch and recover the entire owner home.
 
     scripts/run_tests.sh tests/persistence/aurora/test_selected_runtime_assembly.py
 
+## Session I/O beside execution rollback
+
+`HERMES_AURORA_PHYSICAL_OWNER=0` keeps the ordinary handle's runtime,
+admissions, coordination, bindings and transcript assembly on the rollback path.
+It does not authorize label-wide session maintenance. When the selected home has
+a retained `install_id`, only its `sessions` repository uses that exact owner and
+`PhysicalTransport`: catalogue reads exclude foreign homes, and existing-session
+writes use the original owner/epoch/revision-fenced APIs rather than generic
+`PATCH /v1/sessions/{id}` (which accepts only unowned rows).
+
+Required invariant: no owner rewrite, identity mint, epoch allocation, foreign
+session adoption, or retry through label routes after a refusal. Missing epochs,
+unready scopes and unsupported physical operations remain explicit refusals.
+Session creation on this scoped repository also requires the existing physical
+epoch; this does not activate physical runtime admission or transcript writers.
+Disposable homes without an identity retain legacy session I/O; malformed or
+unreadable retained identities never downgrade. The target profile directory,
+not the backend release slot or launch profile, supplies the owner home.
+
+Suggested verification:
+
+    scripts/run_tests.sh tests/persistence/aurora/test_rollback_session_owner.py
+
 ## Warm retained reads are not cold preparation
 
 For an already mounted retained origin, `bindings.retained_origin_view` reads one
