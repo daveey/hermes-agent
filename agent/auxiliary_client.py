@@ -3567,7 +3567,8 @@ def _retry_same_provider_sync(*, resolved_provider: str, resolved_api_mode: Opti
         task=task, resolved_provider=resolved_provider, resolved_api_mode=resolved_api_mode, async_mode=False, **prep,
     )
     resp, exc = _outcome(lambda: _validate_llm_response(_relay_sync_completion(
-        retry_client, retry_kwargs, provider=resolved_provider, api_mode=resolved_api_mode), task))
+        retry_client, retry_kwargs, provider=resolved_provider, api_mode=resolved_api_mode), task,
+        requested_model=retry_kwargs.get("model")))
     if exc is not None:
         raise _ClassifiedAttempt(_classify_failure(exc, resolved_provider, retry_client, retry_kwargs.get("model")))
     return resp
@@ -3580,7 +3581,7 @@ async def _retry_same_provider_async(*, resolved_provider: str, resolved_api_mod
     )
     async def _send() -> Any:
         resp = await _relay_async_completion(retry_client, retry_kwargs, provider=resolved_provider, api_mode=resolved_api_mode)
-        return await asyncio.to_thread(_validate_llm_response, resp, task)
+        return await asyncio.to_thread(_validate_llm_response, resp, task, requested_model=retry_kwargs.get("model"))
     resp, exc = await _aoutcome(_send())
     if exc is not None:
         raise _ClassifiedAttempt(_classify_failure(exc, resolved_provider, retry_client, retry_kwargs.get("model")))
@@ -3944,7 +3945,7 @@ def _call_fallback_candidate_sync(
                     force_stream=_provider_requires_stream(dest.provider, dest.base_url),
                 ),
             ),
-            task,
+            task, requested_model=request_kwargs.get("model"),
         )
     from agent.auxiliary_fallback_recovery import send_with_parameter_rungs
 
@@ -3978,7 +3979,7 @@ async def _call_fallback_candidate_async(
             _validate_llm_response,
             await _relay_async_completion(client, request_kwargs, provider=dest.provider, api_mode=dest.api_mode,
                                           create=lambda request: _acreate_with_progress(client, request, provider=provider)),
-            task,
+            task, requested_model=request_kwargs.get("model"),
         )
     from agent.auxiliary_fallback_recovery import send_with_parameter_rungs_async
 
@@ -6530,6 +6531,7 @@ def _build_call_kwargs(
 
 def _validate_llm_response(
     response: Any, task: Optional[str] = None, provider: Optional[str] = None, base_url: Optional[str] = None, client: Any = None,
+    *, requested_model: Optional[str] = None,
 ) -> Any:
     """Validate the .choices[0].message shape (fail fast, not a downstream AttributeError).
 
@@ -6539,8 +6541,9 @@ def _validate_llm_response(
 
     See #7264.
     Recording is best-effort and never affects validation. *provider*/*base_url* are optional accounting
-    hints — fallback-path calls omit them and the row keeps the model (read from the response itself) with
-    an empty route. See #23270. *client* produced *response*; only its credential's cost lookup reads it.
+    hints — fallback-path calls omit them and the row keeps the model with an empty route.
+    *requested_model* belongs to the successful attempt, not the original route, and is used only when
+    the response omits its model. See #23270. *client* produced *response*; only its credential's cost lookup reads it.
     """
     if response is None:
         raise RuntimeError(
@@ -6548,7 +6551,8 @@ def _validate_llm_response(
         )
     response = _unwrap_data_envelope(response, task)
     from agent.aux_accounting import ServingCredential, record_aux_usage
-    record_aux_usage(response, task, provider=provider, base_url=base_url, serving=ServingCredential.of(client))
+    record_aux_usage(response, task, provider=provider, base_url=base_url, serving=ServingCredential.of(client),
+                     requested_model=requested_model)
     # Adapter SimpleNamespace responses are fine — they have .choices[0].message.
     try:
         choices = response.choices
@@ -7965,7 +7969,7 @@ def _call_llm_impl(
                         request_provider, req.base_info or req.resolved_base_url),
                 ),
             ),
-            task, provider=request_provider, base_url=req.base_info, client=client)
+            task, provider=request_provider, base_url=req.base_info, client=client, requested_model=kwargs.get("model"))
     resp, exc = _outcome(_primary)
     if exc is None:
         return resp
@@ -7990,7 +7994,7 @@ def _call_llm_impl(
     def _perform(step: _LadderStep) -> Any:
         kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
         if kind == "call":
-            return _validate_llm_response(_relay_sync_completion(*args, **kw), task)
+            return _validate_llm_response(_relay_sync_completion(*args, **kw), task, requested_model=args[1].get("model"))
         if kind == "retry":
             return _retry_same_provider_sync(**kw)
         return _call_fallback_candidate_sync(*args, **kw)
@@ -8120,7 +8124,7 @@ async def _async_call_llm_impl(
         import asyncio
         return await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(
             client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode, create=_acreate),
-            task, provider=request_provider, base_url=req.base_info, client=client)
+            task, provider=request_provider, base_url=req.base_info, client=client, requested_model=kwargs.get("model"))
     # Retry ONCE on the same provider for a transient blip before fallback (see call_llm()). (PR #16587)
     resp, exc = await _aoutcome(_primary())
     if exc is None:
@@ -8139,7 +8143,8 @@ async def _async_call_llm_impl(
         kind, args, kw = _ladder_step_call(step, req, retry_kwargs, candidate_kwargs)
         if kind == "call":
             import asyncio
-            return await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(*args, **kw), task)
+            return await asyncio.to_thread(_validate_llm_response, await _relay_async_completion(*args, **kw), task,
+                                           requested_model=args[1].get("model"))
         if kind == "retry":
             return await _retry_same_provider_async(**kw)
         fb_client, fb_model, fb_label = args

@@ -109,12 +109,14 @@ def main_endpoint_pricing_key(base_url: Optional[str]) -> Optional[str]:
 def record_aux_usage(
     response: Any, task: Optional[str], *, provider: Optional[str] = None,
     base_url: Optional[str] = None, serving: Optional[ServingCredential] = None,
+    requested_model: Optional[str] = None,
 ) -> None:
     """Record an auxiliary response's token usage against the ambient session.
 
     Strictly best-effort (accounting must never break an aux call). No-ops outside an
     agent turn, for main-loop-accounted tasks (``_EXCLUDED_TASKS``), or without usage.
-    The model is read from ``response.model`` (accurate after aux provider fallback);
+    The model is read from ``response.model`` (accurate after aux provider fallback),
+    falling back to the successful attempt's *requested_model* when the endpoint omits it;
     *provider*/*base_url* reflect the originally-resolved route. *serving* is the credential
     that served the call, for the pricing lookup only.
     """
@@ -138,7 +140,7 @@ def record_aux_usage(
             or usage.reasoning_tokens
         ):
             return
-        model = str(getattr(response, "model", "") or "") or "unknown"
+        model = str(getattr(response, "model", "") or "").strip() or requested_model or "unknown"
         estimated_cost = None
         try:
             cost = estimate_usage_cost(model, usage, provider=provider, base_url=base_url,

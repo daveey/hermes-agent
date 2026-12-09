@@ -47,6 +47,18 @@ def test_breakdown_includes_major_categories():
     assert data["context_max"] == 200_000
     assert data["estimated_total"] > 0
 
+def test_breakdown_recognizes_volatile_skills_without_double_counting():
+    from agent.context_breakdown import _chars_to_tokens
+
+    skills = "<available_skills>\n- example: a useful skill\n</available_skills>"
+    agent, parts = _make_agent(stable="identity", volatile=skills + "\n\nruntime")
+    with patch("agent.system_prompt.build_system_prompt_parts", return_value=parts):
+        data = compute_session_context_breakdown(agent)
+    categories = {item["id"]: item["tokens"] for item in data["categories"]}
+    assert categories["skills"] == _chars_to_tokens(skills)
+    assert categories["system_prompt"] == _chars_to_tokens("identity\n\nruntime")
+
+
 def test_context_used_never_exceeds_model_window():
     """Regression for #109760: anchor + appended-delta estimate can overshoot the window
     (355.8k / 262.1k); one prompt can never be larger than the model's context."""
