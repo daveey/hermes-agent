@@ -42,7 +42,9 @@ def compare(cp, sid='sid'):
     actual = cp.runtime.policy_picks(sid)
     assert actual == expected
     assert cp.snapshot == before and cp.replaces == 0 and cp.reads == 1
-    assert [p for p, _ in cp.requests] == ['/v1/coordination/worker-graph/read']
+    pages = sum(max(1, (len(rows)+255)//256) for domain, member in before.items()
+                if domain != 'revisions' for rows in member.values())
+    assert [p for p, _ in cp.requests] == ['/v1/coordination/worker-graph/page'] * pages
     return actual
 
 
