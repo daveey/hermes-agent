@@ -104,7 +104,8 @@ def test_physical_owner_disabled_via_aurora_cp_env_file(tmp_path: Path, monkeypa
             assert backend.coordination_owner(scope) is None
             store = backend.open(scope)
             assert store._owner is None
-            owner = store.sessions._ctx.coordination_owner
+            assert store.sessions._ctx.coordination_owner is None
+            owner = store.sessions.list_sessions.__self__._ctx.coordination_owner
             assert owner is not None
             assert owner.install_id == "ef08405e74f648ff840c0d10a387843e"
             assert owner.profile_home == str(scope.profile_dir)

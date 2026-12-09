@@ -4,17 +4,14 @@ from dataclasses import replace
 import pytest
 
 from persistence.aurora import AuroraBackend
-from persistence.aurora.coordination_cp.transport import PhysicalTransport
-from persistence.conversation.sessions import SessionQuery, SessionWindow
+from persistence.conversation.sessions import NewSession, SessionQuery, SessionWindow
 from persistence.core.context import ProfileScope
-from persistence.core.errors import AuthorityRefusal, CapabilityUnsupported, PersistenceError, StoreUnavailable
+from persistence.core.errors import CapabilityUnsupported, PersistenceError, StoreUnavailable
 from tests.persistence.aurora import test_catalog_listing_physical as listing
-from tests.persistence.aurora import test_session_flags_physical as flags
 from tests.persistence.aurora import test_session_lifecycle_physical as lifecycle
 
-flags_cp = flags.cp
 listing_cp = listing.cp
-loopback_only = flags.loopback_only
+loopback_only = listing.loopback_only
 
 
 class LifecycleTransport(lifecycle.Transport):
@@ -28,32 +25,6 @@ def retained_home(ctx, monkeypatch):
     home.mkdir(parents=True)
     (home / 'install_id').write_text(ctx.coordination_owner.install_id + '\n')
     return home
-
-
-@pytest.mark.parametrize('verb', ['archive', 'pin', 'hide', 'read'])
-def test_rollback_public_flags_use_retained_owner_not_generic_patch(flags_cp, monkeypatch, verb):
-    cp = flags_cp
-    home = retained_home(cp.ctx, monkeypatch)
-    before = [dict(row) for row in cp.sessions]
-    backend = AuroraBackend(transport=cp.ctx.transport)
-    try:
-        store = backend.open(cp.ctx.scope)
-        assert store._owner is None
-        assert backend.coordination_owner(cp.ctx.scope) is None
-        assert store.sessions._ctx.coordination_owner == cp.ctx.coordination_owner
-        assert isinstance(store.sessions._ctx.transport, PhysicalTransport)
-        for name in ('runtime', 'admissions', 'messages', 'coordination', 'bindings'):
-            assert getattr(store, name)._ctx.coordination_owner is None
-        assert backend._physical == {}
-        flags.action(store.sessions, verb)
-        assert cp.commits == 1
-        assert cp.sessions != before
-        assert [p for p, _ in cp.requests] == [
-            '/v1/coordination/runtime/latest', flags.READ, flags.WRITE,
-        ]
-        assert not list(home.glob('*.db'))
-    finally:
-        backend.close()
 
 
 def test_rollback_listing_uses_owner_scoped_pages_not_global_label_scan(listing_cp, monkeypatch):
@@ -70,50 +41,6 @@ def test_rollback_listing_uses_owner_scoped_pages_not_global_label_scan(listing_
                    for _, body in cp.requests)
         assert all(path.startswith('/v1/coordination/') for path, _ in cp.requests)
         assert not any(path.endswith('/epochs') for path, _ in cp.requests)
-    finally:
-        backend.close()
-
-
-@pytest.mark.parametrize('readonly', [False, True])
-@pytest.mark.parametrize('failure', ['owner_mismatch', 'stale_epoch', 'storage_unavailable'])
-def test_rollback_write_refusal_never_retries_or_downgrades(flags_cp, monkeypatch, readonly, failure):
-    cp = flags_cp
-    retained_home(cp.ctx, monkeypatch)
-    cp.read_reply = 409, dict(detail=dict(reason=failure))
-    backend = AuroraBackend(transport=cp.ctx.transport, read_only=readonly)
-    try:
-        store = backend.open(cp.ctx.scope)
-        with pytest.raises(PersistenceError):
-            store.sessions.set_hidden('root', True)
-        assert cp.commits == 0
-        assert all(path.startswith('/v1/coordination/') for path, _ in cp.requests)
-        assert sum(path == flags.READ for path, _ in cp.requests) == (0 if readonly else 1)
-        if readonly:
-            assert cp.requests == []
-    finally:
-        backend.close()
-
-
-@pytest.mark.parametrize('epoch', [7, None])
-def test_rollback_end_sends_actual_epoch_without_allocating(tmp_path, monkeypatch, epoch):
-    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
-    (tmp_path / 'install_id').write_text('a'*32 + '\n')
-    transport = LifecycleTransport()
-    transport.epoch = epoch
-    backend = AuroraBackend(transport=transport)
-    try:
-        store = backend.open(ProfileScope(tmp_path, 'default'))
-        if epoch is None:
-            with pytest.raises(AuthorityRefusal, match='stale_epoch'):
-                store.sessions.end('session', 'done')
-            assert len(transport.calls) == 1
-        else:
-            store.sessions.end('session', 'done')
-            assert transport.calls[-1][2]['body']['physical_owner'] == dict(
-                install_id='a'*32, profile_home=str(tmp_path), epoch=7)
-        assert [p for _, p, _ in transport.calls] == [
-            '/v1/coordination/runtime/latest',
-        ] + ([] if epoch is None else ['/v1/sessions/session/lifecycle-state'])
     finally:
         backend.close()
 
@@ -144,12 +71,64 @@ def test_rollback_named_profile_uses_target_root_and_refuses_unported_routes(tmp
     backend = AuroraBackend(transport=LifecycleTransport())
     try:
         store = backend.open(ProfileScope(home, 'coder'))
-        ctx = store.sessions._ctx
+        ctx = store.sessions.list_sessions.__self__._ctx
         assert ctx.coordination_owner.install_id == 'a'*32
         assert ctx.coordination_owner.profile_home == str(home)
         with pytest.raises(CapabilityUnsupported):
             ctx.transport.request('PATCH', '/v1/sessions/foreign', body={'hidden': True})
         with pytest.raises(PersistenceError):
             replace(ctx, scope=ProfileScope(tmp_path, 'default'))
+    finally:
+        backend.close()
+
+class RollbackCreationTransport:
+    def __init__(self):
+        self.calls = []
+        self.rows = {}
+
+    def close(self):
+        pass
+
+    def request(self, method, path, **kw):
+        self.calls.append((method, path, kw))
+        if path == '/v1/runtime/epochs/latest':
+            return {'epoch': 1717}
+        if path == '/v1/coordination/runtime/latest':
+            return {'epoch': None, 'revision': 0, 'instance_id': None}
+        if path.endswith('/lifecycle-state'):
+            assert 'physical_owner' not in kw['body']
+            sid = path.split('/')[-2]
+            self.rows[sid]['ended_at'] = 1700100000.
+            return {'updated': True, 'session': {'identity': {'id': sid}}}
+        if path.startswith('/v1/sessions/'):
+            sid = path.rsplit('/', 1)[-1]
+            if method == 'GET':
+                return {'session': self.rows.get(sid), 'lineage': []}
+            if method == 'PUT':
+                assert 'physical_owner' not in kw['body']
+                self.rows[sid] = dict(kw['body'], id=sid)
+                return {'session': self.rows[sid]}
+        raise AssertionError((method, path, kw))
+
+
+@pytest.mark.parametrize('exclusive', [False, True])
+def test_rollback_creation_keeps_label_epoch_without_physical_epoch(tmp_path, monkeypatch, exclusive):
+    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    (tmp_path / 'install_id').write_text('a'*32 + '\n')
+    transport = RollbackCreationTransport()
+    backend = AuroraBackend(transport=transport)
+    try:
+        store = backend.open(ProfileScope(tmp_path, 'default'))
+        assert store.runtime.current_epoch() == 1717
+        if exclusive:
+            assert store.sessions.create_exclusive('fresh', source='cli').session_id == 'fresh'
+        else:
+            assert store.sessions.create(NewSession(session_id='fresh', source='cli')) == 'fresh'
+        assert store.sessions.get('fresh').source == 'cli'
+        store.sessions.end('fresh', 'done')
+        assert store.sessions.get('fresh').ended_at == 1700100000.
+        assert all(not path.startswith('/v1/coordination/') for _, path, _ in transport.calls)
+        assert len(transport.rows) == 1
+        assert backend._physical == {}
     finally:
         backend.close()

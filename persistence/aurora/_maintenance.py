@@ -41,6 +41,7 @@ from ..housekeeping.maintenance import (
     TreeServeFacts,
 )
 from ._base import Context, UnsupportedRepository
+from ._runtime_physical import lifecycle
 from ._codec import session_record
 from ._transport import quote
 
@@ -282,6 +283,14 @@ class AuroraMaintenance(UnsupportedRepository):
 
     def _all_records(self, *, source: Optional[str] = None, cwd_prefix: Optional[str] = None) -> list[SessionRecord]:
         ctx: Context = self._ctx
+        if ctx.coordination_owner is not None:
+            from .coordination_cp.catalog_listing import CatalogListing
+
+            catalog = CatalogListing(ctx)
+            records = [session_record(raw) for sid in catalog.rows
+                       if (raw := catalog.rich(sid, False)) is not None]
+            return [rec for rec in records if (not source or rec.source == source)
+                    and (not cwd_prefix or _cwd_matches(rec.cwd, cwd_prefix))]
         records: list[SessionRecord] = []
         seen: set[str] = set()
         offset = 0
@@ -474,13 +483,7 @@ class AuroraMaintenance(UnsupportedRepository):
             recency = _recency(rec) or rec.started_at
             if rec.started_at >= cutoff or recency >= cutoff:
                 continue
-            out = ctx.transport.request(
-                "PATCH",
-                f"/v1/sessions/{quote(rec.session_id)}/lifecycle-state",
-                body={"operation": "end", "end_reason": ORPHAN_REAP_END_REASON},
-                entity="session",
-                entity_id=str(rec.session_id),
-            )
+            out = lifecycle(ctx, rec.session_id, {"operation": "end", "end_reason": ORPHAN_REAP_END_REASON})
             if out and out.get("updated"):
                 ended.append(rec.session_id)
         return tuple(ended)

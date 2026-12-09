@@ -32,6 +32,7 @@ from ._remote_registry import REMOTE_SERVED
 from ._transport import AuroraTransport
 from .coordination_cp.transaction import Owner
 from .coordination_cp.transport import PhysicalTransport
+from .coordination_cp.rollback import RollbackRepository, SCOPED_VERBS
 
 __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"]
 
@@ -197,7 +198,9 @@ class AuroraStore:
                 elif name in LOCAL_SERVED:
                     repository = LOCAL_SERVED[name](backend.local(scope))
                 elif name in _SERVED:
-                    repository = _SERVED[name](sessions_ctx if name == 'sessions' else ctx)
+                    repository = _SERVED[name](ctx)
+                    if owner is not None and name in SCOPED_VERBS:
+                        repository = RollbackRepository(repository, _SERVED[name](sessions_ctx), SCOPED_VERBS[name])
                 else:
                     repository = _unsupported(name, protocol, ctx)
                 setattr(self, name, repository)

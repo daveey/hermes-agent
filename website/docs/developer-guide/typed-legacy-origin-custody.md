@@ -123,16 +123,22 @@ epoch and recover the entire owner home.
 `HERMES_AURORA_PHYSICAL_OWNER=0` keeps the ordinary handle's runtime,
 admissions, coordination, bindings and transcript assembly on the rollback path.
 It does not authorize label-wide session maintenance. When the selected home has
-a retained `install_id`, only its `sessions` repository uses that exact owner and
-`PhysicalTransport`: catalogue reads exclude foreign homes, and existing-session
+a retained `install_id`, bounded session display/listing verbs and
+`maintenance.sweep_orphaned_sessions` use that exact owner and `PhysicalTransport`.
+Catalogue reads exclude foreign homes, and these existing-session maintenance
 writes use the original owner/epoch/revision-fenced APIs rather than generic
 `PATCH /v1/sessions/{id}` (which accepts only unowned rows).
 
 Required invariant: no owner rewrite, identity mint, epoch allocation, foreign
 session adoption, or retry through label routes after a refusal. Missing epochs,
 unready scopes and unsupported physical operations remain explicit refusals.
-Session creation on this scoped repository also requires the existing physical
-epoch; this does not activate physical runtime admission or transcript writers.
+Creation (including exclusive creation), direct end/flag/recovery calls, execution
+reads, configuration and
+transcript writers retain the original rollback context. A label-epoch session
+can still be created without any physical epoch; this is not a global sessions
+repository cutover. Only the explicit display/sweep verbs in
+`coordination_cp.rollback.SCOPED_VERBS` select a physical handle, and nested calls
+remain on that handle. Other maintenance operations are unchanged.
 Disposable homes without an identity retain legacy session I/O; malformed or
 unreadable retained identities never downgrade. The target profile directory,
 not the backend release slot or launch profile, supplies the owner home.
