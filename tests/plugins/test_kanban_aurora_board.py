@@ -353,9 +353,16 @@ def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, 
         # Polling finishes while remote pagination is still blocked.
         assert len(columns(client.get(URL))["ready"]) == 1001
         assert cache.stats()["refreshing"] == 1
+        # A write while the old refresh is blocked must select a new rendered
+        # key; completing that old flight must never replace the new response.
+        cp_http.after_page = None
+        cp_http.cards = [card("t_after_write")]
+        ak.invalidate_kanban_cache("t_after_write")
+        assert [r["id"] for r in columns(client.get(URL))["ready"]] == ["t_after_write"]
     finally:
         release.set()
         assert finished.wait(10)
+    assert [r["id"] for r in columns(client.get(URL))["ready"]] == ["t_after_write"]
     assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads + 3
 
     cp_http.after_page = None
@@ -366,6 +373,20 @@ def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, 
     clock[0] += 31
     cp_http.status = 502
     assert client.get(URL).status_code == 503  # Expired successes cannot hide failure.
+
+
+def test_rendered_board_cache_isolates_cp_endpoints(board_env, cp_http, no_sqlite, monkeypatch):
+    client, _ = board_env
+    cp_http.cards = [card("t_warmed")]
+    assert columns(client.get(URL))["ready"][0]["id"] == "t_warmed"
+    original = ak.AuroraKanbanClient()
+    client_type = type(original)
+    # Same fixture server under a different endpoint identity, now unavailable.
+    # A warm entry for the original endpoint must not conceal its refusal.
+    monkeypatch.setattr(ak, "AuroraKanbanClient", lambda: client_type(
+        original.base_url.replace("127.0.0.1", "localhost"), api_token="fixture", timeout_s=2))
+    cp_http.status = 502
+    assert client.get(URL).status_code == 503
 
 
 @pytest.mark.parametrize("selection", ["pin", "explicit", "active", "scoped"])
