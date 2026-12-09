@@ -670,7 +670,7 @@ def test_bulk_status_done_forwards_completion_summary(client):
             assert task.status == "done"
             assert task.result == "DECIDED: ship it"
             assert run.summary == "DECIDED: ship it"
-            assert run.metadata == {"source": "dashboard"}
+            assert run.metadata == {"source": "dashboard", "held_out": kb._held_out_for_card(tid)}
     finally:
         conn.close()
 
