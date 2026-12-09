@@ -91,3 +91,29 @@ changing unknown admissions/messages/session rows. Queued positive and unknown
 negative cases also exercise fresh cold preparation. It does not prove live cold
 restore or the normal origin-admission/claim/note/settlement path. Those remain mandatory
 before enabling this path or reporting delivery repaired.
+
+## Explicit physical handle and selected recovery (not activation)
+
+`open_persistence(scope, physical=True)` retains a complete existing-owner Aurora
+store beside the ordinary rollback handle. Both references share backend lifetime,
+not authority: `serves_same_store` rejects physical-versus-rollback handles. The
+explicit mode neither changes the configured provider nor the rollback default,
+creates an install identity, or allocates/translates an epoch. A SQLite-configured
+home refuses this mode before assembling SQLite. Backend consumers use the same
+assembly through `AuroraBackend.open_physical(scope)`.
+
+Observe that handle's `runtime.current_epoch()` and pass the actual epoch explicitly
+to `admissions.recover_selected(epoch=..., session_ids=[...])`. The latter requires
+a nonempty unique list of at most 1000 literal session IDs, a physical owner and a
+writable handle. CP rechecks ownership and epoch in its selected transaction.
+Only selected older-epoch started admissions and unfinished workers are recovered;
+same-epoch work is not process-death evidence and remains untouched. A zero result
+does not authorize replay. Unknown/refused/malformed responses are never retried.
+
+These are assembly/lifecycle primitives, not automatic selection of receipt origins.
+The normal initializer still needs explicit per-session store/epoch binding and a
+coherent SessionStore routing partition before this path can activate. Do not
+substitute a physical handle into the global initializer: it would allocate an
+epoch and recover the entire owner home.
+
+    scripts/run_tests.sh tests/persistence/aurora/test_selected_runtime_assembly.py

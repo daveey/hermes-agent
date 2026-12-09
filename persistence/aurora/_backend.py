@@ -164,13 +164,14 @@ class AuroraStore:
 
     capabilities = CAPABILITIES
 
-    def __init__(self, backend: AuroraBackend, scope: ProfileScope, *, read_only: bool) -> None:
+    def __init__(self, backend: AuroraBackend, scope: ProfileScope, *, read_only: bool,
+                 force_physical: bool = False) -> None:
         self._backend = backend
         self.scope = scope
         self.read_only = read_only
         self.executor = backend.executor
         self.aio = AwaitableStore(self)
-        if _physical_owner_disabled(scope):
+        if not force_physical and _physical_owner_disabled(scope):
             self._owner: Owner | None = None
             ctx = Context(
                 backend.transport,
@@ -324,6 +325,17 @@ class AuroraBackend:
         if self._closed:
             raise StoreUnavailable("aurora backend is closed")
         return AuroraStore(self, scope, read_only=self._read_only)
+
+    def open_physical(self, scope: ProfileScope) -> AuroraStore:
+        """Explicit existing-owner handle beside, never instead of, the rollback default.
+
+        Construction neither provisions an identity nor observes/allocates an epoch.
+        The caller must bind its selected sessions and actual epoch separately.
+        Lifetime belongs to this backend, like ordinary handles and physical repositories.
+        """
+        if self._closed:
+            raise StoreUnavailable("aurora backend is closed")
+        return AuroraStore(self, scope, read_only=self._read_only, force_physical=True)
 
     def open_store_admin(self, target: ProfileScope | Path, *, read_only: bool = True) -> AdminUnsupported:
         return AdminUnsupported(PHYSICAL_ADMIN, "aurora")

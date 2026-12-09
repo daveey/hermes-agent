@@ -666,6 +666,15 @@ class AuroraAdmissions(UnsupportedRepository):
         )
         return int((out or {}).get("recovered") or 0)
 
+    def recover_selected(self, *, epoch: int, session_ids: list[str]) -> int:
+        """Recover only explicitly selected physical sessions, without epoch allocation.
+
+        Same-epoch work is not proof of a dead executor and remains untouched by CP.
+        A refusal, lost response or malformed ACK is never retried here.
+        """
+        from .coordination_cp.selected_runtime import recover
+        return recover(self._ctx, epoch=epoch, session_ids=session_ids)
+
     def resolve_unknown(
         self,
         *,

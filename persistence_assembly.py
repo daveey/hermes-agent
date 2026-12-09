@@ -32,6 +32,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 from persistence import ProfileScope, StorageHealth
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
+from persistence.core.errors import CapabilityUnsupported
 
 __all__ = [
     "Persistence",
@@ -217,11 +218,19 @@ def _state_db(scope: ProfileScope) -> Path:
     return Path(scope.hermes_home_key) / "state.db"
 
 
-def _bind_shared(scope: ProfileScope, entry: list[Any]) -> Any:
+def _bind_shared(scope: ProfileScope, entry: list[Any], *, physical: bool = False) -> Any:
     with _cache_lock:
         if entry[0] is None:
-            entry[0] = _assemble(_provider_for_home(scope.profile_dir), {scope.hermes_home_key: _state_db(scope)})
+            provider = _provider_for_home(scope.profile_dir)
+            if physical and provider != _AURORA:
+                raise CapabilityUnsupported('physical_owner')
+            entry[0] = _assemble(provider, {scope.hermes_home_key: _state_db(scope)})
         backend = entry[0]
+    if physical:
+        opener = getattr(backend, 'open_physical', None)
+        if opener is None:
+            raise CapabilityUnsupported('physical_owner')
+        return opener(scope)
     return backend.open(scope)
 
 
@@ -235,18 +244,23 @@ def _release_shared(key: str, entry: list[Any]) -> None:
         entry[0].close()
 
 
-def open_persistence(scope: ProfileScope, *, eager: bool = False) -> Persistence:
+def open_persistence(scope: ProfileScope, *, eager: bool = False, physical: bool = False) -> Persistence:
     """A handle on ``scope``'s process-shared store.
 
     Every handle on one profile shares one backend, whose store is the registry's single writer for that file. The
     first use of a handle reads the configured provider and assembles the profile's backend when no handle did yet,
     raising ``ValueError`` for an unknown provider. With ``eager`` that use and the store's open happen here, so an
-    unopenable store raises its typed error at acquisition."""
+    unopenable store raises its typed error at acquisition.
+
+    ``physical=True`` explicitly binds Aurora's existing physical owner, even beside a rolled-back
+    default handle. It never selects Aurora for a SQLite-configured home or changes the default,
+    and retains the same shared backend lifetime. It does not allocate or translate epochs or
+    select sessions; the caller must bind those explicitly before using the handle."""
     key = scope.hermes_home_key
     with _cache_lock:
         entry = _shared.setdefault(key, [None, 0])
         entry[1] += 1
-    persistence = Persistence(scope, read_only=False, bind=lambda: _bind_shared(scope, entry),
+    persistence = Persistence(scope, read_only=False, bind=lambda: _bind_shared(scope, entry, physical=physical),
                               release=lambda: _release_shared(key, entry))
     if eager:
         try:
