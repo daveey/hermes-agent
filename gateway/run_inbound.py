@@ -1517,7 +1517,9 @@ class GatewayInboundMixin(
             source, message_text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
         from gateway.sender_roles.policy import for_event, label_turn
-        message_text = label_turn(source, for_event(self, event), message_text)
+        from gateway.run import _load_gateway_config
+        redact_pii = bool((_load_gateway_config().get("privacy") or {}).get("redact_pii", False))
+        message_text = label_turn(source, for_event(self, event), message_text, redact_pii=redact_pii)
         # After the sender-prefix so the prefix applies only to the trigger message, not the backfill.
         if getattr(event, "channel_context", None):
             message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"

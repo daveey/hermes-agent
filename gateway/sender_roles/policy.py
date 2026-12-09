@@ -70,15 +70,17 @@ def turn_policy(runner, source, actor_id):
             "sender_resolver": partial(for_event, runner)}
 
 
-def user_line(source, authority: SenderAuthority) -> str:
+def user_line(source, authority: SenderAuthority, *, redact_pii: bool = False) -> str:
     """A per-message (not cached-system) identity line; hostile display labels remain quoted data."""
-    from gateway.session import _format_untrusted_prompt_value
+    from gateway.session import _format_untrusted_prompt_value, _hash_sender_id, _should_redact_pii
     label = source.user_name or authority.user_id or "unknown"
+    if _should_redact_pii(source.platform, redact_pii):
+        label = _hash_sender_id(label)
     return f"**User:** {_format_untrusted_prompt_value(label)} (verified role: {authority.role})"
 
 
-def label_turn(source, authority: SenderAuthority, text: str) -> str:
+def label_turn(source, authority: SenderAuthority, text: str, *, redact_pii: bool = False) -> str:
     """Label messaging input; native/local protocol payloads remain byte-for-byte unchanged."""
     if source.platform == Platform.LOCAL:
         return text
-    return f"{user_line(source, authority)}\n{text}"
+    return f"{user_line(source, authority, redact_pii=redact_pii)}\n{text}"

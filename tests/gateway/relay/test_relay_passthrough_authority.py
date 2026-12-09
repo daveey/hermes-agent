@@ -72,6 +72,6 @@ async def test_relayed_modal_admitted_only_with_reader_proof(tmp_path, monkeypat
         # Authentic: the real WS reader dispatches the frame; the modal text is admitted.
         await transport._handle_frame(json.dumps(_FRAME))
         await async_wait_until(lambda: calls and settled(), timeout=30)
-        assert calls == ["feedback\ntitle: MODAL_MARKER"]
+        assert calls == ['**User:** "ben" (verified role: member)\nfeedback\ntitle: MODAL_MARKER']
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)

@@ -52,13 +52,13 @@ async def test_mid_turn_message_in_a_shared_chat_names_its_sender(route, tmp_pat
     bot = SessionSource(platform=Platform.SLACK, chat_id="C1", chat_type="group", user_id="U2",
                         user_name="Ticket\nBot", is_bot=True)
     payload = await _inject(route, bot, tmp_path, monkeypatch)
-    assert payload.endswith("\n\n[Ticket Bot | Slack user <@U2>] check the logs"), payload
+    assert payload.endswith('\n\n**User:** "Ticket\\nBot" (verified role: member)\n[Ticket Bot | Slack user <@U2>] check the logs'), payload
     assert json.loads(payload.splitlines()[1])["from_bot"] is True
 
 
 @pytest.mark.asyncio
-async def test_mid_turn_message_in_a_private_chat_stays_unlabelled(tmp_path, monkeypatch):
+async def test_mid_turn_message_in_a_private_chat_carries_verified_role(tmp_path, monkeypatch):
     dm = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42", user_name="Ana")
     payload = await _inject("normal", dm, tmp_path, monkeypatch)
-    assert payload.endswith("\n\ncheck the logs") and "[Ana]" not in payload
+    assert payload.endswith('\n\n**User:** "Ana" (verified role: member)\ncheck the logs') and "[Ana]" not in payload
     assert "from_bot" not in json.loads(payload.splitlines()[1])

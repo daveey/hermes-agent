@@ -617,8 +617,10 @@ class TestLocalDeliveryNotice:
         # With a captured gateway origin, omitted deliver becomes origin and
         # resolves to that chat — nothing to warn about.
         from gateway.session_context import set_session_vars
+        from gateway.sender_roles.policy import SenderAuthority
 
-        set_session_vars(platform="telegram", chat_id="999")
+        set_session_vars(platform="telegram", chat_id="999", sender_authority=SenderAuthority(
+            role="owner", platform="telegram", user_id="owner"))
         created = json.loads(
             cronjob(action="create", prompt="x", schedule="every 2m")
         )

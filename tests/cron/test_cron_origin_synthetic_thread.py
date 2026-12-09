@@ -115,10 +115,13 @@ class TestNearHorizonSlackThreadKept:
         into origin capture, so the stored job carries the asking thread."""
         from cron import jobs
         from tools import cronjob_tools
+        from gateway.sender_roles.policy import SenderAuthority
+        from gateway.session_context import sender_authority_scope
 
         provider = make_cron_provider()
         monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", lambda: provider)
-        with jobs.use_cron_store(tmp_path / "cron"), _session_env(_TOP_LEVEL_SLACK):
+        with (jobs.use_cron_store(tmp_path / "cron"), _session_env(_TOP_LEVEL_SLACK),
+              sender_authority_scope(SenderAuthority(role="owner", platform="slack", user_id="owner"), None)):
             result = json.loads(cronjob_tools.registry.dispatch("cronjob_manage", {
                 "action": "create", "schedule": _run_at_in(1), "prompt": "remind me"}))
             assert result["success"], result

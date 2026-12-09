@@ -44,7 +44,7 @@ def test_terminal_commit_before_publication_survives_kill(tmp_path):
     def snapshot():
         with sqlite3.connect(home / 'state.db') as db:
             rows = {rid.rsplit(':', 1)[-1]: status for rid, status in db.execute('SELECT request_id,status FROM session_admissions')}
-            result = db.execute("SELECT value FROM state_meta WHERE key LIKE 'gateway.admission.result.v1.%' AND value LIKE '%RECOVERY_ACK_BLOCK_STARTED%'").fetchone()
+            result = db.execute("SELECT value FROM state_meta WHERE key LIKE 'gateway.admission.result.v1.%' AND value LIKE '%BLOCK_STARTED%'").fetchone()
             return rows, json.loads(result[0]) if result else None
 
     async def first(proc):
@@ -57,7 +57,8 @@ def test_terminal_commit_before_publication_survives_kill(tmp_path):
                     return await response.json()
             pending = asyncio.create_task(request())
             try:
-                assert await asyncio.to_thread(peer.blocked.wait, 20)
+                assert await asyncio.to_thread(peer.blocked.wait, 20), [
+                    m.get('content') for req in peer.requests for m in req.get('messages', []) if m['role'] == 'user']
                 async with client.post(url + '/runs', json={'input': 'FOLLOW_ON', 'session_id': 'used'},
                                        headers={'Idempotency-Key': 'follow'}) as response:
                     follower = await response.json()
@@ -65,6 +66,7 @@ def test_terminal_commit_before_publication_survives_kill(tmp_path):
                 peer.release.set()
                 await async_wait_until(lambda: snapshot()[1] is not None, timeout=30, what='the terminal result committed')
                 rows, saved = snapshot()
+                assert saved['result']['final_response'] == 'RECOVERY_ACK_**User:** "api" (verified role: member)\nBLOCK_STARTED'
                 assert not pending.done(), 'HTTP result published before crash barrier'
                 proc.kill(); await asyncio.to_thread(proc.wait, 10)
                 assert rows[follower['run_id']] == 'queued'

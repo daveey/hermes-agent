@@ -224,7 +224,7 @@ async def test_monitor_to_drain_transcribes_and_echoes_pending_voice_once(
     # order, the second being the voice transcript.
     assert len(_PendingVoiceAgent.messages) == 2
     assert _PendingVoiceAgent.messages[0] == "initial turn"
-    assert _PendingVoiceAgent.messages[1].startswith('"hello once"')
+    assert _PendingVoiceAgent.messages[1].startswith('**User:** "unknown" (verified role: member)\n"hello once"')
     mock_transcribe.assert_called_once_with("/tmp/telegram-pending-voice.ogg", None, "gateway")
     assert adapter.sent == [("12345", '🎙️ "hello once"', None)]
 

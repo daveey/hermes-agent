@@ -107,7 +107,7 @@ async def test_steer_calls_agent_steer_and_does_not_interrupt():
     # The agent's steer() was called with the payload (prefix stripped)
     running_agent.steer.assert_called_once()
     injected = running_agent.steer.call_args.args[0]
-    assert injected.endswith("\n\nalso check auth.log")
+    assert injected.endswith('\n\n**User:** "tester" (verified role: member)\nalso check auth.log')
     assert '"chat_id": "c1"' in injected
     # Critically: interrupt was NOT called
     running_agent.interrupt.assert_not_called()
@@ -139,7 +139,7 @@ async def test_steer_reaches_ancient_turn_via_fresh_timestamp_fallback(
 
     running_agent.steer.assert_called_once()
     injected = running_agent.steer.call_args.args[0]
-    assert injected.endswith("\n\npause safely")
+    assert injected.endswith('\n\n**User:** "tester" (verified role: member)\npause safely')
     assert '"chat_id": "c1"' in injected
     assert runner._running_agents[sk] is running_agent
     assert result is not None

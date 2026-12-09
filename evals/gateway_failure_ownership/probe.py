@@ -305,7 +305,7 @@ async def main():
         if fault == "foreign-writer":
             expected.append(("foreign independent input", None))
         if accepted:
-            expected.append((text, pid))
+            expected.append((f'**User:** "104653" (verified role: member)\n{text}', pid))
         actual = [
             (r["content"], r["platform_message_id"])
             for r in rows()

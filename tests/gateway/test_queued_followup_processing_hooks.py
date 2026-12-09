@@ -154,7 +154,7 @@ async def test_queue_terminal_presentation_belongs_to_last_turn(monkeypatch, tmp
     result = await runner._run_agent(message="first", context_prompt="", history=[], source=_source(),
         session_id="queue-policy", session_key=SESSION_KEY,
         persist_user_display_metadata=None if diagnostic_last else {"notification_category": "diagnostic"})
-    assert _TwoTurnAgent.calls == ["first", "follow-up"]
+    assert _TwoTurnAgent.calls == ["first", '**User:** "unknown" (verified role: member)\nfollow-up']
     assert result["final_response"] == "done-2"
     assert result["_notification_reply_muted"] is diagnostic_last
     from gateway.warning_notifications import diagnostic_wake_muted
@@ -195,7 +195,7 @@ async def test_queued_followup_fires_processing_hooks(monkeypatch, tmp_path):
 
     # The follow-up really did run in-band.
     assert result["final_response"] == "done-2"
-    assert _TwoTurnAgent.calls == ["the first turn", "the follow-up"]
+    assert _TwoTurnAgent.calls == ["the first turn", '**User:** "unknown" (verified role: member)\nthe follow-up']
 
     # ...and it was acknowledged through the lifecycle hooks.
     assert adapter.started == ["queued-1"]
@@ -262,7 +262,7 @@ async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path):
 
     # It still ran — we only suppressed the acknowledgement, not the turn.
     assert result["final_response"] == "done-2"
-    assert _TwoTurnAgent.calls == ["the first turn", "synthetic continuation"]
+    assert _TwoTurnAgent.calls == ["the first turn", '**User:** "unknown" (verified role: member)\nsynthetic continuation']
 
     assert adapter.started == []
     assert adapter.completed == []
@@ -402,8 +402,9 @@ async def test_fifo_depth_limit_preserves_every_accepted_message(monkeypatch, tm
         await adapter.cancel_background_tasks()
 
     assert [message_id for message_id, _ in turns] == accepted_ids
-    assert model_calls == accepted_ids
     cap = runner._MAX_INTERRUPT_DEPTH
+    assert model_calls == [mid if i % (cap + 1) == 0 else
+        f'**User:** "unknown" (verified role: member)\n{mid}' for i, mid in enumerate(accepted_ids)]
     assert [depth for _, depth in turns] == [i % (cap + 1) for i in range(len(events))]
     assert outer_ids == accepted_ids[::cap + 1]
     assert adapter.started == accepted_ids

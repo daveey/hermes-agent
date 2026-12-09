@@ -67,7 +67,8 @@ def test_api_crash_queue_and_identified_result_retry(tmp_path):
                     headers={'X-Hermes-Session-Id': 'unknown', 'Idempotency-Key': 'started'}) as response:
                     await response.read()
             blocked = asyncio.create_task(block())
-            assert await asyncio.to_thread(peer.blocked.wait, 15)
+            assert await asyncio.to_thread(peer.blocked.wait, 15), [
+                m.get('content') for req in peer.requests for m in req.get('messages', []) if m['role'] == 'user']
             runs['started'] = 'chat:started'
             blocked.cancel()
             await asyncio.gather(blocked, return_exceptions=True)
@@ -115,7 +116,7 @@ def test_api_crash_queue_and_identified_result_retry(tmp_path):
         texts = [next((m.get('content', '') for m in reversed(req['messages']) if m['role'] == 'user'), '') for req in peer.requests]
         assert sum('SAFE_QUEUE' in str(t) for t in texts) == 1, texts
         assert sum('RESULT_ONCE' in str(t) for t in texts) == 1, texts
-        assert texts.count('BLOCK_STARTED') == 1 and not any('NEVER_REPLAY' in str(t) for t in texts), texts
+        assert texts.count('**User:** "api" (verified role: member)\nBLOCK_STARTED') == 1 and not any('NEVER_REPLAY' in str(t) for t in texts), texts
         assert epochs == sorted(set(epochs)) and len(set(pids)) == 3
         print(json.dumps({'pids': pids, 'epochs': epochs, 'rows': rows(), 'inference_texts': texts}))
     finally:

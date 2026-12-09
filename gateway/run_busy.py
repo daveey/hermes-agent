@@ -592,7 +592,6 @@ class GatewayBusySessionMixin:
             source, text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
         from gateway.sender_roles.policy import for_event, label_turn
-        text = label_turn(source, for_event(self, event), text)
         origin = {
             "platform": source.platform.value,
             **{key: getattr(source, key) for key in (
@@ -610,6 +609,7 @@ class GatewayBusySessionMixin:
         # Adapter busy callbacks can bypass the routed normal-message scope.
         with self._profile_scope_for_source(source):
             redact_pii = bool((_load_gateway_config().get("privacy") or {}).get("redact_pii", False))
+        text = label_turn(source, for_event(self, event), text, redact_pii=redact_pii)
         if _should_redact_pii(source.platform, redact_pii):
             # Only the model-facing copy changes; event/source remain valid routing state.
             hashers = {

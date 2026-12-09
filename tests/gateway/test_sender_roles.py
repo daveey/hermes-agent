@@ -40,6 +40,23 @@ def test_display_name_spoof_is_member(platform):
     assert for_source(runner_for(platform), owner).role == "member"  # no implicit allow-all admin
 
 
+def test_role_label_preserves_routed_privacy_without_changing_authority(monkeypatch):
+    from gateway.sender_roles.policy import label_turn
+    from gateway.session import _hash_sender_id
+    runner = runner_for(Platform.TELEGRAM, allow_owner_from=["owner-id"])
+    source = source_for(Platform.TELEGRAM)
+    authority = for_source(runner, source)
+    assert label_turn(source, authority, "hello", redact_pii=True) == (
+        f'**User:** "{_hash_sender_id("Owner")}" (verified role: owner)\nhello')
+    assert label_turn(source, authority, "hello", redact_pii=False) == (
+        '**User:** "Owner" (verified role: owner)\nhello')
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {"privacy": {"redact_pii": True}})
+    prepared = runner._prefix_inbound_sender_context(MessageEvent(text="hello", source=source), source, "hello")
+    assert prepared == f'**User:** "{_hash_sender_id("Owner")}" (verified role: owner)\nhello'
+    assert source.user_name == "Owner" and source.user_id == "owner-id"
+    assert for_source(runner, source) == authority
+
+
 def test_group_admins_and_transport_profile_are_independent(tmp_path):
     runner = runner_for(allow_owner_from=["primary-owner"], allow_admin_from=["primary-admin"])
     runner.config.multiplex_profiles = True

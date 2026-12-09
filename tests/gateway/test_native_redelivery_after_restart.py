@@ -114,7 +114,7 @@ async def test_redelivery_after_restart_is_answered_once_not_refused(tmp_path, m
         runner.session_store.close_all_db_handles()
     replies = [text for text in sent if 'home channel' not in text]  # the first-contact /sethome tip is not a reply
     assert replies == ['the answer'], 'the redelivery must be answered once, with no refusal beside it'
-    assert calls == ['hello'], 'the message must run exactly once'
+    assert calls == ['**User:** "42" (verified role: member)\nhello'], 'the message must run exactly once'
     assert [(row['request_id'], row['status']) for row in rows] == [(MESSAGE_ID, 'terminal')]
 
 
@@ -156,7 +156,7 @@ async def test_changed_content_under_an_admitted_id_still_conflicts_and_says_so(
             session_id=receipt.ref.session_id, pending_only=False)]
     finally:
         runner.session_store.close_all_db_handles()
-    assert calls == ['hello']
+    assert calls == ['**User:** "42" (verified role: member)\nhello']
     assert [row['payload']['text'] for row in rows] == ['hello']
     refusal = [text for text in sent if text != 'the answer' and 'home channel' not in text]
     assert len(refusal) == 1 and 'already received' in refusal[0] and 'RuntimeStoreError' not in refusal[0], sent

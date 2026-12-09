@@ -27,7 +27,7 @@ class Model(BaseHTTPRequestHandler):
         if body.get('messages'):
             self.server.requests.append(body)
         text = next((m.get('content', '') for m in reversed(body.get('messages', [])) if m['role'] == 'user'), '')
-        if text == 'BLOCK_STARTED':
+        if text in ('BLOCK_STARTED', '**User:** "api" (verified role: member)\nBLOCK_STARTED'):
             self.server.blocked.set()
             self.server.release.wait(60)
         message = {'role': 'assistant', 'content': 'RECOVERY_ACK_' + str(text)}

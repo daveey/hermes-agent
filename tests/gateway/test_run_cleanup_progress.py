@@ -308,7 +308,7 @@ class QueuedFollowupAgent:
     def run_conversation(self, message, conversation_history=None, task_id=None, **_kwargs):
         from gateway.platforms.base import MessageEvent, MessageType
         cls = type(self)
-        if message == "follow-up":
+        if message == '**User:** "unknown" (verified role: member)\nfollow-up':
             cls.deleted_at_turn2_start = list(cls.adapter.deleted)
             return {"final_response": "second", "messages": [], "api_calls": 1}
         cb = self.tool_progress_callback
@@ -366,7 +366,7 @@ class HeldSendAgent(QueuedFollowupAgent):
         from gateway.platforms.base import MessageEvent, MessageType
         from tests.waiting import wait_until
         cls, adapter = type(self), type(self).adapter
-        if message == "follow-up":
+        if message == '**User:** "unknown" (verified role: member)\nfollow-up':
             adapter.loop.call_soon_threadsafe(adapter.release.set)
             return {"final_response": "second", "messages": [], "api_calls": 1}
         self.tool_progress_callback("tool.started", "terminal", "pwd", {})

@@ -15,7 +15,9 @@ import pytest
 import hermes_yaml as yaml
 
 import gateway.run as gateway_run
-from gateway.config import GatewayConfig
+from gateway.config import GatewayConfig, Platform
+from gateway.platforms.event import MessageEvent
+from gateway.session import SessionSource
 from gateway.run import GatewayRunner, _profile_runtime_scope
 from approval import write_approval as wa
 
@@ -44,10 +46,10 @@ class _Runner(GatewayRunner):
         return reply
 
 
-class _Event:
+class _Event(MessageEvent):
     def __init__(self, args: str = ""):
+        super().__init__(text="", source=SessionSource(platform=Platform.LOCAL, chat_id="native", user_id="owner"))
         self._args = args
-        self.source = object()
 
     def get_command_args(self) -> str:
         return self._args

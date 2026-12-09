@@ -95,6 +95,9 @@ def test_cli_refine_reaches_spawn_as_explicit(monkeypatch):
 @pytest.mark.asyncio
 async def test_gateway_refine_snapshot_does_not_alias_live_history():
     from gateway.run import GatewayRunner
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource
 
     key = "agent:main:test:dm:1"
     agent = _agent_with_real_chokepoint()
@@ -106,9 +109,8 @@ async def test_gateway_refine_snapshot_does_not_alias_live_history():
     runner._agent_cache_lock = threading.Lock()
     runner._session_key_for_source = lambda source: key
 
-    event = MagicMock()
-    event.source = object()
-    event.get_command_args.return_value = ""
+    event = MessageEvent(text="/refine", source=SessionSource(
+        platform=Platform.LOCAL, chat_id="native", user_id="owner"))
 
     await runner._handle_refine_command(event)
 

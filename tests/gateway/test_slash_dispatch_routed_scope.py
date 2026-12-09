@@ -9,7 +9,7 @@ binds it once for the whole table instead of each handler re-entering the scope.
 
 import pytest
 
-from gateway.config import GatewayConfig, Platform
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.run import GatewayRunner, _profile_runtime_scope
 from gateway.session import SessionSource
@@ -30,6 +30,9 @@ def homes(tmp_path, monkeypatch):
 def _runner(routed_home):
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(multiplex_profiles=True)
+    # The receiving beta bot explicitly recognizes this immutable sender as owner.
+    runner._profile_configs = {"beta": GatewayConfig(platforms={
+        Platform.TELEGRAM: PlatformConfig(extra={"allow_owner_from": ["u"]})})}
     runner._resolve_profile_home_for_source = lambda _source: routed_home
     runner._session_key_for_source = lambda _source: "k"
     runner._evict_cached_agent = lambda _key: None
