@@ -122,7 +122,11 @@ class AuroraAdmissions(UnsupportedRepository):
         return row
 
     def _list_runtime_raw(self, *, statuses: Optional[Iterable[str]] = None) -> list[dict[str, Any]]:
-        return self._read_runtime_raw(statuses=statuses)
+        """Scan only the pending backlog, never the profile's terminal history."""
+        wanted = frozenset(statuses) if statuses is not None else frozenset()
+        if not wanted or not wanted <= _PENDING_STATUSES:
+            raise ValueError("statuses must be a non-empty subset of queued, started, unknown")
+        return self._read_runtime_raw(statuses=wanted)
 
     def _read_runtime_raw(
         self, *, statuses: Optional[Iterable[str]] = None,
