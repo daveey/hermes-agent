@@ -14,6 +14,7 @@ or standalone worker tooling without pulling in extra runtime dependencies.
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import itertools
 import json
@@ -270,15 +271,24 @@ def get_board_display_snapshot(
     if done_limit <= 0:
         raise ValueError("display snapshot requires a positive done_limit")
     client = AuroraKanbanClient()
-    cards = client.list_board_cards(include_terminal=False)
-    recent = client.list_board_done_cards(
-        done_limit=done_limit, tenant=tenant,
-        workflow_template_id=workflow_template_id, current_step_key=current_step_key,
-    )
+    # These collections are independent (not a cross-request MVCC snapshot).
+    # Bound fanout to four readers per single-flight display refresh. Preserve
+    # each collection's sequential keyset traversal and join even on refusal;
+    # no partial board or detached reader can outlive this computation.
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="aurora-board") as pool:
+        open_read = pool.submit(client.list_board_cards, include_terminal=False)
+        done_read = pool.submit(
+            client.list_board_done_cards, done_limit=done_limit, tenant=tenant,
+            workflow_template_id=workflow_template_id, current_step_key=current_step_key,
+        )
+        choices_read = pool.submit(client.list_board_choices)
+        lanes_read = pool.submit(client.list_lanes)
+        cards, recent = open_read.result(), done_read.result()
+        choices, lanes = choices_read.result(), lanes_read.result()
     # Choices precede display filters and truncation. Open rows supply active
     # assignees; done facets supply the omitted history, never archived owners.
-    choices = client.list_board_choices()
-    return {"cards": cards + recent["cards"], "done_total": recent["total"], **choices}
+    return {"cards": cards + recent["cards"], "done_total": recent["total"],
+            "lanes": lanes, **choices}
 
 
 def get_board_snapshot(*, board: str | None = None, cached: bool = False) -> list[dict[str, Any]] | None:

@@ -220,9 +220,11 @@ def test_default_queries_bound_terminal_history(board_env, cp_http, no_sqlite, l
     assert response.json()["done_truncated"] is True
     queries = [q for p, q in cp_http.calls if p == "/v1/cards"]
     assert len(queries) == 5 + (limit + 499) // 500
-    assert all(q["include_terminal"] == ["false"] for q in queries[:3])
-    assert all(q["order"] == ["id_asc"] for q in queries[:3])
-    done_queries = queries[3:-2]
+    open_queries = [q for q in queries if q.get("order") == ["id_asc"]]
+    assert len(open_queries) == 3
+    assert all(q["include_terminal"] == ["false"] for q in open_queries)
+    assert [q.get("after") for q in open_queries] == [None, ["open_0499"], ["open_0999"]]
+    done_queries = [q for q in queries if q.get("order") == ["completed_desc"]]
     assert all(q["status"] == ["done"] and q["order"] == ["completed_desc"]
                and q["include_total"] == ["true"] for q in done_queries)
     assert sum(int(q["limit"][0]) for q in done_queries) == limit
@@ -270,7 +272,7 @@ def test_delete_boundary_and_mutable_status_priority_do_not_skip_tail(board_env,
     cp_http.cards = [card(f"t_{i:04d}") for i in range(1001)]
 
     def mutate(state, query):
-        if "after" not in query:
+        if query.get("order") == ["id_asc"] and "after" not in query:
             state.cards = [row for row in state.cards if row["id"] != "t_0499"]
             state.cards[0]["status"] = "done"
             state.cards[-1].update(priority=100, updated_at="2026-12-08T00:00:00Z")
@@ -374,7 +376,13 @@ def test_unsupported_or_malformed_cursor_fails_closed(board_env, cp_http, no_sql
     cp_http.response = lambda query: reply
     response = client.get(URL)
     assert response.status_code == 503, response.text
-    assert len(cp_http.calls) == 1  # no OFFSET retry, replay or ancillary reads
+    # Independent reads may already be in flight; the invalid traversal itself
+    # must never replay, switch to OFFSET, or return a partial success.
+    open_queries = [q for p, q in cp_http.calls if p == "/v1/cards" and q.get("order") == ["id_asc"]]
+    assert len(open_queries) == 1
+    assert "after" not in open_queries[0]
+    assert len(cp_http.calls) == 4  # open, done, refused facets, lanes; each once
+    assert all("offset" not in q for _, q in cp_http.calls)
 
 
 def test_cross_page_repeated_id_fails_closed(board_env, cp_http, no_sqlite):
@@ -382,7 +390,9 @@ def test_cross_page_repeated_id_fails_closed(board_env, cp_http, no_sqlite):
     cp_http.response = lambda q: {"cards": [card("t_a")], "has_more": "after" not in q,
                                   "next_cursor": None if "after" in q else "t_a"}
     assert client.get(URL).status_code == 503
-    assert len(cp_http.calls) == 2
+    open_queries = [q for p, q in cp_http.calls if p == "/v1/cards" and q.get("order") == ["id_asc"]]
+    assert [q.get("after") for q in open_queries] == [None, ["t_a"]]
+    assert len(cp_http.calls) == 5
 
 
 def test_read_budget_refuses_instead_of_partial_response(board_env, cp_http, no_sqlite):
@@ -390,7 +400,10 @@ def test_read_budget_refuses_instead_of_partial_response(board_env, cp_http, no_
     cp_http.response = lambda q: {"cards": [card(f"t_{len(cp_http.calls):04d}")], "has_more": True,
                                   "next_cursor": f"t_{len(cp_http.calls):04d}"}
     assert client.get(URL).status_code == 503
-    assert len(cp_http.calls) == 200
+    open_queries = [q for p, q in cp_http.calls if p == "/v1/cards" and q.get("order") == ["id_asc"]]
+    assert len(open_queries) == 200
+    assert all("offset" not in q for q in open_queries)
+    assert len(cp_http.calls) == 203
 
 
 def test_outage_after_success_and_mid_scan_never_replays(board_env, cp_http, no_sqlite):

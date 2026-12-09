@@ -297,13 +297,15 @@ def try_get_board(
                 return None
             cards, done_total = snapshot["cards"], snapshot["done_total"]
             choices = {"tenants": snapshot["tenants"], "assignees": snapshot["assignees"]}
+            lanes = snapshot["lanes"]
         else:
             cards = get_board_snapshot(board=board)
+            lanes = ak.AuroraKanbanClient().list_lanes() if cards is not None else []
         if cards is None:
             return None
         return translate_board(
             cards,
-            ak.AuroraKanbanClient().list_lanes(),
+            lanes,
             board="default",
             tenant=tenant,
             include_archived=bool(include_archived),

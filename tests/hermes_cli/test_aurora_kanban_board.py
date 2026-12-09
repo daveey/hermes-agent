@@ -1,4 +1,6 @@
 """Typed keyset decoder refusals before any dashboard error normalization."""
+import threading
+
 import pytest
 
 from hermes_cli import aurora_kanban as ak
@@ -89,3 +91,70 @@ def test_board_choices_refuse_missing_or_malformed_facets(monkeypatch, facets):
     monkeypatch.setattr(client, "_request", lambda *a, **kw: {"facets": facets})
     with pytest.raises(ak.AuroraKanbanError, match="choices unavailable or malformed"):
         client.list_board_choices()
+
+
+def test_display_snapshot_overlaps_independent_reads(monkeypatch):
+    barrier = threading.Barrier(4, timeout=3)
+    open_rows = [{"id": "open", "status": "ready"}]
+    done_rows = [{"id": "done", "status": "done"}]
+    lanes = [{"name": "hermes"}]
+
+    class Client:
+        def list_board_cards(self, *, include_terminal):
+            assert include_terminal is False
+            barrier.wait()
+            return open_rows
+
+        def list_board_done_cards(self, **kwargs):
+            assert kwargs == {"done_limit": 80, "tenant": "hermes",
+                              "workflow_template_id": "wf", "current_step_key": "step"}
+            barrier.wait()
+            return {"cards": done_rows, "total": 6000}
+
+        def list_board_choices(self):
+            barrier.wait()
+            return {"tenants": ["archived-only"], "assignees": ["old-done-owner"]}
+
+        def list_lanes(self):
+            barrier.wait()
+            return lanes
+
+    monkeypatch.setattr(ak, "board_snapshot_cache_key", lambda **kw: ("fixture",))
+    monkeypatch.setattr(ak, "AuroraKanbanClient", Client)
+    assert ak.get_board_display_snapshot(
+        tenant="hermes", workflow_template_id="wf", current_step_key="step",
+    ) == {"cards": open_rows + done_rows, "done_total": 6000, "lanes": lanes,
+          "tenants": ["archived-only"], "assignees": ["old-done-owner"]}
+
+
+@pytest.mark.parametrize("failed", ["open", "done", "choices", "lanes"])
+def test_display_snapshot_parallel_failure_has_no_partial_success(monkeypatch, failed):
+    finished = set()
+    lock = threading.Lock()
+
+    def read(name, value):
+        with lock:
+            finished.add(name)
+        if name == failed:
+            raise ak.AuroraKanbanError(503, "fixture refused " + name)
+        return value
+
+    class Client:
+        def list_board_cards(self, **kwargs):
+            return read("open", [])
+
+        def list_board_done_cards(self, **kwargs):
+            return read("done", {"cards": [], "total": 0})
+
+        def list_board_choices(self):
+            return read("choices", {"tenants": [], "assignees": []})
+
+        def list_lanes(self):
+            return read("lanes", [])
+
+    monkeypatch.setattr(ak, "board_snapshot_cache_key", lambda **kw: ("fixture",))
+    monkeypatch.setattr(ak, "AuroraKanbanClient", Client)
+    with pytest.raises(ak.AuroraKanbanError, match="fixture refused " + failed):
+        ak.get_board_display_snapshot()
+    # Executor teardown joins every submitted reader, even on remote refusal.
+    assert finished == {"open", "done", "choices", "lanes"}
