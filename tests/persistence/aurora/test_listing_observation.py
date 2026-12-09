@@ -93,6 +93,18 @@ def test_metadata_observation_does_not_load_receipts_or_prompts(cp):
     assert obs._receipts is None and obs._records == {} and obs._messages == {}
 
 
+def test_owner_qualified_addresses_resolve_only_observed_original_ids(cp):
+    with listing.database('normal') as conn:
+        cp.value = listing.wire(conn)
+    obs = ListingObservation(cp.ctx)
+    physical = cp.ctx.coordination_owner.install_id + ':old'
+    assert obs.record(physical) == obs.record('old')
+    assert obs.messages(physical) == obs.messages('old')
+    assert all(body.get('session_id', 'old') == 'old' for _, body in cp.requests)
+    assert obs._original_id('f' * 32 + ':old') == 'f' * 32 + ':old'
+    assert obs._original_id(cp.ctx.coordination_owner.install_id + ':absent').endswith(':absent')
+
+
 @pytest.mark.parametrize('representation', ['typed_legacy', 'projected'])
 def test_disjoint_legacy_is_not_an_original_or_mutation_cut(cp, representation):
     with listing.database('normal') as conn:

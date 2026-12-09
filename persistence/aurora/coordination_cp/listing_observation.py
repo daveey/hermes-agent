@@ -127,9 +127,21 @@ class ListingObservation:
         self._records, self._messages = {}, {}
         self._receipts = None
 
+    def _original_id(self, sid):
+        # Metadata retains original IDs. Accept a physical address only when
+        # its exact owner-qualified source is present in this observation;
+        # never strip arbitrary prefixes or weaken returned-cell equality.
+        if sid not in self.rows and type(sid) is str:
+            prefix = self.client.owner.install_id + ':'
+            original_id = sid.removeprefix(prefix)
+            if sid.startswith(prefix) and original_id in self.rows:
+                return original_id
+        return sid
+
     def record(self, sid):
         from .session_records import _KEYS
         from .session_hydration import _prompts
+        sid = self._original_id(sid)
         if sid not in self._records:
             if sid in self.typed:
                 self._records[sid] = typed_listing.record(self.client, sid)
@@ -145,6 +157,7 @@ class ListingObservation:
         return self._records[sid]
 
     def messages(self, sid):
+        sid = self._original_id(sid)
         if sid not in self._messages:
             if sid in self.typed:
                 self._messages[sid] = typed_listing.messages(self.client, sid, PREVIEW)
