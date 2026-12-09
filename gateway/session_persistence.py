@@ -40,8 +40,10 @@ def authority_persistence(authority, session_id=None, *, admission_id=None):
         from gateway.session_store_binding import for_admission
         return for_admission(authority, admission_id).persistence
     if session_id is not None:
-        from gateway.session_store_binding import for_session
-        return for_session(authority, session_id).persistence
+        from gateway.session_store_binding import selected_routing
+        selection = selected_routing(authority)
+        if selection is not None and session_id in selection.selected:
+            return selection.persistence
     return authority.persistence
 
 

@@ -86,7 +86,7 @@ def test_a_queued_tick_dropped_before_it_ran_is_released(home, monkeypatch):
     store = SimpleNamespace(admissions=SimpleNamespace(list=lambda session_id: list(pending)),
                             bindings=SimpleNamespace(lineage_owner=lambda sid: sid))
     monkeypatch.setattr(session_authorities, "active_authority", lambda _runner: authority)
-    monkeypatch.setattr(session_persistence, "authority_persistence", lambda _authority: store)
+    monkeypatch.setattr(session_persistence, "authority_persistence", lambda _authority, _sid=None: store)
 
     def scan():
         state = LoopManager("sid-c").state

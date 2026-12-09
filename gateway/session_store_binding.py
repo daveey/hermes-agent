@@ -74,7 +74,10 @@ def for_admission(authority, admission_id):
 
 
 def epoch_for(authority, session_id):
-    return for_session(authority, session_id).epoch
+    selection = selected_routing(authority)
+    if selection is not None and session_id in selection.selected:
+        return selection.epoch
+    return authority.epoch
 
 
 def require_unselected(authority, session_id):
