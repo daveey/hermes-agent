@@ -53,6 +53,10 @@ class _MockCronBridge:
 
     def post(self, path: str, payload: dict, *, timeout: float = 30):
         self.calls.append((path, payload))
+        if path == "/observe":
+            rows = self.db.execute(
+                "SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id").fetchall()
+            return {"results": [{"columns": ["execution_id"], "rows": [list(row) for row in rows], "rowcount": -1}]}
         if path == "/exec":
             read_only = bool(payload.get("read_only", False))
             results = []
@@ -257,8 +261,29 @@ def test_delivery_queue_idle_reads_use_single_read_only_exec(cron_bridge):
 
     cron_bridge.clear_calls()
     assert delivery_queue.claim_next() is None
-    assert _paths(cron_bridge) == ["/exec"]
-    assert cron_bridge.calls[0][1]["read_only"] is True
+    assert _paths(cron_bridge) == ["/observe"]
+
+
+def test_delivery_claim_rechecks_positive_stale_hint_under_writer_lock(cron_bridge, monkeypatch):
+    monkeypatch.setattr(Connection, "pending_delivery_keys", lambda self: ("already-claimed",))
+    cron_bridge.clear_calls()
+    assert delivery_queue.claim_next() is None
+    assert _paths(cron_bridge) == ["/tx/begin", "/tx/mock-tx/exec", "/tx/mock-tx/exec", "/tx/mock-tx/commit"]
+    assert "status='pending'" in cron_bridge.calls[2][1]["sql"]
+
+
+def test_delivery_claim_empty_hint_only_defers_then_fresh_claims(cron_bridge, monkeypatch):
+    # Queue a real row; a bounded-lag observation may defer but never loses it.
+    delivery_queue.enqueue("exec-1", {"id": "job-1"}, "answer")
+    with monkeypatch.context() as patch:
+        patch.setattr(Connection, "pending_delivery_keys", lambda self: ())
+        cron_bridge.clear_calls()
+        assert delivery_queue.claim_next() is None
+        assert _paths(cron_bridge) == []
+    claimed = delivery_queue.claim_next()
+    assert claimed["execution_id"] == "exec-1"
+    assert claimed["status"] == "delivering"
+    assert delivery_queue.claim_next() is None
 
 
 def test_incidents_and_notepad_single_exec_batching(cron_bridge):

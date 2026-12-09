@@ -75,6 +75,22 @@ class Connection(ScopedConnection):
             close_on_transport_error=False,
         )
 
+    def observed_revision(self) -> int:
+        """A bounded-staleness display hint, never writer/RMW authority."""
+        from cron.storage.connection import _BridgeRouteNotFound
+
+        self._check_open()
+        try:
+            result = self._post("observe", {}, timeout=0.5)
+        except _BridgeRouteNotFound:
+            result = self._post("exec", {"read_only": True, "statements": [{
+                "sql": "SELECT COALESCE(MAX(revision),0) FROM change_revisions", "params": [],
+            }]}, timeout=0.5)
+        revision = result["results"][0]["rows"][0][0]
+        if type(revision) is not int or revision < 0:
+            raise ValueError("Invalid Aurora projects revision")
+        return revision
+
     def execute(self, sql, parameters=()):
         command = sql.strip().rstrip(";").upper()
         if self._BEGIN_CMD.fullmatch(command):

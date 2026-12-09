@@ -1,8 +1,10 @@
 """An uncertain transaction outcome must never permit subsequent requests."""
 import http.server
+import io
 import json
 import sqlite3
 import threading
+import urllib.error
 
 import pytest
 
@@ -72,3 +74,30 @@ def test_transaction_cancellation_discards_connection(monkeypatch, operation):
     with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
         conn.execute("SELECT 1")
     conn.close()
+
+
+@pytest.mark.parametrize("status", [404, 401, 403, 503])
+def test_display_revision_falls_back_only_when_route_absent(monkeypatch, status):
+    requests = []
+
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(request)
+            assert timeout == 0.5
+            assert request.headers["Authorization"] == "Bearer fixture-only"
+            assert json.loads(request.data)["profile"] == "coder"
+            if request.full_url.endswith("/observe"):
+                raise urllib.error.HTTPError(request.full_url, status, "fixture", {}, io.BytesIO(b"{}"))
+            assert json.loads(request.data)["read_only"] is True
+            return io.BytesIO(json.dumps({"results": [{"rows": [[7]]}]}).encode())
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: Opener())
+    conn = Connection("http://127.0.0.1:1", "fixture-only", "coder")
+    if status == 404:
+        assert conn.observed_revision() == 7
+        assert len(requests) == 2
+    else:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.observed_revision()
+        assert len(requests) == 1
+    assert not conn.in_transaction

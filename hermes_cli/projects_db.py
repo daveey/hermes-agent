@@ -182,11 +182,16 @@ class Project:
 
 def _load_project(conn: sqlite3.Connection, row: sqlite3.Row) -> Project:
     """Materialize a ``projects`` row together with its folders."""
-    keys = row.keys()
     folders = conn.execute(
         "SELECT path, label, is_primary, added_at FROM project_folders WHERE project_id = ? ORDER BY is_primary DESC, added_at ASC",
         (row["id"],),
     ).fetchall()
+    return project_from_rows(row, folders)
+
+
+def project_from_rows(row, folders) -> Project:
+    """Materialize already-selected rows (also used by one-cut display snapshots)."""
+    keys = row.keys()
     return Project(
         id=row["id"], slug=row["slug"], name=row["name"], created_at=row["created_at"],
         archived=bool(row["archived"]) if "archived" in keys else False,

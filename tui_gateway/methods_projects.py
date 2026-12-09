@@ -64,6 +64,8 @@ def _pick(params: dict, *keys: str) -> dict:
 
 def _invalidate_projects_tree_cache() -> None:
     import sys
+    from hermes_cli.project_store.views import invalidate
+    invalidate()
     mod = sys.modules.get("hermes_cli.web_routers.profiles")
     if mod is not None:
         fn = getattr(mod, "invalidate_profiles_projects_tree_cache", None)
@@ -95,7 +97,8 @@ _register_project_mutator("set_primary", "set_primary", True, lambda p: {})
 
 @_projects_method("projects.list")
 def _(rid, params, pdb, conn) -> dict:
-    return _ok(rid, _projects_payload(conn))
+    from hermes_cli.project_store.views import payload
+    return _ok(rid, payload(conn, include_archived=True))
 
 
 @_projects_method("projects.get")
@@ -450,8 +453,9 @@ def _project_tree_inputs(
         if include_discovered:
             pdb.reconcile_discovered_repos_policy(
                 conn, policy_key, preserve_unversioned=_repo_discovery_policy_is_default(policy))
-        projects = [p.to_dict() for p in pdb.list_projects(conn)]
-        active_id = pdb.get_active_id(conn)
+        from hermes_cli.project_store.views import payload
+        snapshot = payload(conn)
+        projects, active_id = snapshot["projects"], snapshot["active_id"]
         # backfill stays off the hot tree path — grouping uses the live resolver.
         discovered = []
         if include_discovered:

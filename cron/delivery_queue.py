@@ -255,13 +255,19 @@ def claim_next() -> Optional[dict]:
     # Fast read-only probe so idle ticks do not acquire the per-scope writer lock or
     # open an interactive transaction when the queue is empty.
     with _transaction() as conn:
-        probe = _run_one(
-            conn,
-            "SELECT execution_id FROM deliveries WHERE status='pending' "
-            "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1",
-            read_only=True,
-        ).fetchone()
-    if probe is None:
+        from cron.storage.connection import Connection
+        if isinstance(conn, Connection):
+            # A <=2s observation may delay new work, never authorize a send:
+            # after a positive hint the locked fresh SELECT/CAS below still owns it.
+            pending = bool(conn.pending_delivery_keys())
+        else:
+            pending = _run_one(
+                conn,
+                "SELECT execution_id FROM deliveries WHERE status='pending' "
+                "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1",
+                read_only=True,
+            ).fetchone() is not None
+    if not pending:
         return None
     pid = os.getpid()
     started = _process_start_time(pid)
