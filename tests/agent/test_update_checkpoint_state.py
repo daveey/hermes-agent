@@ -78,6 +78,52 @@ def test_restore_refuses_without_partial_agent_mutation(mutation):
     assert replacement.iteration_budget is original_budget
 
 
+@pytest.mark.parametrize("mutation", ["missing_result", "counter_type", "unsupported_route", "credential_route",
+                                     "compression", "compressor_absent", "destination_setter"])
+def test_decoded_checkpoint_refuses_before_any_destination_mutation(mutation):
+    agent, state = fixture()
+    payload = capture(agent, state)
+    replacement, _ = fixture()
+    saved_loop, saved_agent, route = (decode(payload[key]) for key in ("loop", "agent", "route"))
+    class RefusingDestination(SimpleNamespace):
+        @property
+        def tools(self):
+            return []
+
+        @tools.setter
+        def tools(self, value):
+            raise RuntimeError("cannot install tools")
+
+    def unsupported_route():
+        route["api_mode"] = replacement.api_mode = "codex_app_server"
+
+    def credential_route():
+        route["base_url"] = replacement.base_url = "https://user:secret@example.com"
+
+    changes = {
+        "missing_result": lambda: saved_loop["messages"].pop(),
+        "counter_type": lambda: saved_loop.update(api_call_count="1"),
+        "unsupported_route": unsupported_route,
+        "credential_route": credential_route,
+        "compression": lambda: saved_agent.update(compression_enabled=True),
+        "compressor_absent": lambda: setattr(replacement, "context_compressor", None),
+        "destination_setter": lambda: None,
+    }
+    changes[mutation]()
+    if mutation == "destination_setter":
+        replacement = RefusingDestination(**vars(replacement))
+    payload.update(loop=encode(saved_loop), agent=encode(saved_agent), route=encode(route))
+    before = vars(replacement).copy()
+    compressor = replacement.context_compressor
+    compressor_before = vars(compressor).copy() if compressor is not None else None
+    with pytest.raises(ValueError):
+        restore(replacement, json.loads(json.dumps(payload)), _LoopState)
+    assert vars(replacement).keys() == before.keys()
+    assert all(vars(replacement)[key] is value for key, value in before.items())
+    if compressor is not None:
+        assert vars(compressor) == compressor_before
+
+
 @pytest.mark.parametrize("mutation", ["missing", "duplicate", "extra", "interrupt", "moa", "external", "unserializable"])
 def test_capture_requires_complete_generic_post_tool_boundary(mutation):
     agent, state = fixture()

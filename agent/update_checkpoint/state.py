@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from agent.iteration_budget import IterationBudget
 from agent.tool_guardrails import ToolCallGuardrailController
+from agent.update_checkpoint.validation import compressor_install, decoded_view, destination_storage, validate_agent, validate_loop
 from agent.update_checkpoint.values import decode, encode
 
 # Per-iteration SDK objects, callbacks, locks and credentials are deliberately absent.
@@ -93,21 +94,29 @@ def _check_boundary(agent: Any, state: Any) -> None:
     if prune_pending(agent):
         raise ValueError("uncommitted context prune cannot be checkpointed")
     messages = state.messages
+    if type(messages) is not list or any(type(row) is not dict for row in messages):
+        raise ValueError("invalid completed transcript")
     last_assistant = next((i for i in range(len(messages) - 1, -1, -1)
                            if messages[i].get("role") == "assistant"), None)
     if last_assistant is None:
         raise ValueError("completed tool batch required")
     calls = messages[last_assistant].get("tool_calls") or []
+    if type(calls) is not list or any(type(call) is not dict for call in calls):
+        raise ValueError("invalid tool calls")
     ids = [call.get("id") for call in calls]
     results = messages[last_assistant + 1:]
-    if (not ids or any(not isinstance(item, str) or not item for item in ids) or len(set(ids)) != len(ids)
+    if (last_assistant <= state.current_turn_user_idx or not ids or any(not isinstance(item, str) or not item for item in ids) or len(set(ids)) != len(ids)
             or len(results) != len(ids) or any(row.get("role") != "tool" for row in results)
-            or sorted(row.get("tool_call_id", "") for row in results) != sorted(ids)):
+            or any(type(row.get("tool_call_id")) is not str for row in results)
+            or sorted(row["tool_call_id"] for row in results) != sorted(ids)):
         raise ValueError("complete matched tool batch required")
 
 
 def capture(agent: Any, state: Any) -> dict[str, Any]:
     """Freeze exact loop state without capturing process identities or secrets."""
+    loop = _selected(state, LOOP_FIELDS)
+    validate_loop(loop)
+    validate_agent(_selected(agent, AGENT_FIELDS), loop)
     _check_boundary(agent, state)
     # Shared historical dictionaries must stay shared after decoding.
     indices = {id(row): i for i, row in enumerate(state.messages)}
@@ -142,6 +151,8 @@ def restore(agent: Any, payload: dict[str, Any], state_type: type) -> Any:
     route, saved = decode(payload["route"]), decode(payload["agent"])
     loop, guard = decode(payload["loop"]), decode(payload["guard"])
     compressor = decode(payload["compressor"])
+    if any(type(value) is not dict for value in (route, saved, loop, guard, compressor)):
+        raise ValueError("invalid checkpoint records")
     if (route != _selected(agent, ROUTE_FIELDS) or set(saved) - set(AGENT_FIELDS)
             or set(loop) != set(LOOP_FIELDS) or set(guard) != set(GUARD_FIELDS)
             or set(compressor) - set(COMPRESSOR_FIELDS)):
@@ -150,34 +161,42 @@ def restore(agent: Any, payload: dict[str, Any], state_type: type) -> Any:
     elapsed = payload["meter_elapsed"]
     if type(elapsed) not in (int, float) or not 0 <= elapsed < float("inf"):
         raise ValueError("invalid meter clock")
-    tools = saved.get("tools", [])
-    names = {tool["function"]["name"] for tool in tools}
+    validate_loop(loop)
+    names = validate_agent(saved, loop)
     if not names <= set(agent.valid_tool_names):
         raise ValueError("saved tool implementation unavailable")
     messages = loop["messages"]
     history = []
-    for tag, item in payload["history"]:
+    if type(payload["history"]) is not list:
+        raise ValueError("invalid history")
+    for entry in payload["history"]:
+        if type(entry) is not list or len(entry) != 2:
+            raise ValueError("invalid history entry")
+        tag, item = entry
         if tag == "ref" and type(item) is int and 0 <= item < len(messages):
             history.append(messages[item])
         elif tag == "row":
-            history.append(decode(item))
+            row = decode(item)
+            if type(row) is not dict:
+                raise ValueError("invalid history row")
+            history.append(row)
         else:
             raise ValueError("invalid history reference")
     state = state_type(**{name: loop[name] for name in LOOP_FIELDS}, conversation_history=history, moa_config=None)
+    _check_boundary(decoded_view(route, saved), state)
+    _credential_free_route(decoded_view(compressor, {}))
+    # Local unfinished work also prevents replacement installation.
+    _check_boundary(agent, state)
     controller = ToolCallGuardrailController()
     for name, value in guard.items():
         setattr(controller, name, value)
-    # No mutation precedes validation, including reconstruction of the DTO.
-    for name, value in saved.items():
-        setattr(agent, name, value)
-    for name, value in compressor.items():
-        setattr(agent.context_compressor, name, value)
-    agent.iteration_budget, agent._tool_guardrails = budget, controller
-    agent.valid_tool_names = names
-    agent._pending_turn_meter = None
-    agent._turn_meter_started_at = time.monotonic() - elapsed
-    agent._session_messages = messages
-    agent._flushed_db_message_ids = set()
-    agent._db_flush_scan_prefix = None
-    agent._last_flushed_db_idx = 0
+    install = {**saved, "iteration_budget": budget, "_tool_guardrails": controller,
+               "valid_tool_names": names, "_pending_turn_meter": None,
+               "_turn_meter_started_at": time.monotonic() - elapsed, "_session_messages": messages,
+               "_flushed_db_message_ids": set(), "_db_flush_scan_prefix": None, "_last_flushed_db_idx": 0}
+    # Resolve both plain cell maps before touching either; no fallible setters run.
+    agent_cells = destination_storage(agent, set(install))
+    compressor_cells, compressor_values = compressor_install(agent.context_compressor, compressor)
+    compressor_cells.update(compressor_values)
+    agent_cells.update(install)
     return state
