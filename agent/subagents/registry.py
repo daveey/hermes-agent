@@ -6,8 +6,10 @@ import logging
 import json
 import threading
 import time
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional
 from agent.interrupt_compat import request_hard_interrupt
+from gateway.session_context import current_sender_authority, NON_MESSAGING_SESSION_SURFACES, session_is_messaging_surface
 from tools.registry import tool_error
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -48,10 +50,24 @@ def is_spawn_paused() -> bool:
     with _spawn_pause_lock:
         return _spawn_paused
 
+def _sender_control_identity() -> Optional[dict[str, Any]]:
+    """Native control is unchanged; messaging control belongs to the commissioning principal."""
+    authority = current_sender_authority()
+    if authority.platform in NON_MESSAGING_SESSION_SURFACES and not session_is_messaging_surface():
+        return None
+    return asdict(authority)
+
+
+def _sender_can_control(record: dict[str, Any]) -> bool:
+    current = _sender_control_identity()
+    return current == record.get("sender_authority") and (current is None or bool(current["user_id"]))
+
+
 def _register_subagent(record: dict[str, Any]) -> None:
     sid = record.get("subagent_id")
     if not sid:
         return
+    record["sender_authority"] = _sender_control_identity()
     record.setdefault("accepting_steer", True)
     with _active_subagents_lock:
         _active_subagents[sid] = record
@@ -66,7 +82,7 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
         sid = record.get("subagent_id")
         if not sid:
             return
-        retained = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id")}
+        retained = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id", "sender_authority")}
         owners = set()
         prev = _recent_subagents.get(sid)
         if prev is not None:
@@ -181,6 +197,8 @@ def steer_subagent(
         record = _active_subagents.get(subagent_id)
         if not record or not record.get("accepting_steer", False):
             return False
+        if not _sender_can_control(record):
+            return False
         if owner_session_id is not None and (
             record.get("owner_session_id") != owner_session_id
             or owner_transport is None
@@ -210,7 +228,7 @@ def _capture_gateway_steer_authority(owner_session_id: Optional[str]) -> tuple[A
         return None, None
 
 # Registry record fields never exposed to the TUI/RPC snapshot.
-_PRIVATE_RECORD_KEYS = frozenset({"agent", "owner_session_id", "owner_transport", "owner_session_record", "accepting_steer"})
+_PRIVATE_RECORD_KEYS = frozenset({"agent", "owner_session_id", "owner_transport", "owner_session_record", "accepting_steer", "sender_authority"})
 
 def list_active_subagents() -> list[dict[str, Any]]:
     """Copy of the running subagent tree ({subagent_id, parent_id, depth, goal, model,
@@ -265,6 +283,8 @@ def _owns_subagent_record(record: dict[str, Any], parent_agent: Any) -> bool:
     a weakref to the old one. Delivery routes by durable session id; control must
     use the same spine or running children go invisible/unsteerable.
     """
+    if not _sender_can_control(record):
+        return False
     if _is_descendant_of(record.get("agent"), parent_agent):
         return True
     owners = set(record.get("ancestor_owner_session_ids") or ())

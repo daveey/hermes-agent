@@ -278,7 +278,8 @@ def record_start(run: Any) -> None:
         return
     path = _db_path_for(run.parent_agent)
     cwd = _child_cwd(run)
-    from agent.subagents.registry import _recent_subagents, _active_subagents_lock
+    from agent.subagents.registry import _recent_subagents, _active_subagents_lock, _sender_control_identity
+    sender_authority = _sender_control_identity()
     owners = {str(getattr(child, "_parent_session_id", "") or "") or str(getattr(run.parent_agent, "session_id", "")
                                                                          or "")}
     # The git probes run before the write transaction (seconds on a slow repo; no state.db lock held through them).
@@ -310,6 +311,7 @@ def record_start(run: Any) -> None:
             owners.discard("")
             record = {**prev, **spec, **_owner_identity(), "subagent_id": sid,
                       "delegation_id": getattr(child, "_delegation_id", None), "owners": sorted(owners),
+                      "sender_authority": sender_authority,
                       # The async unit whose ledger row reports this run (``<call>-k`` with independent completions).
                       "unit_id": getattr(child, "_delegation_unit_id", None),
                       "start_cwd": start_cwd, "cwd": durable["cwd"], "worktree": prev.get("worktree")
@@ -627,7 +629,8 @@ def claim(parent_agent: Any, sid: str) -> tuple[Optional[dict[str, Any]], Option
     record = _write(path, lambda ledger: _as_record(ledger.apply_subagent_limits(limits=_limits(), subagent_id=sid)))
     if record is None:
         return None, None
-    owned = {"owner_agent_session_id": None, "ancestor_owner_session_ids": record.get("owners") or ()}
+    owned = {"owner_agent_session_id": None, "ancestor_owner_session_ids": record.get("owners") or (),
+             "sender_authority": record.get("sender_authority")}
     if not _owns_subagent_record(owned, parent_agent):
         return None, None
     if record.get("state") in ("running", "claimed"):

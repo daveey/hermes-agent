@@ -506,7 +506,8 @@ def waiting_entries(parent_agent: Any) -> list[dict[str, Any]]:
         sid, r = row.subagent_id, dict(row.document)
         if r.get("auto_off") or give_up_reason(r):
             continue
-        if not _owns_subagent_record({"ancestor_owner_session_ids": r.get("owners") or ()}, parent_agent):
+        if not _owns_subagent_record({"ancestor_owner_session_ids": r.get("owners") or (),
+                                     "sender_authority": r.get("sender_authority")}, parent_agent):
             continue
         auto = {"at": r.get("next_attempt_at") if r.get("resume_mode") == AUTO_AT else None,
                 "attempt": int(r.get("auto_attempts") or 0) + 1, "gives_up_at": _first_stopped_at(r) + _deadline_s()}
@@ -598,4 +599,5 @@ def _dismissable(stored: Any, parent_agent: Any) -> bool:
     waiting = state in ("resumable", SUPERSEDED) or owed_expired or (state == "claimed" and record.get("auto_claim"))
     if not (manual_claim or (waiting and (record.get("auto_promised") or enabled()))):
         return False
-    return bool(_owns_subagent_record({"ancestor_owner_session_ids": record.get("owners") or ()}, parent_agent))
+    return bool(_owns_subagent_record({"ancestor_owner_session_ids": record.get("owners") or (),
+                                      "sender_authority": record.get("sender_authority")}, parent_agent))
