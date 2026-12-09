@@ -5260,6 +5260,7 @@
                 "read_file",
                 "read_terminal",
                 "read_window_below",
+                "report_harness_problem",
                 "run_guarded_chain",
                 "search_files",
                 "session_search",

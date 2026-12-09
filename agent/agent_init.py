@@ -992,10 +992,13 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets, config=None):
     from tools.registry import registry as _snapshot_registry
     agent._tool_snapshot_generation, agent._delegation_backend = _snapshot_registry._generation, saved_backend()
     from tools import schemas as tool_schemas
+    from agent.delegation_context import owned_kanban_task
     from agent.oneshot_footprint import agent_is_oneshot
     from tools.toolsets import agent_tool_surface, session_disabled_toolsets, tool_selection_key
+    _is_kanban_worker = bool(owned_kanban_task())
     agent._configured_disabled_toolsets, disabled_toolsets = disabled_toolsets, session_disabled_toolsets(
-        disabled_toolsets, getattr(agent, "platform", None), oneshot=agent_is_oneshot(agent))  # pin restore reads both
+        disabled_toolsets, getattr(agent, "platform", None),
+        oneshot=agent_is_oneshot(agent), kanban_worker=_is_kanban_worker)  # pin restore reads both
     agent.disabled_toolsets = disabled_toolsets  # so the tool_search bridge and delegate children drop them too
     agent._tool_snapshot_selection = tool_selection_key(enabled_toolsets, disabled_toolsets)  # tools[] freeze gate
     agent.tools = agent_tool_surface(agent, tool_schemas.get_tool_definitions(
@@ -1004,10 +1007,10 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets, config=None):
     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
     # expose kanban_show interactively, and children/cron runs inherit the env var, without
     # owning a task.
-    from agent.delegation_context import owned_kanban_task
-    from agent.prompt_builder import KANBAN_GUIDANCE
+    from agent.prompt_builder import build_kanban_guidance
     agent._kanban_worker_guidance = (
-        KANBAN_GUIDANCE if owned_kanban_task() and "kanban_show" in agent.valid_tool_names else ""
+        build_kanban_guidance(agent.valid_tool_names)
+        if _is_kanban_worker and "kanban_show" in agent.valid_tool_names else ""
     )
     if agent.quiet_mode:
         return
@@ -1208,11 +1211,8 @@ def _apply_agent_section(agent, _agent_cfg):
     agent._execution_guidance = _agent_section.get("execution_guidance", "auto")
     agent._harness_profile = _agent_section.get("harness_profile", "standard")
 
-    # Wall-clock run budget from config — only when the constructor arg was not given.
-    if agent.run_budget_seconds is None:
-        agent.run_budget_seconds = _normalize_run_budget_seconds(
-            _agent_section.get("run_budget_seconds")
-        )
+    from agent.budget_footer import resolve_run_budget_seconds
+    agent.run_budget_seconds = resolve_run_budget_seconds(agent.run_budget_seconds, _agent_section.get("run_budget_seconds"))
 
     # Empty-response guard: a malformed section falls back to schema defaults (on, $0.25).
     from agent.empty_response_guard import resolve_guard_settings

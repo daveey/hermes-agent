@@ -52,6 +52,7 @@ _HERMES_CORE_TOOLS = [
     "kanban_comment", "kanban_create", "kanban_link",
     "kanban_unblock",
     "kanban_attach", "kanban_attach_url", "kanban_attachments",
+    "report_harness_problem",
     "computer_use",
     # Service-gated connector account status and authorization links.
     "manage_connections",
@@ -76,7 +77,10 @@ def _bundle(description, extras=()):
 
 def _core_without(*excluded, kanban=True):
     """_HERMES_CORE_TOOLS minus *excluded* (and, unless kanban=True, every kanban_* tool); order preserved."""
-    return [t for t in _HERMES_CORE_TOOLS if t not in excluded and (kanban or not t.startswith("kanban_"))]
+    return [
+        t for t in _HERMES_CORE_TOOLS
+        if t not in excluded and (kanban or (not t.startswith("kanban_") and t != "report_harness_problem"))
+    ]
 
 
 # Coding posture: everything you reach for while pairing on code; drops messaging,
@@ -180,7 +184,7 @@ TOOLSETS = {
         "first-class review (request_review — not a block), return review changes, "
         "block for human input, heartbeat during long ops, comment on threads, attach "
         "files, and (for orchestrators) list, unblock, and fan out tasks.",
-        [t for t in _HERMES_CORE_TOOLS if t.startswith("kanban_")],
+        [t for t in _HERMES_CORE_TOOLS if t.startswith("kanban_") or t == "report_harness_problem"],
     ),
     "discord": _ts("Discord read and participate tools (fetch messages, search members, create threads)", ["discord"]),
     "discord_admin": _ts("Discord server management (list channels/roles, pin messages, assign roles)", ["discord_admin"]),
@@ -485,17 +489,24 @@ def session_platform_tool_drops(platform: Optional[str]) -> frozenset:
                      for tool in resolve_toolset(name))
 
 
+# Headless Kanban workers have neither a live user (clarify times out) nor a desktop GUI renderer.
+KANBAN_WORKER_DISABLED_TOOLSETS = ("clarify", "desktop_ui", "project", "onboarding", "catalog")
+
+
 def session_disabled_toolsets(
     disabled: Optional[list[str]], platform: Optional[str], *, oneshot: bool = False,
+    kanban_worker: bool = False,
 ) -> Optional[list[str]]:
-    """*disabled* plus every platform-gated toolset a session on *platform* does not get, and for a *oneshot*
-    session the toolsets nobody is there to use (``agent.oneshot_footprint.ONESHOT_DISABLED_TOOLSETS``). An agent
+    """*disabled* plus every platform-gated toolset a session on *platform* does not get, for a *oneshot*
+    session the toolsets nobody is there to use (``agent.oneshot_footprint.ONESHOT_DISABLED_TOOLSETS``), and for
+    a headless *kanban_worker* interactive/GUI-only toolsets (``KANBAN_WORKER_DISABLED_TOOLSETS``). An agent
     stores this as its ``disabled_toolsets``, so the tool list, the tool_search listing and bridge, MCP refreshes
     and delegate children (which inherit it) all subtract the gated tools in ``_select_tool_names``."""
     from agent.oneshot_footprint import ONESHOT_DISABLED_TOOLSETS
     gated = [name for name, platforms in TOOLSET_SESSION_PLATFORMS.items() if platform not in platforms]
     gated += ONESHOT_DISABLED_TOOLSETS if oneshot else ()
-    gated = [name for name in gated if name not in (disabled or ())]
+    gated += KANBAN_WORKER_DISABLED_TOOLSETS if kanban_worker else ()
+    gated = list(dict.fromkeys(name for name in gated if name not in (disabled or ())))
     return [*(disabled or ()), *gated] if gated else disabled
 
 

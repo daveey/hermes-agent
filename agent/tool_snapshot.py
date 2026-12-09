@@ -9,6 +9,7 @@ from collections import OrderedDict
 from typing import Optional
 from tools.mcp.common import _core
 from agent.agent_init_session import configure_harness_toolsets
+from agent.delegation_context import owned_kanban_task
 from agent.system_prompt import _harness_profile
 from tools.toolsets import _harness_extensions
 
@@ -60,7 +61,8 @@ def _resolve_refresh_toolsets(agent, enabled_override, disabled_override):
             from tools.toolsets import session_disabled_toolsets
             agent._configured_disabled_toolsets = disabled_override
             disabled = session_disabled_toolsets(
-                disabled_override, getattr(agent, "platform", None), oneshot=agent_is_oneshot(agent))
+                disabled_override, getattr(agent, "platform", None),
+                oneshot=agent_is_oneshot(agent), kanban_worker=bool(owned_kanban_task()))
     enabled = configure_harness_toolsets(agent, enabled, None)
     if enabled_override is None and enabled is not None:
         enabled = list(dict.fromkeys([*enabled, *connected]))

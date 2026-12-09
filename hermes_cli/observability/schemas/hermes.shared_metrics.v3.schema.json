@@ -4280,6 +4280,7 @@
                 "read_file",
                 "read_terminal",
                 "read_window_below",
+                "report_harness_problem",
                 "search_files",
                 "session_search",
                 "setup_choose",
