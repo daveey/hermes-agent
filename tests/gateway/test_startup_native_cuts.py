@@ -65,7 +65,9 @@ async def test_unknown_markers_use_the_batch_without_probing_other_homes(recover
     r = recovery
     authority = r.authorities[r.root]
     monkeypatch.setattr(run_runtime, '_authorities', lambda runner: [authority])
-    authority.persistence.admissions.pending_targets = lambda **kw: {'unknown'}
+    authority.persistence.admissions.pending_targets = lambda **kw: {'reset-owner'}
+    authority.persistence.bindings = SimpleNamespace(
+        lineage_owner=lambda sid: 'reset-owner' if sid == 'unknown' else sid)
     for entry in r.entries:
         entry.active_turn_token = 'fixture-token'
     batches, cleared = [], []

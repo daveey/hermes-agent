@@ -249,7 +249,10 @@ def release_unknown_turn_markers(runner):
                       if resolve_home and all(entry.origin is not None for entry in entries) else None)
             for entry in entries:
                 if owners is not None:
-                    if owners.get((entry.session_key, entry.session_id)) in unknown:
+                    logical = owners.get((entry.session_key, entry.session_id))
+                    # Reset children retain their local creation admission identity;
+                    # compression root alone is not the admission owner.
+                    if logical is not None and persistence.bindings.lineage_owner(logical) in unknown:
                         store.clear_turn_active(entry.session_key, entry.active_turn_token)
                     continue
                 if resolve_home and entry.origin is not None:
