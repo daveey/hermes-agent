@@ -46,3 +46,30 @@ def test_a_difference_between_the_list_and_the_registering_modules_is_reported(t
     tools_dir = _tracked_tools(tmp_path, {"__init__.py": "", **files})
     problems = discovery_problems(tools_dir, listed)
     assert len(problems) == 1 and problems[0].startswith(problem), problems
+
+@pytest.mark.parametrize("shape", ["dict", "builder", "fstring"])
+def test_schema_preflight_catches_clipped_catalog_and_missing_tool_names(tmp_path, shape):
+    import json
+    from scripts.check_tool_discovery import schema_problems
+    from tools.toolsets import BUILTIN_TOOL_NAMES
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    desc = "word " * 20 + "."
+    forms = {
+        "dict": f"SCHEMA = {{'name': 'terminal', 'description': {desc!r}}}",
+        "builder": f"SCHEMA = _schema('terminal', {desc!r}, {{}}, [])",
+        "fstring": f"SCHEMA = {{'name': 'terminal', 'description': f'{desc} {{suffix}}'}}",
+    }
+    (tools / "tool.py").write_text(forms[shape], encoding="utf-8")
+    for version in (3, 4):
+        allowed = sorted(BUILTIN_TOOL_NAMES - {"terminal"})
+        schema = {"$defs": {"tool_unavailable_counter": {"properties": {"dimensions": {
+            "properties": {"tool_name": {"enum": allowed}}}}}}}
+        (tmp_path / f"hermes.shared_metrics.v{version}.schema.json").write_text(json.dumps(schema))
+    problems = schema_problems(tools, tmp_path)
+    assert len(problems) == 3
+    assert sum("catalog first sentence" in p for p in problems) == 1
+    assert sum("tool_unavailable_counter missing terminal" in p for p in problems) == 2
+    (tools / "tool.py").write_text("SCHEMA = {'name': 'terminal', 'description': 'Short first. ' + 'long ' * 30}")
+    assert not any("catalog" in p for p in schema_problems(tools, tmp_path))

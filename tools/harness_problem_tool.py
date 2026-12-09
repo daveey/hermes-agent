@@ -2,6 +2,8 @@
 
 Writes structured JSONL records for offline diagnosis of credential, missing-file,
 tool-failure, environment, or prompt-conflict friction without mutating Kanban card state.
+Above 2 MiB (HERMES_FRICTION_LOG_MAX_BYTES overrides in bytes), retain complete
+records from the recent half-cap tail before appending; invalid/nonpositive caps use 2 MiB.
 """
 from __future__ import annotations
 
@@ -126,13 +128,27 @@ def _sanitize_text(value: Any, limit: int, *, redact: bool) -> Optional[str]:
 
 
 def _append_jsonl_atomic(path: Path, record: dict[str, Any]) -> None:
-    line = json.dumps(record, ensure_ascii=False) + "\n"
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        cap = int(os.environ.get("HERMES_FRICTION_LOG_MAX_BYTES", "2097152"))  # health: allow HX002 -- worker friction retention override
+    except ValueError:
+        cap = 2097152
+    if cap <= 0:
+        cap = 2097152
     path.parent.mkdir(parents=True, exist_ok=True)
     with _WRITE_LOCK:
-        with open(path, "a", encoding="utf-8") as fh:
+        with open(path, "a+b") as fh:
             if _fcntl is not None:
                 _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
             try:
+                size = os.fstat(fh.fileno()).st_size
+                if size > cap:
+                    # Keep the inode: another process may already be waiting on its flock.
+                    fh.seek(max(0, size - cap // 2))
+                    tail = fh.read().partition(b"\n")[2]
+                    fh.seek(0)
+                    fh.truncate()
+                    fh.write(tail)
                 fh.write(line)
                 fh.flush()
             finally:

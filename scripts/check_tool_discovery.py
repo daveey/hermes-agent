@@ -12,6 +12,7 @@ Usage: python3 scripts/check_tool_discovery.py
 from __future__ import annotations
 
 import ast
+import json
 import subprocess
 import sys
 from collections.abc import Iterable
@@ -84,11 +85,47 @@ def discovery_problems(tools_dir: Path, listed: Iterable[str]) -> list[str]:
     return problems
 
 
+def schema_problems(tools_dir: Path, schema_dir: Path) -> list[str]:
+    """Fast static preflight; runtime tests additionally cover computed/dynamic schemas."""
+    from tools.toolsets import BUILTIN_TOOL_NAMES
+    from tools.tool_search_catalog import _short_desc
+
+    names = set(BUILTIN_TOOL_NAMES)
+    descriptions = []
+    for path in tools_dir.rglob("*.py"):
+        source = path.read_text(encoding="utf-8-sig")
+        if "description" not in source and "_schema" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Dict):
+                fields = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
+                name, desc = fields.get("name"), fields.get("description")
+            elif isinstance(node, ast.Call) and len(node.args) >= 2:
+                name, desc = node.args[:2]  # schema-builder calls, e.g. Kanban's _schema
+            else:
+                continue
+            if not isinstance(name, ast.Constant) or name.value not in names:
+                continue
+            if isinstance(desc, ast.JoinedStr):
+                desc = desc.values[0]  # a dynamic suffix cannot shorten an overlong literal lead
+            if isinstance(desc, ast.Constant) and isinstance(desc.value, str):
+                descriptions.append((name.value, desc.value))
+    problems = [f"{name}: catalog first sentence exceeds 80 characters"
+                for name, desc in descriptions if _short_desc(desc).endswith("…")]
+    for version in (3, 4):
+        path = schema_dir / f"hermes.shared_metrics.v{version}.schema.json"
+        schema = json.loads(path.read_text(encoding="utf-8-sig"))
+        allowed = schema["$defs"]["tool_unavailable_counter"]["properties"]["dimensions"]["properties"]["tool_name"]["enum"]
+        problems.extend(f"{path.name}: tool_unavailable_counter missing {name}" for name in sorted(names - set(allowed)))
+    return problems
+
+
 def main() -> int:
     tools_dir = ROOT / current_path("tools")
     problems = discovery_problems(tools_dir, listed_tool_modules(tools_dir / "registry.py"))
+    problems += schema_problems(tools_dir, ROOT / current_path("hermes_cli") / "observability/schemas")
     if problems:
-        print("The built-in tool modules and tools.registry._TOOL_MODULES differ:", file=sys.stderr)
+        print("Built-in tool discovery/schema problems:", file=sys.stderr)
         for line in problems:
             print(f"  {line}", file=sys.stderr)
         return 1
