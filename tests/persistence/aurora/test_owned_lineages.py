@@ -69,9 +69,9 @@ def peer(tmp_path):
 
 
 def test_batch_shares_complete_observations_and_never_inverts_fork_lineage(peer):
-    peer.rows += [row(f's{i:03}', i+10) for i in range(110)]
-    peer.rows += [row('branch', 200, parent_session_id='root', model_config='{"_branched_from":"root"}',
-                      end_reason='compression'), row('branch-tip', 201, parent_session_id='branch')]
+    peer.rows += [row(f's{i:04}', i+10) for i in range(1010)]
+    peer.rows += [row('branch', 2000, parent_session_id='root', model_config='{"_branched_from":"root"}',
+                      end_reason='compression'), row('branch-tip', 2001, parent_session_id='branch')]
     ids = ['root', 'tip', 'alternate', 'branch', 'branch-tip', 'missing', 'tip']
     expected = {sid: peer.repo.lineage(sid) for sid in ids if sid != 'missing'}
     peer.requests.clear()
