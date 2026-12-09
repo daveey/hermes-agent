@@ -46,7 +46,7 @@ class RuntimeState:
 
     def _state_transaction(self) -> GraphTransaction:
         ctx = self._ctx
-        return GraphTransaction(CoordinationClient(ctx.transport, ctx.coordination_owner), read_only=ctx.read_only)
+        return GraphTransaction(CoordinationClient(ctx.transport, ctx.coordination_owner), read_only=ctx.read_only, paginated=True)
 
     def first_generation(self, chain, *, pinned=None, start=0):
         if self._ctx.coordination_owner is None:
@@ -135,7 +135,7 @@ class RuntimeState:
         ctx = self._ctx
         ctx.require_writable()
         transaction = SessionObservationTransaction(
-            CoordinationClient(ctx.transport, ctx.coordination_owner), read_only=ctx.read_only,
+            CoordinationClient(ctx.transport, ctx.coordination_owner), read_only=ctx.read_only, paginated=True,
         )
         return transaction.run(lambda state: forget_finished(state, epoch), write=True)
 

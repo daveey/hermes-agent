@@ -154,10 +154,11 @@ class GraphTransaction(Generic[S]):
     def _clocks(self, value: Any) -> dict[str, int]:
         return clocks(value)
 
-    def __init__(self, client: CoordinationClient, *, read_only: bool, preserve_epoch: bool = False) -> None:
+    def __init__(self, client: CoordinationClient, *, read_only: bool, preserve_epoch: bool = False, paginated: bool = False) -> None:
         self.client = client
         self.read_only = read_only
         self.preserve_epoch = preserve_epoch
+        self.paginated = paginated
         self._closed = False
         self._lock = threading.RLock()
 
@@ -185,11 +186,17 @@ class GraphTransaction(Generic[S]):
             self.ensure_open(write=write)
             for attempt in range(CONFLICT_ATTEMPTS):
                 try:
-                    response = self.client.call(self.path + '/read')
+                    if self.paginated:
+                        from .graph_pages import read
+                        response = read(self)
+                    else:
+                        response = self.client.call(self.path + '/read')
                 except (StoreUnavailable, TransientStoreError, TimeoutError) as exc:
                     exc.coordination_retry_safe = True
                     raise
                 except AuthorityRefusal as exc:
+                    if self.paginated and retry_conflict(exc, attempt):
+                        continue
                     if exc.reason in {'storage_unavailable', 'revision_conflict'}:
                         exc.coordination_retry_safe = True
                     raise
@@ -199,6 +206,7 @@ class GraphTransaction(Generic[S]):
                 current = cast(S, self.snapshot_type.decode({domain: response[domain] for domain in self.domains}))
                 if write and max(revisions.values()) == 2**63 - 1:
                     raise bad()
+                before = {domain: copy.deepcopy(getattr(current, domain)) for domain in self.domains} if self.paginated else None
                 epochs = copy.deepcopy(current.authority['epochs'])
                 reducer = prepare(copy.deepcopy(current))
                 self.ensure_open(write=write)
@@ -209,9 +217,18 @@ class GraphTransaction(Generic[S]):
                 self.ensure_open(write=write)
                 if not write:
                     return copy.deepcopy(result)
-                proposed = current.wire()
+                if self.paginated:
+                    from .graph_pages import changes, kind
+                    after = {domain: getattr(current, domain) for domain in self.domains}
+                    proposed = dict(graph=kind(self), changes=changes(self, before, after))
+                    if self.path == 'worker-graph/session-observation':
+                        proposed['observation'] = after['observation']
+                    path = 'worker-graph/patch'
+                else:
+                    proposed = current.wire()
+                    path = self.path + '/replace'
                 try:
-                    ack = self.client.call(self.path + '/replace', expected_revisions=revisions, **proposed)
+                    ack = self.client.call(path, expected_revisions=revisions, **proposed)
                 except AuthorityRefusal as exc:
                     if not retry_conflict(exc, attempt):
                         raise

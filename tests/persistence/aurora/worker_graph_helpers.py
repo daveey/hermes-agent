@@ -98,12 +98,47 @@ def owned_graph(monkeypatch):
                     value = next((row['value'] for row in state.snapshot['authority']['receipts']
                                   if row['key'] == 'gateway.local_policy.v1:'+sid), None)
                     response = (200, {'value': value}) if state.read_reply is None else state.read_reply
+                elif self.path.endswith('/page'):
+                    if body['expected_revisions'] is None:
+                        state.reads += 1
+                    if body['expected_revisions'] not in (None, state.snapshot['revisions']):
+                        response = (409, {'detail': {'reason': 'revision_conflict'}})
+                    else:
+                        domain, label = body['table'].split('.')
+                        start = body['after'] or 0
+                        rows = state.snapshot[domain][label][start:start+body['limit']]
+                        end = start + len(rows)
+                        response = (200, dict(revisions=state.snapshot['revisions'], rows=rows,
+                            next=end if end < len(state.snapshot[domain][label]) else None))
+                    if state.read_reply is not None:
+                        response = state.read_reply
+                elif self.path.endswith('/session-facts'):
+                    response = (200, dict(revisions=state.snapshot['revisions'], observation=state.snapshot['observation']))
                 elif self.path.endswith('/read'):
                     assert not body
                     state.reads += 1
                     response = (200, copy.deepcopy(state.snapshot)) if state.read_reply is None else state.read_reply
                 else:
-                    assert self.path.endswith(('/replace', '/commit'))
+                    if self.path.endswith('/patch'):
+                        proposed = copy.deepcopy(state.snapshot)
+                        proposed.pop('revisions')
+                        for change in body.pop('changes'):
+                            domain, label = change['table'].split('.')
+                            table = next(t for t in TABLES if (t.domain, t.label) == (domain, label))
+                            key = lambda row: tuple(row[k] for k in table.keys)
+                            deleted = {key(row) for row in change['deletes']}
+                            rows = [row for row in proposed[domain][label] if key(row) not in deleted]
+                            for row in change['puts']:
+                                index = next((i for i, old in enumerate(rows) if key(old) == key(row)), len(rows))
+                                if index == len(rows):
+                                    rows.append(row)
+                                else:
+                                    rows[index] = row
+                            proposed[domain][label] = rows
+                        body.pop('graph')
+                        body = {**body, **proposed}
+                    else:
+                        assert self.path.endswith(('/replace', '/commit'))
                     state.replaces += 1
                     if state.before_replace is not None:
                         state.before_replace(state, body)

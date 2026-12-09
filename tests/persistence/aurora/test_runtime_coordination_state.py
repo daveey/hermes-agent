@@ -332,7 +332,7 @@ def test_physical_owner_not_profile_label_and_no_legacy_session_api(cp, monkeypa
     original = cp.ctx.transport.request
     observed = []
     def request(method, path, **kwargs):
-        assert path in ('/v1/coordination/worker-graph/read', '/v1/coordination/worker-graph/replace')
+        assert path in ('/v1/coordination/worker-graph/page', '/v1/coordination/worker-graph/patch')
         body = kwargs['body']
         assert body['install_id'] == 'a'*32 and body['profile_home'] == '/fixture'
         assert 'profile_name' not in body and 'physical_owner' not in body
@@ -351,4 +351,5 @@ def test_physical_owner_not_profile_label_and_no_legacy_session_api(cp, monkeypa
     assert not r.retired_session('s')
     assert r.expiring_retirements(['s']) == set()
     assert not r.has_mutation_receipt('u', 's', 'r')
-    assert len(observed) == 16
+    assert observed.count('/v1/coordination/worker-graph/page') == 11 * len(helpers.TABLES)
+    assert observed.count('/v1/coordination/worker-graph/patch') == 5

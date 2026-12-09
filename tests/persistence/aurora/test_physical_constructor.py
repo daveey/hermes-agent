@@ -178,8 +178,10 @@ def test_worker_registration_cannot_mint_or_promote_public_runtime_epoch(tmp_pat
 
         def request(self, method, path, **kwargs):
             self.calls.append((method, path, copy.deepcopy(kwargs)))
-            assert path == '/v1/coordination/worker-graph/read'
-            return copy.deepcopy(self.snapshot)
+            assert path == '/v1/coordination/worker-graph/page'
+            domain, label = kwargs['body']['table'].split('.')
+            return dict(revisions=copy.deepcopy(self.snapshot['revisions']),
+                rows=copy.deepcopy(self.snapshot[domain][label]), next=None)
 
     wire = GraphWire()
     before = copy.deepcopy(wire.snapshot)
@@ -190,7 +192,7 @@ def test_worker_registration_cannot_mint_or_promote_public_runtime_epoch(tmp_pat
             store.worker_executions.register(epoch=2, execution_id='root', session_id='canonical-session',
                 generation=1, kind='kanban', adoption_secret='fixture-adoption-secret')
         assert wire.snapshot == before
-        assert len(wire.calls) == 1
+        assert len(wire.calls) == len(helpers.TABLES)
     finally:
         backend.close()
 

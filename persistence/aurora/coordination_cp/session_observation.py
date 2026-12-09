@@ -48,7 +48,7 @@ class ObservedGraph(GraphSnapshot):
     @classmethod
     def decode(cls, value: Any) -> ObservedGraph:
         graph = GraphSnapshot.decode({name: value[name] for name in DOMAINS})
-        return cls(**graph.wire(), observation=_observation(value['observation']))
+        return cls(**{name: getattr(graph, name) for name in DOMAINS}, observation=_observation(value['observation']))
 
     def wire(self) -> dict[str, Any]:
         return {**super().wire(), 'observation': _observation(self.observation)}

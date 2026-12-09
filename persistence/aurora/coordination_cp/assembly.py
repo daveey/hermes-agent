@@ -41,8 +41,8 @@ class PhysicalRepositories:
         self.context = Context(transport, scope, read_only, turn_leases=turn_leases,
                                coordination_owner=self.owner, usage_order=UsageOrder())
         client = CoordinationClient(transport, self.owner)
-        graph = GraphTransaction(client, read_only=read_only, preserve_epoch=True)
-        profile = ProfileTransaction(client, read_only=read_only, preserve_epoch=True)
+        graph = GraphTransaction(client, read_only=read_only, preserve_epoch=True, paginated=True)
+        profile = ProfileTransaction(client, read_only=read_only, preserve_epoch=True, paginated=True)
         self._graph, self._profile = graph, profile
         hosted = HostedGraphTransaction(client, read_only=read_only, preserve_epoch=True)
         placement = HostedPlacementTransaction(client, placement='profile', read_only=read_only)

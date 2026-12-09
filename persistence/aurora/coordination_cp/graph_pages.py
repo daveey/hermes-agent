@@ -1,0 +1,97 @@
+"""Revision-pinned bounded graph reads and original-row keyed mutation plans.
+
+Only the atomic delta is capped. Retained tables can exceed a legacy snapshot
+cap. A changed clock discards every page; uncertain publication never replays.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import time
+
+from ...core.errors import PermanentStoreError, StoreUnavailable
+from .._worker_graph_rows import DOMAINS, TABLES, bad, snapshots
+
+
+def tables(transaction):
+    if transaction.path == 'profile-graph':
+        from .profile_graph import EXTRA_TABLES
+        return (*TABLES, *EXTRA_TABLES)
+    return TABLES
+
+
+def kind(transaction):
+    return 'profile' if transaction.path == 'profile-graph' else 'worker'
+
+
+def read(transaction):
+    result = {name: {} for name in transaction.domains}
+    revisions = None
+    deadline = time.monotonic() + 120
+    for table in tables(transaction):
+        found, after = [], None
+        for _ in range(10000):
+            if time.monotonic() >= deadline:
+                raise StoreUnavailable('Aurora paginated graph read deadline exceeded')
+            page = transaction.client.call('worker-graph/page', graph=kind(transaction),
+                table=table.domain + '.' + table.label, after=after, expected_revisions=revisions, limit=256)
+            if time.monotonic() >= deadline:
+                raise StoreUnavailable('Aurora paginated graph read deadline exceeded')
+            if page.keys() != {'revisions', 'rows', 'next'}:
+                raise bad()
+            current = transaction._clocks(page['revisions'])
+            if revisions is not None and current != revisions:
+                raise bad()
+            revisions = current
+            rows = page['rows']
+            if not isinstance(rows, list) or len(rows) > 256:
+                raise bad()
+            found.extend(rows)
+            cursor = page['next']
+            if cursor is None:
+                break
+            if (not rows or type(cursor) not in (int, str) or type(cursor) is bool
+                    or after is not None and (type(cursor) is not type(after) or cursor <= after)):
+                raise bad()
+            after = cursor
+        else:
+            raise StoreUnavailable('Aurora paginated graph page budget exceeded')
+        result[table.domain][table.label] = found
+    if transaction.path == 'worker-graph/session-observation':
+        response = transaction.client.call('worker-graph/session-facts', expected_revisions=revisions)
+        if response.keys() != {'revisions', 'observation'} or transaction._clocks(response['revisions']) != revisions:
+            raise bad()
+        result['observation'] = response['observation']
+    return dict(revisions=revisions, **result)
+
+
+def changes(transaction, before, after):
+    # Validate every retained row and cross-table invariant without imposing the
+    # old aggregate write cap. Bound the mutation, not historical population.
+    snapshots({name: after[name] for name in DOMAINS}, bounded=False)
+    from .transaction import _constraints
+    _constraints(after)
+    if transaction.path == 'profile-graph':
+        from .profile_graph import _extra
+        _extra(after, bounded=False)
+    result = []
+    count = 0
+    for table in tables(transaction):
+        old_rows, new_rows = before[table.domain][table.label], after[table.domain][table.label]
+        key = lambda row: tuple(row[name] for name in table.keys)
+        old, new = {key(row): row for row in old_rows}, {key(row): row for row in new_rows}
+        if table.domain != 'ledger':
+            retained = [key(row) for row in old_rows if key(row) in new]
+            proposed = [key(row) for row in new_rows if key(row) in old]
+            # New ordered rows must be appended, never inserted before survivors.
+            expected = retained + [key(row) for row in new_rows if key(row) not in old]
+            if retained != proposed or [key(row) for row in new_rows] != expected:
+                raise PermanentStoreError('Aurora graph delta cannot reorder retained rows')
+        deleted = [{name: row[name] for name in table.keys} for k, row in old.items() if k not in new]
+        puts = [row for k, row in new.items() if k not in old or row != old[k]]
+        count += len(deleted) + len(puts)
+        if deleted or puts:
+            result.append(dict(table=table.domain + '.' + table.label, deletes=deleted, puts=copy.deepcopy(puts)))
+    if count > 10000 or len(json.dumps(result, ensure_ascii=True).encode()) > 8 * 1024 * 1024 - 4096:
+        raise PermanentStoreError('Aurora graph delta exceeds bounded mutation budget')
+    return result

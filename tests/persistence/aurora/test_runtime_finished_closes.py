@@ -88,9 +88,9 @@ def compare(cp):
     assert cp.runtime.forget_finished_viewer_closes(1) == expected
     assert raw(cp) == rows
     assert cp.reads == cp.replaces == 1
-    assert [path for path, _ in cp.requests] == [
-        '/v1/coordination/worker-graph/session-observation/read',
-        '/v1/coordination/worker-graph/session-observation/replace']
+    assert [path for path, _ in cp.requests] == (
+        ['/v1/coordination/worker-graph/page'] * len(helpers.TABLES) +
+        ['/v1/coordination/worker-graph/session-facts', '/v1/coordination/worker-graph/patch'])
     assert cp.snapshot['revisions'] == dict.fromkeys(helpers.DOMAINS, 1)
 
 
