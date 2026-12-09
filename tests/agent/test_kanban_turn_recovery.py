@@ -600,6 +600,9 @@ def test_worker_client_reports_the_owner_exit_and_reply(owner_worker, monkeypatc
 
         async def rpc(self, method, **params):
             submitted.append(method)
+            if method == "client.capabilities":
+                assert params == {"projection_changes": False}
+                return {}
             assert method == "kanban.run" and params["task_id"] == context["task_id"]
             return {"session_id": "s1", "receipt": {"status": "terminal", "admission_id": "a1"}}
 
@@ -618,7 +621,7 @@ def test_worker_client_reports_the_owner_exit_and_reply(owner_worker, monkeypatc
 
     assert kanban_worker_client.main() == KANBAN_RATE_LIMIT_EXIT_CODE
     out, err = capsys.readouterr()
-    assert submitted == ["kanban.run"]  # the client never re-enters the model itself
+    assert submitted == ["client.capabilities", "kanban.run"]  # one admission, no model re-entry
     assert "API call failed" in out
     assert f"{KANBAN_WORKER_EXIT_TRAILER}{KANBAN_RATE_LIMIT_EXIT_CODE}" in err
 
