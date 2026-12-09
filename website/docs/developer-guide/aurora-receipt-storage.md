@@ -18,7 +18,9 @@ Core expands this explicit versioned envelope before reducers and public binding
 reads. Old inline-string receipts and CP-expanded Track 2A receipts continue to
 work. Unversioned pointer-looking legacy objects are not reinterpreted. Frozen
 string bytes, route/lineage/identity fields, CAS revisions and original-cut tokens
-remain intact. Original-cell adoption writes use the same codec as graph writes.
+remain intact. Original-cell adoption preserves its saved inline-or-reference
+policy representation (the CP proposal allows only lineage/target changes),
+while expected-binding comparisons use a separately hydrated policy view.
 The immutable-object cache is handle-local, thread-safe and bounded to 32 MiB;
 it holds verified bytes, never mutable caller dictionaries.
 

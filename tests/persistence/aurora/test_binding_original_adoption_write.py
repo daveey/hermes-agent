@@ -23,6 +23,9 @@ from persistence.sqlite.authority._local import adopt_untracked_compression, bin
 from tests.persistence.aurora.test_binding_original_cells import tagged
 from tests.persistence.aurora.test_session_records_physical import row, COLUMNS
 from tests.persistence.aurora.worker_graph_helpers import empty
+from tests.persistence.aurora import worker_graph_helpers as snapshot_helpers
+
+owned_graph = snapshot_helpers.owned_graph
 
 _SQLITE=sqlite3.connect
 PATH='/v1/coordination/runtime/sessions/original-cells/adoption/transition/'
@@ -89,6 +92,10 @@ def cp(tmp_path,monkeypatch):
                 elif body['expected_revisions']!=state.revisions or body['expected_cut']!=digest(cut(state)):
                     status,payload=409,dict(detail=dict(reason='revision_conflict'))
                 else:
+                    saved=json.loads(state.receipts[0]['value'])
+                    candidate=json.loads(body['receipt_json'])
+                    assert candidate == dict(saved, lineage=candidate['lineage'],
+                        entry=dict(saved['entry'],session_id=candidate['entry']['session_id']))
                     state.receipts[0]['value']=body['receipt_json']
                     state.routing[0]['entry_json']=body['routing_json']
                     state.rows[0]['runtime_revision']+=1
@@ -163,6 +170,25 @@ def test_actual_public_write_matches_original_sqlite_atomic_transaction(cp):
     assert cp.requests[1][1]['expected_revisions']==dict(metadata=2,authority=3,ledger=4,workers=5)
     invoke(cp)
     assert cp.commits==1 and result(cp)==expected  # stale expected receipt is a no-op
+
+
+@pytest.mark.parametrize('referenced', [False, True])
+def test_snapshot_aware_adoption_preserves_saved_policy_representation(cp, owned_graph, referenced):
+    from persistence.aurora.coordination_cp.receipt_storage import ReceiptStorage
+    from persistence.aurora.coordination_cp.snapshots import Snapshots
+
+    codec = ReceiptStorage(Snapshots(owned_graph.remote.transport))
+    inline = receipt_of(cp.expected)
+    inline['policy'] = {'config_json': '{ "frozen": "🌊" }'}
+    cp.expected = binding_record(inline)
+    text = canonical(inline)
+    stored = codec.policy(text, write=True) if referenced else text
+    cp.receipts[0]['value'] = stored
+    cp.transaction.client.receipts = codec
+    invoke(cp)
+    assert cp.commits == 1
+    assert json.loads(cp.receipts[0]['value'])['policy'] == json.loads(stored)['policy']
+    assert cp.requests[1][1]['expected_cut'] != ''
 
 
 @pytest.mark.parametrize('field,value',[('chat_id','foreign'),('user_id','foreign'),('session_key',None),('user_id','')])

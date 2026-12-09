@@ -30,6 +30,8 @@ class AdmissionWire:
         if path.startswith(PATH):
             return self.transport.request(method, path, **kwargs)
         self.calls.append((method, path, copy.deepcopy(kwargs)))
+        if path.endswith('/runtime/latest'):
+            return dict(epoch=1, revision=1, instance_id='current')
         if method == 'PATCH':
             body = kwargs['body']
             self.row.update(status=body['status'], outcome=body['outcome'], result=body.get('result'))
@@ -93,6 +95,19 @@ def test_failed_object_publication_never_settles(runtime, monkeypatch):
     with pytest.raises(StoreUnavailable):
         repo.settle(epoch=1, admission_id='a', generation=2, outcome='completed', result=result())
     assert wire.calls == [] and wire.row['status'] == 'started'
+
+
+def test_lost_captured_resolution_ack_replays_terminal_record(runtime):
+    repo, wire, ctx, _ = runtime
+    wire.row['status'] = 'unknown'
+    wire.fail_publication = True
+    captured = CapturedResult(outcome='completed', result=result())
+    with pytest.raises(StoreUnavailable):
+        repo.resolve_unknown(epoch=1, admission_id='a', generation=2, captured=captured)
+    wire.fail_publication = False
+    replay = AuroraAdmissions(ctx).resolve_unknown(epoch=1, admission_id='a', generation=2, captured=captured)
+    assert replay.outcome == 'completed'
+    assert sum(method == 'PATCH' for method, _, _ in wire.calls) == 1
 
 
 def test_result_cap_is_prepublication_and_does_not_truncate(runtime, monkeypatch):

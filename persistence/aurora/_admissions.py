@@ -716,7 +716,9 @@ class AuroraAdmissions(UnsupportedRepository):
             raise _not_found("admission", admission_id)
         current = admission_record(raw)
         if current.status is AdmissionStatus.TERMINAL and current.generation == generation:
-            if current.outcome == "interrupted" or _parse_result(raw.get("result")) is not None:
+            stored_result = raw.get("result")
+            terminal_result = self._results.load(stored_result) if isinstance(stored_result, str) else stored_result
+            if current.outcome == "interrupted" or _parse_result(terminal_result) is not None:
                 self._check_epoch(epoch)
                 return current
         if current.status is not AdmissionStatus.UNKNOWN or current.generation != generation:

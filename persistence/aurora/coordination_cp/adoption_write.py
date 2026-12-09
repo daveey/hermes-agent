@@ -20,7 +20,7 @@ from .transaction import proven_conflict
 PATH = 'runtime/sessions/original-cells/adoption/transition'
 
 
-def prepare(value, session_id, expected):
+def prepare(value, session_id, expected, *, receipts=None):
     if (type(value) is not dict or value.keys() != {'revisions', 'original', 'cut'}
             or type(value['cut']) is not str or re.fullmatch('[0-9a-f]{64}', value['cut']) is None):
         raise bad()
@@ -33,7 +33,8 @@ def prepare(value, session_id, expected):
     raw = cut.original.receipts.get(POLICY_PREFIX + session_id)
     try:
         saved = json.loads(raw)
-        if binding_record(saved) != expected:
+        logical = saved if receipts is None else json.loads(receipts.policy(raw, write=False))
+        if binding_record(logical) != expected:
             return None
     except AuthorityRefusal:
         return None  # the original expected-binding comparison refuses no mutation
@@ -57,7 +58,7 @@ def adopt(transaction, *, epoch, session_id, expected):
         transaction.ensure_open(write=True)
         for attempt in range(4):
             observed = transaction.client.call(PATH + '/read', session_id=session_id, epoch=epoch)
-            proposal = prepare(observed, session_id, expected)
+            proposal = prepare(observed, session_id, expected, receipts=getattr(transaction.client, 'receipts', None))
             transaction.ensure_open(write=True)
             if proposal is None:
                 return

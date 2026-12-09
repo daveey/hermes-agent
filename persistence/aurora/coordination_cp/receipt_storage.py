@@ -119,12 +119,13 @@ class ReceiptStorage:
                 else self.rows(item, write=write) for key, item in value.items()}
 
     def request(self, path, body):
-        value = self.rows(body, write=True)
-        if isinstance(value, dict) and path.endswith('/adoption/transition/replace') and isinstance(value.get('receipt_json'), str):
-            value['receipt_json'] = self.policy(value['receipt_json'], write=True)
-        return value
+        return self.rows(body, write=True)
 
     def response(self, path, value):
+        # Adoption's server comparison permits ONLY lineage/target changes. Its
+        # raw original and replacement retain the same inline-or-hash policy.
+        if path.endswith('/adoption/transition/read'):
+            return value
         if path == 'runtime/bindings/receipt/read' and isinstance(value.get('value'), str):
             return dict(value, value=self.policy(value['value'], write=False))
         return self.rows(value, write=False)
