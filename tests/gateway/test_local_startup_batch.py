@@ -102,7 +102,7 @@ def test_pending_cuts_keep_selected_store_shadows_separate(monkeypatch):
     def persistence(name):
         def pending():
             calls.append(name)
-            return [SimpleNamespace(target_session_id=sid, admission_id=f'{name}-{sid}')
+            return [SimpleNamespace(target_session_id=sid, admission_id=f'{name}-{sid}', status='queued')
                     for sid in ('default-a', 'default-b', 'selected-a', 'selected-b')]
         return SimpleNamespace(admissions=SimpleNamespace(list_pending=pending))
 
