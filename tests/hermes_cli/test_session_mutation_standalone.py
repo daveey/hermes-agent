@@ -75,7 +75,8 @@ async def test_standalone_edit_refuses_while_a_gateway_owns_the_store(tmp_path, 
                 starting = await client.patch('/api/sessions/owned',
                                               json={'request_id': 'r1', 'expected_revision': 0, 'title': 'X'})
                 assert starting.status_code == 503, starting.text
-                assert starting.json()['detail'].startswith('owner_unavailable: starting: Exclusive maintenance refused')
+                assert starting.json()['detail'] == 'owner_unavailable: starting: Gateway is starting; retry in a moment.'
+                assert 'Drain and stop the gateway' not in starting.json()['detail']
                 assert 'gateway owner not reachable (starting)' in caplog.text
                 # An owner that reserves after discovery read absent still wins the offline reservation.
                 monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint',

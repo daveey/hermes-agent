@@ -662,12 +662,26 @@ async def recover_gateway_native_sessions(runner):
     await ensure_hosted_service(runner)
     from gateway.session_local_startup import recover_local_sessions_async
     from gateway.platforms.webhook_ingress import recover_webhook_finalizations
+    import time
     results = {}
     for authority in authorities:
+        t0 = time.monotonic()
         async with async_owner_scope(authority):
+            t_local = time.monotonic()
             await recover_local_sessions_async(authority, schedule=True)
+            local_s = time.monotonic() - t_local
+            t_webhook = time.monotonic()
             await recover_webhook_finalizations(authority)
+            webhook_s = time.monotonic() - t_webhook
+        t_native = time.monotonic()
         results.update(await recover_profile_native_sessions(runner, authority))
+        native_s = time.monotonic() - t_native
+        total_s = time.monotonic() - t0
+        log_fn = logger.warning if total_s >= 10.0 else logger.info
+        log_fn(
+            'Gateway startup recovery for %s finished in %.2fs (local=%.2fs, webhook=%.2fs, native=%.2fs)',
+            authority.profile_id, total_s, local_s, webhook_s, native_s,
+        )
     return results
 
 

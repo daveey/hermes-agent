@@ -104,7 +104,7 @@ async def test_standalone_mutation_falls_back_to_offline_without_an_owner(tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('state, reason_code', [('inaccessible', 'control_timeout'),
-                                               ('inaccessible', 'profile_mismatch'), ('starting', None)])
+                                               ('inaccessible', 'profile_mismatch')])
 async def test_an_owner_discovery_cannot_identify_is_not_owner_less(tmp_path, monkeypatch, state, reason_code):
     """#144141: over SSH ``serve --isolated`` discovery of a running gateway came back without an
     endpoint, and the offline reservation that owner wins answered a bare 409: pins and renames
@@ -132,6 +132,31 @@ async def test_an_owner_discovery_cannot_identify_is_not_owner_less(tmp_path, mo
     assert exc.value.status_code == 503
     assert exc.value.detail.startswith(f'owner_unavailable: {reason_code or state}: ')
     assert 'Drain and stop the gateway' in exc.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state, reason_code', [('starting', None), ('draining', 'update_paused')])
+async def test_starting_or_draining_owner_short_circuits_without_offline_fallback(tmp_path, monkeypatch, state, reason_code):
+    """When discovery already proves a gateway is starting or draining, return a clean retryable 503
+    directly instead of bouncing off exclusive_maintenance with a misleading 'Drain and stop' message."""
+    from hermes_cli import web_server_sessions
+    from hermes_cli.gateway_runtime import GatewayDiscovery
+
+    request = _standalone_request(monkeypatch, tmp_path)
+    monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint',
+                        lambda home, timeout=2.0: GatewayDiscovery(state, reason_code=reason_code))
+
+    def must_not_touch_offline(*args, **kwargs):
+        raise AssertionError('_mutate_offline_store must not run when owner is starting or draining')
+
+    monkeypatch.setattr(web_server_sessions, '_mutate_offline_store', must_not_touch_offline)
+    with pytest.raises(HTTPException) as exc:
+        await web_server_sessions._mutate_session_request(
+            request, None, 'session-7', request_id='req-7', expected_revision=0,
+            operation='sidebar', payload={'pinned': True})
+    assert exc.value.status_code == 503
+    assert exc.value.detail == f'owner_unavailable: {reason_code or state}: Gateway is {state}; retry in a moment.'
+    assert 'Drain and stop the gateway' not in exc.value.detail
 
 
 @pytest.mark.asyncio

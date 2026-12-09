@@ -239,6 +239,14 @@ async def _mutate_via_gateway_owner(profile, actor, params):
     discovery = await asyncio.to_thread(discover_gateway_endpoint, home, timeout=1.5)
     endpoint = discovery.endpoint
     if endpoint is None:
+        if discovery.state in ('starting', 'draining'):
+            known = ''.join(f', {value}' for value in (discovery.reason_code, discovery.detail) if value)
+            _log.warning('session write for %s: gateway owner not reachable (%s%s)', home, discovery.state, known)
+            reason = discovery.reason_code or discovery.state
+            raise HTTPException(
+                status_code=503,
+                detail=f'owner_unavailable: {reason}: Gateway is {discovery.state}; retry in a moment.',
+            )
         try:
             return await asyncio.to_thread(_mutate_offline_store, profile, actor, params)
         except HTTPException as exc:
