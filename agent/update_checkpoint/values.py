@@ -39,18 +39,29 @@ def decode(value: Any) -> Any:
         raise ValueError("invalid checkpoint value")
     tag, items = value[:2]
     if tag == "dict" and len(value) == 2:
+        if type(items) is not list or any(type(pair) is not list or len(pair) != 2 for pair in items):
+            raise ValueError("invalid checkpoint map body")
         result = {}
         for key, item in items:
             key = decode(key)
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise ValueError("unhashable checkpoint key") from exc
             if key in result:
                 raise ValueError("duplicate checkpoint key")
             result[key] = decode(item)
         return result
-    if tag in _RECORDS and len(value) == 2 and set(items) == {f.name for f in fields(_RECORDS[tag])}:
+    if tag in _RECORDS and len(value) == 2 and type(items) is dict and set(items) == {f.name for f in fields(_RECORDS[tag])}:
         return _RECORDS[tag](**{key: decode(item) for key, item in items.items()})
     factories = {"list": list, "tuple": tuple, "set": set, "frozenset": frozenset}
     if tag in factories and len(value) == 3 and value[2] is None:
-        return factories[tag](decode(item) for item in items)
+        if type(items) is not list:
+            raise ValueError("invalid checkpoint sequence body")
+        try:
+            return factories[tag](decode(item) for item in items)
+        except TypeError as exc:
+            raise ValueError("unhashable checkpoint set member") from exc
     if tag == "deque" and len(value) == 3 and (value[2] is None or type(value[2]) is int and value[2] >= 0):
         if type(items) is not list or value[2] is not None and len(items) > value[2]:
             raise ValueError("checkpoint deque would lose history")

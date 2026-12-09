@@ -80,6 +80,7 @@ class TurnFacadeMixin:
         from agent.interrupt_scope import track_in_interrupt_scope
         from agent.turn_facade_lease import admit_durable_turn_lease, carry_unadmitted_user_message
         from hermes_cli.observability.relay_shared_metrics import finish_task_run, start_task_run
+        from agent.update_checkpoint.cut import PostToolCheckpointReady
 
         effective_task_id = task_id or str(uuid.uuid4())
         session_id = str(getattr(self, "session_id", None) or "")
@@ -100,6 +101,7 @@ class TurnFacadeMixin:
         # the finally resets each one unconditionally.
         token = affinity_token = acct_token = None
         task_started = task_finished = turn_admitted = False
+        update_ready = False
         relay_outcome = "failed"
 
         try:
@@ -201,6 +203,9 @@ class TurnFacadeMixin:
                 task_finished = True
                 finish_task_run(**task_context, result=result)
             return result
+        except PostToolCheckpointReady:
+            update_ready = True
+            raise
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, InterruptedError)) or (
                 type(exc).__name__ == "CancelledError"
@@ -218,11 +223,11 @@ class TurnFacadeMixin:
             raise
         finally:
             try:
-                if relay_turn is not None:
+                if relay_turn is not None and not update_ready:
                     relay_runtime.SESSION_COORDINATOR.end_turn(relay_turn, outcome=relay_outcome)
             finally:
                 try:
-                    if relay_lease is not None:
+                    if relay_lease is not None and not update_ready:
                         relay_runtime.SESSION_COORDINATOR.release_conversation(relay_lease)
                 finally:
                     if lease is not None:
@@ -235,7 +240,7 @@ class TurnFacadeMixin:
                     with suppress(Exception):
                         self._reset_activity_labels_after_turn()
                     finish_turn_state_safe(
-                        turn_admitted, getattr(self, "session_id", None) or session_id, relay_outcome
+                        turn_admitted and not update_ready, getattr(self, "session_id", None) or session_id, relay_outcome
                     )
                     if getattr(self, "_relay_pending_turn_id", None) == relay_turn_id:
                         self._relay_pending_turn_id = None

@@ -18,6 +18,9 @@ def validate_loop(loop: dict[str, Any]) -> None:
         raise ValueError("invalid original request content")
     if loop["system_message"] is not None and type(loop["system_message"]) is not str:
         raise ValueError("invalid system message")
+    if any(loop[name] is not None and type(loop[name]) is not str for name in
+           ("_plugin_user_context", "_ext_prefetch_cache", "final_response", "_pending_verification_response")):
+        raise ValueError("invalid optional loop text")
     counters = ("max_compression_attempts", "api_call_count", "codex_ack_continuations", "length_continue_retries",
                 "restart_count", "_outer_error_count", "truncated_tool_call_retries", "compression_attempts")
     flags = ("_should_review_memory", "_preflight_compression_blocked", "interrupted", "failed",

@@ -186,6 +186,8 @@ def restore(agent: Any, payload: dict[str, Any], state_type: type) -> Any:
         raise ValueError("invalid meter clock")
     validate_loop(loop)
     names = validate_agent(saved, loop)
+    if budget.max_total != saved["max_iterations"]:
+        raise ValueError("inconsistent saved iteration budget")
     if not names <= set(agent.valid_tool_names):
         raise ValueError("saved tool implementation unavailable")
     messages = loop["messages"]

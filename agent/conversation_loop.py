@@ -1792,8 +1792,10 @@ def run_conversation(
     from agent.voice_turn_route import end_voice_turn_route
     from agent.final_admission.runtime import end_turn as end_final_admission
     from tools.vision_tools_history_budget import native_turn_images
+    from agent.update_checkpoint.cut import PostToolCheckpointReady
 
     result = None
+    update_ready = False
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
     agent._turn_user_intervened = False
     turn_tool_tally.reset(agent)
@@ -1818,10 +1820,14 @@ def run_conversation(
                 title_user_message=title_user_message,
                 prelude=prelude,
             )
+        except PostToolCheckpointReady:
+            update_ready = True
+            raise
         finally:
             from agent.context_pruning.runtime import finish_prune_turn
-            finish_prune_turn(agent)
-            end_final_admission(agent, result)
+            if not update_ready:
+                finish_prune_turn(agent)
+                end_final_admission(agent, result)
             end_voice_turn_route(agent)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).

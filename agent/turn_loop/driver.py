@@ -54,6 +54,9 @@ def drive_turn_loop(agent: Any, state: Any, *, prelude_action: str = "continue")
             if verdict.action == "break":
                 break
             if verdict.action == "continue":
+                if s.assistant_message.tool_calls:
+                    from agent.update_checkpoint.cut import checkpoint_after_tool
+                    checkpoint_after_tool(agent, s)
                 continue
         except Exception as exc:  # health: allow BLE001 -- original loop recovery boundary delegates classification and traceback logging to handle_outer_loop_error
             if loop._run_phase(loop.handle_outer_loop_error, agent, s, e=exc).action == "break":

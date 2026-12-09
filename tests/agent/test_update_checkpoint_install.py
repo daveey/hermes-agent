@@ -69,6 +69,40 @@ def test_closed_runtime_schema_covers_every_saved_cell():
     assert set(VALIDATORS) == set(AGENT_FIELDS)
 
 
+@pytest.mark.parametrize("field", ["_plugin_user_context", "_ext_prefetch_cache", "final_response", "_pending_verification_response"])
+@pytest.mark.parametrize("value", [42, {}, [], True])
+def test_optional_loop_text_never_installs_malformed_runtime(field, value):
+    source, state = fixture()
+    target, _ = fixture()
+    before = vars(target).copy()
+    payload = capture(source, state)
+    record = decode(payload["loop"])
+    record[field] = value
+    payload["loop"] = encode(record)
+    with pytest.raises(ValueError, match="invalid optional loop text"):
+        restore(target, payload, _LoopState)
+    assert all(vars(target)[key] is item for key, item in before.items())
+
+
+@pytest.mark.parametrize("wire", [["dict", ""], ["dict", {}], ["dict", [[1]]], ["dict", ["ab"]],
+                                  ["list", "", None], ["tuple", {}, None], ["set", "", None],
+                                  ["frozenset", {}, None], ["ToolCallSignature", []]])
+def test_tagged_container_requires_canonical_wire_body(wire):
+    with pytest.raises(ValueError):
+        decode(wire)
+
+
+def test_separate_budget_cell_cannot_expand_saved_iteration_limit():
+    source, state = fixture()
+    target, _ = fixture()
+    before = vars(target).copy()
+    payload = capture(source, state)
+    payload["budget"]["max_total"] = 999
+    with pytest.raises(ValueError, match="inconsistent saved iteration budget"):
+        restore(target, payload, _LoopState)
+    assert all(vars(target)[key] is item for key, item in before.items())
+
+
 @pytest.mark.parametrize("field", AGENT_FIELDS)
 def test_no_saved_runtime_cell_may_inherit_replacement_default(field):
     original, state = fixture()
