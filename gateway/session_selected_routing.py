@@ -6,6 +6,7 @@ source remains read-only evidence; no missing physical row is reconstructed.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
 import json
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -18,6 +19,40 @@ from persistence.core.errors import AuthorityRefusal
 
 def _refuse():
     raise AuthorityRefusal('owner_mismatch', field='selected_routing_assembly')
+
+
+@contextmanager
+def open_selected_routing(config):
+    """Explicit installed selection; observe existing custody, never provision it.
+
+    The runner owns this context until quiesced storage shutdown. Empty config
+    performs no source or physical-store I/O. An invalid selection fails closed.
+    """
+    spec = config.selected_routing
+    if spec == []:
+        yield None
+        return
+    if type(spec) is not list or not 0 < len(spec) <= 1000 or config.multiplex_profiles:
+        _refuse()
+    routes = []
+    for row in spec:
+        if type(row) is not dict or row.keys() != {'session_id', 'session_key', 'source_epoch'}:
+            _refuse()
+        routes.append(SelectedRoute(**row))
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.aurora._local import LocalCoordination
+    from hermes_constants import get_default_hermes_root
+    scope = profile_scope()
+    with ExitStack() as stack:
+        physical = open_persistence(scope, physical=True)
+        stack.callback(physical.close)
+        owner = Owner.existing(get_default_hermes_root(home=scope.profile_dir), scope)
+        source = LocalCoordination(scope.profile_dir, read_only=True)
+        stack.callback(source.close)
+        selection = SelectedRouting(persistence=physical, epoch=physical.runtime.current_epoch(),
+            source=source, owner=owner, routes=routes, routing_scope=str(config.sessions_dir.resolve()))
+        selection.load()
+        yield selection
 
 
 @dataclass(frozen=True)

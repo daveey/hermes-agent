@@ -1978,20 +1978,20 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             )
             return
         _step = GatewayShutdownMixin._quiet_step
-        # Close SQLite session DBs so --replace's new gateway does not hit 'database is locked'.
-        # ``_session_db`` may wrap the SessionDB it serves (``_db``): unwrap; ``session_store`` holds ``_db``.
+        # Close session DBs before replacement; unwrap an async facade first.
         _self_db = getattr(self, "_session_db", None)
         _self_db = getattr(_self_db, "_db", _self_db)
         store = getattr(self, "session_store", None)
         for _db in (_self_db, getattr(store, "_db", None)):
             if _db is not None and hasattr(_db, "close"):
                 _step("SessionDB close error", _db.close)
-        # Multiplexed session_store caches one SessionDB per profile; sweep the secondary WAL locks too.
         _sweep = getattr(store, "close_all_db_handles", None)
         if _sweep is not None:
             _step("SessionDB handle sweep error", _sweep)
-        # Same sweep for the runner's own per-profile session_search handles.
         _step("Runner SessionDB handle sweep error", lambda: GatewayRunner.close_all_session_db_handles(self))
+        selected_resources = getattr(self, '_selected_routing_resources', None)
+        if selected_resources is not None:
+            _step("Selected routing close error", selected_resources.close)
 
         def _close_shared() -> None:
             # Shared stores still held in the process-wide registry (tools, cron, mirror, the storage interface).

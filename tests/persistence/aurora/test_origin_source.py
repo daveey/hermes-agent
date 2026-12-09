@@ -129,6 +129,44 @@ def test_unqualified_source_never_gets_a_committed_fence(retained, damage):
     assert not r.local.read(lambda c: source.table_exists(c, source.TABLE), default=False)
 
 
+@pytest.mark.parametrize('derive', [False, True])
+def test_missing_target_derivation_is_explicit_and_epoch_fenced(retained, derive):
+    r = retained
+    r.local.write(lambda c: c.execute('DELETE FROM binding_targets'))
+    if not derive:
+        with pytest.raises(PersistenceError):
+            source.freeze(r.local, r.owner, r.sid, 7)
+        return
+    with pytest.raises(PersistenceError):
+        source.freeze(r.local, r.owner, r.sid, 6, derive_target=True)
+    assert r.local.read(lambda c: c.execute('SELECT count(*) FROM binding_targets').fetchone()[0], default=None) == 0
+    frozen = source.freeze(r.local, r.owner, r.sid, 7, derive_target=True)
+    target = frozen.rows()['targets'][0]
+    assert target['session_id'] == target['owner_id'] == r.sid
+    assert target['route'] == r.route and target['source'] == 'cli'
+    assert target['started_at'] == 1767225600.0
+    assert source.read(r.local, r.owner, r.sid, 7) == frozen
+
+
+@pytest.mark.parametrize('damage', ['none', 'identity', 'two_scoped'])
+def test_canonical_scope_preserves_both_source_rows(retained, damage):
+    r = retained
+    def setup(c):
+        doc = json.loads(r.raw)['entry']
+        if damage == 'identity': doc['origin']['user_id'] = 'foreign'
+        c.execute('INSERT INTO gateway_routing VALUES(?,?,?,2)', ('/scoped/sessions', r.route, json.dumps(doc)))
+        if damage == 'two_scoped':
+            c.execute('INSERT INTO gateway_routing VALUES(?,?,?,2)', ('/other/sessions', r.route, json.dumps(doc)))
+    r.local.write(setup)
+    if damage != 'none':
+        with pytest.raises(PersistenceError): freeze(r)
+        return
+    frozen = freeze(r)
+    assert frozen.rows()['routing'][0]['scope'] == '/scoped/sessions'
+    assert r.local.read(lambda c: c.execute('SELECT count(*) FROM gateway_routing').fetchone()[0], default=None) == 2
+    assert source.read(r.local, r.owner, r.sid, 7) == frozen
+
+
 def test_missing_trigger_is_not_trusted_export(retained):
     r = retained
     freeze(r)

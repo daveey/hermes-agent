@@ -20,7 +20,13 @@ Suggested mechanism (not the only permitted implementation):
    target and route plus present/absent history, legacy, retirement, close and
    route-fence markers under `LocalCoordination.write`'s SQLite `BEGIN IMMEDIATE`.
    Existing policy decoding and legacy ownership checks are reused. Missing
-   targets, conflicting shadows and non-singleton closures refuse.
+   targets refuse by default. Explicit `freeze(..., derive_target=True)` may
+   materialize a missing auxiliary target from the validated retained policy's
+   source and timezone-aware entry creation timestamp, using the same mapping as
+   `AuroraBindings.reserve`. This insertion, epoch check, complete capture and
+   fence commit share one SQLite transaction; any validation failure rolls back
+   the insertion. Existing targets/children are never repaired or overwritten.
+   This derives an auxiliary index only, never source originals or policy.
 2. An immutable source custody row and SQL triggers commit before any HTTP write.
    Those triggers fence existing DML writers on independent/preopened connections,
    including inserts into absent marker keys, re-keying, new children and REPLACE.
@@ -53,7 +59,11 @@ Suggested mechanism (not the only permitted implementation):
    grant; the existing FIFO/claimed-note/settlement fences remain mandatory.
 
 All three source/publication/cold boundaries share one conservative raw routing
-selector. Exactly one retained route is required for this initial path.
+selector. One canonical route is captured: a legacy unscoped row beside one
+scoped row chooses the scoped row only after their immutable normalized identity
+and security fields agree (display counters may differ). Both local source rows
+remain untouched and fenced. Multiple nonempty scopes or conflicting identity
+refuse. The canonical row alone is published; no destination scope is deleted.
 Relevant duplicate identity keys refuse instead of choosing Python's
 last duplicate or SQLite JSON1's first duplicate. Source SQL triggers inspect
 every top-level session identity, including duplicate fields, so preopened old writers
@@ -229,3 +239,31 @@ recovery. It must not replace the default authority or allocate a physical epoch
 The live origin canary and receipt import remain separate from this constructor.
 
     scripts/run_tests.sh tests/gateway/test_selected_routing_partition.py
+
+## Installed explicit selection (default off)
+
+`gateway.selected_routing` is an explicit list of already sealed and published
+origins, empty by default. The production SessionStore initializer supplies the
+selection before any load. For example (literal identifiers, not discovery):
+
+```yaml
+gateway:
+  selected_routing:
+    - session_id: existing-session-id
+      session_key: agent:main:local:dm:existing-session-id
+      source_epoch: 7
+```
+
+The assembler derives owner/home from the launch profile, reads the existing
+physical epoch without allocating it, opens the source read-only, and verifies
+both sealed provenance and existing physical routes. Invalid/unpublished selection
+fails startup rather than downgrading. Nonempty selection with multiplexing
+refuses until per-home selection is supported. Resources live until quiesced
+storage shutdown; partial acquisition is closed on failure. Removing the setting
+is not permission to remove source fences or reverse a transfer.
+
+The CP observation excludes only canonical independent card working sessions
+from continuation children, using the shared lineage policy. Unknown, compression,
+reset and other child edges remain refusal facts; no child is deleted or reparented.
+This capability release does not freeze/import live sources, configure selection,
+or replay an unknown execution. The parent reconciliation card owns activation.

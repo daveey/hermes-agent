@@ -8,6 +8,8 @@ No caller activates this helper; deploy coherent assembly before live use.
 from __future__ import annotations
 
 import json
+import math
+from datetime import datetime
 from dataclasses import dataclass
 from typing import Never
 
@@ -142,8 +144,7 @@ def _capture(conn, sid):
         if any(type(row['value']) is not str for row in receipts):
             refuse()
         routes = select_routes(conn.execute('SELECT * FROM gateway_routing ORDER BY scope,session_key'), sid, binding.route)
-        if len(routes) != 1:
-            refuse()
+        routes = _canonical_routes(routes)
         return dict(keys=keys, receipts=receipts, targets=targets, routing=routes)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
         raise AuthorityRefusal('storage_unavailable', field='retained_origin_custody') from exc
@@ -184,7 +185,44 @@ def _source_epoch(conn, epoch):
         refuse()
 
 
-def freeze(local, owner: Owner, session_id: str, epoch: int) -> FrozenClosure:
+def _canonical_routes(routes):
+    # The legacy unscoped index and the SessionStore-scoped index can both
+    # retain the same route. Keep the scoped row, without deleting either
+    # source row. Never choose between two independently scoped owners.
+    if len(routes) == 1:
+        return routes
+    scoped = [row for row in routes if row['scope']]
+    if len(routes) != 2 or len(scoped) != 1:
+        refuse()
+    from .origin_baseline import validate_routes
+    canonical = scoped[0]
+    legacy = next(row for row in routes if not row['scope'])
+    # Display counters may differ; immutable identity/security fields may not.
+    validate_routes([dict(legacy, scope=canonical['scope'])], [canonical])
+    return [canonical]
+
+
+def _derive_target(conn, sid):
+    # Explicit repair of an auxiliary index, using exactly the same fields as
+    # AuroraBindings.reserve. This is not a source-original session record.
+    if conn.execute('SELECT 1 FROM binding_targets WHERE session_id=? OR owner_id=? OR parent_session_id=?',
+            (sid, sid, sid)).fetchone():
+        return
+    row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + sid,)).fetchone()
+    try:
+        binding = binding_record(json.loads(row[0]))
+        started = datetime.fromisoformat(binding.entry['created_at'])
+        if started.tzinfo is None or not math.isfinite(started.timestamp()):
+            refuse()
+        conn.execute('INSERT INTO binding_targets(session_id,owner_id,source,route,started_at) VALUES(?,?,?,?,?)',
+            (sid, sid, binding.policy['source'], binding.route, started.timestamp()))
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+        raise AuthorityRefusal('storage_unavailable', field='retained_origin_target') from exc
+    # The complete capture below validates singleton lineage, canonical ID,
+    # policy, origin, aliases and markers before this transaction can commit.
+
+
+def freeze(local, owner: Owner, session_id: str, epoch: int, *, derive_target: bool = False) -> FrozenClosure:
     if owner.profile_home != str(local.home) or type(epoch) is not int or not 0 < epoch < 2**63:
         refuse()
     def write(conn):
@@ -194,6 +232,8 @@ def freeze(local, owner: Owner, session_id: str, epoch: int) -> FrozenClosure:
         if conn.execute(f'SELECT 1 FROM {TABLE} WHERE session_id=?', (session_id,)).fetchone():
             return _read(conn, owner, session_id, epoch)
         _source_epoch(conn, epoch)
+        if derive_target:
+            _derive_target(conn, session_id)
         rows = _capture(conn, session_id)
         conn.execute(f'INSERT INTO {TABLE} VALUES(?,?,?,?,?,?,?)', (session_id, owner.install_id,
             owner.profile_home, epoch, rows['targets'][0]['route'], _encode(rows['keys']), _encode(rows)))

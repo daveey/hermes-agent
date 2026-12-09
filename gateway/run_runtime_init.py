@@ -38,10 +38,15 @@ class GatewayRuntimeInitMixin:
         """Build the SessionStore (with process-registry reset guard), its async facade and the router."""
         from gateway.run import (AsyncSessionStore, DeliveryRouter, SessionStore)
         from terminal_backends.process_registry import process_registry
-        self.session_store = SessionStore(
-            self.config.sessions_dir, self.config,
-            has_active_processes_fn=lambda key: process_registry.has_active_for_session(
-                key))
+        from contextlib import ExitStack
+        from gateway.session_selected_routing import open_selected_routing
+        with ExitStack() as resources:
+            selection = resources.enter_context(open_selected_routing(self.config))
+            self.session_store = SessionStore(
+                self.config.sessions_dir, self.config,
+                has_active_processes_fn=lambda key: process_registry.has_active_for_session(key),
+                selected_routing=selection)
+            self._selected_routing_resources = resources.pop_all()
         # Loop-side boundary: sync helpers use ``session_store`` directly; async handlers await this facade.
         self._async_session_store = AsyncSessionStore(self.session_store)
         self.delivery_router = DeliveryRouter(self.config)
