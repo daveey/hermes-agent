@@ -184,10 +184,11 @@ def test_marker_failure_refuses_dispatch_without_leaking_reservation(monkeypatch
     assert ad.active_count() == 0
 
 
-@pytest.mark.parametrize("failure", ["persist", "executor", "submit"])
+@pytest.mark.parametrize("failure", ["persist", "executor", "lease", "submit"])
 def test_dispatch_failure_cleans_all_live_work(monkeypatch, failure):
     fence = backend_retirement.RetirementFence()
     monkeypatch.setattr(backend_retirement, "retirement", fence)
+    monkeypatch.setattr(ad, "_new_delegation_id", lambda: "deleg_unscheduled_fixture")
 
     def fail(*args):
         raise RuntimeError("fixture scheduling failure")
@@ -196,6 +197,9 @@ def test_dispatch_failure_cleans_all_live_work(monkeypatch, failure):
         monkeypatch.setattr(ad, "_persist_dispatch", fail)
     elif failure == "executor":
         monkeypatch.setattr(ad, "_get_executor", fail)
+    elif failure == "lease":
+        from approval import notify_lease
+        monkeypatch.setattr(notify_lease, "acquire", fail)
     else:
         from types import SimpleNamespace
         monkeypatch.setattr(ad, "_get_executor", lambda count: SimpleNamespace(submit=fail))
@@ -209,6 +213,38 @@ def test_dispatch_failure_cleans_all_live_work(monkeypatch, failure):
     assert markers() == {}
     assert fence.active_count() == 0
     assert ad.active_count() == 0
+    assert ad.get_durable_delegation("deleg_unscheduled_fixture") is None
+
+
+def test_worker_return_does_not_release_while_monitor_publishes(running_unit, monkeypatch):
+    uid, fence, release = running_unit
+    publishing, finish_publication = threading.Event(), threading.Event()
+    real_push = ad._push_completion_event
+
+    def blocked_push(*args):
+        publishing.set()
+        assert finish_publication.wait(10)
+        return real_push(*args)
+
+    monkeypatch.setattr(ad, "_push_completion_event", blocked_push)
+    with ad._records_lock:
+        ad._records[uid]["status"] = "stalling"
+    monitor = threading.Thread(target=ad._finish_expired_delegation, args=(uid,))
+    monitor.start()
+    try:
+        assert publishing.wait(10)
+        release.set()
+        ad._executor.shutdown(wait=True)
+        assert ad._records[uid]["status"] == "finalizing"
+        assert fence.active_count() == 1
+        assert markers()
+    finally:
+        finish_publication.set()
+        monitor.join(10)
+    assert not monitor.is_alive()
+    assert ad._records[uid]["status"] == "stalled"
+    assert fence.active_count() == 0
+    assert markers() == {}
 
 
 def test_missing_progress_sampler_still_has_a_stall_bound(running_unit):

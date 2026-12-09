@@ -794,6 +794,14 @@ def _batch_status(combined: dict[str, Any]) -> str:
     return "error" if child_results and all(r.get("status") != "completed" for r in child_results) else "completed"
 
 
+def _delete_unscheduled(delegation_id: str) -> None:
+    if remote := worker_ledger():
+        remote.unscheduled(delegation_id)
+    else:
+        with _DB_LOCK, _ledger() as store:
+            store.coordination.delete_unscheduled_delegation(delegation_id=delegation_id)
+
+
 def _dispatch(**kwargs) -> dict[str, Any]:
     from hermes_cli.backend_retirement import retirement
 
@@ -862,7 +870,10 @@ def _dispatch_admitted(
         with _records_lock:
             _records.pop(delegation_id, None)
         if record.get("_live_work") is not None:
-            record["_live_work"].release()
+            try:
+                _delete_unscheduled(delegation_id)
+            finally:
+                record["_live_work"].release()
         raise
     with _records_lock:
         record["_approval_lease"] = lease
@@ -896,7 +907,11 @@ def _dispatch_admitted(
                 if completed.cancelled():
                     _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
             finally:
-                work.release()
+                with _records_lock:
+                    record["_worker_done"] = True
+                    publishing = record.get("status") == "finalizing"
+                if not publishing:
+                    work.release()
 
         future.add_done_callback(worker_done)
     except Exception as exc:  # pragma: no cover — pool submit failure is rare
@@ -904,11 +919,7 @@ def _dispatch_admitted(
         lease.release()
         with _records_lock:
             _records.pop(delegation_id, None)
-        if remote := worker_ledger():
-            remote.unscheduled(delegation_id)
-        else:
-            with _DB_LOCK, _ledger() as store:
-                store.coordination.delete_unscheduled_delegation(delegation_id=delegation_id)
+        _delete_unscheduled(delegation_id)
         return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
     _ensure_stale_monitor()
     return {"status": "dispatched", "delegation_id": delegation_id}
@@ -1019,7 +1030,12 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
             # retained completed one would otherwise pin that turn's agent and history.
             _records[delegation_id].pop("_context", None)
             _records[delegation_id].pop("_finished_children", None)
+        worker_done = bool(record.get("_worker_done"))
         _prune_completed_locked()
+    # A losing runner may have returned while this finalizer was publishing.
+    # Its callback deferred release so the external census cannot go idle early.
+    if worker_done and (work := snapshot.get("_live_work")) is not None:
+        work.release()
 
 
 def completion_event(record: dict[str, Any], result: dict[str, Any], status: str) -> tuple[dict, dict, bool]:
