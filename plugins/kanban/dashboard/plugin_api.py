@@ -13,7 +13,6 @@ import asyncio
 import importlib
 import json
 import logging
-import os
 import re
 import sqlite3
 import time
@@ -389,7 +388,7 @@ async def get_board_endpoint(
     return await _read_board(
         tenant=tenant,
         include_archived=include_archived,
-        board=board or (None if os.environ.get("HERMES_KANBAN_DB") else kanban_db.get_current_board()),
+        board=board or kanban_db.get_current_board(),
         workflow_template_id=workflow_template_id,
         current_step_key=current_step_key,
     )

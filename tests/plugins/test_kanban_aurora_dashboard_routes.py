@@ -106,9 +106,6 @@ class _FakeAuroraClient:
             rows = [c for c in rows if (c.get("tenant") or c.get("lane")) == tenant]
         return rows[offset : offset + limit]
 
-    def list_board_cards(self) -> list[dict[str, Any]]:
-        return self.list_cards(include_terminal=True, limit=500)
-
     def list_lanes(self) -> list[dict[str, Any]]:
         return [
             {"name": "default", "target_share_pct": 50, "paused": False, "require_human_approval": False, "running": 1, "ready": 0, "blocked": 0},

@@ -49,8 +49,6 @@
         "gateway.status",
         "hermes_cli.auth_oauth_pkce_plugin",
         "hermes_cli.config",
-        "hermes_cli.aurora_kanban:get_board_snapshot",
-        "hermes_cli.aurora_kanban:AuroraKanbanError",
         "hermes_cli.plugin_events",
         "hermes_cli.plugin_provider_requests",
         "hermes_cli.plugin_runtime:interactive_launch_env",
