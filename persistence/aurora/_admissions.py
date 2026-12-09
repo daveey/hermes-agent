@@ -924,22 +924,41 @@ class AuroraAdmissions(UnsupportedRepository):
         return out
 
     def unfinalized_webhook_admissions(self) -> list[str]:
+        from ..conversation.sessions import SessionQuery, SessionWindow
         from ._sessions import AuroraSessions
 
         sessions = AuroraSessions(self._ctx)
+        entries = sessions.list_sessions(
+            SessionQuery(
+                sources=("webhook",),
+                include_archived=True,
+                include_hidden=True,
+                include_pinned=True,
+                include_children=True,
+                include_subagents=True,
+            ),
+            SessionWindow(limit=None),
+        )
+        open_webhook_ids = [
+            str(entry.session.session_id)
+            for entry in entries
+            if entry.session.source == "webhook" and entry.session.ended_at is None
+        ]
+        if not open_webhook_ids:
+            return []
         result: list[str] = []
-        for raw in self._list_runtime_raw(statuses=("terminal",)):
-            rec = admission_record(raw)
-            if rec.generation is None or rec.generation <= 0:
-                continue
-            native = rec.payload.get("native_text_v1")
-            if not isinstance(native, Mapping) or native.get("automation"):
-                continue
-            source = native.get("source")
-            if not isinstance(source, Mapping) or source.get("platform") != "webhook":
-                continue
-            row = sessions.get(SessionId(rec.target_session_id))
-            if row is not None and row.source == "webhook" and row.ended_at is None:
+        for sid in open_webhook_ids:
+            for rec in self.list(session_id=sid, pending_only=False):
+                if rec.status is not AdmissionStatus.TERMINAL:
+                    continue
+                if rec.generation is None or rec.generation <= 0:
+                    continue
+                native = rec.payload.get("native_text_v1")
+                if not isinstance(native, Mapping) or native.get("automation"):
+                    continue
+                source = native.get("source")
+                if not isinstance(source, Mapping) or source.get("platform") != "webhook":
+                    continue
                 result.append(rec.admission_id)
         return result
 
