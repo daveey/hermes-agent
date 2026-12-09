@@ -117,3 +117,28 @@ substitute a physical handle into the global initializer: it would allocate an
 epoch and recover the entire owner home.
 
     scripts/run_tests.sh tests/persistence/aurora/test_selected_runtime_assembly.py
+
+## Warm retained reads are not cold preparation
+
+For an already mounted retained origin, `bindings.retained_origin_view` reads one
+fresh physical cut and validates the same closure digest, owner, epoch, runtime
+identity, singleton target/routes and topology. Its `RetainedOriginView` contains
+only binding and policy, never a claim guard. Started/unknown admissions and live
+leases do not prevent a viewer from observing that existing session. Read failure
+does not use a cached target, exact-original fallback, or republish live state.
+
+`transcript_target` and trusted producer delivery use that warm verdict only when
+the existing live entry is explicitly retained. They recheck the live principal,
+route, frozen policy, adapter and both routing/conversation store identities.
+A producer may queue behind live work; this is not permission to claim it.
+Cold restoration and every FIFO head still use the original cold verdict and
+the common CP claim's graph/runtime/head/lease fences. Unknown work stays unknown
+and is never replayed. Warm reads never replace the next claim's guard.
+
+This does not solve mutable routing versus the immutable import digest or select
+physical origins beside rollback. Those obligations and the activation gate above
+remain unchanged.
+
+    scripts/run_tests.sh tests/persistence/aurora/test_origin_warm_view.py \
+      tests/persistence/aurora/test_origin_restore.py \
+      tests/persistence/aurora/test_origin_gateway_restore.py

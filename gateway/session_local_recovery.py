@@ -297,6 +297,16 @@ def restore_local_session(authority, sid):
     return publish_local_session(authority, sid, prepared)
 
 
+def restore_for_delivery(authority, sid):
+    """A producer may queue behind live retained work, but never cold-mount unknown work."""
+    live = authority.sessions.get(sid)
+    if live is not None and getattr(live, 'retained_origin', False):
+        from gateway.session_retained_origin import warm_target
+        warm_target(authority, sid)
+        return SessionRef(authority.profile_id, sid)
+    return restore_local_session(authority, sid)
+
+
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
     """Publish on the owner loop. Startup supplies a locked, read-only route proof."""
     from gateway.session_authority import LiveSession
@@ -383,6 +393,9 @@ def transcript_target(authority, ref):
     """The current physical transcript of logical *ref* (a local receipt's entry, else the tip)."""
     live = authority.sessions[ref.session_id]
     if live.source is not None and live.source.platform == Platform.LOCAL:
+        if getattr(live, 'retained_origin', False):
+            from gateway.session_retained_origin import warm_target
+            return warm_target(authority, ref.session_id)
         restore_local_session(authority, ref.session_id)
         return authority_persistence(authority).bindings.receipt(ref.session_id).current_target
     return authority.physical_target(ref)

@@ -329,6 +329,14 @@ class CPBindings(BindingSessions):
             raise AuthorityRefusal('storage_unavailable')
         return read(self._ctx, session_id, epoch=epoch)
 
+    def retained_origin_view(self, session_id: SessionId, *, epoch: int):
+        """Fresh identity-only read for an already mounted retained origin; never a cold fallback."""
+        from .origin_restore import read_view
+        self._transaction.ensure_open()
+        if self._ctx is None:
+            raise AuthorityRefusal('storage_unavailable')
+        return read_view(self._ctx, session_id, epoch=epoch)
+
     def receipt(self, session_id: SessionId) -> SessionBinding:
         if self._ctx is not None:
             self._transaction.ensure_open()

@@ -27,6 +27,13 @@ class RetainedOrigin:
     observation: origin_observation.OriginObservation
 
 
+@dataclass(frozen=True)
+class RetainedOriginView:
+    """Read-only identity of an already mounted origin, deliberately without a claim guard."""
+    binding: SessionBinding
+    policy: object
+
+
 def refuse(reason='storage_unavailable'):
     raise AuthorityRefusal(reason, field='retained_origin_restore')
 
@@ -81,12 +88,11 @@ def _closure(cut, owner, sid):
     return binding
 
 
-def validate(cut, owner, session_id, *, epoch):
-    """Pure cold-preparation verdict over one cut; no reread or mutation.
+def validate_view(cut, owner, session_id, *, epoch):
+    """Validate fresh provenance/topology for a warm read, never execution eligibility.
 
-    Only singleton, unleased, unambiguous queued/idle origins qualify. In-flight
-    execution is not reconstructed by cold preparation. Expired leases are judged
-    against the server's own snapshot timestamp, not the worker's wall clock.
+    A running or unknown admission does not hide its transcript from its existing
+    viewers. Cold mounting and every new claim still require ``validate`` below.
     """
     try:
         if type(epoch) is not int or not 0 < epoch < 2**63:
@@ -113,6 +119,23 @@ def validate(cut, owner, session_id, *, epoch):
                 or record.end_reason == 'compression' or record.end_reason in BOUNDARY_END_REASONS or facts['children']
                 or facts['conversation_id'] != session_id):
             refuse()
+        from gateway.session_policy import restore_policy
+        return RetainedOriginView(binding, restore_policy(binding.policy))
+    except AuthorityRefusal:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as exc:
+        raise AuthorityRefusal('storage_unavailable', field='retained_origin_restore') from exc
+
+
+def validate(cut, owner, session_id, *, epoch):
+    """Pure cold/preclaim verdict; started/unknown work is never reconstructed.
+
+    Expired leases are judged against the server's snapshot, not a worker clock.
+    Every claim needs a fresh observation and the common CP transaction's fences.
+    """
+    view = validate_view(cut, owner, session_id, epoch=epoch)
+    try:
+        facts = cut.facts
         if any(row['status'] == 'unknown' for row in facts['admissions']):
             refuse('unknown_execution')
         if any(row['status'] != 'queued' for row in facts['admissions']):
@@ -131,8 +154,7 @@ def validate(cut, owner, session_id, *, epoch):
             refuse('admission_conflict')
         if any(row['session_id'] == session_id for row in workers['handoffs']):
             refuse()
-        from gateway.session_policy import restore_policy
-        return RetainedOrigin(binding, restore_policy(binding.policy), cut)
+        return RetainedOrigin(view.binding, view.policy, cut)
     except AuthorityRefusal:
         raise
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as exc:
@@ -143,3 +165,9 @@ def read(ctx, session_id, *, epoch):
     """Explicit fresh cold preparation; never selected as an exception fallback."""
     cut = origin_observation.read(ctx, session_id)
     return validate(cut, ctx.coordination_owner, session_id, epoch=epoch)
+
+
+def read_view(ctx, session_id, *, epoch):
+    """One fresh, read-only cut; no retry, cached fallback, publication or guard."""
+    cut = origin_observation.read(ctx, session_id)
+    return validate_view(cut, ctx.coordination_owner, session_id, epoch=epoch)

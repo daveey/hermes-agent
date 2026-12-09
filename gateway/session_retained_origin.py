@@ -48,6 +48,31 @@ def restore_if_selected(authority, sid):
     publish_local_session(authority, sid, prepared)
     return True
 
+def warm_target(authority, sid):
+    """Read a live retained target without cold mounting or publishing a future claim guard."""
+    live = authority.sessions[sid]
+    if not live.retained_origin:
+        raise AuthorityRefusal('owner_mismatch', field='retained_origin_view')
+    store = authority_persistence(authority)
+    view = store.bindings.retained_origin_view(sid, epoch=authority.epoch)
+    binding = view.binding
+    from gateway.session_local_recovery import local_adapter, local_source
+    source = local_source(authority, sid, binding.principal_id)
+    sessions = authority.runner.session_store
+    route = sessions._generate_session_key(source)
+    adapter = local_adapter(authority)
+    if (binding.session_id != sid or binding.current_target != sid
+            or binding.route != route or live.route != route
+            or live.source.to_dict() != source.to_dict()
+            or not adapter.authorize_source(live.source)
+            or adapter.policies.get(source.chat_id) != view.policy):
+        raise AuthorityRefusal('owner_mismatch', field='retained_origin_view')
+    for handle in (sessions._persistence_for_key(route), sessions._routing_persistence):
+        if handle is None or not store.serves_same_store(handle):
+            raise AuthorityRefusal('owner_mismatch', field='retained_origin_assembly')
+    return binding.current_target
+
+
 def require_note_head(live, first):
     """Retained origins support deterministic always-note producers, never a typed turn.
 

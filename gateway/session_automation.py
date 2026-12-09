@@ -636,8 +636,8 @@ def _local_automation_owner(authority, adapter, event, entry):
                 or authority.runner._adapter_for_source(found[1].source) is not adapter):
             raise AuthorityRefusal('permission_denied')
         return found
-    from gateway.session_local_recovery import restore_local_session
-    ref = restore_local_session(authority, event.source.chat_id)
+    from gateway.session_local_recovery import restore_for_delivery
+    ref = restore_for_delivery(authority, event.source.chat_id)
     live = authority.sessions[ref.session_id]
     if (live.source is not event.source or not adapter.authorize_source(event.source)
             or authority.runner._adapter_for_source(live.source) is not adapter):
