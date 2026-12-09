@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from tools.skills_tool_setup import SkillReadinessStatus
+from tools.skill_run_telemetry import record_skill_loaded
 
 logger = logging.getLogger("tools.skills_tool")
 
@@ -97,6 +98,7 @@ def _serve_skill_file(
         return _fail(f"Failed to read '{file_path}': {exc}")
     if mark_read:
         _mark_background_review_read(target)
+    record_skill_loaded(label, skill_root)
     return _json({
         "success": True, "name": label, "file": file_path, "content": content,
         "file_type": target.suffix})
@@ -154,6 +156,7 @@ def _serve_plugin_skill(
     rendered_content = content if not preprocess else _preprocess_skill(
         content, skill_md.parent, session_id, "Could not preprocess plugin skill %s:%s",
         namespace, bare)
+    record_skill_loaded(qualified_name, skill_md.parent)
     return _json({
         "success": True, "name": qualified_name, "content": banner + rendered_content,
         "description": _truncate_description(str(parsed_frontmatter.get("description", ""))),

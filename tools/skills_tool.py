@@ -27,6 +27,7 @@ from tools.skills_tool_plugin import (
     _serve_plugin_skill, _serve_skill_file, _truncate_description)
 from tools.skills_tool_dedup import dedup_skill_view, reset_skill_view_dedup
 from tools.skill_provenance import is_background_review
+from tools.skill_run_telemetry import record_skill_loaded
 
 logger = logging.getLogger(__name__)
 
@@ -776,6 +777,7 @@ def skill_view(
             result["compatibility"] = frontmatter["compatibility"]
         if isinstance(metadata, dict):
             result["metadata"] = metadata
+        record_skill_loaded(str(skill_name), skill_dir or skill_md)
         return _json(result)
     except Exception as e:
         return tool_error(str(e), success=False)

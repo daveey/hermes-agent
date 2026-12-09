@@ -32,6 +32,7 @@ from typing import Any, Iterable, Optional
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_db_project_link import project_from_source_task
 from tools.toolsets import get_toolset_names
+from tools.skill_run_fields import held_out_for_card as _held_out_for_card, preserve_capture
 from utils import unlink_files_older_than
 
 _log = logging.getLogger(__name__)
@@ -1805,17 +1806,15 @@ def _end_run(
     conn: sqlite3.Connection, task_id: str, *, outcome: str, summary: Optional[str] = None,
     error: Optional[str] = None, metadata: Optional[dict] = None, status: Optional[str] = None,
 ) -> Optional[int]:
-    """Close the active run (``status`` defaults to ``outcome``) and clear
-    ``current_run_id``; None when no run was active (never-claimed task).
+    """Close the active run and clear ``current_run_id``; None when no run was active.
 
-    ``worker_pid`` / ``worker_started_at`` / ``claim_lock`` stay on the closed
-    row: they are the only evidence left of the OS process once the task row
-    is wiped, and :func:`kanban_db_dispatch.reap_terminal_workers` needs them
-    to end a worker that survived its own terminal transition."""
+    Retain worker_pid/worker_started_at/claim_lock: reap_terminal_workers needs
+    this OS identity after the task row is wiped to end surviving workers."""
     now = int(time.time())
     run_id = _current_run_id(conn, task_id)
     if run_id is None:
         return None
+    metadata = preserve_capture(_json_dict(conn.execute("SELECT metadata FROM task_runs WHERE id=?", (run_id,)).fetchone()[0]), metadata)
     conn.execute(
         """
         UPDATE task_runs
@@ -1913,7 +1912,7 @@ def _synthesize_ended_run(
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            task_id, profile, step_key, outcome, outcome, summary, error, _json_or_null(metadata),
+            task_id, profile, step_key, outcome, outcome, summary, error, _json_or_null({**(metadata or {}), "held_out": _held_out_for_card(task_id)}),
             now, now,
         ),
     )
@@ -2098,12 +2097,13 @@ def _claim_and_open_run(
         INSERT INTO task_runs (
             task_id, profile, step_key, status,
             claim_lock, claim_expires, max_runtime_seconds,
-            started_at
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            started_at, metadata
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
         """,
         (
             task_id, trow["assignee"] if trow else None, trow["current_step_key"] if trow else None,
             lock, expires, trow["max_runtime_seconds"] if trow else None, now,
+            json.dumps({"skills_used": [], "held_out": _held_out_for_card(task_id)}),
         ),
     )
     run_id = run_cur.lastrowid
@@ -3039,7 +3039,7 @@ def edit_task(
                 changed_fields.append("metadata")
             run = conn.execute(
             """
-            SELECT id FROM task_runs
+            SELECT id, metadata FROM task_runs
              WHERE task_id = ?
                AND outcome = 'completed'
              ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC
@@ -3057,7 +3057,7 @@ def edit_task(
                 if metadata is not None:
                     conn.execute(
                         "UPDATE task_runs SET metadata = ? WHERE id = ?",
-                        (json.dumps(metadata, ensure_ascii=False), run_id),
+                        (json.dumps(preserve_capture(_json_dict(run["metadata"]), metadata), ensure_ascii=False), run_id),
                     )
             _append_event(
                 conn, task_id, "edited",
