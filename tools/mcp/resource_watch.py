@@ -64,16 +64,17 @@ class ResourceWatch:
                 self._bytes -= entry.size
 
     async def read(self, uri: str):
-        self._touch(uri)
         entry = self._cache.pop(uri, None)
         if entry is not None:
             self._bytes -= entry.size
             if entry.expires > self._clock():
                 self._cache[uri] = entry
                 self._bytes += entry.size
+                self._touch(uri)
                 return entry.result
         generation = self._generation
         result = await self.session.read_resource(uri)
+        self._touch(uri)
         if not self._closed and generation == self._generation:
             self._store(uri, result)
         return result

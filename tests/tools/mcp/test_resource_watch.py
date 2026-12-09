@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from mcp import types
+from mcp import MCPError, types
 
 from tools.mcp.resource_watch import ResourceWatch, resource_watch
 
@@ -165,6 +165,56 @@ async def test_burst_debounce_and_eight_uri_lru_rotation(monkeypatch):
     assert session.calls[-2:] == [("unsubscribe", "13"), ("subscribe", "new")]
     assert session.remote == {"12", "14", "15", "16", "17", "18", "19", "new"}
     await watch.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slots", [0, 8])
+async def test_failed_read_preserves_watch_admission(monkeypatch, slots):
+    debounce = Debounce(monkeypatch)
+    session = Session(result(ttl=60_000))
+    watch = ResourceWatch(session, asyncio.Lock(), can_subscribe=True)
+    error = MCPError(-32002, "Resource not found")
+    try:
+        for i in range(slots):
+            await watch.read(str(i))
+        await debounce.fire(watch)
+        hot = list(watch._hot)
+        active = watch._active.copy()
+        remote = session.remote.copy()
+        session.calls.clear()
+        subscribe = session.subscribe_resource
+
+        async def reject_missing(uri):
+            if uri == "missing":
+                session.calls.append(("subscribe", uri))
+                raise error
+            await subscribe(uri)
+
+        session.subscribe_resource = AsyncMock(side_effect=reject_missing)
+        session.read_resource.side_effect = error
+        with pytest.raises(MCPError, match="Resource not found"):
+            await watch.read("missing")
+        session.read_resource.assert_awaited_with("missing")
+        await debounce.fire(watch)
+        assert list(watch._hot) == hot
+        assert watch._active == active
+        assert session.remote == remote
+        assert session.calls == []
+        session.subscribe_resource.assert_not_awaited()
+        assert not watch._halted
+        assert watch._timer is None
+        assert watch._task is None
+
+        # A later valid read must still be admitted without reconnecting.
+        session.read_resource.side_effect = None
+        await watch.read("valid")
+        await debounce.fire(watch)
+        session.subscribe_resource.assert_awaited_once_with("valid")
+        assert "valid" in session.remote
+        assert len(session.remote) == min(slots + 1, 8)
+        assert not watch._halted
+    finally:
+        await watch.close()
 
 
 @pytest.mark.asyncio
