@@ -539,6 +539,10 @@ def harness_toolsets(profile: str, enabled: Optional[list[str]], config: dict, p
     """
     if profile != "frontier_minimal":
         return enabled
+    # Minimal coaching need not remove stock capabilities: worker schema deferral
+    # already bounds the prefix while preserving full discovery and dispatch.
+    if (config.get("agent") or {}).get("harness_preserve_toolsets") is True:
+        return enabled
     selected = list(enabled) if enabled is not None else sorted(_get_platform_tools(config, platform or "cli"))
     if any(name in {"all", "*"} for name in selected):
         selected = [name for name in selected if name not in {"all", "*"}] + sorted(get_all_toolsets())

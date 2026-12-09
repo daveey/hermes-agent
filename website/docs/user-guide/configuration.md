@@ -2331,6 +2331,13 @@ never gain terminal access. Standard mode's toolsets are unchanged. Switching
 to another session on a reused agent adopts that session's frozen profile and
 reconciles the tool surface at the session boundary.
 
+To use minimal coaching without removing configured stock capabilities, set
+`agent.harness_preserve_toolsets: true` alongside `harness_profile: frontier_minimal`.
+This opt-in leaves the original explicit or implicit toolset selection intact,
+including file tools and skills. Tool-search deferral, explicit disables, platform
+availability and permissions still apply. The default is `false`, retaining the
+slim preset above. Apply these settings to new sessions, not an active prefix.
+
 Local session `model_config` records the resolved `harness_profile`,
 `system_prompt_tokens` and `tool_schema_tokens`. These counts cover the complete
 assembled system prompt (including trusted context) and tool schemas, not the

@@ -155,8 +155,8 @@ DEFAULT_CONFIG = {
         # "auto" = gpt/codex/grok/deepseek/kimi/qwen/glm/minimax/mimo/mistral;
         # true/false = force, or a list of model substrings. Frozen per session.
         "execution_guidance": "auto",
-        # Prompt-only profile; auto minimizes frontier coaching, not trusted context or permissions.
         "harness_profile": "standard",  # standard | frontier_minimal | auto
+        "harness_preserve_toolsets": False,  # minimal coaching without slimming configured toolsets
         # When the model narrates an action ("I'll go check the logs...") but emits no tool call,
         # inject a "continue now, execute the tools" nudge and loop (max 2 nudges/turn). Corrective
         # sibling of tool_use_enforcement. "auto" = codex_responses api_mode only; true = all

@@ -46,6 +46,46 @@ def test_standard_selection_unchanged(enabled):
     assert toolsets.harness_toolsets("standard", enabled, {}, "cli") is enabled
 
 
+@pytest.mark.parametrize("enabled", [None, [], ["safe"], ["file"], ["coding", "skills", "kanban", "mcp-acme"]])
+def test_minimal_coaching_can_preserve_configured_toolsets(enabled):
+    config = {"agent": {"harness_preserve_toolsets": True}}
+    assert toolsets.harness_toolsets("frontier_minimal", enabled, config, "cli") is enabled
+
+
+@pytest.mark.parametrize("value", [False, None, "true", "false", 1])
+def test_preserving_toolsets_requires_explicit_boolean(value):
+    config = {"agent": {"harness_preserve_toolsets": value}}
+    assert toolsets.harness_toolsets("frontier_minimal", ["coding"], config, "cli") == ["frontier_minimal"]
+
+
+def test_real_minimal_agent_preserves_files_skills_and_lifecycle_on_refresh(tmp_path, monkeypatch):
+    from agent.system_prompt import build_system_prompt_parts
+    from agent.tool_snapshot import refresh_agent_mcp_tools
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "agent:\n  harness_profile: frontier_minimal\n  harness_preserve_toolsets: true\n"
+        "  environment_probe: false\ntools:\n  tool_search:\n    enabled: false\n")
+    agent = AIAgent(
+        model="gpt-6.1-sol", api_key="test-key", provider="openrouter", base_url="https://example.invalid/v1",
+        enabled_toolsets=["coding", "skills", "kanban", "terminal"], quiet_mode=True,
+        skip_memory=True, skip_context_files=True,
+    )
+    try:
+        expected = {"terminal", "read_file", "patch", "process_manage", "skill_view", "skills_list", "kanban_complete"}
+        assert expected <= agent.valid_tool_names
+        assert build_system_prompt_parts(agent)["stable"].startswith(_MINIMAL_HARNESS_MARKER)
+        before = set(agent.valid_tool_names)
+        refresh_agent_mcp_tools(agent, preserve_prefix=True)
+        assert agent.valid_tool_names == before
+        selected = toolsets.harness_toolsets("frontier_minimal", ["coding", "skills", "kanban"],
+                                             {"agent": {"harness_preserve_toolsets": True}}, "cli")
+        assert not toolsets._select_tool_names(selected, ["file", "kanban"], True) & {
+            "read_file", "patch", "kanban_complete"}
+    finally:
+        agent.close()
+
+
 @pytest.mark.parametrize("enabled", [["coding"], ["hermes-cli"], ["terminal", "file", "web"]])
 def test_minimal_stock_surface_preserves_explicit_extensions(enabled, monkeypatch):
     monkeypatch.setitem(toolsets.TOOLSETS, "control_plane_test", toolsets._ts("Control plane", ["cp_test"]))
