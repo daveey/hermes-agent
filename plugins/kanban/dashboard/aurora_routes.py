@@ -148,6 +148,8 @@ def translate_board(
     current_step_key: Optional[str] = None,
     done_limit: int = 80,
     done_total: Optional[int] = None,
+    tenants: Sequence[str] = (),
+    assignees: Sequence[str] = (),
     now_s: Optional[int] = None,
 ) -> dict[str, Any]:
     now = int(time.time()) if now_s is None else int(now_s)
@@ -155,8 +157,8 @@ def translate_board(
     if include_archived:
         columns["archived"] = []
 
-    tenants_set: set[str] = set()
-    assignees_set: set[str] = set(kanban_db.list_profiles_on_disk())
+    tenants_set: set[str] = set(tenants)
+    assignees_set: set[str] = set(assignees) | set(kanban_db.list_profiles_on_disk())
     board_norm = (board or "default").strip() or "default"
     seen_ids: set[str] = set()
 
@@ -285,6 +287,7 @@ def try_get_board(
         # Cache the rendered response, not the multi-megabyte raw inventory.
         # A refresh reads fresh input so layered caches cannot renew old data.
         done_total = None
+        choices = {}
         if not include_archived and done_limit > 0:
             snapshot = get_board_display_snapshot(
                 board=board, done_limit=done_limit, tenant=tenant,
@@ -293,6 +296,7 @@ def try_get_board(
             if snapshot is None:
                 return None
             cards, done_total = snapshot["cards"], snapshot["done_total"]
+            choices = {"tenants": snapshot["tenants"], "assignees": snapshot["assignees"]}
         else:
             cards = get_board_snapshot(board=board)
         if cards is None:
@@ -307,6 +311,7 @@ def try_get_board(
             current_step_key=current_step_key,
             done_limit=int(done_limit),
             done_total=done_total,
+            **choices,
         )
 
     try:

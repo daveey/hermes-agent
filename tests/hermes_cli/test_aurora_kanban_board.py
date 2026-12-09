@@ -79,3 +79,13 @@ def test_recent_done_validates_cursor_even_at_requested_bound(monkeypatch):
     })
     with pytest.raises(ak.AuroraKanbanError, match="continuation is malformed"):
         client.list_board_done_cards(done_limit=1)
+
+
+@pytest.mark.parametrize("facets", [None, {}, {"effective_tenants": None},
+                                    {"effective_tenants": "hermes"}, {"effective_tenants": [None]},
+                                    {"effective_tenants": [""]}])
+def test_board_choices_refuse_missing_or_malformed_facets(monkeypatch, facets):
+    client = ak.AuroraKanbanClient("http://127.0.0.1:1", api_token="fixture")
+    monkeypatch.setattr(client, "_request", lambda *a, **kw: {"facets": facets})
+    with pytest.raises(ak.AuroraKanbanError, match="choices unavailable or malformed"):
+        client.list_board_choices()

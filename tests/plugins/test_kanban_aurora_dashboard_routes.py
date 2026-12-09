@@ -117,6 +117,13 @@ class _FakeAuroraClient:
         rows.sort(key=lambda c: (c.get("completed_at") or "", c["id"]), reverse=True)
         return {"cards": rows[:done_limit], "total": len(rows)}
 
+    def list_board_choices(self):
+        return {
+            "tenants": sorted({c.get("tenant") or c.get("lane") or "default" for c in self.cards.values()}),
+            "assignees": sorted({c["assignee"] for c in self.cards.values()
+                                 if c.get("assignee") and c.get("status") == "done"}),
+        }
+
     def list_lanes(self) -> list[dict[str, Any]]:
         return [
             {"name": "default", "target_share_pct": 50, "paused": False, "require_human_approval": False, "running": 1, "ready": 0, "blocked": 0},

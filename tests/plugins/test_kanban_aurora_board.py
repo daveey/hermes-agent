@@ -63,7 +63,7 @@ def cp_http(monkeypatch):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urlsplit(self.path)
-            query = parse_qs(parsed.query)
+            query = parse_qs(parsed.query, keep_blank_values=True)
             state.calls.append((parsed.path, query))
             if parsed.path == "/v1/lanes":
                 payload = {"lanes": [{"name": "hermes"}]}
@@ -79,13 +79,19 @@ def cp_http(monkeypatch):
                         rows = [row for row in rows if row["status"] == status]
                     elif query.get("include_terminal") != ["true"]:
                         rows = [row for row in rows if row["status"] not in ("done", "archived", "cancelled")]
-                    for name in ("tenant", "workflow_template_id", "current_step_key"):
+                    for name in ("tenant", "effective_tenant", "workflow_template_id", "current_step_key"):
                         if name in query:
                             rows = [row for row in rows if (
-                                (row.get("tenant") or row.get("lane")) if name == "tenant"
+                                (row.get("tenant") or row.get("lane") or "default") if name == "effective_tenant"
                                 else row.get(name, row.get("metadata", {}).get(name))
                             ) == query[name][0]]
                     total = len(rows)
+                    facets = {}
+                    for name in query.get("include_facets", [""])[0].split(","):
+                        if name == "effective_tenants":
+                            facets[name] = sorted({r.get("tenant") or r.get("lane") or "default" for r in rows})
+                        elif name == "assignees":
+                            facets[name] = sorted({r["assignee"] for r in rows if r.get("assignee")})
                     if query.get("order") == ["id_asc"]:
                         after = query.get("after", [""])[0]
                         rows = [row for row in rows if row["id"] > after]
@@ -100,6 +106,8 @@ def cp_http(monkeypatch):
                     page = copy.deepcopy(rows[:limit])
                     more = len(rows) > limit
                     payload = {"cards": page, "has_more": more, "next_cursor": page[-1]["id"] if more else None}
+                    if facets:
+                        payload["facets"] = facets
                     if query.get("order") == ["completed_desc"] and more:
                         payload["next_cursor"] = f"cursor={start + limit}+/=="
                     if query.get("include_total") == ["true"]:
@@ -182,7 +190,7 @@ def test_done_limit_is_explicit_and_applies_after_filters(board_env, cp_http, no
     assert payload["done_truncated"] is (expected < 501)
     done = next(col for col in payload["columns"] if col["name"] == "done")
     assert (done["total"], done["omitted"]) == (501, 501 - expected)
-    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == 2
+    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == (2 if limit == 0 else 4)
     if limit is None:
         assert len(response.content) < 2 * 1024 * 1024
     # Sequential requests must not reuse a bounded result for full history (or vice versa).
@@ -211,10 +219,10 @@ def test_default_queries_bound_terminal_history(board_env, cp_http, no_sqlite, l
     assert response.json()["done_total"] == 2500
     assert response.json()["done_truncated"] is True
     queries = [q for p, q in cp_http.calls if p == "/v1/cards"]
-    assert len(queries) == 3 + (limit + 499) // 500
+    assert len(queries) == 5 + (limit + 499) // 500
     assert all(q["include_terminal"] == ["false"] for q in queries[:3])
     assert all(q["order"] == ["id_asc"] for q in queries[:3])
-    done_queries = queries[3:]
+    done_queries = queries[3:-2]
     assert all(q["status"] == ["done"] and q["order"] == ["completed_desc"]
                and q["include_total"] == ["true"] for q in done_queries)
     assert sum(int(q["limit"][0]) for q in done_queries) == limit
@@ -232,9 +240,10 @@ def test_done_filter_cache_and_zero_total(board_env, cp_http, no_sqlite):
     assert columns(response)["done"] == []
     assert response.json()["done_total"] == 0
     assert response.json()["done_truncated"] is False
-    queries = [q for p, q in cp_http.calls if p == "/v1/cards" and q.get("status") == ["done"]]
+    queries = [q for p, q in cp_http.calls if p == "/v1/cards" and q.get("include_total") == ["true"]]
     assert len(queries) == 2
-    assert queries[0]["tenant"] == ["wanted"]
+    assert queries[0]["effective_tenant"] == ["wanted"]
+    assert "tenant" not in queries[0]
     assert queries[0]["workflow_template_id"] == ["wf"]
     assert queries[0]["current_step_key"] == ["step"]
 
@@ -280,7 +289,7 @@ def test_empty_and_exact_page_boundaries(board_env, cp_http, no_sqlite, count):
     cp_http.cards = [card(f"t_{i:04d}") for i in range(count)]
     out = columns(client.get(URL))
     assert sum(map(len, out.values())) == count
-    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == max(1, (count + 499) // 500) + 1
+    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == max(1, (count + 499) // 500) + 3
 
 
 def test_translation_filters_sort_and_global_choices(board_env, cp_http, no_sqlite):
@@ -315,6 +324,33 @@ def test_translation_filters_sort_and_global_choices(board_env, cp_http, no_sqli
     assert archived[0]["id"] == "t_cancelled"
     assert archived[0]["status"] == "archived"
     assert archived[0]["aurora_status"] == "cancelled"
+
+
+@pytest.mark.parametrize("tenant", [None, "hermes", "default", ""])
+def test_bounded_history_choices_and_effective_tenant_match_full_history(board_env, cp_http, no_sqlite, tenant):
+    client, home = board_env
+    (home / "profiles" / "idle").mkdir(parents=True)
+    (home / "profiles" / "idle" / "config.yaml").write_text("{}")
+    cp_http.cards = [
+        card("open", tenant="open", assignee="active"),
+        card("recent", status="done", tenant="hermes", completed_at="2026-12-01T00:00:00Z"),
+        card("fallback", status="done", tenant=None, completed_at="2026-11-01T00:00:00Z", assignee="old-builder"),
+        card("old", status="done", tenant="old-only", assignee="old-reviewer"),
+        card("default", status="done", tenant="", lane="", assignee="default-builder"),
+        card("archived", status="archived", tenant=None, lane="archive-only", assignee="archive-only"),
+        card("cancelled", status="cancelled", tenant="cancel-only", assignee="cancel-only"),
+    ]
+    params = {} if tenant is None else {"tenant": tenant}
+    full = client.get(URL, params={**params, "done_limit": 0})
+    bounded = client.get(URL, params={**params, "done_limit": 1})
+    full_columns, bounded_columns = columns(full), columns(bounded)
+    assert bounded.json()["tenants"] == full.json()["tenants"]
+    assert bounded.json()["assignees"] == full.json()["assignees"]
+    assert bounded.json()["done_total"] == full.json()["done_total"]
+    assert bounded_columns["done"] == full_columns["done"][:1]
+    assert bounded_columns["ready"] == full_columns["ready"]
+    assert "archive-only" not in bounded.json()["assignees"]
+    assert "cancel-only" not in bounded.json()["assignees"]
 
 
 @pytest.mark.parametrize("reply", [
@@ -378,7 +414,7 @@ def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, 
     cp_http.cards = [card(f"t_{i:04d}") for i in range(1001)]
     assert len(columns(client.get(URL))["ready"]) == 1001
     initial_reads = len([p for p, _ in cp_http.calls if p == "/v1/cards"])
-    assert initial_reads == 4
+    assert initial_reads == 6
     initial_calls = len(cp_http.calls)
     route = sys.modules["kanban_board_loopback_test"]._aurora
     def refuse_recompute(*_args, **_kwargs):
@@ -423,8 +459,8 @@ def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, 
         assert finished.wait(10)
     assert [r["id"] for r in columns(client.get(URL))["ready"]] == ["t_after_write"]
     # Old flight: its captured first open page, one now-empty continuation,
-    # and one done query. New generation: one open and one done query.
-    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads + 5
+    # and one done query. Each generation also reads two bounded choice facets.
+    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads + 9
 
     cp_http.after_page = None
     cp_http.cards = [card("t_changed")]

@@ -275,7 +275,10 @@ def get_board_display_snapshot(
         done_limit=done_limit, tenant=tenant,
         workflow_template_id=workflow_template_id, current_step_key=current_step_key,
     )
-    return {"cards": cards + recent["cards"], "done_total": recent["total"]}
+    # Choices precede display filters and truncation. Open rows supply active
+    # assignees; done facets supply the omitted history, never archived owners.
+    choices = client.list_board_choices()
+    return {"cards": cards + recent["cards"], "done_total": recent["total"], **choices}
 
 
 def get_board_snapshot(*, board: str | None = None, cached: bool = False) -> list[dict[str, Any]] | None:
@@ -605,7 +608,7 @@ class AuroraKanbanClient(_BaseAuroraClient):
             payload = self._request("GET", "/v1/cards", query={
                 "status": "done", "include_terminal": True, "order": "completed_desc",
                 "limit": limit, "after": after, "include_total": True,
-                "tenant": tenant, "workflow_template_id": workflow_template_id,
+                "effective_tenant": tenant, "workflow_template_id": workflow_template_id,
                 "current_step_key": current_step_key,
             })
             page, more, count = payload.get("cards"), payload.get("has_more"), payload.get("total")
@@ -636,6 +639,26 @@ class AuroraKanbanClient(_BaseAuroraClient):
                 return {"cards": cards, "total": total}
             after = cursor
         raise AuroraKanbanError(503, "Aurora recent done exceeds the dashboard read budget")
+
+    def list_board_choices(self) -> dict[str, list[str]]:
+        """History-wide choices without hydrating history-wide card bodies.
+
+        CP facets are computed before LIMIT. Keep the two collections separate:
+        tenant choices include archived/cancelled cards, assignees do not.
+        Complete open rows are unioned into assignees by the board translator.
+        """
+        choices = {}
+        for facet, status, name in (("effective_tenants", None, "tenants"), ("assignees", "done", "assignees")):
+            payload = self._request("GET", "/v1/cards", query={
+                "view": "summary", "include_terminal": True, "status": status,
+                "include_facets": facet, "limit": 1,
+            })
+            facets = payload.get("facets")
+            values = facets.get(facet) if isinstance(facets, dict) else None
+            if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
+                raise AuroraKanbanError(503, "Aurora board choices unavailable or malformed")
+            choices[name] = values
+        return choices
 
     def get_card(self, card_id: str) -> dict[str, Any]:
         cid = str(card_id)
