@@ -367,6 +367,9 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     sid = local_session_id(authority.profile_id, actor.subject, request_id)
     from gateway.session_policy import bind_launch_key, restore_policy, launch_key
     store = authority_persistence(authority)
+    if callable(getattr(type(store.bindings), 'recover_creation', None)):
+        store.bindings.recover_creation(sid, principal_id=actor.subject, request_id=request_id,
+            request_json=policy.request_json, client_request=params)
     if store.sessions.get(sid) is not None:
         saved = store.bindings.receipt(sid)
         original = restore_policy(saved.policy)

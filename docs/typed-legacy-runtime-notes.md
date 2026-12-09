@@ -50,6 +50,13 @@ cleanup. API bindings retain their existing separate implementation. No archived
 source-freeze, selected-routing or rollback-shadow path is activated. No automatic
 production import or historical execution replay is introduced.
 
+New-row materialization retains the explicit creation receipt in its original
+model_config in the same INSERT transaction. If the later receipt publication
+fails, an explicit same-request creation retry can finish publication after
+checking exact source bytes, principal/request identity, route and frozen request.
+Ordinary receipt reads and boot inventory never synthesize that missing policy
+or automatically replay an interrupted creation write.
+
 ## Verification
 
 Run the canonical test runner on

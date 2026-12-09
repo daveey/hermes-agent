@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from ..core.errors import AuthorityRefusal, PermanentStoreError
+from ..core.canonical import canonical_json
 from ..sqlite.authority._local import _row_cwd
 from ._base import Context
 from ._transport import quote
@@ -85,6 +86,11 @@ class BindingSessions:
             "chat_type": "dm",
             "origin": dict(origin) if isinstance(origin, Mapping) else None,
         }
+        if self._ctx.relational_receipts:
+            # Persist the exact caller-supplied creation policy in the new-row
+            # transaction. An explicit same-request retry can finish receipt
+            # publication after a disconnect; never infer it from projections.
+            metadata['model_config'] = {'_primary_creation_receipt_v1': canonical_json(dict(receipt))}
         body: dict[str, Any] = {
             "source": policy.get("source"),
             "profile_name": self._ctx.profile,

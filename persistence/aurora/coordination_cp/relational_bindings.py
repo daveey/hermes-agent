@@ -88,6 +88,35 @@ class RelationalBindings(CPBindings):
         created = adapter.publish(binding.session_id, encoded)
         return ReservedBinding(binding=binding_record(value), created=created)
 
+    def recover_creation(self, session_id, *, principal_id, request_id, request_json, client_request):
+        """Finish only an explicit retry of new-row creation with retained bytes.
+
+        This is not receipt-read fallback or legacy policy reconciliation. The
+        pending value was committed with this exact new session's source record.
+        """
+        if self._ctx is None or self._ctx.coordination_owner is None:
+            raise AuthorityRefusal('owner_mismatch')
+        adapter = self._receipts(write=True)
+        if adapter.read(session_id) is not None:
+            return
+        from .._sessions import AuroraSessions
+        record = AuroraSessions(self._ctx).get(session_id)
+        if record is None:
+            return
+        raw = record.model_config.get('_primary_creation_receipt_v1')
+        if not isinstance(raw, str):
+            raise AuthorityRefusal('storage_unavailable')
+        saved = binding_record(json.loads(raw))
+        if (saved.session_id != session_id or saved.principal_id != principal_id
+                or saved.request_id != request_id or saved.legacy_session_id is not None
+                or saved.session_id != local_session_id(saved.profile_id, principal_id, request_id)
+                or saved.profile_id != self._ctx.coordination_owner.profile_home
+                or saved.current_target != session_id or saved.lineage != (session_id,)
+                or (record.session_key, record.chat_id, record.user_id) != (saved.route, session_id, principal_id)
+                or not same_create_retry(saved.policy, request_json, client_request)):
+            raise AuthorityRefusal('admission_conflict')
+        adapter.publish(session_id, raw)
+
     def local_session_ids(self):
         adapter, found, cursor = self._receipts(), [], None
         while True:
