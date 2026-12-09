@@ -582,11 +582,18 @@ _change_checked_at: dict[str, float] = {}
 _change_broadcast_at: dict[str, float] = {}
 
 
-def _broadcast_watched_changes(now: float | None = None) -> None:
+def _broadcast_watched_changes(now: float | None = None, *, client_connected: bool = True) -> None:
     """One pass: recompute due signatures, broadcast events whose signature moved.
-    First sighting seeds silently so a gateway boot never fires a refresh storm."""
+    First sighting seeds silently so a gateway boot never fires a refresh storm.
+
+    Session/project/catalogue reads serve client projections only. Keep their last
+    baseline while disconnected; on reattachment the next pass observes any move.
+    Room signatures still feed the internal driver wake path without a UI client.
+    """
     now = time.monotonic() if now is None else now
     for event, (interval, sig_fn, payload_fn, *diff_fn) in _CHANGE_WATCHES.items():
+        if not client_connected and event in {"sessions.changed", "projects.changed", "platforms.changed"}:
+            continue
         if now - _change_checked_at.get(event, -interval) < interval:
             continue
         _change_checked_at[event] = now
@@ -624,7 +631,9 @@ def _ensure_skin_watcher() -> None:
         while True:
             time.sleep(0.5)
             _broadcast_skin_if_changed()
-            _broadcast_watched_changes()
+            with _live_transports_lock:
+                client_connected = _stdio_is_rpc_channel or bool(_live_transports)
+            _broadcast_watched_changes(client_connected=client_connected)
             # A failed wake must never end this thread: every push (skin, sessions, groups...) runs on it.
             with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs
                 _wake_room_drivers()

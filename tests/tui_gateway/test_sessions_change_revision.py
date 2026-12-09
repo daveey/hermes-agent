@@ -116,3 +116,58 @@ def test_failed_and_malformed_cursor_reads_retain_baseline(sessions_watch, inval
     state["cursor"] = 12
     server._broadcast_watched_changes(now=10.0)
     assert events == [("sessions.changed", {})]
+
+
+def test_disconnected_session_projection_does_not_poll_and_catches_up(sessions_watch):
+    _, _, state, events = sessions_watch
+    server._broadcast_watched_changes(now=0.0)
+    assert state["requests"] == 1
+    state["cursor"] = 11
+    for tick in range(1, 21):
+        server._broadcast_watched_changes(now=float(tick), client_connected=False)
+    assert state["requests"] == 1
+    assert events == []
+    server._broadcast_watched_changes(now=21.0, client_connected=True)
+    assert state["requests"] == 2
+    assert events == [("sessions.changed", {})]
+
+
+def test_disconnected_projection_preserves_internal_room_observation(monkeypatch):
+    reads = []
+    monkeypatch.setattr(server, "_change_sigs", {})
+    monkeypatch.setattr(server, "_change_checked_at", {})
+    monkeypatch.setattr(server, "_CHANGE_WATCHES", {
+        event: (0.5, lambda event=event: reads.append(event), dict)
+        for event in ("sessions.changed", "projects.changed", "platforms.changed", "groups.changed")
+    })
+    server._broadcast_watched_changes(now=1.0, client_connected=False)
+    assert reads == ["groups.changed"]
+
+
+@pytest.mark.parametrize("stdio,peers,expected", [(False, set(), 0), (True, set(), 1), (False, {object()}, 1)])
+def test_watcher_loop_uses_live_recipients(monkeypatch, stdio, peers, expected):
+    from types import SimpleNamespace
+
+    reads, loops = [], []
+    monkeypatch.setattr(server, "_skin_watcher_started", False)
+    monkeypatch.setattr(server, "_stdio_is_rpc_channel", stdio)
+    monkeypatch.setattr(server, "_live_transports", peers)
+    monkeypatch.setattr(server, "_note_skin_broadcast", lambda: None)
+    monkeypatch.setattr(server, "_broadcast_skin_if_changed", lambda: None)
+    monkeypatch.setattr(server, "_change_sigs", {})
+    monkeypatch.setattr(server, "_change_checked_at", {})
+    monkeypatch.setattr(server, "_CHANGE_WATCHES", {
+        "sessions.changed": (0.5, lambda: reads.append("session"), dict),
+    })
+
+    def finish():
+        raise SystemExit
+
+    monkeypatch.setattr(server, "_wake_room_drivers", finish)
+    monkeypatch.setattr(server.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(server.threading, "Thread", lambda target, **_kw: SimpleNamespace(
+        start=lambda: loops.append(target)))
+    server._ensure_skin_watcher()
+    with pytest.raises(SystemExit):
+        loops[0]()
+    assert len(reads) == expected
