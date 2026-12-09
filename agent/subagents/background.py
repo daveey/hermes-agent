@@ -29,6 +29,7 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.context import propagate_context_to_thread
 from agent.subagents.worker_ledger import worker_ledger, require_ledger_owner
 from agent.subagents.progress import SUBAGENT_FAILURE_STATUSES
+from agent.subagents.lifecycle import DelegationWork, transcript_progress
 from agent.subagents.redaction import redact_child_result, redact_completion_event
 
 logger = logging.getLogger(__name__)
@@ -849,13 +850,20 @@ def _dispatch_admitted(
             return {"status": "rejected", "error": capacity_error}
         _records[delegation_id] = record
         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
-    _persist_dispatch(record)
-    # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
-    # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
-    executor = _get_executor(max(max_async_children, live_units))
-
-    from approval.notify_lease import acquire, run as run_with_notify_lease
-    lease = acquire(session_key)
+    try:
+        work = DelegationWork(get_hermes_home(), delegation_id)
+        record["_live_work"] = work
+        _persist_dispatch(record)
+        # Units share a slot but each needs a worker (never queue a live unit).
+        executor = _get_executor(max(max_async_children, live_units))
+        from approval.notify_lease import acquire, run as run_with_notify_lease
+        lease = acquire(session_key)
+    except Exception:
+        with _records_lock:
+            _records.pop(delegation_id, None)
+        if record.get("_live_work") is not None:
+            record["_live_work"].release()
+        raise
     with _records_lock:
         record["_approval_lease"] = lease
 
@@ -877,11 +885,9 @@ def _dispatch_admitted(
         finally:
             _finalize(delegation_id, result, status)
 
-    from hermes_cli.backend_retirement import retirement
-
-    # The outer dispatch reservation prevents a freeze during this handoff. Retain a worker
-    # reservation too: the stall monitor may finalize its registry record before it really exits.
-    retirement.acquire()
+    # The outer dispatch reservation prevents a freeze during this handoff.
+    # Keep the worker reservation through result publication, unless the stall
+    # monitor explicitly reports and abandons a runner past its grace bound.
     try:
         future = executor.submit(propagate_context_to_thread(_worker))
         def worker_done(completed):
@@ -890,11 +896,11 @@ def _dispatch_admitted(
                 if completed.cancelled():
                     _finalize(delegation_id, crash_result("Worker cancelled before start", 0), "interrupted")
             finally:
-                retirement.release()
+                work.release()
 
         future.add_done_callback(worker_done)
     except Exception as exc:  # pragma: no cover — pool submit failure is rare
-        retirement.release()
+        work.release()
         lease.release()
         with _records_lock:
             _records.pop(delegation_id, None)
@@ -904,8 +910,7 @@ def _dispatch_admitted(
             with _DB_LOCK, _ledger() as store:
                 store.coordination.delete_unscheduled_delegation(delegation_id=delegation_id)
         return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
-    if progress_fn is not None:
-        _ensure_stale_monitor()
+    _ensure_stale_monitor()
     return {"status": "dispatched", "delegation_id": delegation_id}
 
 
@@ -1161,13 +1166,15 @@ def _sweep_stale_locked(now: float):
                 expired.append(record["delegation_id"])
             continue
         progress_fn = record.get("progress_fn")
-        if status != "running" or progress_fn is None:
+        if status != "running" or (progress_fn is None and record.get("_live_work") is None):
             continue
         any_monitorable = True
         if not record.get("_started"):
             continue  # queued behind a full pool: not stalled, but keep the monitor alive for when it starts
         try:
-            token, in_tool = progress_fn()
+            token, in_tool = progress_fn() if progress_fn is not None else (None, False)
+            if record.get("task_transcripts"):
+                token = transcript_progress(record["task_transcripts"])
         except Exception:
             # An unreadable child must not look permanently healthy —
             # keep the last timestamp running instead of refreshing it.
@@ -1215,11 +1222,26 @@ def _stale_monitor_loop() -> None:
                 fn = (_records.get(delegation_id) or {}).get("interrupt_fn")
             _call_interrupt(fn, "Async delegation %s stall interrupt failed: %s", delegation_id)
         for delegation_id in expired:
-            with _records_lock:
-                ctx = (_records.get(delegation_id) or {}).get("_context") or contextvars.copy_context()
-            ctx.run(_finalize, delegation_id, lambda rec, d=delegation_id: _stalled_result(d, rec), "stalled")
+            _finish_expired_delegation(delegation_id)
         if not any_monitorable:
             return
+
+
+def _finish_expired_delegation(delegation_id: str) -> None:
+    """Publish the stall before releasing its restart protection, even if the thread is wedged."""
+    with _records_lock:
+        record = _records.get(delegation_id)
+        if record is None or record.get("status") != "stalling":
+            return
+        ctx = record.get("_context") or contextvars.copy_context()
+        work = record.get("_live_work")
+    ctx.run(_finalize, delegation_id, lambda rec: _stalled_result(delegation_id, rec), "stalled")
+    with _records_lock:
+        abandoned = record.get("status") == "stalled"
+    if abandoned and work is not None:
+        logger.warning("Async delegation %s exceeded its stall grace; releasing restart protection "
+                       "while its runner may still be unwinding", delegation_id)
+        work.release()
 
 
 def _stalled_error_text(event_record: dict[str, Any]) -> str:

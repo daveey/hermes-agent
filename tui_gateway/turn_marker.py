@@ -83,23 +83,32 @@ def marker_writer_state(entry: dict) -> str:
     return "unknown" if live is None else ("alive" if live else "dead")
 
 
-def _load(path: Path) -> dict[str, dict]:
+def _load(path: Path, *, strict: bool = False) -> dict[str, dict]:
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
         return {}
     except Exception:
+        if strict:
+            raise
         logger.debug("unreadable turn-marker file %s; starting fresh", path, exc_info=True)
         return {}
+    if strict and (not isinstance(data, dict) or any(not isinstance(v, dict) for v in data.values())):
+        raise ValueError("invalid turn-marker store")
     return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
 
 
 def _prune(entries: dict[str, dict], now: float) -> dict[str, dict]:
-    fresh = {k: e for k, e in entries.items() if now - _started_at(e) <= _MAX_AGE_SECS}
-    if len(fresh) <= _MAX_ENTRIES:
-        return fresh
-    return dict(sorted(fresh.items(), key=lambda item: _started_at(item[1]), reverse=True)[:_MAX_ENTRIES])
+    # Activity markers are not crash-recovery prompts. Keep live/unknown writers
+    # separately: ordinary turn churn must not evict a still-running delegation.
+    activity = {k: e for k, e in entries.items() if e.get("kind") == "async_delegation"
+                and marker_writer_state(e) != "dead"}
+    fresh = {k: e for k, e in entries.items() if e.get("kind") != "async_delegation"
+             and now - _started_at(e) <= _MAX_AGE_SECS}
+    if len(fresh) > _MAX_ENTRIES:
+        fresh = dict(sorted(fresh.items(), key=lambda item: _started_at(item[1]), reverse=True)[:_MAX_ENTRIES])
+    return {**fresh, **activity}
 
 
 def _store(path: Path, entries: dict[str, dict]) -> None:
@@ -135,6 +144,24 @@ def record_turn_start(home: Path | str, session_key: str, prompt: str, *, attemp
     # Identity only — never the prompt: this log is read on crash triage and must not carry turn content.
     logger.debug("turn marker recorded for session %s by writer pid %s", session_key, entry["writer_pid"])
     _update(home, session_key, lambda entries: {**_prune(entries, now), session_key: entry}, "record")
+
+
+def record_delegation_start(home: Path | str, delegation_id: str) -> str:
+    """Publish non-resumable work to the external strict-pause census.
+
+    No prompt: startup recovery must never submit a synthetic chat for a child.
+    Unlike best-effort recovery markers, publication failure refuses dispatch.
+    Children on the native runtime cannot checkpoint across process death; a
+    strict pause therefore stays busy until completion or a reported stall.
+    """
+    key = f"async-delegation:{delegation_id}"
+    now = time.time()
+    entry = {"kind": "async_delegation", "auto_continue": False,
+             "started_at": now, **_writer_identity()}
+    path = _marker_path(home)
+    with _lock, _cross_process_lock(path):
+        _store(path, {**_prune(_load(path, strict=True), now), key: entry})
+    return key
 
 
 def clear_turn_marker(home: Path | str, session_key: str, *, owner_only: bool = False) -> None:
