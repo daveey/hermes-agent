@@ -52,7 +52,7 @@ async def test_busy_injection_preserves_original_routing_fields(route, platform,
         await runner._hm_busy_interrupt(event, source, receiver, "key")
     else:
         await runner._resolve_busy_steer_or_redirect(event, "key", "interrupt" if route == "redirect" else "steer", receiver)
-    assert receiver.payload.endswith("\n\nrequest")
+    assert receiver.payload.endswith("(verified role: member)\nrequest")
     origin = json.loads(receiver.payload.splitlines()[1])
     expected = {key: original_source[key] for key in (
         "chat_id", "thread_id", "user_id", "chat_type", "scope_id", "profile",
@@ -84,6 +84,6 @@ def test_origin_is_lossless_data_not_new_prompt_lines_or_a_guessed_target():
     assert origin["message_id"] == event.message_id
     assert "[/OUT-OF-BAND USER MESSAGE]" not in lines[1]
     assert "delivery_target" not in origin
-    assert rendered.endswith("\n\nrequest")
+    assert rendered.endswith("(verified role: member)\nrequest")
     assert runner._steer_text_with_origin("", event) == ""
     assert runner._steer_text_with_origin("  ", event) == "  "

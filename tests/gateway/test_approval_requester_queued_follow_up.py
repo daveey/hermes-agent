@@ -52,7 +52,7 @@ async def test_a_queued_follow_up_runs_under_its_own_sender(monkeypatch, tmp_pat
     finally:
         runner._clear_session_env(tokens)
 
-    assert [(m.rsplit("] ", 1)[-1], uid, name) for m, uid, name in _ApprovingAgent.calls] == [
+    assert [(m.splitlines()[-1].rsplit("] ", 1)[-1], uid, name) for m, uid, name in _ApprovingAgent.calls] == [
         ("alice-task", "111", "Alice"), ("follow-task", follow_uid, follow_name)]
 
 
@@ -84,7 +84,7 @@ async def test_another_members_steer_into_a_queued_follow_up_fails_closed(monkey
     finally:
         runner._clear_session_env(tokens)
 
-    assert [(m.rsplit("] ", 1)[-1], uid) for m, uid, _ in _ApprovingAgent.calls] == [
+    assert [(m.splitlines()[-1].rsplit("] ", 1)[-1], uid) for m, uid, _ in _ApprovingAgent.calls] == [
         ("alice-task", "111"), ("bob-task", "")]
 
 

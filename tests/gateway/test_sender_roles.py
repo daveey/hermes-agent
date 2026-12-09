@@ -79,6 +79,13 @@ def test_unbound_messaging_is_member_but_native_local_stays_owner():
             clear_session_vars(tokens)
 
 
+def test_anonymous_actor_never_enters_principal_alias_resolution(monkeypatch):
+    def unexpected(*args):
+        pytest.fail("anonymous input must not be passed to platform principal resolution")
+    monkeypatch.setattr("gateway.authz_mixin._principal_matches_allowlist", unexpected)
+    assert for_source(runner_for(allow_owner_from=["owner-id"]), source_for(uid="")).role == "member"
+
+
 def test_real_turn_binding_follow_up_and_mixed_sender():
     runner = runner_for(allow_owner_from=["owner-id"])
     source = source_for()

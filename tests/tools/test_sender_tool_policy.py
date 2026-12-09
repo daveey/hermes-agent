@@ -147,8 +147,18 @@ def test_scroll_cannot_rebind_to_foreign_lineage(history):
     own = handle.messages.read_transcript("mine")[0].id
     with sender():
         assert not json.loads(session_search(session_id="mine", around_message_id=foreign, persistence=handle))["success"]
+        assert not json.loads(session_search(session_id="mine", around_message_id=999999, persistence=handle))["success"]
         result = json.loads(session_search(session_id="mine", around_message_id=own, persistence=handle))
         assert result["success"] and result["session_id"] == "mine"
+
+
+def test_blank_sender_cannot_own_anonymous_rows(history):
+    from tools.session_search_sender import owns_session
+    handle, _ = history
+    meta = replace(handle.sessions.get("mine"), user_id="", origin={
+        "platform": "discord", "user_id": "", "chat_type": "dm"})
+    with sender() as authority:
+        assert not owns_session(meta, replace(authority, user_id=""))
 
 
 def test_member_cross_profile_refused_before_opening(history, monkeypatch):

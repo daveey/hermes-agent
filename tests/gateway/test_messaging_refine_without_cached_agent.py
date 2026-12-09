@@ -44,7 +44,9 @@ class _Model(BaseHTTPRequestHandler):
             message, finish = {'role': 'assistant', 'content': None, 'tool_calls': [call]}, 'tool_calls'
         else:
             text = next((m.get('content') or '' for m in reversed(messages) if m['role'] == 'user'), '')
-            message, finish = {'role': 'assistant', 'content': 'ACK_' + str(text)[:40]}, 'stop'
+            # Echo the actual fixture message, not the gateway's verified identity line.
+            text = str(text).splitlines()[-1]
+            message, finish = {'role': 'assistant', 'content': 'ACK_' + text[:40]}, 'stop'
         if body.get('stream'):
             delta = dict(message)
             if message.get('tool_calls'):
@@ -78,7 +80,7 @@ def _gateway(root, url, **overrides):
         'memory': {'memory_enabled': True, 'user_profile_enabled': False},
         'updates': {'check': False},
         'plugins': {'enabled': ['chaos-fake']},
-        'platforms': {'chaosfake': {'enabled': True}},
+        'platforms': {'chaosfake': {'enabled': True, 'extra': {'allow_owner_from': ['chaos-user']}}},
         'platform_toolsets': {'chaosfake': ['terminal', 'memory']},
         'terminal': {'backend': 'local'},
         **overrides,
