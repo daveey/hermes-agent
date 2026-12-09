@@ -454,6 +454,10 @@ _MEMORY_ROUTING_BLOCK = (
     "their size limits and crowds out the facts that matter; misrouting it puts it where the next "
     "session won't look. If the tool schema lists only one "
     "target, that store is the only one enabled — use it and skip the other.\n\n"
+    "If a fact updates or contradicts an existing entry, PATCH that entry instead of adding a "
+    "second one. Submit related changes needed for that update in the SAME operations batch "
+    "so outdated and replacement facts do not coexist. Patch batches may await approval; "
+    "unrelated additions can be submitted separately.\n\n"
     # Without a grounding rule the reviewer saved trait guesses and one-off requests as standing
     # facts. Store-neutral on purpose: scoped to USER.md only, the same guess moved to MEMORY.md.
     "Save only facts GROUNDED in this conversation — a user message or tool result you can point "
@@ -1304,7 +1308,7 @@ def _run_review_fork(
     prompt_extra = f" Exception — these configured tools are also allowed: {extra_list}." if configured_extra_tools else ""
     # Keep the deny/prompt wording in sync with the whitelist: a memory-less review must not
     # tell the model that memory is available, or it will burn iterations on denied calls.
-    memory_phrase_deny = " and memory for notes (add only)" if "memory" in review_whitelist else ""
+    memory_phrase_deny = " and memory for notes (patch updates; unattended patch batches await approval)" if "memory" in review_whitelist else ""
     memory_phrase_prompt = "memory and skill " if "memory" in review_whitelist else "skill "
     set_thread_tool_whitelist(
         review_whitelist,

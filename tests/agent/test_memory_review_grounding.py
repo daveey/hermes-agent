@@ -6,7 +6,10 @@ into "user prefers concise responses") as durable memory.
 
 from agent.background_review import _COMBINED_REVIEW_PROMPT, _MEMORY_REVIEW_PROMPT, _SKILL_REVIEW_PROMPT
 
-_RULE_MARKERS = ("GROUNDED in this conversation", "never turn a one-off request into a standing preference")
+_RULE_MARKERS = (
+    "GROUNDED in this conversation", "never turn a one-off request into a standing preference",
+    "PATCH that entry instead of adding a second one", "SAME operations batch",
+)
 
 
 def test_grounding_rule_is_in_both_memory_prompts_and_not_the_skill_prompt():

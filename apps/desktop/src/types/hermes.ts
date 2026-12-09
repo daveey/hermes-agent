@@ -1654,7 +1654,7 @@ export interface AuxiliaryTaskAssignment {
   plugin?: string
   provider: string
   /** Task-level effort override (`auxiliary.<task>.reasoning_effort`); null/absent
-   *  means the task inherits the main agent's effort. */
+   *  means the task uses its default (independent medium for delegation). */
   reasoning_effort?: null | string
   task: string
 }
@@ -1714,7 +1714,7 @@ export interface ModelAssignmentRequest {
   model: string
   provider: string
   /** Auxiliary only. Omitted → leave the task's override alone; null → clear it
-   *  (inherit); a level → set it. */
+   *  (use the task default); a level → set it. */
   reasoning_effort?: null | string
   scope: 'main' | 'auxiliary'
   task?: string

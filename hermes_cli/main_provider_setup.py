@@ -107,7 +107,7 @@ def _format_aux_current(task_cfg: dict) -> str:
 
 
 def _aux_effort_word(task_cfg: dict) -> str:
-    """The stored ``reasoning_effort`` as a display word ("" = provider default; YAML False = "none")."""
+    """The stored ``reasoning_effort`` as a display word ("" = task default; YAML False = "none")."""
     raw = task_cfg.get("reasoning_effort") if isinstance(task_cfg, dict) else None
     if raw is False:
         return "none"
@@ -156,7 +156,7 @@ def _save_aux_choice(task: str, *, provider: str, model: str = "", base_url: str
                      api_key: str = "", reasoning_effort: Optional[str] = None) -> None:
     """Persist an aux task's four routing fields (timeout etc. untouched; main model config never
     modified). ``delegation`` writes the top-level section, with "auto" stored as an empty provider.
-    ``reasoning_effort``: a level word or "" (provider default) to write; None leaves the key alone."""
+    ``reasoning_effort``: a level word or "" (medium for delegation, provider default otherwise) to write; None leaves the key alone."""
     from hermes_cli.config import load_config, save_config
     cfg = load_config()
     if task == _DELEGATION_TASK_KEY:
@@ -190,11 +190,9 @@ def _aux_task_takes_reasoning(task: str) -> bool:
 
 
 def _prompt_aux_reasoning_effort(task: str, current: str) -> Optional[str]:
-    """Effort step for an aux task: a level, "none", "" (provider default / inherit parent), or None to
-    keep current. The empty-value row is "Inherit parent" for delegation (a child inherits the parent's
-    effort; wording from #105431 by @fangliquanflq) and "Provider default" for aux tasks."""
+    """Effort step: a level, "none", "" (medium for delegation / provider default for aux), or None to keep current."""
     from hermes_constants import VALID_REASONING_EFFORTS
-    label = "Inherit parent" if task == _DELEGATION_TASK_KEY else "Provider default"
+    label = "Default (medium)" if task == _DELEGATION_TASK_KEY else "Provider default"
     return _prompt_reasoning_effort_selection(
         list(VALID_REASONING_EFFORTS), current_effort=current, default_label=label)
 
@@ -608,7 +606,7 @@ def _remove_custom_provider(config):
 
 def _prompt_reasoning_effort_selection(efforts, current_effort="", *, default_label=""):
     """Prompt for a reasoning effort. Returns a level, 'none', "" (only with *default_label*: the
-    "use the provider default" row), or None to keep current."""
+    caller-labelled default row), or None to keep current."""
     deduped = list(dict.fromkeys(str(effort).strip().lower() for effort in efforts if str(effort).strip()))
     canonical_order = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
     ordered = [effort for effort in canonical_order if effort in deduped]
@@ -621,7 +619,7 @@ def _prompt_reasoning_effort_selection(efforts, current_effort="", *, default_la
 
     disable_label = "Disable reasoning"
     skip_label = "Skip (keep current)"
-    # (return value, label) for the rows after the ladder; "" = provider default (aux tasks only).
+    # (return value, label) for the rows after the ladder; "" = the caller-labelled task default.
     tail: list[tuple[Optional[str], str]] = [("none", disable_label)]
     if default_label:
         tail.append(("", default_label + ("  ← currently in use" if current_effort == "" else "")))

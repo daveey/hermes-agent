@@ -31,7 +31,8 @@ from agent.credential_pool import (
     STATUS_EXHAUSTED, _parse_absolute_timestamp, credential_pool_entry_serves_endpoint,
     credential_pool_matches_provider,
 )
-from agent.error_classifier import FailoverReason
+from agent.error_classifier import FailoverReason, _extract_status_code
+from agent.monitoring.request_dumps import api_error_debug_info, prune_request_dumps, rate_limit_dump
 from agent.credential_pool_model_cooldowns import first_429_rotates, record_plan_window
 from agent.retry_utils import parse_retry_after_seconds, reset_delay_from_message
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
@@ -1051,28 +1052,17 @@ def extract_reasoning(agent, assistant_message) -> Optional[str]:
     return "\n\n".join(parts) if parts else None
 
 
-def _api_error_debug_info(error: Exception) -> dict[str, Any]:
-    info: dict[str, Any] = {"type": type(error).__name__, "message": str(error)}
-    info.update({
-        k: v for k in ("status_code", "request_id", "code", "param", "type", "body")
-        if (v := getattr(error, k, None)) is not None
-    })
-    response_obj = getattr(error, "response", None)
-    if response_obj is not None:
-        try:
-            info["response_status"] = getattr(response_obj, "status_code", None)
-            info["response_text"] = response_obj.text
-        except Exception as e:
-            _ra().logger.debug("Could not extract error response details: %s", e)
-    return info
-
-
 def dump_api_request_debug(
     agent, api_kwargs: dict[str, Any], *, reason: str, error: Optional[Exception] = None
 ) -> Optional[Path]:
-    """Dump the request body from api_kwargs (minus transport keys) for debugging provider 4xx failures."""
+    """Dump provider failure diagnostics; 429s retain metadata only, never request/response bodies."""
     try:
-        body = {k: v for k, v in copy.deepcopy(api_kwargs).items() if v is not None and k != "timeout"}
+        status = _extract_status_code(error) if error is not None else None
+        rate_limited = rate_limit_dump(error)
+        # Do not even copy the payload on throttling: large conversations add no diagnostic value here.
+        body = None if rate_limited else {
+            k: v for k, v in copy.deepcopy(api_kwargs).items() if v is not None and k != "timeout"
+        }
         api_key = None
         # anthropic_messages keeps its SDK client on ``_anthropic_client`` (``client`` is None):
         # read the key from there so the dump does not say "Bearer None" (#24293).
@@ -1093,11 +1083,18 @@ def dump_api_request_debug(
                     "Authorization": f"Bearer {agent._mask_api_key_for_logs(api_key)}",
                     "Content-Type": "application/json",
                 },
-                "body": body,
             },
         }
+        if rate_limited:
+            dump_payload["request"]["body_omitted"] = "rate_limit"
+            dump_payload["request"]["model"] = api_kwargs.get("model")
+        else:
+            dump_payload["request"]["body"] = body
         if error is not None:
-            dump_payload["error"] = _api_error_debug_info(error)
+            dump_payload["error"] = (
+                {"type": type(error).__name__, "status_code": status, "request_id": getattr(error, "request_id", None)}
+                if rate_limited else api_error_debug_info(error)
+            )
         # Sanitize the session ID (may come from an untrusted X-Hermes-Session-Id header) so a
         # "../"-shaped ID cannot write outside logs_dir.
         from agent.session_persistence import _safe_session_filename_component
@@ -1108,6 +1105,7 @@ def dump_api_request_debug(
         from agent.redact_structured import redact_structured
         _redacted_payload = redact_structured(dump_payload)
         atomic_json_write(dump_file, _redacted_payload, default=str)
+        prune_request_dumps(agent.logs_dir)
         agent._vprint(f"{agent.log_prefix}🧾 Request debug dump written to: {dump_file}")
         if env_var_enabled("HERMES_DUMP_REQUEST_STDOUT"):
             print(json.dumps(_redacted_payload, ensure_ascii=False, indent=2, default=str))

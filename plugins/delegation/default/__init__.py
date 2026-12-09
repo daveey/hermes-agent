@@ -2,7 +2,8 @@
 
 Every ``delegate_task`` task takes the route the ``delegation`` config section describes: a
 ``delegation.base_url`` endpoint, a ``delegation.provider`` pin, ``delegation.model`` and
-``delegation.reasoning_effort``, or, when those are empty, the parent's own route. It adds no
+``delegation.reasoning_effort``. Empty model/provider fields inherit the parent's route;
+unset effort defaults independently to medium. It adds no
 schema parameters. Bundled ``kind: backend``, so it is always loaded; other strategies are plugins
 of the same kind (``agent/delegation_provider.py``).
 """

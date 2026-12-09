@@ -1482,12 +1482,12 @@ class TestDelegationReasoningEffort(unittest.TestCase):
 
     @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")
-    def test_inherits_parent_reasoning_when_no_override(self, MockAgent, mock_cfg):
-        """With no delegation.reasoning_effort, child inherits parent's config."""
-        mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": ""}
+    def test_defaults_to_medium_when_no_override(self, MockAgent, mock_cfg):
+        """An unconfigured child uses medium even when its parent uses high."""
+        mock_cfg.return_value = {"max_iterations": 50}
         MockAgent.return_value = MagicMock()
         parent = _make_mock_parent()
-        parent.reasoning_config = {"enabled": True, "effort": "xhigh"}
+        parent.reasoning_config = {"enabled": True, "effort": "high"}
 
         _build_child_agent(
             task_index=0, goal="test", context=None, toolsets=None,
@@ -1495,7 +1495,7 @@ class TestDelegationReasoningEffort(unittest.TestCase):
             task_count=1,
         )
         call_kwargs = MockAgent.call_args[1]
-        self.assertEqual(call_kwargs["reasoning_config"], {"enabled": True, "effort": "xhigh"})
+        self.assertEqual(call_kwargs["reasoning_config"], {"enabled": True, "effort": "medium"})
 
     @patch("agent.subagents.config._load_config")
     @patch("run_agent.AIAgent")

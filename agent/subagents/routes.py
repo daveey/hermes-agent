@@ -263,7 +263,7 @@ def _route_to_task_route(route: dict[str, Any], parent_agent: Any, cache: dict[s
 
 def _check_backend_effort(index: int, route: Mapping[str, Any], config: Mapping[str, Any]) -> None:
     """A backend's ``reasoning_effort`` must be a known level: a typo is a tool error, never the parent's level.
-    The ``delegation`` section's own value (the default route, ``dict(config)``) keeps its warn-and-inherit rule."""
+    The ``delegation`` section's own value (the default route, ``dict(config)``) keeps its warn-and-use-medium rule."""
     effort = route.get("reasoning_effort")
     if route.get("profile") or effort in (None, "") or effort == config.get("reasoning_effort"):
         return

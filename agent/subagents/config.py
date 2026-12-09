@@ -564,11 +564,11 @@ class ResolvedReasoning(NamedTuple):
 
 def _child_reasoning(parent_agent, delegation_cfg: dict, route_effort: Any) -> Any:
     """Child reasoning config: a :class:`ResolvedReasoning` route value as-is, else the route's raw effort >
-    ``delegation.reasoning_effort`` > the parent's level. Keep the raw value — a YAML ``false`` must disable
-    thinking, not coerce to "" and inherit."""
+    ``delegation.reasoning_effort`` > medium (independent of the parent's level). Keep the raw value — a YAML
+    ``false`` must disable thinking, not coerce to "" and use the default."""
     if isinstance(route_effort, ResolvedReasoning):
         return route_effort.config
-    child_reasoning = getattr(parent_agent, "reasoning_config", None)
+    child_reasoning = {"enabled": True, "effort": "medium"}
     delegation_effort = route_effort
     if not (delegation_effort or delegation_effort is False):
         delegation_effort = (delegation_cfg or {}).get("reasoning_effort")
@@ -576,7 +576,7 @@ def _child_reasoning(parent_agent, delegation_cfg: dict, route_effort: Any) -> A
         from hermes_constants import parse_reasoning_effort
         parsed = parse_reasoning_effort(delegation_effort)
         if parsed is None:
-            logger.warning("Unknown delegation.reasoning_effort '%s', inheriting parent level", delegation_effort)
+            logger.warning("Unknown delegation.reasoning_effort '%s', using default (medium)", delegation_effort)
         else:
             child_reasoning = parsed
     return child_reasoning
@@ -675,7 +675,7 @@ def _resolve_child_runtime(
             getattr(parent_agent, "requested_provider", None) or effective_provider
         )
 
-    # Reasoning: the task route's effort (delegation provider) > delegation.reasoning_effort > parent.
+    # Reasoning: the task route's effort (delegation provider) > delegation.reasoning_effort > medium.
     child_reasoning = _child_reasoning(parent_agent, delegation_cfg, override_reasoning_effort)
 
     kwargs: dict[str, Any] = {

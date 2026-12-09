@@ -107,7 +107,8 @@ A route is a dict with any of:
   credential resolver. An empty route inherits the parent's route; `dict(config)` is the default route.
   A `reasoning_effort` that is not a known level (`none`, `minimal`, `low`, `medium`, `high`,
   `xhigh`, ...) refuses the task with a tool error instead of falling back to the parent's level; the
-  `delegation.reasoning_effort` value itself keeps its usual warn-and-inherit rule.
+  `delegation.reasoning_effort` value itself warns and uses medium when invalid. An unset or empty
+  value also defaults to medium independently of the parent's level; profile routes keep their own resolved setting.
 - `service_tier`: `normal`, `fast` or `ultrafast`. Core checks it against the resolved route with the
   same gates as `/fast` (and, for `ultrafast`, the signed-in Codex account's catalog). A tier the
   route does not offer refuses the task; otherwise it applies to that child only and is re-applied

@@ -3381,6 +3381,7 @@ Configure subagent behavior for the delegate tool:
 ```yaml
 delegation:
   backend: default                          # Delegation strategy routing each task: "default" = the keys below, or a plugin backend (model_map, profile_routes, ...)
+  reasoning_effort: medium                 # Independent of the parent's effort; route/profile overrides take precedence
   # backends:                               # Each plugin backend's own settings, keyed by its backend name
   #   model_map:
   #     options: [...]
@@ -3410,6 +3411,10 @@ delegation:
 **Delegation strategy (`backend`):** `delegation.backend` picks the strategy plugin that decides each subagent's route. `default` follows the keys below (or the parent's route when they are empty). Plugin strategies such as `model_map` (a named model per task) and `profile_routes` (a Hermes profile per task) read their settings from `delegation.backends.<backend name>`. A backend whose plugin is missing or disabled fails closed: `delegate_task` returns a tool error naming it and the fix (`/delegation default`, or `hermes config set delegation.backend default`) instead of running children on another route. A backend route without its own `fallback_providers` uses `delegation.fallback_providers`. See [Subagent Delegation → Delegation strategies](features/delegation.md#delegation-strategies-delegationbackend).
 
 **Subagent provider:model override:** By default, subagents inherit the parent agent's provider and model. Set `delegation.provider` and `delegation.model` to route subagents to a different provider:model pair — e.g., use a cheap/fast model for narrowly-scoped subtasks while your primary agent runs an expensive reasoning model.
+
+**Subagent reasoning effort:** `delegation.reasoning_effort` defaults to `medium`, even when the parent uses `high` or `xhigh`. An absent, empty, or null value uses medium; an unknown value warns and uses medium. Explicit backend route effort wins over this setting, and profile routes retain the target profile's resolved reasoning setting (including its provider default). Set `false` to disable thinking. Raise effort one supported step before switching model class when a verified failure is reasoning-related.
+
+**Request debug retention:** HTTP 429 request dumps contain metadata only, not request or response bodies or error messages. Other debug dumps retain the redacted request body. Each profile's `sessions/` directory keeps at most the newest 100 `request_dump_*.json` files, removing files older than seven days when a new dump is written. This does not retroactively redact existing dumps.
 
 **Subagent fallback chain:** Set `delegation.fallback_providers` to give workers their own chain (same entry shape as the top-level list). An explicitly pinned child (by provider, endpoint, or model) uses that chain only when it is declared; otherwise it fails loudly instead of borrowing the parent agent's route. For an unpinned child, an absent or `null` setting preserves parent-chain inheritance. Use `fallback_providers: []` under `delegation:` to disable child fallback entirely.
 

@@ -151,7 +151,7 @@ _SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
         "", "normal", "fast", "auto", "cold",
     ),
     "delegation.reasoning_effort": _select(
-        "Reasoning effort for delegated subagents",
+        "Reasoning effort for delegated subagents (unset uses medium independently of the parent)",
         "", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
     ),
     "updates.non_interactive_local_changes": _select(
@@ -733,7 +733,7 @@ _UNSET: Any = object()
 
 
 def _normalize_aux_reasoning_effort(value: Optional[str]) -> Optional[str]:
-    """``auxiliary.<task>.reasoning_effort`` value for an assignment: None clears (inherit), else the
+    """``auxiliary.<task>.reasoning_effort`` value for an assignment: None clears (use the task default), else the
     canonical level (``none`` for a disable), 400 on an unknown level."""
     if value is None:
         return None
