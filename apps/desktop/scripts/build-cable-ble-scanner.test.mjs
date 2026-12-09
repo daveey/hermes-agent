@@ -35,4 +35,13 @@ describe('buildCableBleScanner argv', () => {
   it('returns null on non-darwin platforms', () => {
     expect(buildCableBleScanner({ distDir: '/tmp', platform: 'linux' })).toBeNull()
   })
+
+  it('scans with services=nil so CTAP 2.2 AD Type 0x16 Service Data adverts are not dropped', () => {
+    const src = fs.readFileSync(
+      path.resolve(import.meta.dirname, '../electron/native/cable-ble-scanner.m'),
+      'utf8'
+    )
+    expect(src).toContain('scanForPeripheralsWithServices:nil')
+    expect(src).not.toMatch(/scanForPeripheralsWithServices:@\[/)
+  })
 })

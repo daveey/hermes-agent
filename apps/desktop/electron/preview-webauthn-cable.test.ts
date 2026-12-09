@@ -10,6 +10,7 @@ import {
   CABLE_QR_PREFIX,
   CABLE_WS_SUBPROTOCOL,
   CableCrypter,
+  decodeCtapMakeCredentialResponse,
   decodeTunnelServerDomain,
   decryptEid,
   deriveCableKey,
@@ -202,6 +203,33 @@ describe('preview-webauthn-cable primitives', () => {
     expect(resolveCableBleScannerPath('/Applications/Hermes.app/Contents/Resources/app.asar')).toBe(
       '/Applications/Hermes.app/Contents/Resources/app.asar.unpacked/dist/native/cable-ble-scanner'
     )
+  })
+
+  it('decodes CTAP2 MakeCredential response including authenticatorData and attestationObject', () => {
+    const credId = Buffer.from('new-passkey-cred-id')
+    const authData = Buffer.alloc(55 + credId.length)
+    authData.writeUInt16BE(credId.length, 53)
+    credId.copy(authData, 55)
+
+    const ctapResp = Buffer.concat([
+      Buffer.from([0x00]),
+      encodeCbor(
+        new Map<CborKey, CborValue>([
+          [1, 'none'],
+          [2, authData],
+          [3, new Map<CborKey, CborValue>()]
+        ])
+      )
+    ])
+
+    const clientData = Buffer.from('{"type":"webauthn.create","challenge":"YWJj","origin":"https://example.com"}')
+    const decoded = decodeCtapMakeCredentialResponse(ctapResp, clientData)
+    expect(decoded.kind).toBe('create')
+    expect(decoded.id).toBe(base64UrlEncode(credId))
+    expect(base64UrlDecode(decoded.response.authenticatorData)).toEqual(authData)
+    const attObj = decodeCbor(base64UrlDecode(decoded.response.attestationObject)) as Map<CborKey, CborValue>
+    expect(attObj.get('fmt')).toBe('none')
+    expect(Buffer.from(attObj.get('authData') as Uint8Array)).toEqual(authData)
   })
 })
 
