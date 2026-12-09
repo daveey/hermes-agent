@@ -86,15 +86,45 @@ def discovery_problems(tools_dir: Path, listed: Iterable[str]) -> list[str]:
     return problems
 
 
+def _description_lead(desc: ast.AST | None, symbols: dict[str, ast.expr]) -> str:
+    pending, lead, seen = [desc], [], set()
+    while pending:
+        desc = pending.pop()
+        if id(desc) in seen:
+            break
+        seen.add(id(desc))
+        if isinstance(desc, ast.Constant) and isinstance(desc.value, str):
+            lead.append(desc.value)
+        elif isinstance(desc, ast.Name):
+            pending.append(symbols.get(desc.id))
+        elif isinstance(desc, ast.BinOp) and isinstance(desc.op, ast.Add):
+            pending.extend((desc.right, desc.left))
+        elif isinstance(desc, ast.JoinedStr):
+            pending.extend(reversed(desc.values))
+        else:  # Dynamic suffixes cannot shorten the literal first sentence.
+            break
+    return "".join(lead)
+
+
 def schema_problems(tools_dir: Path, schema_dir: Path) -> list[str]:
     """Fast static preflight; runtime tests additionally cover computed/dynamic schemas."""
     names = set()
+    toolsets = tools_dir / "toolsets.py"
+    if toolsets.is_file():
+        for node in ast.walk(ast.parse(toolsets.read_text(encoding="utf-8-sig"))):
+            value = node.value if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "_HERMES_CORE_TOOLS" for t in node.targets) else None
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("_ts", "_bundle") and len(node.args) > 1:
+                value = node.args[1]
+            if isinstance(value, (ast.List, ast.Tuple)):
+                names.update(n.value for n in value.elts if isinstance(n, ast.Constant) and isinstance(n.value, str))
     descriptions = []
     for path in tools_dir.rglob("*.py"):
         source = path.read_text(encoding="utf-8-sig")
         if "description" not in source and "_schema" not in source:
             continue
-        for node in ast.walk(ast.parse(source)):
+        tree = ast.parse(source)
+        symbols = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+        for node in ast.walk(tree):
             if isinstance(node, ast.Dict):
                 fields = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
                 name, desc = fields.get("name"), fields.get("description")
@@ -107,10 +137,7 @@ def schema_problems(tools_dir: Path, schema_dir: Path) -> list[str]:
             if not isinstance(name, ast.Constant) or not isinstance(name.value, str):
                 continue
             names.add(name.value)
-            if isinstance(desc, ast.JoinedStr):
-                desc = desc.values[0]  # a dynamic suffix cannot shorten an overlong literal lead
-            if isinstance(desc, ast.Constant) and isinstance(desc.value, str):
-                descriptions.append((name.value, desc.value))
+            descriptions.append((name.value, _description_lead(desc, symbols)))
     # Match tool_search_catalog's sentence boundaries without importing optional dependencies.
     sentence_end = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)[.!?](?=\s|$)")
     problems = []

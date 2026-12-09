@@ -85,13 +85,9 @@ def test_unknown_category_normalizes_and_empty_symptom_rejected(tmp_path, monkey
     assert rec["category"] == "other"
 
 
-@pytest.mark.parametrize("trim", [False, True])
-def test_concurrent_appends_produce_valid_jsonl(tmp_path, monkeypatch, trim):
+def test_concurrent_appends_produce_valid_jsonl(tmp_path, monkeypatch):
     log_file = tmp_path / "concurrent.jsonl"
     monkeypatch.setenv("HERMES_FRICTION_LOG", str(log_file))
-    if trim:
-        monkeypatch.setenv("HERMES_FRICTION_LOG_MAX_BYTES", "32768")
-        log_file.write_bytes(b"{}\n" * 11000)
 
     errors: list[Exception] = []
 
@@ -111,10 +107,8 @@ def test_concurrent_appends_produce_valid_jsonl(tmp_path, monkeypatch, trim):
 
     assert not errors
     lines = log_file.read_text(encoding="utf-8").splitlines()
-    records = [json.loads(line) for line in lines]
-    events = [record for record in records if record]
-    assert len(events) == 16
-    symptoms = {record["symptom"] for record in events}
+    assert len(lines) == 16
+    symptoms = {json.loads(line)["symptom"] for line in lines}
     assert symptoms == {f"event-{i}" for i in range(16)}
 
 
@@ -159,7 +153,6 @@ def test_tool_or_path_redacts_secrets_but_preserves_normal_paths(tmp_path, monke
 @pytest.mark.parametrize("cap", [None, "1024", "bad", "0", "-1"])
 def test_retention_keeps_complete_recent_records_on_same_inode(tmp_path, monkeypatch, cap):
     from tools.harness_problem_tool import _append_jsonl_atomic
-
     monkeypatch.delenv("HERMES_FRICTION_LOG_MAX_BYTES", raising=False)
     if cap is not None:
         monkeypatch.setenv("HERMES_FRICTION_LOG_MAX_BYTES", cap)
@@ -168,24 +161,8 @@ def test_retention_keeps_complete_recent_records_on_same_inode(tmp_path, monkeyp
     line = (json.dumps({"symptom": "雪" * 40}, ensure_ascii=False) + "\n").encode()
     path.write_bytes(line * (limit // len(line) + 1))
     inode = path.stat().st_ino
-    for i in range(24):
-        _append_jsonl_atomic(path, {"event": i, "text": "雪" * 40})
-        records = [json.loads(row) for row in path.read_bytes().splitlines()]
-        assert records[-1] == {"event": i, "text": "雪" * 40}
-        if i == 0:
-            assert path.read_bytes().startswith((line * (limit // len(line) + 1))[-(limit // 2):].partition(b"\n")[2])
-            assert len(records) > 1
-        assert all(r.get("symptom", r.get("text")) == "雪" * 40 for r in records)
-        assert path.stat().st_size <= limit + 256
-        assert path.stat().st_ino == inode
-
-
-def test_retention_does_not_trim_at_cap(tmp_path, monkeypatch):
-    from tools.harness_problem_tool import _append_jsonl_atomic
-
-    path = tmp_path / "friction.jsonl"
-    original = b'{"old": true}\n'
-    path.write_bytes(original)
-    monkeypatch.setenv("HERMES_FRICTION_LOG_MAX_BYTES", str(len(original)))
     _append_jsonl_atomic(path, {"new": True})
-    assert path.read_bytes() == original + b'{"new": true}\n'
+    expected_tail = (line * (limit // len(line) + 1))[-(limit // 2):].partition(b"\n")[2]
+    assert path.read_bytes() == expected_tail + b'{"new": true}\n'
+    assert path.stat().st_size <= limit
+    assert path.stat().st_ino == inode

@@ -2,8 +2,7 @@
 
 Writes structured JSONL records for offline diagnosis of credential, missing-file,
 tool-failure, environment, or prompt-conflict friction without mutating Kanban card state.
-Above 2 MiB (HERMES_FRICTION_LOG_MAX_BYTES overrides in bytes), retain complete
-records from the recent half-cap tail before appending; invalid/nonpositive caps use 2 MiB.
+Retain complete recent records above 2 MiB; HERMES_FRICTION_LOG_MAX_BYTES overrides (positive bytes).
 """
 from __future__ import annotations
 
