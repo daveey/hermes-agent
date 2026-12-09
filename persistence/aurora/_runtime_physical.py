@@ -29,7 +29,8 @@ def observation(ctx: Context) -> dict[str, Any]:
 
 
 def admissions(ctx: Context, *, admission_id: str | None = None, session_id: str | None = None,
-               statuses: Iterable[str] | None = None) -> list[dict[str, Any]]:
+               statuses: Iterable[str] | None = None, request_id: str | None = None,
+               principal_id: str | None = None, has_media: bool = False) -> list[dict[str, Any]]:
     owner = ctx.coordination_owner
     if owner is None:
         raise PermanentStoreError('Physical runtime requires the existing coordination owner')
@@ -42,6 +43,12 @@ def admissions(ctx: Context, *, admission_id: str | None = None, session_id: str
             body['admission_id'] = admission_id
         if session_id is not None:
             body['session_id'] = session_id
+        if request_id is not None:
+            body['request_id'] = request_id
+        if principal_id is not None:
+            body['principal_id'] = principal_id
+        if has_media:
+            body['has_media'] = True
         if selected_statuses:
             body['statuses'] = selected_statuses
         if after is not None:

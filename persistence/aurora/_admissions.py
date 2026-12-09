@@ -122,18 +122,31 @@ class AuroraAdmissions(UnsupportedRepository):
         return row
 
     def _list_runtime_raw(self, *, statuses: Optional[Iterable[str]] = None) -> list[dict[str, Any]]:
+        return self._read_runtime_raw(statuses=statuses)
+
+    def _read_runtime_raw(
+        self, *, statuses: Optional[Iterable[str]] = None,
+        request_id: str | None = None, principal_id: str | None = None, has_media: bool = False,
+    ) -> list[dict[str, Any]]:
         """Page ``GET /v1/runtime/admissions`` using keyset ``after_seq`` / ``next_after_seq``."""
         ctx: Context = self._ctx
         if ctx.coordination_owner is not None:
             from ._runtime_physical import admissions
 
-            return admissions(ctx, statuses=statuses)
+            return admissions(ctx, statuses=statuses, request_id=request_id,
+                              principal_id=principal_id, has_media=has_media)
         status_csv = ",".join(sorted(set(statuses))) if statuses else None
         collected: list[dict[str, Any]] = []
         seen: set[str] = set()
         after_seq: Optional[int] = None
         while True:
             query: dict[str, Any] = {"profile_name": ctx.profile, "limit": _PAGE_LIMIT}
+            if request_id is not None:
+                query["request_id"] = request_id
+            if principal_id is not None:
+                query["principal_id"] = principal_id
+            if has_media:
+                query["has_media"] = "true"
             if status_csv:
                 query["statuses"] = status_csv
             if after_seq is not None:
@@ -777,7 +790,11 @@ class AuroraAdmissions(UnsupportedRepository):
         elif session_id is not None:
             rows = self.list(session_id=session_id, pending_only=False)
         else:
-            rows = [admission_record(r) for r in self._list_runtime_raw()]
+            if request_id is None and principal_id is None:
+                raise ValueError("match requires an admission, session, request, or principal selector")
+            rows = [admission_record(r) for r in self._read_runtime_raw(
+                request_id=request_id, principal_id=principal_id,
+            )]
         return [
             r for r in rows
             if (request_id is None or r.request_id == request_id)
@@ -995,7 +1012,7 @@ class AuroraAdmissions(UnsupportedRepository):
 
     def settled_media(self) -> list[Sequence[Mapping[str, Any]]]:
         media_lists: list[Sequence[Mapping[str, Any]]] = []
-        for raw in self._list_runtime_raw(statuses=("terminal",)):
+        for raw in self._read_runtime_raw(statuses=("terminal",), has_media=True):
             rec = admission_record(raw)
             items: list[Mapping[str, Any]] = []
             for section_key in ("attachments_v1", "native_text_v1"):

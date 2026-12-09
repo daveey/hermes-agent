@@ -228,6 +228,7 @@ class _FakePlaneHandler(BaseHTTPRequestHandler):
             a
             for a in self.state.admissions
             if (not prof or a["profile_name"] == prof) and (not statuses or a["status"] in statuses)
+            and all(key not in query or a[key] == query[key] for key in ("request_id", "principal_id"))
         ]
         rows.sort(key=lambda r: r["seq"])
         if "after_seq" in query:
