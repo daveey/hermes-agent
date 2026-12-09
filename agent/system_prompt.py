@@ -409,7 +409,7 @@ def _skills_prompt(agent: Any) -> str:
     names = agent.valid_tool_names
     if "tool_call" in names:
         from agent.tool_executor import _tool_search_scoped_names
-        names = names | _tool_search_scoped_names(agent)
+        names = set(names) | _tool_search_scoped_names(agent)
     avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in names} - {None, ""}
     try:
         from agent.coding_context import coding_compact_skill_categories
