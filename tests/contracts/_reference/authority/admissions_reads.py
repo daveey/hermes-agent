@@ -103,6 +103,9 @@ class AdmissionReadsMixin:
         return frozenset(r["target_session_id"] for r in self._committed()["admissions"].values()
                          if r["status"] in statuses and (principal_id is None or r["principal_id"] == principal_id))
 
+    def list_pending(self) -> list[AdmissionRecord]:
+        return [rows.record(r) for r in rows.rows_by_seq(self._committed()) if r["status"] in _PENDING]
+
     def list_unknown(self) -> list[AdmissionRecord]:
         return [rows.record(r) for r in rows.rows_by_seq(self._committed()) if r["status"] == "unknown"]
 

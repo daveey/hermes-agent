@@ -74,6 +74,29 @@ def test_pending_targets_and_has_pending_follow_status_and_principal(backend, sc
     assert not store.admissions.has_pending(session_ids=("absent",))
 
 
+def test_pending_backlog_is_profile_local_ordered_and_excludes_settled_rows(backend, scope_a, scope_b):
+    store = backend.open(scope_a)
+    epoch = _seed(store, "queued", "started", "unknown", "settled")
+    assert store.admissions.list_pending() == []
+    expected = []
+    for sid in ("unknown", "settled", "started", "queued"):
+        record = _admit(store, epoch, sid, session_id=sid)
+        if sid in ("unknown", "started"):
+            claimed = store.admissions.claim(epoch=epoch, session_id=sid)
+            if sid == "unknown":
+                store.admissions.mark_unknown(epoch=epoch, admission_id=record.admission_id,
+                                              generation=claimed.generation)
+        elif sid == "settled":
+            _settle_next(store, epoch, sid)
+        if sid != "settled":
+            expected.append(store.admissions.get(admission_id=record.admission_id))
+    other = backend.open(scope_b)
+    other_epoch = _seed(other, "foreign")
+    _admit(other, other_epoch, "foreign", session_id="foreign")
+    assert store.admissions.list_pending() == expected
+    assert [row.target_session_id for row in other.admissions.list_pending()] == ["foreign"]
+
+
 def test_ledger_busy_counts_pending_admissions_and_live_workers(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store)
