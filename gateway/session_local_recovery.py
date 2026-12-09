@@ -88,6 +88,10 @@ class _UnroutedDesktopSession(ValueError):
 def _stored_receipt(authority, sid):
     """*sid*'s stored creation receipt as a dict (``legacy_session_id`` only on an adopted legacy row)."""
     binding = authority_persistence(authority).bindings.receipt(sid)
+    return _receipt_dict(binding)
+
+
+def _receipt_dict(binding):
     receipt = {'profile_id': binding.profile_id, 'principal_id': binding.principal_id, 'request_id': binding.request_id,
                'session_id': binding.session_id, 'route': binding.route, 'entry': binding.entry,
                'policy': binding.policy, 'lineage': list(binding.lineage)}
@@ -145,7 +149,7 @@ def _promote_legacy_local_route(receipt, source, route):
     return True
 
 
-def _checked_entry(authority, receipt, source, route):
+def _checked_entry(authority, receipt, source, route, *, stored=None):
     """*receipt*'s entry, once its route, origin and stored identity are this authority's."""
     if receipt['route'] != route and not _promote_legacy_local_route(receipt, source, route):
         raise ValueError('route mismatch')
@@ -158,7 +162,7 @@ def _checked_entry(authority, receipt, source, route):
     if (entry.session_key != route
             or entry.origin.to_dict() != source.to_dict()):
         raise ValueError('entry mismatch')
-    row = authority_persistence(authority).sessions.get(entry.session_id)
+    row = stored if stored is not None else authority_persistence(authority).sessions.get(entry.session_id)
     if row is None:
         raise _MissingStoredSession('stored identity mismatch')
     if (row.session_key, row.chat_id, row.user_id) != (route, source.chat_id, source.user_id):
@@ -168,27 +172,45 @@ def _checked_entry(authority, receipt, source, route):
     return entry
 
 
-def owned_receipt(authority, sid):
+def owned_receipt(authority, sid, *, receipt=None, stored=None):
     """*sid*'s stored receipt with its LOCAL source, route and entry, once all are this owner's.
 
     The receipt's ``profile_id`` is the home path that minted it, kept as stored: the session id
     hashes it (``local_session_id``; a legacy-adopted receipt is bound by its route alone), so a
     store that moved with its profile (another machine, a moved home) still owns its rows. Its
     owner is this store; the route namespace binds the profile."""
-    receipt = _stored_receipt(authority, sid)
+    receipt = _stored_receipt(authority, sid) if receipt is None else receipt
     chat_id = (receipt['legacy_session_id'] if 'legacy_session_id' in receipt else
                local_session_id(receipt['profile_id'], receipt['principal_id'], receipt['request_id']))
     if receipt['session_id'] != sid or sid != chat_id:
         raise ValueError('identity mismatch')
     source = local_source(authority, chat_id, receipt['principal_id'])
     route = authority.runner.session_store._generate_session_key(source)
-    return receipt, source, route, _checked_entry(authority, receipt, source, route)
+    return receipt, source, route, _checked_entry(authority, receipt, source, route, stored=stored)
+
+
+def _relational_preparation(authority, sid):
+    bindings = authority_persistence(authority).bindings
+    if not callable(getattr(type(bindings), 'relational_local_receipt', None)):
+        return None
+    from gateway.session_policy import restore_policy
+
+    binding, record, raw, typed = bindings.relational_local_receipt(sid)
+    if any(row.status == 'unknown' for row in authority_persistence(authority).admissions.list(session_id=sid)):
+        raise AuthorityRefusal('unknown_execution')
+    receipt, source, route, entry = owned_receipt(authority, sid, receipt=_receipt_dict(binding), stored=record)
+    policy = restore_policy(receipt['policy'])
+    receipt['_relational_receipt'], receipt['_relational_typed'] = raw, typed
+    return receipt, source, route, entry, policy
 
 
 def restorable_receipt(authority, sid):
     """*sid*'s receipt and entry once ``restore_local_session``'s checks on the stored receipt pass,
     judged read-only: ``owned_receipt`` plus the stored policy and lineage. A compression catch-up
     still to adopt is judged as the restore would commit it (``bindings.restorable``)."""
+    relational = _relational_preparation(authority, sid)
+    if relational is not None:
+        return relational[0], relational[3]
     from gateway.session_retained_origin import prepare
     retained = prepare(authority, sid)
     if retained is not None:
@@ -256,6 +278,9 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     """
     from gateway.session_policy import restore_policy
     try:
+        relational = _relational_preparation(authority, sid)
+        if relational is not None:
+            return relational
         from gateway.session_retained_origin import prepare
         retained = prepare(authority, sid)
         if retained is not None:
@@ -295,6 +320,22 @@ def prepare_local_session(authority, sid, *, catch_up=True):
 def restore_local_session(authority, sid):
     prepared = prepare_local_session(authority, sid)
     return publish_local_session(authority, sid, prepared)
+
+
+def require_local_note_head(live, first):
+    if live.relational_typed:
+        from gateway.session_completion_notes import noted_completion
+        if not noted_completion(first):
+            raise AuthorityRefusal('storage_unavailable')
+        return True
+    from gateway.session_retained_origin import require_note_head
+    return require_note_head(live, first)
+
+
+def local_claim_args(live, retained_note):
+    if live.relational_receipt is not None:
+        return {'relational_receipt': live.relational_receipt}
+    return {'retained_origin_guard': live.retained_origin_guard} if retained_note else {}
 
 
 def restore_for_delivery(authority, sid):
@@ -377,6 +418,8 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 current.session_id = target
     authority.sessions[sid].retained_origin = receipt.get('_retained_origin') is True
     authority.sessions[sid].retained_origin_guard = receipt.get('_retained_guard')
+    authority.sessions[sid].relational_receipt = receipt.get('_relational_receipt')
+    authority.sessions[sid].relational_typed = receipt.get('_relational_typed') is True
     return SessionRef(authority.profile_id, sid)
 
 

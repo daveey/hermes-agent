@@ -229,7 +229,7 @@ class AuroraStore:
 
         physical = backend.physical(scope)
         self._owner = physical.owner
-        ctx, repositories = physical.bind(scope)
+        ctx, repositories = physical.bind(scope, relational_receipts=_aurora_primary(scope))
         self.health = AuroraStorageHealth(scope, backend.transport, context=ctx)
 
         for name, protocol in typing.get_type_hints(PersistenceStore).items():

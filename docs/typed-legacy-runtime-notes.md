@@ -26,16 +26,29 @@ it is not retargeted. CP message IDs stay inside the labelled acknowledgement,
 not a fabricated source MessageId. Exact-source and nonphysical notes retain the
 existing writer.
 
-## Remaining cold-restore boundary
+## Primary relational cold restore
 
-This note integration is not full cold restore. `_checked_entry`, binding
-`validate_lineage`, `restorable` and `compression_adoptable` still require their
-original cuts. A supported typed cold path needs a coherent owner-scoped retained
-receipt plus target/lineage closure cut, not independent projection/receipt GETs.
-Restore only retained explicit policy; absent policy, ambiguous continuation and
-missing target bytes must refuse. Do not infer them from the projection. Target
-reconciliation and historical backfill are independent follow-ups; this change
-neither reconciles nor backfills them.
+Aurora-primary assembly selects RelationalBindings for local receipts. Receipt
+reads, inventory and root identity checks use the owner-scoped relational row,
+not the graph or a local state.db. A positive typed runtime observation supplies
+stored route/chat/principal identity, never policy. The receipt supplies explicit
+policy; restore_policy and the normal local identity checks still apply. Missing
+policy, foreign targets and ambiguous compression/reset continuations refuse.
+
+The ordinary FIFO claim carries the exact raw receipt used during preflight.
+CP compares it after the same session row lock used by receipt mutation and
+revalidates ownership, root topology and the existing native TTL lease. Therefore
+independent preflight reads are observations, not execution grants. Configuration
+edits cannot race through a started/unknown execution, and stale claim witnesses
+refuse even after deletion. Unknown writes are not automatically replayed.
+
+Typed roots support completion notes, not model turns or reset/compression.
+Unsupported receipt mutations explicitly refuse rather than write graph state
+behind relational reads. The optional legacy Bot Chat rename sweep is not run in
+this mode: typed title projections are not authority for destructive exact-source
+cleanup. API bindings retain their existing separate implementation. No archived
+source-freeze, selected-routing or rollback-shadow path is activated. No automatic
+production import or historical execution replay is introduced.
 
 ## Verification
 

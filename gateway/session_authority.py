@@ -117,6 +117,8 @@ class LiveSession:
     background_wait: threading.Event | None = None
     retained_origin: bool = False  # explicitly qualified non-original local receipt
     retained_origin_guard: dict | None = None
+    relational_receipt: str | None = None
+    relational_typed: bool = False
 
     def __post_init__(self):
         self.controls = PendingControls(self.event_stream)
@@ -1244,9 +1246,9 @@ class SessionAuthority:
             if first is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)
-                from gateway.session_retained_origin import require_note_head
-                retained_note = require_note_head(live, first)
-            if live.source.platform == Platform.LOCAL and not live.retained_origin:
+                from gateway.session_local_recovery import require_local_note_head
+                retained_note = require_local_note_head(live, first)
+            if live.source.platform == Platform.LOCAL and not (live.retained_origin or live.relational_typed):
                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
                 # turn boundary.
                 from gateway.session_deferred_pick import apply_deferred_pick
@@ -1337,7 +1339,8 @@ class SessionAuthority:
                                 await asyncio.sleep(1.0)
                         raise
                 return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
-            claim_args = {'retained_origin_guard': live.retained_origin_guard} if retained_note else {}
+            from gateway.session_local_recovery import local_claim_args
+            claim_args = local_claim_args(live, retained_note)
             row = await tracked_write(self, lambda: store.admissions.claim(
                 epoch=epoch_for(self, ref.session_id), session_id=ref.session_id, gate=self.gate_refusal(), head=head, **claim_args), then=stamp)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read

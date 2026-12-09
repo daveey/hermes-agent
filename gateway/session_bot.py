@@ -271,6 +271,11 @@ def release_superseded_bot_chat(persistence, store, route, session_id):
 
 
 def release_superseded_bot_chat_at_boot(persistence, store):
+    if callable(getattr(type(persistence.bindings), 'relational_local_receipt', None)):
+        # Primary local receipts do not authorize scanning/renaming legacy title
+        # projections as exact originals. This optional old cleanup cannot gate
+        # restoration of explicit relational origins.
+        return
     row = persistence.sessions.get_by_title('Bot Chat')
     if row is not None:
         tip = persistence.sessions.get(persistence.lineage.tip(row.session_id)) or row

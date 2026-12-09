@@ -14,6 +14,7 @@ from ._transport import quote
 from .coordination_cp.hosted_authority import member_authorized
 from .coordination_cp.hosted_graph import HOSTED_DOMAINS, HostedGraphTransaction, HostedSnapshot
 from .coordination_cp.transaction import CoordinationClient, proven_conflict
+from .coordination_cp.relational_receipts import RelationalReceipts
 
 
 def admit(ctx, *, epoch, principal_id, session_id, request_id, payload, intent,
@@ -23,6 +24,10 @@ def admit(ctx, *, epoch, principal_id, session_id, request_id, payload, intent,
     for attempt in range(4):
         ctx.require_writable()
         fields: dict[str, Any] = {}
+        if ctx.relational_receipts:
+            raw = RelationalReceipts(ctx.transport, ctx.coordination_owner).read(session_id)
+            if raw is not None:
+                fields['relational_receipt'] = raw
         if hosted is not None:
             response = client.call('hosted-graph/read')
             if response.keys() != {'revisions', *HOSTED_DOMAINS}:

@@ -1,0 +1,158 @@
+"""Primary local receipts over per-session relational rows, never graph shadows.
+
+Configuration is durable; FIFO work and turn leases remain in their existing
+runtime repositories. Compression/reset of these roots is explicitly unsupported
+until logical-to-physical FIFO routing is qualified. API bindings stay unchanged.
+"""
+from __future__ import annotations
+
+import json
+
+from session_rules.local_create import same_create_retry
+
+from ...authority.bindings import BindingMarks, LegacyAdoptionScan, LocalLineage, ReservedBinding, local_session_id
+from ...core.errors import AuthorityRefusal
+from ...core.identity import SessionId
+from ...sqlite.authority._local import binding_record
+from ...sqlite.authority.bindings import _new_receipt
+from .._bindings import _encode_json
+from .bindings import CPBindings
+from .relational_receipts import RelationalReceipts
+from .typed_legacy_runtime import observe
+
+
+class RelationalBindings(CPBindings):
+    def _receipts(self, *, write=False):
+        self._transaction.ensure_open(write=write)
+        if self._ctx is None or self._ctx.coordination_owner is None:
+            raise AuthorityRefusal('owner_mismatch')
+        return RelationalReceipts(self._ctx.transport, self._ctx.coordination_owner)
+
+    def raw_receipt(self, session_id):
+        raw = self._receipts().read(session_id)
+        if raw is None:
+            raise AuthorityRefusal('storage_unavailable')
+        return raw
+
+    def receipt(self, session_id):
+        try:
+            return binding_record(json.loads(self.raw_receipt(session_id)))
+        except (KeyError, TypeError, ValueError) as exc:
+            if isinstance(exc, AuthorityRefusal):
+                raise
+            raise AuthorityRefusal('storage_unavailable') from exc
+
+    def relational_local_receipt(self, session_id):
+        """A positively labelled runtime observation, never exact-read fallback."""
+        if self._ctx is None:
+            raise AuthorityRefusal('owner_mismatch')
+        raw = self.raw_receipt(session_id)
+        saved = binding_record(json.loads(raw))
+        if (saved.session_id != session_id or saved.lineage != (session_id,)
+                or saved.current_target != session_id):
+            raise AuthorityRefusal('storage_unavailable')
+        if saved.legacy_session_id != session_id and saved.session_id != local_session_id(
+                saved.profile_id, saved.principal_id, saved.request_id):
+            raise AuthorityRefusal('storage_unavailable')
+        projection = observe(self._ctx, session_id)
+        if projection is None:
+            from .._sessions import AuroraSessions
+            record = AuroraSessions(self._ctx).get(session_id)
+            typed = False
+        else:
+            record, typed = projection.record, True
+        if record is None or record.end_reason in ('compression', 'session_reset'):
+            raise AuthorityRefusal('storage_unavailable')
+        return saved, record, raw, typed
+
+    def reserve(self, *, epoch, binding, client_request=None, owner):
+        del owner
+        adapter = self._receipts(write=True)
+        if client_request is None and binding.policy.get('client_env_json') is not None:
+            raise AuthorityRefusal('invalid_params')
+        raw = adapter.read(binding.session_id)
+        if raw is not None:
+            saved = binding_record(json.loads(raw))
+            if (any(getattr(saved, key) != getattr(binding, key) for key in
+                    ('profile_id', 'principal_id', 'request_id', 'session_id', 'route'))
+                    or not same_create_retry(saved.policy, binding.policy['request_json'], dict(client_request or {}))):
+                raise AuthorityRefusal('invalid_params')
+            return ReservedBinding(binding=saved, created=False)
+        if binding.legacy_session_id is not None:
+            # A legacy policy must be explicitly reconciled, not newly inferred.
+            raise AuthorityRefusal('storage_unavailable')
+        encoded = _encode_json(_new_receipt(binding))
+        value = json.loads(encoded)
+        self._ensure_aurora_session(session_id=binding.session_id, receipt=value, entry=value['entry'],
+                                    created_source=binding.created_source, epoch=epoch)
+        created = adapter.publish(binding.session_id, encoded)
+        return ReservedBinding(binding=binding_record(value), created=created)
+
+    def local_session_ids(self):
+        adapter, found, cursor = self._receipts(), [], None
+        while True:
+            items, cursor = adapter.page(after=cursor)
+            found.extend(SessionId(sid) for sid, _ in items)
+            if cursor is None:
+                return found
+
+    def list_lineages(self):
+        return [LocalLineage(owner=sid, lineage=self.receipt(sid).lineage) for sid in self.local_session_ids()]
+
+    def boot_session_ids(self):
+        return self.local_session_ids()
+
+    def validate_lineage(self, receipt):
+        saved, _, _, _ = self.relational_local_receipt(receipt.session_id)
+        if saved != receipt:
+            raise AuthorityRefusal('admission_conflict')
+        return saved.current_target
+
+    def restorable(self, receipt):
+        self.validate_lineage(receipt)
+        return receipt
+
+    def compression_adoptable(self, receipt):
+        self.validate_lineage(receipt)
+        return False
+
+    def lineage_owner(self, session_id):
+        return self.receipt(session_id).session_id
+
+    def conversation_ids(self, session_id):
+        return list(self.receipt(session_id).lineage)
+
+    def binding_marks(self, session_id, *, lineage_of=None):
+        raw = self._receipts().read(session_id)
+        return BindingMarks(policy=raw is not None, legacy=raw is not None and
+            binding_record(json.loads(raw)).legacy_session_id is not None,
+            lineage_owner=self.lineage_owner(lineage_of) if lineage_of is not None and raw is not None else None)
+
+    def handoff_head(self, session_id):
+        raw = self._receipts().read(session_id)
+        if raw is None:
+            return None, SessionId(session_id)
+        saved = binding_record(json.loads(raw))
+        return saved.session_id, saved.current_target
+
+    def legacy_adoption_scan(self, owner):
+        del owner
+        return LegacyAdoptionScan(session_ids=(), marked=frozenset(self.local_session_ids()))
+
+    def release_handed_off_receipts(self, *, epoch, lanes):
+        del epoch, lanes
+        self._receipts(write=True)
+        return {}
+
+    def reset_target(self, **kwargs):
+        raise AuthorityRefusal('storage_unavailable')
+
+    def adopt_untracked_compression(self, **kwargs):
+        raise AuthorityRefusal('storage_unavailable')
+
+    def quarantine_receipt(self, **kwargs):
+        # Do not silently delete explicit configuration after a transient refusal.
+        raise AuthorityRefusal('storage_unavailable')
+
+    def end_idle(self, **kwargs):
+        raise AuthorityRefusal('storage_unavailable')

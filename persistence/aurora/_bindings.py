@@ -541,10 +541,9 @@ class AuroraBindings(BindingSessions):
             return None
 
         if self._ctx is not None and self._ctx.coordination_owner is not None:
-            from ._receipt_read import read_receipt
-            from .coordination_cp.transaction import CoordinationClient
+            from .coordination_cp.relational_receipts import RelationalReceipts
 
-            raw = read_receipt(CoordinationClient(self._ctx.transport, self._ctx.coordination_owner), session_id)
+            raw = RelationalReceipts(self._ctx.transport, self._ctx.coordination_owner).read(session_id)
         else:
             raw = self._local.read(_read, default=None)
         if raw is None:

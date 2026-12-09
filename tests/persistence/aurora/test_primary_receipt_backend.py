@@ -25,12 +25,12 @@ class ReceiptTransport(AuroraTransport):
         return 'http://127.0.0.1:8780'
 
     def request(self, method, path, *, body=None, **kwargs):
-        self.calls.append((method, path, body))
-        assert method == 'POST'
-        assert path == '/v1/coordination/runtime/bindings/receipt/read'
+        self.calls.append((method, path, kwargs.get('query')))
+        assert method == 'GET'
+        assert path == '/v1/state/session-receipts/logical'
         if isinstance(self.value, Exception):
             raise self.value
-        return {'value': self.value}
+        return {'receipt': self.value} if self.value is not None else None
 
     def close(self):
         self._closed = True
@@ -77,8 +77,8 @@ def test_primary_receipt_uses_aurora_even_with_legacy_rollback(
         else:
             with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
                 store.bindings.receipt('logical')
-        assert transport.calls == [('POST', '/v1/coordination/runtime/bindings/receipt/read', {
-            'install_id': 'a' * 32, 'profile_home': str(home.resolve()), 'session_id': 'logical',
+        assert transport.calls == [('GET', '/v1/state/session-receipts/logical', {
+            'install_id': 'a' * 32, 'profile_home': str(home.resolve()),
         })]
         assert (root / 'state.db').stat().st_size == 0
         assert not (home / 'aurora-coordination.db').exists()

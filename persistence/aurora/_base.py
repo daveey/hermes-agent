@@ -56,6 +56,7 @@ class Context:
     read_only: bool
     turn_leases: PendingTurnLeases = field(default_factory=PendingTurnLeases, compare=False, repr=False)
     coordination_owner: Owner | None = None
+    relational_receipts: bool = False
     usage_order: UsageOrder | None = field(default=None, compare=False, repr=False)
 
     def flush_usage_for_read(self, *, skip_running_loop: bool = False) -> bool:
