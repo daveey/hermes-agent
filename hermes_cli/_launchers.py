@@ -139,6 +139,70 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _path_is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_ephemeral_launcher_python(python_exe: Path, repo_root: Path) -> bool:
+    """True when *python_exe* lives under an ephemeral run/temp directory and must
+    never be persisted into a shared install launcher.
+
+    Prevents a worker run with ``HERMES_HOME=/tmp/hermes-work/<run_id>/.hermes``
+    (or macOS ``~/Library/Caches/hermes-worker/work/<run_id>/...``) from rewriting
+    the shared ``<repo_root>/.hermes/bin/hermes`` wrapper to an ephemeral Python
+    that vanishes after run cleanup.
+    """
+    python_path = Path(python_exe)
+    candidates = [python_path]
+    with suppress(OSError, RuntimeError):
+        resolved = python_path.resolve()
+        if resolved != python_path:
+            candidates.append(resolved)
+
+    for cand in candidates:
+        parts = tuple(p.lower() for p in cand.parts)
+        for idx, part in enumerate(parts):
+            if part == "hermes-work":
+                end = idx + 2 if idx + 1 < len(cand.parts) else idx + 1
+                ephemeral_root = Path(*cand.parts[:end])
+                if not _path_is_within(repo_root, ephemeral_root):
+                    return True
+        for idx in range(len(parts) - 2):
+            if parts[idx:idx + 3] == ("caches", "hermes-worker", "work"):
+                end = idx + 4 if idx + 3 < len(cand.parts) else idx + 3
+                ephemeral_root = Path(*cand.parts[:end])
+                if not _path_is_within(repo_root, ephemeral_root):
+                    return True
+
+    import tempfile
+
+    temp_roots = [Path(tempfile.gettempdir())]
+    if not _is_windows():
+        # no-tmp: ok — explicitly rejecting ephemeral system temp roots from persisted launchers
+        temp_roots.extend((Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/private/var/tmp")))
+    for temp_root in temp_roots:
+        if _path_is_within(python_path, temp_root) and not _path_is_within(repo_root, temp_root):
+            return True
+    return False
+
+
+def _permanent_store_python(repo_root: Path) -> Path | None:
+    """Resolve a store Python from the checkout's own parent or platform default home,
+    ignoring ephemeral ``HERMES_HOME`` / ``HERMES_RUNTIME_DIR`` overrides."""
+    from hermes_constants import _get_platform_default_hermes_home
+
+    root = Path(repo_root).resolve()
+    for home in dict.fromkeys((root.parent, _get_platform_default_hermes_home())):
+        candidate = _store_python(home / "tools")
+        if candidate is not None and not _is_ephemeral_launcher_python(candidate, root):
+            return candidate
+    return None
+
+
 def resolve_store_python(repo_root: Path, *, publication: bool = False) -> Path | None:
     """Read PM's committed Python tool, without adopting unrecorded bytes.
 
@@ -147,12 +211,32 @@ def resolve_store_python(repo_root: Path, *, publication: bool = False) -> Path 
     wins over an inherited ``HERMES_RUNTIME_DIR``. The override names a store
     for the running process (an e2e fixture, a desktop toolchain) that a later
     scratch cleanup may delete, leaving the launcher to exit 127 forever
-    (#131745). It still supplies the store when the tree records none.
+    (#131745). It still supplies the store when the tree records none, unless
+    the resolved interpreter lives under an ephemeral run/temp directory.
     """
     if publication:
-        own = _store_python(store_root(repo_root, honor_runtime_override=False))
+        own_store = store_root(repo_root, honor_runtime_override=False)
+        own = _store_python(own_store)
+        ephemeral = False
         if own is not None:
-            return own
+            if not _is_ephemeral_launcher_python(own, repo_root):
+                return own
+            ephemeral = True
+        elif _is_ephemeral_launcher_python(own_store, repo_root):
+            ephemeral = True
+
+        candidate_store = store_root(repo_root)
+        candidate = _store_python(candidate_store)
+        if candidate is not None:
+            if not _is_ephemeral_launcher_python(candidate, repo_root):
+                return candidate
+            ephemeral = True
+        elif _is_ephemeral_launcher_python(candidate_store, repo_root):
+            ephemeral = True
+
+        if ephemeral:
+            return _permanent_store_python(repo_root)
+        return None
     return _store_python(store_root(repo_root))
 
 
@@ -280,7 +364,13 @@ def mint_launcher(
     """Write a native launcher with the shared bootstrap script, or return None."""
     module, func = ENTRY_POINTS[name]
     out_dir = Path(out_dir)
-    script = _launcher_script(name, Path(repo_root), site_packages)
+    root = Path(repo_root)
+    if (
+        out_dir.resolve() == (root.resolve() / ".hermes" / "bin")
+        and _is_ephemeral_launcher_python(python_exe, root)
+    ):
+        return None
+    script = _launcher_script(name, root, site_packages)
 
     if not _is_windows():
         return _mint_shell_launcher(name, out_dir, python_exe, script)
@@ -613,7 +703,7 @@ def stage_launcher(name: str, repo_root: Path, out_dir: Path) -> Path | None:
     # A launcher outlives the process that writes it, so the inherited
     # runtime override must not displace the tree's own interpreter.
     store_python = resolve_store_python(repo_root, publication=True)
-    if store_python is not None:
+    if store_python is not None and not _is_ephemeral_launcher_python(store_python, repo_root):
         path = mint_launcher(name, repo_root, out_dir, store_python, None)
         if path is None:
             return None

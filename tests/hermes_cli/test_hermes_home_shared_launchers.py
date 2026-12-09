@@ -147,3 +147,110 @@ def test_dead_exe_never_shadows_kept_cmd(tmp_path, monkeypatch):
     # that would have run instead of it is gone.
     assert local / "hermes.cmd" in written
     assert not (local / "hermes.exe").exists()
+
+
+@pytest.mark.platforms("any")
+def test_ephemeral_worker_home_never_poisons_shared_launcher(tmp_path, monkeypatch):
+    """A worker run with HERMES_HOME under /tmp/hermes-work/<run_id>/.hermes (or
+    Caches/hermes-worker/work/<run_id>/.hermes) must never write its ephemeral
+    Python interpreter into <repo>/.hermes/bin/hermes."""
+    repo = _make_repo(tmp_path / "permanent")
+    local = repo / ".hermes" / "bin"
+
+    for ephemeral_base in (
+        tmp_path / "hermes-work" / "run-42",
+        tmp_path / "Library" / "Caches" / "hermes-worker" / "work" / "run-99",
+    ):
+        ephemeral_home, ephemeral_python = _make_home(ephemeral_base, ".hermes")
+        _isolate(tmp_path / "permanent", monkeypatch, ephemeral_home)
+
+        assert _launchers._is_ephemeral_launcher_python(ephemeral_python, repo) is True
+        assert _launchers.resolve_store_python(repo, publication=True) is None
+        assert _launchers.stage_launcher("hermes", repo, local) is None
+        assert _launchers.mint_launcher("hermes", repo, local, ephemeral_python, None) is None
+        assert _launchers.ensure_install_launchers(repo, local) == []
+        assert not (local / "hermes").exists()
+
+
+@pytest.mark.platforms("any")
+def test_ephemeral_worker_home_falls_back_to_permanent_parent_store(tmp_path, monkeypatch):
+    """When the shared checkout sits inside a permanent .hermes home with its own
+    tools/, publishing under an ephemeral HERMES_HOME binds the permanent store's
+    Python rather than the ephemeral run's Python."""
+    permanent_home, permanent_python = _make_home(tmp_path, ".hermes")
+    repo = permanent_home / "hermes-agent"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "0"\n', encoding="utf-8")
+    (repo / "install-stamp.json").write_text(json.dumps({"updateMechanism": "self"}), encoding="utf-8")
+
+    ephemeral_home, ephemeral_python = _make_home(tmp_path / "hermes-work" / "run-77", ".hermes")
+    _isolate(tmp_path, monkeypatch, ephemeral_home)
+
+    # Without an existing launcher, publication must bind permanent_python, never ephemeral_python.
+    published = _publish(repo)
+    assert published
+    for name in published:
+        bound = _launchers._launcher_python(repo / ".hermes" / "bin" / name)
+        assert bound is not None
+        assert bound.resolve() == permanent_python.resolve()
+        assert bound.resolve() != ephemeral_python.resolve()
+
+
+@pytest.mark.platforms("any")
+def test_ephemeral_tmp_python_rejected_for_non_tmp_repo():
+    """Generic /tmp Python paths are rejected when the checkout itself is outside /tmp."""
+    repo = Path("/home/ubuntu/.hermes/hermes-agent")
+    assert _launchers._is_ephemeral_launcher_python(
+        Path("/tmp/scratch-home/.hermes/tools/python-3.14.9/bin/python3"),
+        repo,
+    ) is True
+    assert _launchers._is_ephemeral_launcher_python(
+        Path("/home/ubuntu/.hermes/tools/python-3.14.9/bin/python3"),
+        repo,
+    ) is False
+
+
+@pytest.mark.platforms("any")
+def test_pytest_inside_worker_run_root_still_publishes(tmp_path, monkeypatch):
+    """When both checkout and fake home live inside the SAME hermes-work/<run_id>
+    directory (e.g. pytest running inside a worker job), publication still succeeds."""
+    for worker_run_root in (
+        tmp_path / "hermes-work" / "run-101" / "tmp" / "pytest-case",
+        tmp_path / "Library" / "Caches" / "hermes-worker" / "work" / "run-102" / "tmp" / "pytest-case",
+    ):
+        home, python_exe = _make_home(worker_run_root, "default")
+        repo = _make_repo(worker_run_root)
+        _isolate(worker_run_root, monkeypatch, home)
+
+        assert _launchers._is_ephemeral_launcher_python(python_exe, repo) is False
+        assert _launchers.resolve_store_python(repo, publication=True) == python_exe
+        published = _publish(repo)
+        assert published
+        for name in published:
+            assert _launchers._launcher_python(repo / ".hermes" / "bin" / name) == python_exe
+
+
+@pytest.mark.platforms("any")
+def test_non_ephemeral_runtime_dir_and_empty_home_do_not_leak_host_store(tmp_path, monkeypatch):
+    """For non-ephemeral homes with no tree store, publication honors a non-ephemeral
+    HERMES_RUNTIME_DIR and otherwise returns None rather than falling back to host ~/.hermes/tools."""
+    host_home, _host_python = _make_home(tmp_path / "host-user", ".hermes")
+    isolated_home = tmp_path / "isolated-home"
+    isolated_home.mkdir(parents=True)
+    runtime_home, runtime_python = _make_home(tmp_path / "custom-runtime", "rt")
+    repo = _make_repo(tmp_path / "workspace")
+
+    # Point platform default home at host_home (which HAS a tools/ store).
+    monkeypatch.setenv("HOME", str(host_home.parent))
+    if os.name == "nt":
+        monkeypatch.setenv("LOCALAPPDATA", str(host_home.parent))
+    monkeypatch.setenv("HERMES_HOME", str(isolated_home))
+    monkeypatch.delenv("HERMES_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+
+    # Empty non-ephemeral isolated home must return None, not host_python.
+    assert _launchers.resolve_store_python(repo, publication=True) is None
+
+    # Non-ephemeral HERMES_RUNTIME_DIR must win over host_python.
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(runtime_home / "tools"))
+    assert _launchers.resolve_store_python(repo, publication=True) == runtime_python
