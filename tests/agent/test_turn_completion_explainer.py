@@ -148,6 +148,8 @@ def test_store_timeout_explains_unknown_write_outcome_not_sqlite_repair():
     assert cause == "store_unavailable"
     out = AIAgent._format_turn_completion_explanation("session_persistence_failed", cause).lower()
     assert "control plane" in out
+    assert "on aurora" in out
+    assert "session storage timed out or was unavailable" in out
     assert "may still have been saved" in out
     assert "before retrying" in out
     for sqlite_advice in ("disk", "drive", "database", "doctor", "close other hermes"):
