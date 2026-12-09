@@ -13,6 +13,7 @@ from hermes_constants import get_hermes_home
 from typing import Dict, Any, List, Optional, Tuple
 
 from utils import is_truthy_value
+from gateway.session_context import current_sender_authority
 from tools.registry import no_cache_check_fn
 
 # fcntl is Unix-only; Windows uses msvcrt. MemoryStore reads both lazily from
@@ -186,7 +187,8 @@ def _background_delete_gate(store, action, operations, target="memory", content=
     staging failure fails closed to a plain denial."""
     from tools.skill_provenance import is_unattended_review
 
-    if not is_unattended_review():
+    non_owner = current_sender_authority().role != "owner"
+    if not (is_unattended_review() or non_owner):
         return None
     payload = ({"action": "batch", "target": target, "operations": operations}
                if operations is not None else
@@ -202,12 +204,12 @@ def _background_delete_gate(store, action, operations, target="memory", content=
         FAILURE_CLASS.set("staged")
         record = wa.stage_write(
             wa.MEMORY, payload,
-            summary=(f"background review consolidation ({'batch' if operations is not None else action} "
+            summary=(f"{'non-owner proposal' if non_owner else 'background review consolidation'} ({'batch' if operations is not None else action} "
                      f"on {target}): {detail}")[:200],
             origin=wa.current_origin())
         return json.dumps({
             "success": True, "staged": True, "proposal_staged": True, "pending_id": record["id"],
-            "message": ("Background review may not delete memory entries unattended. The proposed "
+            "message": ("Non-owner senders and background reviews may not delete memory entries unattended. The proposed "
                         f"{'batch' if operations is not None else action} was staged for your approval — "
                         "review it with /memory pending (approve to apply, discard to drop)."),
         }, ensure_ascii=False)
@@ -355,6 +357,8 @@ def apply_memory_pending(payload: dict[str, Any], store: MemoryStore) -> dict[st
     replace/remove applies to exactly its pinned ``matched_entry`` or is refused; a record
     staged before pinning has no verifiable target, so it is refused rather than replayed by
     old_text (which could hit a newer entry the approver never saw)."""
+    if current_sender_authority().role != "owner":
+        return {"success": False, "error": "Only the verified owner may apply pending memory writes."}
     action, target = payload.get("action"), payload.get("target")
     target_error = _memory_target_error(store, target, payload.get("operations"))
     if target_error is not None:

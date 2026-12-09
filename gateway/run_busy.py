@@ -591,6 +591,8 @@ class GatewayBusySessionMixin:
         text = label_shared_sender(
             source, text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
+        from gateway.sender_roles.policy import for_event, user_line
+        text = f"{user_line(source, for_event(self, event))}\n{text}"
         origin = {
             "platform": source.platform.value,
             **{key: getattr(source, key) for key in (
@@ -793,6 +795,13 @@ class GatewayBusySessionMixin:
         """Call ``running_agent.<verb>(text)`` (steer/redirect); False + warning on failure."""
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
+            if event is not None:
+                # Revoke the opener's authority BEFORE publishing another actor's input to
+                # the worker thread. A failed publication may conservatively stay downgraded.
+                turn = self._session_state(session_key).turn
+                running = turn.running_event() if turn.agent is running_agent else None
+                if running is not None and running.sender_id() != event.sender_id():
+                    running.user_id = running.user_name = ""
             if verb == "steer":
                 return self._steer_running_agent(running_agent, call_text)
             return bool(getattr(running_agent, verb)(call_text))
@@ -1438,6 +1447,9 @@ class GatewayBusySessionMixin:
         use it so an in-flight agent can't bypass admin gating; no ``allow_admin_from`` → None)."""
         from gateway.slash_access import display_command, policy_for_runner_source
         if not canonical_cmd:
+            return None
+        from gateway.sender_roles.policy import for_source
+        if for_source(self, source).role == "owner":
             return None
         policy = policy_for_runner_source(self, source)
         if not policy.enabled or policy.can_run(source.user_id, canonical_cmd):

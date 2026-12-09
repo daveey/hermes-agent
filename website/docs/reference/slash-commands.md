@@ -28,7 +28,17 @@ See the per-platform docs for examples — the structure is identical across pla
 - [Mattermost](../user-guide/messaging/mattermost.md)
 - [Signal](../user-guide/messaging/signal.md)
 
-If `allow_admin_from` is unset for a scope, that scope stays in unrestricted backward-compat mode — every allowed user can run every command.
+If `allow_admin_from` is unset for a scope, ordinary slash commands stay in unrestricted backward-compat mode. This does not confer an owner/admin tool role, and memory approval remains owner-only.
+
+### Verified messaging sender roles
+
+Every messaging turn includes a verified `owner`, `admin`, or `member` role beside its per-message **User:** label. Roles use the adapter's immutable sender ID, never its display name or chat admission allowlist. Configure `allow_owner_from` in the receiving platform's `extra:` block with explicit owner IDs. Owners can run the slash commands even when a separate admin list is configured. Admins come from `allow_admin_from` in DMs and `group_allow_admin_from` in groups. Unlisted and anonymous senders are members, even when slash gating is disabled. Under profile routing, the receiving bot's configuration determines the role, not the destination profile. WhatsApp uses the receiving bridge's verified principal aliases.
+
+Member tool calls cannot manage cron jobs. Member session recall is confined to sender-owned private sessions matching the platform, receiving bot profile, and workspace scope; shared sessions and legacy history without a verified stored origin are excluded. Discovery is bounded (300 search hits or 100 recent sessions before filtering), so an explicit owned session ID can retrieve history omitted from discovery. Explicit reads and scroll anchors obey the same ownership checks and do not expand into other participants' lineages. Reading your own private history in a group can expose it to that group's conversation; use a DM for private recall.
+
+Memory `patch` and `remove` operations from any non-owner (including admins) are staged as pinned proposals rather than applied, including inside an atomic batch. Only the owner can review/apply them with `/memory pending` and `/memory approve`; a staging failure never applies the change. Adds retain the existing write-approval policy. Native local CLI, TUI and Desktop owner behavior is unchanged.
+
+These are model-tool policy checks, not an OS sandbox: terminal/file capabilities remain separate. The schema and cached system prompt are not swapped when another sender joins a shared conversation; tools recheck the current turn's authority at execution. Mixed-sender steering downgrades the running turn before publishing the additional input.
 
 ## Interactive CLI slash commands
 

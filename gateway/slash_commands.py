@@ -1012,6 +1012,9 @@ class GatewaySlashCommandsMixin(
     async def _handle_memory_command(self, event: MessageEvent) -> str:
         """Handle /memory — review pending memory writes + toggle the approval gate. Entries are small
         enough to review inline, so the full flow works on every platform."""
+        from gateway.sender_roles.policy import for_event
+        if for_event(self, event).role != "owner":
+            return "Only the verified owner may review memory proposals or change memory approval policy."
         from hermes_cli.write_approval_commands import handle_pending_subcommand
         from approval import write_approval as wa
         from tools.memory_tool import load_on_disk_store

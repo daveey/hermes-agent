@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Union
 import copy
 
 from hermes_constants import display_hermes_home
+from gateway.session_context import current_sender_authority
 
 logger = logging.getLogger(__name__)
 
@@ -1106,6 +1107,8 @@ def cronjob(
     timezone: Optional[str] = None,
     grace_minutes: Optional[int | str] = None) -> str:
     """Unified cron job management tool."""
+    if current_sender_authority().role == "member":
+        return tool_error("Cron tools are unavailable to member senders.", success=False)
     a = dict(locals())
     try:
         normalized = (action or "").strip().lower()

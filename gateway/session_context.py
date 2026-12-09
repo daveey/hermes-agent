@@ -53,7 +53,22 @@ _SESSION_VARS = (
 # (steer, redirect) clears its user in place (``absorb_turn_input``); the worker's copied ACTOR vars
 # cannot change from outside, so ``get_session_env`` re-reads the actor through it.
 _SESSION_TURN_EVENT: ContextVar[Any] = ContextVar("HERMES_SESSION_TURN_EVENT", default=None)
+_SENDER_AUTHORITY: ContextVar[Any] = ContextVar("sender_authority", default=None)
+_SENDER_RESOLVER: ContextVar[Any] = ContextVar("sender_resolver", default=None)
 _ACTOR_VAR_NAMES = frozenset({"HERMES_SESSION_ACTOR_ID", "HERMES_SESSION_ACTOR_NAME"})
+
+
+def current_sender_authority():
+    """Trusted turn policy, never an environment-supplied role. Mixed-sender input downgrades."""
+    from dataclasses import replace
+    from gateway.sender_roles.policy import SenderAuthority
+    authority = _SENDER_AUTHORITY.get()
+    if authority is None:
+        return SenderAuthority() if session_is_messaging_surface() else SenderAuthority(role="owner")
+    event = _SESSION_TURN_EVENT.get()
+    if event is not None and event.sender_id() != authority.user_id:
+        return replace(authority, role="member", user_id="")
+    return authority
 
 # Whether this channel can route an ASYNC completion back AFTER the turn ends (see
 # ``async_delivery_supported()``).  _UNSET => supported (CLI, contextvar-unaware paths); stateless
@@ -145,10 +160,13 @@ def scoped_turn_actor(event: Any, turn: Any) -> Iterator[None]:
     tokens = ((_SESSION_ACTOR_ID, _SESSION_ACTOR_ID.set(str(getattr(actor, "user_id", None) or ""))),
               (_SESSION_ACTOR_NAME, _SESSION_ACTOR_NAME.set(str(getattr(actor, "user_name", None) or ""))),
               (_SESSION_TURN_EVENT, _SESSION_TURN_EVENT.set(event)))
+    resolver = _SENDER_RESOLVER.get()
+    authority_token = _SENDER_AUTHORITY.set(resolver(event) if resolver is not None else None)
     try:
         with turn.running_follow_up(event):
             yield
     finally:
+        _SENDER_AUTHORITY.reset(authority_token)
         for var, token in reversed(tokens):
             var.reset(token)
 
@@ -185,7 +203,7 @@ def set_session_vars(
     message_id: str = "", profile: str = "", cwd: str = "", async_delivery: bool = True,
     ui_session_id: str = "", cron_session: Any = _UNSET, parent_chat_id: str = "",
     session_history_delivery: str | None = None, actor_id: str | None = None, actor_name: str | None = None,
-    turn_event: Any = None, approval_admin_policy: Any = None,
+    turn_event: Any = None, approval_admin_policy: Any = None, sender_authority: Any = None, sender_resolver: Any = None,
 ) -> list:
     """Set all session context variables and return reset tokens.  Call
     ``clear_session_vars(tokens)`` in a ``finally``; not nestable, clearing resets every var
@@ -208,6 +226,8 @@ def set_session_vars(
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
     tokens.append(_SESSION_TURN_EVENT.set(turn_event))
     tokens.append(_SESSION_APPROVAL_ADMINS.set(approval_admin_policy))
+    tokens.append(_SENDER_AUTHORITY.set(sender_authority))
+    tokens.append(_SENDER_RESOLVER.set(sender_resolver))
     _runtime_cwd("set_session_cwd", cwd)
     return tokens
 
@@ -219,6 +239,7 @@ def bind_gateway_context(runner, context) -> list:
     source = session_env_source(runner, context.source)
     from gateway.slash_access import policy_for_runner_source  # health: allow PLC0415 -- receiving-policy depends on gateway session identity; resolve after initialization
     approval_admin_policy = policy_for_runner_source(runner, context.source)
+    from gateway.sender_roles.policy import turn_policy  # health: allow PLC0415 -- policy resolver imports session identity; bind after module initialization
     # Can async tools wake a later turn here? Default True (CLI/unknown); api_server declares False.
     _adapter = (getattr(runner, "adapters", None) or {}).get(source.platform)
     _async_delivery = getattr(_adapter, "supports_async_delivery", True)
@@ -235,6 +256,7 @@ def bind_gateway_context(runner, context) -> list:
         user_id_alt=str(source.user_id_alt) if source.user_id_alt else "",
         user_name=str(source.user_name) if source.user_name else "",
         actor_id=context.actor_user_id, actor_name=context.actor_user_name, turn_event=context.turn_event,  # None: route user
+        **turn_policy(runner, source, context.actor_user_id),
         scope_id=str(getattr(source, "scope_id", "") or ""),
         parent_chat_id=str(getattr(source, "parent_chat_id", "") or ""),
         session_key=context.session_key,
@@ -255,6 +277,8 @@ def clear_session_vars(tokens: list) -> None:
     declared nothing, and an undeclared capability FAILS CLOSED (#98619)."""
     for var in _SESSION_VARS:
         var.set("")
+    _SENDER_AUTHORITY.set(None)
+    _SENDER_RESOLVER.set(None)
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
@@ -270,6 +294,8 @@ def reset_session_vars() -> None:
     are reset explicitly too."""
     for var in _VAR_MAP.values():
         var.set(_UNSET)
+    _SENDER_AUTHORITY.set(None)
+    _SENDER_RESOLVER.set(None)
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)

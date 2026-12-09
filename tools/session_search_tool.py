@@ -22,6 +22,8 @@ from datetime import datetime, timezone, UTC
 from typing import Any, Dict, List, Optional, Union
 
 from agent.redact import redact_derived_text
+from gateway.session_context import current_sender_authority
+from tools.session_search_sender import search as sender_search
 from hermes_time import safe_strftime
 from persistence import MessageId, RowVisibility
 from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRead, TranscriptRow, TranscriptView
@@ -744,6 +746,8 @@ def _cross_profile_reads_confined() -> bool:
     The caller is the active scope (``get_hermes_home()``), never ``os.environ``, which holds the
     launch profile's home.
     """
+    if current_sender_authority().role == "member":
+        return True
     from agent.secret_scope import serves_routed_profile
     from hermes_cli.profiles import get_profile_dir
     from hermes_constants import get_hermes_home, hermes_home_key
@@ -1020,6 +1024,12 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
             persistence = _quiet(_open_own, None, "session store unavailable for session_search")
             if persistence is None:
                 return tool_error(format_session_db_unavailable(), success=False)
+        if current_sender_authority().role == "member":
+            result, err = _loud(lambda: sender_search(persistence, query=query, session_id=session_id, around_message_id=around_message_id,
+                          window=window, limit=limit, role_filter=role_filter, sort=sort, after=after, before=before,
+                          exclude_session_ids=exclude_session_ids, profile=profile),
+                                "Sender-scoped search failed: %s", "Failed to read sender-owned history")
+            return err or result
         return _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
                          around_message_id, window, sort, profile, detail,
                          after=after, before=before, exclude_session_ids=exclude_session_ids)
