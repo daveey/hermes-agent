@@ -40,8 +40,9 @@ apt_options=(
   -o APT::Update::Error-Mode=any
 )
 # Per-connection timeouts do not bound a sequence of slow downloads. Bound each
-# whole command too, leaving at least twenty minutes of the job for cargo.
-sudo timeout --kill-after=10s 120s apt-get "${apt_options[@]}" update
+# whole command too. A cold Ubuntu index refresh can exceed two minutes while
+# still making progress; allow four, leaving eighteen minutes for cargo.
+sudo timeout --kill-after=10s 240s apt-get "${apt_options[@]}" update
 sudo timeout --kill-after=10s 420s apt-get "${apt_options[@]}" install --no-install-recommends -y \
   libwebkit2gtk-4.1-dev \
   libappindicator3-dev \

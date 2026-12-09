@@ -80,7 +80,7 @@ def installer(tmp_path, monkeypatch):
             config = YAML(typ="safe").load((ROOT / ".github/workflows/rust-tests.yml").read_text())
             job = config["jobs"]["bootstrap-installer"]
             step = next(s for s in job["steps"] if s.get("name") == "Install Tauri system dependencies")
-            assert step["timeout-minutes"] == 10
+            assert step["timeout-minutes"] == 12
             assert job["timeout-minutes"] == 30
             cargo = next(s for s in job["steps"] if s.get("name") == "cargo test")
             assert cargo["run"] == "cargo test --lib"
@@ -126,7 +126,7 @@ def test_routes_only_cloud_archives_and_installs_all_dependencies(installer):
         "libappindicator3-dev", "librsvg2-dev", "libxdo-dev", "libssl-dev", "patchelf",
     ]
     assert [r["sudo"][:3] for r in rows if "sudo" in r] == [
-        ["timeout", "--kill-after=10s", "120s"],
+        ["timeout", "--kill-after=10s", "240s"],
         ["timeout", "--kill-after=10s", "420s"],
     ]
 

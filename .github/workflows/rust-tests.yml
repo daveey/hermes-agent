@@ -49,7 +49,7 @@ jobs:
       # not compile without these even for `cargo test --lib`.
       - name: Install Tauri system dependencies
         working-directory: .
-        timeout-minutes: 10
+        timeout-minutes: 12
         run: bash scripts/ci/install_tauri_deps.sh
 
       # Keyed on Cargo.toml, not Cargo.lock: apps/bootstrap-installer/.gitignore
