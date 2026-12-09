@@ -129,3 +129,53 @@ def test_invalid_rows_refuse_without_replace(narrow, mutation):
     with pytest.raises(PermanentStoreError):
         narrow.repo.has_replayable_completions()
     assert len(narrow.client.calls) == 1
+
+
+def test_physical_assembly_and_bound_handle_select_narrow_transactions(tmp_path, monkeypatch):
+    from persistence.aurora.coordination_cp.assembly import PhysicalRepositories
+    from persistence.core.context import ProfileScope
+
+    (tmp_path / 'install_id').write_text('a' * 32)
+    monkeypatch.setattr('persistence.aurora.coordination_cp.assembly.get_default_hermes_root', lambda **kw: tmp_path)
+    client = Client()
+
+    class Transport:
+        def request(self, method, path, *, body, **kwargs):
+            assert method == 'POST'
+            assert body.pop('install_id') == 'a' * 32
+            assert body.pop('profile_home') == str(tmp_path)
+            return client.call(path.removeprefix('/v1/coordination/'), **body)
+
+    physical = PhysicalRepositories(Transport(), ProfileScope(tmp_path, 'default'), read_only=False, turn_leases={})
+    original = physical.repositories['coordination']
+    _, bound = physical.bind(ProfileScope(tmp_path, 'another-label'))
+    assert original.list_inflight_subagents() == ()
+    assert bound['coordination'].list_inflight_delegations() == ()
+    assert bound['coordination'].list_obligation_owners() == frozenset()
+    assert [path for path, _ in client.calls] == ['delegations/read', 'delegations/read', 'gateway-state/read']
+    physical.close()
+    for repo in (original, bound['coordination']):
+        with pytest.raises(StoreUnavailable):
+            repo.has_owed_subagents()
+        with pytest.raises(StoreUnavailable):
+            repo.list_obligation_owners()
+    assert len(client.calls) == 3
+
+
+@pytest.mark.parametrize('clock', [True, -1, 2**63, '0'])
+def test_malformed_clock_refuses_before_reducer(narrow, clock):
+    narrow.client.clocks['delegations'] = clock
+    with pytest.raises(PermanentStoreError):
+        narrow.ledger.run(lambda state: pytest.fail('invalid cut reached reducer'), write=True)
+    assert len(narrow.client.calls) == 1
+
+
+def test_exhaustion_and_undetached_result_do_not_publish(narrow):
+    narrow.client.clocks['delegations'] = 2**63 - 1
+    assert narrow.repo.has_owed_subagents() is False
+    with pytest.raises(PermanentStoreError):
+        narrow.ledger.run(lambda state: pytest.fail('exhausted clock reached reducer'), write=True)
+    narrow.client.clocks['delegations'] = 0
+    with pytest.raises(PermanentStoreError):
+        narrow.ledger.run(lambda state: iter(()), write=True)
+    assert all(path.endswith('/read') for path, _ in narrow.client.calls)
