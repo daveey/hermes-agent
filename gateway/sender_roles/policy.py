@@ -75,3 +75,10 @@ def user_line(source, authority: SenderAuthority) -> str:
     from gateway.session import _format_untrusted_prompt_value
     label = source.user_name or authority.user_id or "unknown"
     return f"**User:** {_format_untrusted_prompt_value(label)} (verified role: {authority.role})"
+
+
+def label_turn(source, authority: SenderAuthority, text: str) -> str:
+    """Label messaging input; native/local protocol payloads remain byte-for-byte unchanged."""
+    if source.platform == Platform.LOCAL:
+        return text
+    return f"{user_line(source, authority)}\n{text}"

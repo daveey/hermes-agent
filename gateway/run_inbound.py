@@ -1516,8 +1516,8 @@ class GatewayInboundMixin(
         message_text = label_shared_sender(
             source, message_text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
-        from gateway.sender_roles.policy import for_event, user_line
-        message_text = f"{user_line(source, for_event(self, event))}\n{message_text}"
+        from gateway.sender_roles.policy import for_event, label_turn
+        message_text = label_turn(source, for_event(self, event), message_text)
         # After the sender-prefix so the prefix applies only to the trigger message, not the backfill.
         if getattr(event, "channel_context", None):
             message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"
