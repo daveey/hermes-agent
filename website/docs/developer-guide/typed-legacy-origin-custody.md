@@ -163,3 +163,40 @@ into gateway selected-session assembly yet and does not activate live custody.
     scripts/run_tests.sh tests/persistence/aurora/test_origin_warm_view.py \
       tests/persistence/aurora/test_origin_restore.py \
       tests/persistence/aurora/test_origin_gateway_restore.py
+
+## Explicit SessionStore routing partition
+
+Required invariant: a selected route's conversation reads and routing writes use
+one physical store and its actual epoch; unrelated routes remain rollback-owned.
+The original sealed local routing rows must never receive DELETE, INSERT or UPDATE.
+A missing physical route must not be reconstructed from a source shadow or mirror.
+
+`SessionStore(..., selected_routing=SelectedRouting(...))` supplies that partition
+before the first load. The immutable selection names literal session/key/source-
+epoch triples, a caller-owned complete physical handle/current physical epoch,
+and an explicitly read-only source handle plus original owner. The routing scope
+must exactly match the SessionStore directory. Source/physical handle lifetimes
+belong to the assembler, not SessionStore's default-handle cache.
+
+Selected load validates retained warm identity against the sealed source, then
+reads current physical display routing. Full saves publish only selected keys to
+the epoch-fenced selected CP writer; the rollback payload receives the exact
+source bytes instead. Fast selected saves use the same bounded CP verb, never an
+ordinary upsert. Aliases, immutable route changes and malformed counters refuse.
+The route-specific routing-owner resolver preserves `serves_same_store` assembly
+checks without pretending the default rollback index is physical.
+
+The two stores are not one distributed transaction. A mixed save can have partial
+committed progress. Any refusal/unknown outcome propagates without replay, mirror
+publication or persisted-generation success. An explicit later restart reads the
+physical result; it does not repeat the unknown write. Ordinary nonselected-only
+installations retain their previous transient mirror fallback behavior.
+
+This is an explicit constructor integration, not automatic selected activation.
+The normal authority initializer still must assemble the verified selected set,
+bind every session/admission operation to its store/epoch, pass the sealed source
+into retained preparation, and use observational physical startup plus selected
+recovery. It must not replace the default authority or allocate a physical epoch.
+The live origin canary and receipt import remain separate from this constructor.
+
+    scripts/run_tests.sh tests/gateway/test_selected_routing_partition.py

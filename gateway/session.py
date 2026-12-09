@@ -839,7 +839,11 @@ class SessionStore(
 ):
     """Session routing index + transcripts: SQLite through the storage interface, legacy JSONL fallback."""
 
-    def __init__(self, sessions_dir: Path, config: GatewayConfig, has_active_processes_fn=None):
+    def __init__(self, sessions_dir: Path, config: GatewayConfig, has_active_processes_fn=None, *, selected_routing=None):
+        self._selected_routing = selected_routing
+        if selected_routing is not None and selected_routing.routing_scope != str(Path(sessions_dir).resolve()):
+            from persistence.core.errors import AuthorityRefusal
+            raise AuthorityRefusal('owner_mismatch', field='selected_routing_scope')
         self.sessions_dir = sessions_dir
         self.config = config
         self._entries: dict[str, SessionEntry] = {}

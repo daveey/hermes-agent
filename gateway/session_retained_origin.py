@@ -29,7 +29,9 @@ def prepare(authority, sid):
         raise AuthorityRefusal('storage_unavailable', field='retained_origin_identity')
     # One home/store must own routing AND authority. In particular an authority-only
     # physical handle may not be combined with a rolled-back SessionStore.
-    for handle in (sessions._persistence_for_key(route), sessions._routing_persistence):
+    routing_owner = getattr(sessions, '_routing_persistence_for_key', None)
+    routing = routing_owner(route) if routing_owner is not None else sessions._routing_persistence
+    for handle in (sessions._persistence_for_key(route), routing):
         if handle is None or not store.serves_same_store(handle):
             raise AuthorityRefusal('owner_mismatch', field='retained_origin_assembly')
     receipt = asdict(binding)
@@ -67,7 +69,9 @@ def warm_target(authority, sid):
             or not adapter.authorize_source(live.source)
             or adapter.policies.get(source.chat_id) != view.policy):
         raise AuthorityRefusal('owner_mismatch', field='retained_origin_view')
-    for handle in (sessions._persistence_for_key(route), sessions._routing_persistence):
+    routing_owner = getattr(sessions, '_routing_persistence_for_key', None)
+    routing = routing_owner(route) if routing_owner is not None else sessions._routing_persistence
+    for handle in (sessions._persistence_for_key(route), routing):
         if handle is None or not store.serves_same_store(handle):
             raise AuthorityRefusal('owner_mismatch', field='retained_origin_assembly')
     return binding.current_target

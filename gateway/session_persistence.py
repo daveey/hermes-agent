@@ -239,6 +239,11 @@ class SessionPersistenceMixin:
         except (AttributeError, RuntimeError):  # a bare instance without the cache, or the live-system guard
             return None
 
+    def _routing_persistence_for_key(self, session_key):
+        """Explicit owner of a route, while the default index remains rollback-owned."""
+        selected = getattr(self, '_selected_routing', None)
+        return selected.persistence if selected is not None and session_key in selected.by_key else self._routing_persistence
+
     def _named_profile_for_key(self, session_key: Optional[str]) -> Optional[str]:
         """The non-default profile that owns *session_key*, or None (ambient store is authoritative:
         multiplexing off, or legacy ``agent:main``). Deliberately does NOT cover "that profile has
@@ -284,6 +289,9 @@ class SessionPersistenceMixin:
         drift apart on the same logical session until the routing index disagrees with the row and the
         #54878 self-heal drops a live conversation (#66887).
         """
+        selected = getattr(self, '_selected_routing', None)
+        if selected is not None and session_key in selected.by_key:
+            return selected.persistence
         pinned = self._pinned_db()
         if pinned is not _DB_UNPINNED:
             return self._persistence_beside(pinned)
@@ -329,6 +337,9 @@ class SessionPersistenceMixin:
     def _persistence_for_session_id(self, session_id: Optional[str]):
         """The storage interface handle on the store holding *session_id*'s row (owner from the index or a
         pre-published hint; unknown ids fall back to the ambient store)."""
+        selected = getattr(self, '_selected_routing', None)
+        if selected is not None and session_id in selected.selected:
+            return selected.persistence
         if not session_id:
             return self._scoped_persistence()
         return self._persistence_for_key(self._owner_key_for_session_id(session_id))
@@ -413,18 +424,31 @@ class SessionPersistenceMixin:
     def _load_routing_rows_locked(self) -> bool:
         """Load state.db routing entries into ``_entries``; False when there is no loader or the
         load failed (warned). Lock held."""
+        selected = getattr(self, '_selected_routing', None)
+        physical = selected.load() if selected is not None else {}
         store = self._routing_persistence
         if store is None:
+            if selected is not None:
+                raise AuthorityRefusal('storage_unavailable', field='selected_routing_local')
             return False
         try:
             for key, entry_json in store.routing.load_routing_entries(routing_scope=self._routing_scope()).items():
+                if selected is not None and selected.owns(key, json.loads(entry_json)):
+                    continue
                 entry = self._routing_entry_from_json(key, entry_json)
                 if entry is not None:
                     self._entries[key] = entry
                 else:
                     self._keep_unparsed_route(key, entry_json)
+            for key, entry_json in physical.items():
+                entry = self._routing_entry_from_json(key, entry_json)
+                if entry is None:
+                    raise AuthorityRefusal('storage_unavailable', field='selected_routing_entry')
+                self._entries[key] = entry
             return True
         except Exception as e:
+            if selected is not None:
+                raise
             logger.warning("gateway.session: state.db routing load failed: %s", e)
             return False
 
@@ -569,6 +593,9 @@ class SessionPersistenceMixin:
                     invalid_suppressed += 1
 
             for key, entry_data in data.items():
+                selected = getattr(self, '_selected_routing', None)
+                if selected is not None and selected.owns(key, entry_data):
+                    continue
                 # "_"-prefixed keys are sentinels (e.g. "_README"), not entries.
                 # A held unparsed DB row is the newer copy too (state.db first).
                 if key.startswith("_") or key in self._entries or key in (getattr(self, "_unparsed_routes", None) or {}):
@@ -623,6 +650,9 @@ class SessionPersistenceMixin:
         foreign_sessions: set[str] = set()
         try:
             for key, entry in self._entries.items():
+                selected = getattr(self, '_selected_routing', None)
+                if selected is not None and key in selected.by_key:
+                    continue  # retained preparation, not exact hydration, owns this row
                 # Ask the store that owns the key, not the ambient handle, or a live
                 # secondary-profile session gets pruned on the root copy.
                 store = self._persistence_for_key(key)
@@ -758,6 +788,9 @@ class SessionPersistenceMixin:
         current = self._routing_data_locked()  # a held row counts as loaded too (its plugin may register meanwhile)
         held = self._lazy("_unparsed_routes", dict)
         for key, entry_json in durable.items():
+            selected = getattr(self, '_selected_routing', None)
+            if selected is not None and selected.owns(key, json.loads(entry_json)):
+                continue
             durable_entry = self._routing_entry_from_json(key, entry_json)
             if durable_entry is None:
                 if key not in self._entries and (
@@ -803,10 +836,14 @@ class SessionPersistenceMixin:
                         data[key] = json.loads(entry_json)
             db_saved = False
             store = self._routing_persistence
+            if store is None and getattr(self, '_selected_routing', None) is not None:
+                raise AuthorityRefusal('storage_unavailable', field='selected_routing_local')
             if store is not None:
                 try:
-                    retired = store.routing.replace_routing_entries(
-                        {k: json.dumps(v) for k, v in data.items()}, routing_scope=self._routing_scope())
+                    selected = getattr(self, '_selected_routing', None)
+                    serialized = {k: json.dumps(v) for k, v in data.items()}
+                    retired = (selected.replace(store.routing, serialized) if selected is not None else
+                        store.routing.replace_routing_entries(serialized, routing_scope=self._routing_scope()))
                     db_saved = True
                     # A retired route the save skipped stays out of the mirror too: its fence may
                     # age out (a prune's), and the next start's legacy import would restore it.
@@ -817,6 +854,8 @@ class SessionPersistenceMixin:
                     # divergent mirror would let the next startup resurrect rejected state.
                     raise
                 except Exception as exc:
+                    if getattr(self, '_selected_routing', None) is not None:
+                        raise  # unknown publication must not produce a success mirror
                     logger.warning("gateway.session: state.db routing save failed: %s", exc)
             if getattr(self, "_write_sessions_json", True) or not db_saved:
                 try:
@@ -866,6 +905,11 @@ class SessionPersistenceMixin:
             # The O(n) full snapshot is deferred to the fallback branch.
             entry_json, revision = json.dumps(serialized), self._next_routing_generation_locked()
         store = self._routing_persistence
+        selected = getattr(self, '_selected_routing', None)
+        if selected is not None:
+            selected.owns(session_key, serialized)
+            if store is None:
+                raise AuthorityRefusal('storage_unavailable', field='selected_routing_local')
         if store is not None:
             try:
                 with self._lazy("_save_lock", threading.Lock):
@@ -875,13 +919,18 @@ class SessionPersistenceMixin:
                     persisted = fast_persisted.get(session_key)
                     if persisted is not None and persisted[0] >= revision:
                         return
-                    store.routing.upsert_routing_entry(session_key, entry_json, routing_scope=self._routing_scope())
+                    if selected is not None and session_key in selected.by_key:
+                        selected.upsert(session_key, entry_json)
+                    else:
+                        store.routing.upsert_routing_entry(session_key, entry_json, routing_scope=self._routing_scope())
                     fast_persisted[session_key] = (revision, entry_json)
                 return
             except (AuthorityRefusal, PermanentStoreError):
                 # A full rewrite cannot override a rejected single-row mutation either.
                 raise
             except Exception as exc:
+                if selected is not None:
+                    raise  # never replay a selected or partially committed mixed write
                 logger.warning(
                     "gateway.session: single-entry routing save failed for %r (%s); falling back "
                     "to full index rewrite", session_key, exc)
