@@ -72,21 +72,38 @@ def cp_http(monkeypatch):
                 if state.response is not None:
                     payload = state.response(query)
                 else:
+                    start = 0
                     rows = sorted(state.cards, key=lambda row: row["id"])
+                    status = query.get("status", [None])[0]
+                    if status:
+                        rows = [row for row in rows if row["status"] == status]
+                    elif query.get("include_terminal") != ["true"]:
+                        rows = [row for row in rows if row["status"] not in ("done", "archived", "cancelled")]
+                    for name in ("tenant", "workflow_template_id", "current_step_key"):
+                        if name in query:
+                            rows = [row for row in rows if (
+                                (row.get("tenant") or row.get("lane")) if name == "tenant"
+                                else row.get(name, row.get("metadata", {}).get(name))
+                            ) == query[name][0]]
+                    total = len(rows)
                     if query.get("order") == ["id_asc"]:
                         after = query.get("after", [""])[0]
                         rows = [row for row in rows if row["id"] > after]
+                    elif query.get("order") == ["completed_desc"]:
+                        rows.sort(key=lambda r: r["id"], reverse=True)
+                        rows.sort(key=lambda r: (r.get("completed_at") is not None, r.get("completed_at") or ""), reverse=True)
+                        start = int(query.get("after", ["cursor=0+/=="])[0].split("=")[1].split("+")[0])
+                        rows = rows[start:]
                     else:
-                        status = query.get("status", [None])[0]
-                        if status:
-                            rows = [row for row in rows if row["status"] == status]
-                        elif query.get("include_terminal") != ["true"]:
-                            rows = [row for row in rows if row["status"] not in ("done", "archived", "cancelled")]
                         rows = rows[int(query.get("offset", [0])[0]):]
                     limit = min(500, int(query.get("limit", [500])[0]))
                     page = copy.deepcopy(rows[:limit])
                     more = len(rows) > limit
                     payload = {"cards": page, "has_more": more, "next_cursor": page[-1]["id"] if more else None}
+                    if query.get("order") == ["completed_desc"] and more:
+                        payload["next_cursor"] = f"cursor={start + limit}+/=="
+                    if query.get("include_total") == ["true"]:
+                        payload["total"] = total
                     if state.after_page is not None:
                         state.after_page(state, query)
             data = json.dumps(payload).encode()
@@ -181,6 +198,47 @@ def test_invalid_done_limit_refuses_before_remote_read(board_env, cp_http, no_sq
     assert cp_http.calls == []
 
 
+@pytest.mark.parametrize("limit", [80, 650])
+def test_default_queries_bound_terminal_history(board_env, cp_http, no_sqlite, limit):
+    client, _ = board_env
+    cp_http.cards = [card(f"open_{i:04d}") for i in range(1001)] + [
+        card(f"done_{i:04d}", status="done", completed_at="2026-01-01T00:00:00Z") for i in range(2500)
+    ] + [card(f"archived_{i:04d}", status="archived") for i in range(2500)]
+    response = client.get(URL, params={"done_limit": limit})
+    out = columns(response)
+    assert len(out["ready"]) == 1001
+    assert [r["id"] for r in out["done"]] == [f"done_{i:04d}" for i in reversed(range(2500))][:limit]
+    assert response.json()["done_total"] == 2500
+    assert response.json()["done_truncated"] is True
+    queries = [q for p, q in cp_http.calls if p == "/v1/cards"]
+    assert len(queries) == 3 + (limit + 499) // 500
+    assert all(q["include_terminal"] == ["false"] for q in queries[:3])
+    assert all(q["order"] == ["id_asc"] for q in queries[:3])
+    done_queries = queries[3:]
+    assert all(q["status"] == ["done"] and q["order"] == ["completed_desc"]
+               and q["include_total"] == ["true"] for q in done_queries)
+    assert sum(int(q["limit"][0]) for q in done_queries) == limit
+    if limit > 500:
+        assert done_queries[1]["after"] == ["cursor=500+/=="]
+
+
+def test_done_filter_cache_and_zero_total(board_env, cp_http, no_sqlite):
+    client, _ = board_env
+    cp_http.cards = [card("done_wanted", status="done", tenant="wanted",
+                          metadata={"workflow_template_id": "wf", "current_step_key": "step"})]
+    params = {"tenant": "wanted", "workflow_template_id": "wf", "current_step_key": "step", "done_limit": 1}
+    assert columns(client.get(URL, params=params))["done"][0]["id"] == "done_wanted"
+    response = client.get(URL, params={**params, "current_step_key": "other"})
+    assert columns(response)["done"] == []
+    assert response.json()["done_total"] == 0
+    assert response.json()["done_truncated"] is False
+    queries = [q for p, q in cp_http.calls if p == "/v1/cards" and q.get("status") == ["done"]]
+    assert len(queries) == 2
+    assert queries[0]["tenant"] == ["wanted"]
+    assert queries[0]["workflow_template_id"] == ["wf"]
+    assert queries[0]["current_step_key"] == ["step"]
+
+
 @pytest.mark.parametrize("limit,expected", [(None, 80), (0, 85), (1, 1)])
 def test_local_board_done_limit_matches_remote_contract(board_env, cp_http, monkeypatch, limit, expected):
     client, _ = board_env
@@ -222,7 +280,7 @@ def test_empty_and_exact_page_boundaries(board_env, cp_http, no_sqlite, count):
     cp_http.cards = [card(f"t_{i:04d}") for i in range(count)]
     out = columns(client.get(URL))
     assert sum(map(len, out.values())) == count
-    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == max(1, (count + 499) // 500)
+    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == max(1, (count + 499) // 500) + 1
 
 
 def test_translation_filters_sort_and_global_choices(board_env, cp_http, no_sqlite):
@@ -320,7 +378,7 @@ def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, 
     cp_http.cards = [card(f"t_{i:04d}") for i in range(1001)]
     assert len(columns(client.get(URL))["ready"]) == 1001
     initial_reads = len([p for p, _ in cp_http.calls if p == "/v1/cards"])
-    assert initial_reads == 3
+    assert initial_reads == 4
     initial_calls = len(cp_http.calls)
     route = sys.modules["kanban_board_loopback_test"]._aurora
     def refuse_recompute(*_args, **_kwargs):
@@ -332,6 +390,7 @@ def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, 
         warm.setattr(route, "translate_board", refuse_recompute)
         columns(client.get(URL))
     assert len(cp_http.calls) == initial_calls
+
 
     entered, release, finished = Event(), Event(), Event()
     def after_page(state, query):
@@ -363,7 +422,7 @@ def test_board_polling_serves_cached_inventory_during_single_refresh(board_env, 
         release.set()
         assert finished.wait(10)
     assert [r["id"] for r in columns(client.get(URL))["ready"]] == ["t_after_write"]
-    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads + 3
+    assert len([p for p, _ in cp_http.calls if p == "/v1/cards"]) == initial_reads + 4
 
     cp_http.after_page = None
     cp_http.cards = [card("t_changed")]

@@ -31,16 +31,25 @@ pages of at most 500 cards; an unfinished scan, unsupported/malformed cursor,
 nonadvancing ID or remote failure is an error, never a successful partial board,
 an OFFSET retry or a local SQLite fallback.
 
-Dashboard polling reuses complete raw inventories for 2.5 seconds, then serves
+Default dashboard reads traverse only open cards with `id_asc`, plus the newest
+80 done cards with `status=done&order=completed_desc&include_total=true`. CP
+applies tenant/workflow/step filters before that limit and returns the exact
+filtered total. Larger positive limits follow opaque completion cursors only
+until the requested bound. Archived/cancelled history is never scanned on this
+path. Filter choices reflect open cards and the selected done tail, not all
+historical assignees/tenants. `include_archived=true` or `done_limit=0` keeps the
+full terminal ID-keyset traversal described above.
+
+Dashboard polling reuses these inventories for 2.5 seconds, then serves
 them while one background refresh runs, up to a hard maximum age of 30 seconds.
 This is display-only SWR: a remote outage can leave an already cached board
 visible within that window, but cannot renew its age. Cold or expired reads
 fail with 503 on remote failure. Ownership/feature checks run before every hit;
 the cache is partitioned by home and CP URL, bounded to four inventories, and
 client writes invalidate it with a generation fence against late refreshes.
-The optional `get_board_snapshot(cached=True)` enables this behavior; the
-default raw reader remains uncached. Display filters/limits run after lookup,
-so cached bounded results cannot truncate a later full-history request.
+`get_board_display_snapshot` partitions bounded results by filters and limit;
+`get_board_snapshot(cached=True)` caches full history separately. The default
+raw reader remains uncached, so a bounded view cannot truncate full history.
 
 `source=aurora` identifies this inventory. `latest_event_id=0` is the existing
 sentinel, not an Aurora feed watermark or a SQLite event cursor. This change

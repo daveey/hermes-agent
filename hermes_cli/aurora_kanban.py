@@ -61,7 +61,7 @@ _CARD_LIST_CACHE = SingleFlightTTLCache(max_entries=256)
 # Keep few entries: unlike the rendered board, this includes all terminal rows.
 _BOARD_SNAPSHOT_CACHE = SWRCache(
     fresh_ttl_s=2.5, stale_ttl_s=30.0, max_entries=4,
-    should_cache=lambda value: isinstance(value, list), name="aurora_board_snapshot",
+    should_cache=lambda value: isinstance(value, (list, dict)), name="aurora_board_snapshot",
 )
 _CARD_DETAIL_CACHE = SingleFlightTTLCache(max_entries=512)
 _CARD_404_CACHE = BoundedTTLCache(max_entries=_CARD_404_MAX_ENTRIES)
@@ -243,6 +243,7 @@ def board_snapshot_cache_key(*, board: str | None = None) -> tuple[str, str, int
     None means a local database owns this selection. No inventory is fetched or
     copied; callers must run this fence even when their rendered cache is warm.
     """
+
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import _paths_refer_to_same_db
 
@@ -251,6 +252,30 @@ def board_snapshot_cache_key(*, board: str | None = None) -> tuple[str, str, int
     ):
         return None
     return (str(kanban_db.kanban_home()), AuroraKanbanClient().base_url, _BOARD_SNAPSHOT_CACHE.generation)
+
+
+def get_board_display_snapshot(
+    *, board: str | None = None, done_limit: int = 80,
+    tenant: str | None = None, workflow_template_id: str | None = None,
+    current_step_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Display-only open inventory plus completion-ordered, filtered done history.
+
+    Exact totals come from CP before its limit. Full-history callers must use
+    get_board_snapshot instead. The rendered dashboard owns display caching;
+    fetching fresh input here avoids renewing stale data through layered caches.
+    """
+    if board_snapshot_cache_key(board=board) is None:
+        return None
+    if done_limit <= 0:
+        raise ValueError("display snapshot requires a positive done_limit")
+    client = AuroraKanbanClient()
+    cards = client.list_board_cards(include_terminal=False)
+    recent = client.list_board_done_cards(
+        done_limit=done_limit, tenant=tenant,
+        workflow_template_id=workflow_template_id, current_step_key=current_step_key,
+    )
+    return {"cards": cards + recent["cards"], "done_total": recent["total"]}
 
 
 def get_board_snapshot(*, board: str | None = None, cached: bool = False) -> list[dict[str, Any]] | None:
@@ -545,7 +570,7 @@ class AuroraKanbanClient(_BaseAuroraClient):
         raw = _CARD_LIST_CACHE.get_or_fetch(cache_key, _fetch_bytes, ttl_s=_KANBAN_READ_CACHE_TTL_S)
         return decode_json_bytes(raw)
 
-    def list_board_cards(self) -> list[dict[str, Any]]:
+    def list_board_cards(self, *, include_terminal: bool = True) -> list[dict[str, Any]]:
         """Read a bounded live ID-keyset traversal, never independent OFFSET pages.
 
         Continuously present cards are not skipped by deletion/status/priority
@@ -556,7 +581,7 @@ class AuroraKanbanClient(_BaseAuroraClient):
         after: str | None = None
         for _ in range(200):
             payload = self._request("GET", "/v1/cards", query={
-                "order": "id_asc", "include_terminal": True, "limit": 500, "after": after,
+                "order": "id_asc", "include_terminal": include_terminal, "limit": 500, "after": after,
             })
             page, cursor = _board_page(payload, after)
             cards.extend(page)
@@ -564,6 +589,40 @@ class AuroraKanbanClient(_BaseAuroraClient):
                 return cards
             after = cursor
         raise AuroraKanbanError(503, "Aurora board exceeds the dashboard read budget")
+
+    def list_board_done_cards(
+        self, *, done_limit: int, tenant: str | None = None,
+        workflow_template_id: str | None = None, current_step_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Read only the requested completion tail; continuation tokens are opaque."""
+        cards: list[dict[str, Any]] = []
+        after = None
+        seen_cursors: set[str] = set()
+        total = 0
+        for _ in range(200):
+            limit = min(500, done_limit - len(cards))
+            payload = self._request("GET", "/v1/cards", query={
+                "status": "done", "include_terminal": True, "order": "completed_desc",
+                "limit": limit, "after": after, "include_total": True,
+                "tenant": tenant, "workflow_template_id": workflow_template_id,
+                "current_step_key": current_step_key,
+            })
+            page, more, count = payload.get("cards"), payload.get("has_more"), payload.get("total")
+            if (not isinstance(page, list) or len(page) > limit or type(more) is not bool
+                    or type(count) is not int or count < len(page)
+                    or any(not isinstance(c, dict) or not c.get("id") or c.get("status") != "done" for c in page)):
+                raise AuroraKanbanError(503, "Aurora recent done page or total is malformed")
+            if after is None:
+                total = count
+            cards.extend(page)
+            if not more or len(cards) >= done_limit:
+                return {"cards": cards, "total": total}
+            cursor = payload.get("next_cursor")
+            if not page or not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                raise AuroraKanbanError(503, "Aurora recent done continuation is malformed")
+            seen_cursors.add(cursor)
+            after = cursor
+        raise AuroraKanbanError(503, "Aurora recent done exceeds the dashboard read budget")
 
     def get_card(self, card_id: str) -> dict[str, Any]:
         cid = str(card_id)

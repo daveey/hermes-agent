@@ -27,3 +27,15 @@ def test_terminal_and_continuation_decode():
     assert ak._board_page({"cards": [row], "has_more": True, "next_cursor": "t_b"}, "t_a") == ([row], "t_b")
     with pytest.raises(ak.AuroraKanbanError):
         ak._board_page({"cards": [row], "has_more": False, "next_cursor": None}, "t_b")
+
+
+@pytest.mark.parametrize("patch", [
+    {"cards": {}}, {"cards": [None]}, {"cards": [{"id": "t_a", "status": "archived"}]},
+    {"total": None}, {"total": True}, {"total": -1}, {"total": 0}, {"has_more": 1},
+])
+def test_recent_done_refuses_malformed_metadata(monkeypatch, patch):
+    client = ak.AuroraKanbanClient("http://127.0.0.1:1", api_token="fixture")
+    payload = {"cards": [{"id": "t_a", "status": "done"}], "has_more": False, "total": 1, **patch}
+    monkeypatch.setattr(client, "_request", lambda *a, **kw: payload)
+    with pytest.raises(ak.AuroraKanbanError):
+        client.list_board_done_cards(done_limit=80)

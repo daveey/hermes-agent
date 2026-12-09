@@ -17,7 +17,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 
 from hermes_cli import aurora_kanban as ak
-from hermes_cli.aurora_kanban import get_board_snapshot
+from hermes_cli.aurora_kanban import get_board_display_snapshot, get_board_snapshot
 from hermes_cli import kanban_db, kanban_workflow
 from hermes_cli.aurora_kanban_common import parse_iso_epoch_ms, parse_iso_epoch_s
 from hermes_cli.aurora_read_cache import poller_reads
@@ -147,6 +147,7 @@ def translate_board(
     workflow_template_id: Optional[str] = None,
     current_step_key: Optional[str] = None,
     done_limit: int = 80,
+    done_total: Optional[int] = None,
     now_s: Optional[int] = None,
 ) -> dict[str, Any]:
     now = int(time.time()) if now_s is None else int(now_s)
@@ -194,7 +195,7 @@ def translate_board(
         tasks.sort(key=lambda d: (-d["priority"], d["created_at"] or 0, d["id"]))
     columns["done"].sort(key=lambda d: d["id"], reverse=True)
     columns["done"].sort(key=lambda d: (d["completed_at"] is None, -(d["completed_at"] or 0)))
-    done_total = len(columns["done"])
+    done_total = len(columns["done"]) if done_total is None else done_total
     if done_limit > 0 and done_total > done_limit:
         columns["done"] = columns["done"][:done_limit]
 
@@ -283,7 +284,17 @@ def try_get_board(
     def _compute() -> Optional[dict[str, Any]]:
         # Cache the rendered response, not the multi-megabyte raw inventory.
         # A refresh reads fresh input so layered caches cannot renew old data.
-        cards = get_board_snapshot(board=board)
+        done_total = None
+        if not include_archived and done_limit > 0:
+            snapshot = get_board_display_snapshot(
+                board=board, done_limit=done_limit, tenant=tenant,
+                workflow_template_id=workflow_template_id, current_step_key=current_step_key,
+            )
+            if snapshot is None:
+                return None
+            cards, done_total = snapshot["cards"], snapshot["done_total"]
+        else:
+            cards = get_board_snapshot(board=board)
         if cards is None:
             return None
         return translate_board(
@@ -295,6 +306,7 @@ def try_get_board(
             workflow_template_id=workflow_template_id,
             current_step_key=current_step_key,
             done_limit=int(done_limit),
+            done_total=done_total,
         )
 
     try:

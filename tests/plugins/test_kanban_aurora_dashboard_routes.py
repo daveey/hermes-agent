@@ -106,8 +106,16 @@ class _FakeAuroraClient:
             rows = [c for c in rows if (c.get("tenant") or c.get("lane")) == tenant]
         return rows[offset : offset + limit]
 
-    def list_board_cards(self) -> list[dict[str, Any]]:
-        return self.list_cards(include_terminal=True, limit=len(self.cards))
+    def list_board_cards(self, *, include_terminal=True) -> list[dict[str, Any]]:
+        return self.list_cards(include_terminal=include_terminal, limit=len(self.cards))
+
+    def list_board_done_cards(self, *, done_limit, tenant=None, workflow_template_id=None, current_step_key=None):
+        rows = self.list_cards(status="done", include_terminal=True, limit=len(self.cards), tenant=tenant)
+        for name, value in (("workflow_template_id", workflow_template_id), ("current_step_key", current_step_key)):
+            if value is not None:
+                rows = [c for c in rows if c.get(name, c.get("metadata", {}).get(name)) == value]
+        rows.sort(key=lambda c: (c.get("completed_at") or "", c["id"]), reverse=True)
+        return {"cards": rows[:done_limit], "total": len(rows)}
 
     def list_lanes(self) -> list[dict[str, Any]]:
         return [
@@ -448,9 +456,11 @@ def test_aurora_board_bounds_done_payload_and_cp_queries(aurora_client_env, monk
     assert payload.get("done_truncated") is True
 
     assert payload["done_total"] == 2501
-    assert len(calls) == 1
+    assert len(calls) == 2
+    assert calls[0]["include_terminal"] is False
+    assert calls[1]["status"] == "done"
     # Cursor transport bounds are covered by the real HTTP board suite. This
     # adapter fixture checks that display polling does not repeat the inventory.
     again = client.get("/api/plugins/kanban/board")
     assert again.status_code == 200
-    assert len(calls) == 1
+    assert len(calls) == 2
