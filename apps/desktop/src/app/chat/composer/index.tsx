@@ -159,7 +159,7 @@ export function ChatBar({
   maxRecordingSeconds = 120,
   profile,
   queueSessionKey,
-  sessionId,
+  sessionId, storedTranscriptId,
   state,
   onCancel,
   onChangeCwd,
@@ -291,7 +291,7 @@ export function ChatBar({
   const emoji = useEmojiCompletions()
 
   const { t } = useI18n()
-  const { backendTransition, disabled, inputDisabled, reconnecting, transcriptPlaceholder } = useTranscriptComposerConnection(gatewayDisabled, profile, activeQueueSessionKey)
+  const { backendTransition, disabled, inputDisabled, reconnecting, transcriptPlaceholder } = useTranscriptComposerConnection(gatewayDisabled, profile, storedTranscriptId, activeQueueSessionKey)
 
   // The draft engine — detached source of truth (DOM + draftRef + edge
   // selectors); typing never re-renders the chrome. ChatBar owns `queueEditRef`

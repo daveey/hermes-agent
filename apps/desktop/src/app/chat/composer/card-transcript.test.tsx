@@ -7,6 +7,8 @@ import { I18nProvider } from '@/i18n'
 import { en } from '@/i18n/en'
 import { mainComposerScope } from '@/store/composer'
 import { $cronRunReadOnlyVerdicts, $readOnlyStoredTranscripts, markStoredTranscriptReadOnly, recordCronRunVerdict } from '@/store/read-only-transcript'
+import { $sessions, resolveComposerSessionKey } from '@/store/session'
+import { makeSessionInfo } from '@/test/session-info'
 
 import { RICH_INPUT_SLOT } from './rich-editor'
 import { placeCaretAtEnd } from './test-utils'
@@ -32,8 +34,9 @@ function Harness({ id, onSubmit }: { id: string; onSubmit: (text: string) => Pro
             onCancel={vi.fn()}
             onSteer={vi.fn()}
             onSubmit={onSubmit}
-            queueSessionKey={id}
+            queueSessionKey={resolveComposerSessionKey(id, $sessions.get())}
             state={{ model: { canSwitch: false, model: '', provider: '' }, tools: { enabled: false, label: '' }, voice: { enabled: false, active: false } }}
+            storedTranscriptId={id}
           />
         </I18nProvider>
       </MemoryRouter>
@@ -42,18 +45,30 @@ function Harness({ id, onSubmit }: { id: string; onSubmit: (text: string) => Pro
 }
 
 beforeEach(() => {
+  $sessions.set([])
   $readOnlyStoredTranscripts.set(new Set())
   $cronRunReadOnlyVerdicts.set(new Map())
 })
 
 afterEach(() => {
   cleanup()
+  $sessions.set([])
   mainComposerScope.clear()
   $readOnlyStoredTranscripts.set(new Set())
   $cronRunReadOnlyVerdicts.set(new Map())
 })
 
 describe('read-only transcript composer', () => {
+  it.each(['card_sess_t_123__g12', 'orphan-tip'])('uses the actual read-only tip for compressed %s, not its draft root', id => {
+    $sessions.set([makeSessionInfo({ id, _lineage_root_id: 'draft-root', _lineage_ids: ['draft-root', id] })])
+    markStoredTranscriptReadOnly(id)
+    const { container } = render(<Harness id={id} onSubmit={vi.fn(async () => true)} />)
+    const editor = container.querySelector<HTMLElement>(`[data-slot="${RICH_INPUT_SLOT}"]`)!
+    expect(resolveComposerSessionKey(id, $sessions.get())).toBe('draft-root')
+    expect(editor.getAttribute('data-placeholder')).toBe(id.startsWith('card_sess_') ? en.desktop.cardSteeringPlaceholder : en.desktop.readOnlyTranscriptSendBlocked)
+    expect(editor.getAttribute('contenteditable')).toBe(id.startsWith('card_sess_') ? 'true' : 'false')
+  })
+
   it.each(['card_sess_t_123', 'card_sess_t_123__g3'])('labels %s as card guidance and sends Enter through submit', async id => {
     markStoredTranscriptReadOnly(id)
     const submit = vi.fn(async () => true)
