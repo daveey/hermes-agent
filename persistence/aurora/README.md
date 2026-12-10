@@ -1,4 +1,4 @@
-# Aurora physical-owner assembly (qualification in progress)
+# Aurora backend & physical-owner sunset (typed relational cutover)
 
 The public AuroraBackend binds repositories to the requested canonical home and
 its existing root install_id. It never creates identity, local coordination or
@@ -8,12 +8,15 @@ canonical session IDs and existing gateway epoch allocation are unchanged.
 No constructor or reader provisions readiness or allocates a gateway epoch.
 
 Required invariant for a primary home: `HERMES_AURORA_PRIMARY` selects Aurora
-for bindings, coordination and runtime admissions together unless the explicit
-production rollback gate `HERMES_AURORA_PHYSICAL_OWNER=0` is set (which stays
-active on legacy/mixed homes like `hermes-hub` until all sessions have
-`original_compression_cells` backfilled). Selection resolves the requested
-profile's configuration and inherited root, with process settings taking
-precedence. Non-primary homes retain their existing explicit rollback behavior.
+for sessions, messages, bindings, coordination and runtime admissions over typed
+relational Control Plane endpoints (`/v1/sessions`, `/v1/sessions/{id}/messages`,
+`/v1/runtime/*`, `/v1/state/*`). Physical-owner SQLite-cell emulation
+(`HERMES_AURORA_PHYSICAL_OWNER=1`, `original_*_cells`, `listing/v1|v2`,
+`transcript/edit/{read,replace}`, and `worker-graph/page`) is **condemned for
+complete deletion** (historical `original_*_cells` bytes archived immutably to
+`s3://hermes-control-plane-blobs-767406518141/transcripts/archives/original-cells-sunset-20261210/`).
+Never backfill `original_compression_cells`, never re-enable `HERMES_AURORA_PHYSICAL_OWNER=1`,
+and see `persistence/aurora/AGENTS.md` for the delete-only freeze rules.
 
 The canonical exact-key receipt reader is
 `/v1/coordination/runtime/bindings/receipt/read`; a missing or refused canonical
