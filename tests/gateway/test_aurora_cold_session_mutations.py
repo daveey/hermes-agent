@@ -115,10 +115,26 @@ def _relational_bindings(tmp_path, *, failure=None, reply=None):
 
     owner = Owner('a' * 32, str(tmp_path))
     client = Mock()
-    if reply is None:
-        client.request.side_effect = failure or ControlPlaneError('missing', status=404)
-    else:
-        client.request.return_value = reply
+    def request(method, path, **kwargs):
+        if failure is not None:
+            raise failure
+        if reply is not None:
+            return reply
+        if path == '/v1/coordination/runtime/sessions/original-cells/records/conditional/read':
+            from persistence.aurora.coordination_cp.typed_legacy_runtime import ENDPOINT, PROVENANCE
+            sid = kwargs['body']['session_id']
+            row = dict(id=sid, source='cron', started_at='2026-01-01T00:00:00+00:00',
+                ended_at=None, coordination_install_id=owner.install_id,
+                coordination_profile_home=owner.profile_home,
+                metadata=dict(_cp_legacy_projection=dict(version=1, install_id=owner.install_id,
+                    provenance=PROVENANCE, representation='typed_legacy')))
+            value = dict(representation='typed_legacy', provenance=PROVENANCE,
+                exact_originals_available=False, session=row, messages_endpoint=ENDPOINT)
+            return dict(not_modified=False, token='fixture', value=value)
+        assert method == 'GET' and '/state/session-receipts/' in path
+        raise ControlPlaneError('missing', status=404)
+
+    client.request.side_effect = request
     ctx = SimpleNamespace(transport=PhysicalTransport(AuroraTransport(client=client), owner),
                           coordination_owner=owner)
     bindings = RelationalBindings(SimpleNamespace(ensure_open=Mock(), client=SimpleNamespace(owner=owner)), ctx)
