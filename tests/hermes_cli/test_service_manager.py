@@ -264,6 +264,62 @@ def test_s6_finish_consumes_retirement_without_unparking_next_clean_stop(tmp_pat
     assert subprocess.run(["sh", str(script), "0"], cwd=tmp_path, check=False).returncode == 125
 
 
+@pytest.mark.platforms("linux")
+def test_s6_native_unprivileged_retirement_restarts(tmp_path):
+    """Dynamic slots use a hermes-uid supervisor, not PID 1's root supervisor."""
+    import os
+    import shutil
+    import subprocess
+
+    from tests.waiting import wait_until
+
+    if os.getuid() == 0:
+        pytest.skip("Run as an unprivileged user, matching profile-gateways/run")
+    supervise = shutil.which("s6-supervise")
+    svc = shutil.which("s6-svc")
+    if not supervise or not svc:
+        pytest.skip("Native s6 tools required")
+    assert supervise is not None and svc is not None
+    service = tmp_path / "service"
+    service.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    starts = tmp_path / "starts"
+    child = bin_dir / "hermes"
+    child.write_text(
+        '#!/bin/sh\n'
+        'test ! -e "$HERMES_S6_RETIREMENT_MARKER" || exit 78\n'
+        f'echo started >> "{starts}"\n'
+        # A real gateway marks accepted SIGUSR1 before its exit-zero teardown.
+        'touch "$HERMES_S6_RETIREMENT_MARKER" || exit 78\n'
+        'exit 0\n'
+    )
+    child.chmod(0o755)
+    for name, text in {
+        "run": S6ServiceManager._render_run_script("default", {}).replace("/opt/data", str(tmp_path)),
+        "finish": S6ServiceManager._render_finish_script(),
+    }.items():
+        script = service / name
+        script.write_text(text.replace("#!/command/with-contenv sh", "#!/bin/sh"))
+        script.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    # No fake id/setuidgid, no pre-created supervise/: s6 creates its own 0700 dir.
+    process = subprocess.Popen([supervise, str(service)], env=env)
+    try:
+        wait_until(lambda: starts.exists() and len(starts.read_text().splitlines()) >= 2, timeout=10)
+        assert (service / "supervise").stat().st_uid == os.getuid()
+        subprocess.run([svc, "-dx", str(service)], check=True, timeout=5)
+        process.wait(timeout=10)
+    finally:
+        if process.poll() is None:
+            subprocess.run([svc, "-dx", str(service)], check=False, timeout=5)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
 @pytest.mark.parametrize("uid", [0, 1000])
 def test_s6_run_clears_prior_retirement_before_exec(tmp_path, uid):
     import os

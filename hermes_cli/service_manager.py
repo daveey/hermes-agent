@@ -513,6 +513,9 @@ class S6ServiceManager:
             "#!/command/with-contenv sh",
             "# shellcheck shell=sh",
             "set -e",
+            # Dynamic slots run under profile-gateways/run's hermes-owned svscan,
+            # not PID 1's root tree. Its supervise/ is therefore writable by the
+            # gateway uid (also pre-seeded by _seed_supervise_skeleton).
             # Run/finish share the service cwd; clear custody before every generation.
             'export HERMES_S6_RETIREMENT_MARKER="$PWD/supervise/signal-retirement"',
             'if [ "$(id -u)" = 0 ]; then',
