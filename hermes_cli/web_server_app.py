@@ -172,9 +172,20 @@ async def standalone_lifespan(app: "FastAPI"):
 
     start_background_bootstrap()
 
+    def quiesce_background():
+        hosted_room_start_cancel.set()
+        startup_resume_stop.set()
+        if cron_stop is not None:
+            cron_stop.set()
+        pty_reaper_task.cancel()
+        selftest_task.cancel()
+        auto_archive_task.cancel()
+
+    app.state.quiesce_background = quiesce_background
     try:
         yield
     finally:
+        quiesce_background()
         try:
             tui_gateway.server.clear_tui_message_injector()
         except Exception:

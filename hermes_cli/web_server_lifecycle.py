@@ -2,6 +2,7 @@
 """
 
 import asyncio
+from contextlib import contextmanager
 import logging
 import ipaddress
 import os
@@ -19,6 +20,129 @@ if TYPE_CHECKING:  # pragma: no cover - annotation only
 
 # Same logger the code used before extraction (record parity).
 _log = logging.getLogger("hermes_cli.web_server")
+
+
+class SignalSelfDrain:
+    """One process-local drain deadline, including stalled-loop/teardown backstop.
+
+    The timer never checkpoints stores: writers may still be alive at the cap.
+    Normal shutdown retains the existing writer-quiescence and persistence fences.
+    """
+
+    def __init__(self, *, quiesce, idle, close_idle, finish, exit_process=os._exit,
+                 timer_factory=threading.Timer):
+        self._quiesce = quiesce
+        self._idle = idle
+        self._close_idle = close_idle
+        self._finish = finish
+        self._exit = exit_process
+        self._timer_factory = timer_factory
+        self._timer = None
+        self._task = None
+
+    def request(self):
+        if self._timer is not None:
+            return
+        # Arm BEFORE callbacks: a blocked producer stop cannot extend the cap.
+        self._timer = self._timer_factory(300.0, self._exit, args=(0,))
+        self._timer.daemon = True
+        self._timer.start()
+        self._quiesce()
+        self._task = asyncio.create_task(self._wait(), name="signal-self-drain")
+
+    async def _wait(self):
+        while True:
+            self._close_idle()
+            if self._idle() is True:
+                self._finish()
+                return
+            await asyncio.sleep(0.025)
+
+    def close(self):
+        if self._task is not None:
+            self._task.cancel()
+        if self._timer is not None:
+            self._timer.cancel()
+
+
+def observer_drain_app(app, state):
+    """Wake read-only SSE subscriptions without cancelling a producer/LLM request."""
+    async def wrapped(scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") != "GET":
+            return await app(scope, receive, send)
+        streaming = False
+        completed = False
+        stream_started = asyncio.Event()
+        drain = getattr(state, "signal_drain_event", None)
+        if drain is None:
+            return await app(scope, receive, send)
+
+        async def observed_send(message):
+            nonlocal streaming, completed
+            if message["type"] == "http.response.start":
+                streaming = any(k.lower() == b"content-type" and b"text/event-stream" in v
+                                for k, v in message.get("headers", ()))
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                completed = True
+            await send(message)
+            if streaming:
+                stream_started.set()
+
+        async def wait_for_stream_drain():
+            await stream_started.wait()
+            await drain.wait()
+
+        task = asyncio.create_task(app(scope, receive, observed_send))
+        wake = asyncio.create_task(wait_for_stream_drain())
+        try:
+            await asyncio.wait((task, wake), return_when=asyncio.FIRST_COMPLETED)
+            if wake.done() and streaming and not completed:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await send({"type": "http.response.body", "body": b"event: reconnect\ndata: {}\n\n",
+                            "more_body": False})
+            else:
+                await task
+        finally:
+            wake.cancel()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, wake, return_exceptions=True)
+    return wrapped
+
+
+@contextmanager
+def desktop_signal_drain(server, app):
+    """Install SIGUSR1 only for this serve lifetime; other signal semantics stay intact."""
+    if not hasattr(signal, "SIGUSR1") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    from hermes_cli.backend_retirement import retirement
+    from hermes_cli.web_server_idle_exit import turn_in_flight
+    from hermes_cli.web_server_skew_exit import _DRAINING, _release_draining_idle_leases
+
+    loop = asyncio.get_running_loop()
+    app.state.signal_drain_event = asyncio.Event()
+
+    def quiesce():
+        retirement.begin_drain()
+        _DRAINING.set()
+        app.state.signal_drain_event.set()
+        stop = getattr(app.state, "quiesce_background", None)
+        if stop is not None:
+            stop()
+
+    drain = SignalSelfDrain(quiesce=quiesce, idle=lambda: turn_in_flight() is False,
+                            close_idle=_release_draining_idle_leases,
+                            finish=lambda: setattr(server, "should_exit", True))
+    previous = signal.getsignal(signal.SIGUSR1)
+    loop.add_signal_handler(signal.SIGUSR1, drain.request)
+    try:
+        yield
+    finally:
+        loop.remove_signal_handler(signal.SIGUSR1)
+        signal.signal(signal.SIGUSR1, previous)
+        drain.close()
 
 
 def _process_start_marker(pid: int) -> str:

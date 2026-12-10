@@ -1244,7 +1244,8 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
     from hermes_cli.web_server_transport import KEEP_ALIVE_IDLE_S, transport_observed_app
 
     # [daveey] A superseded always-on backend closes keep-alive sockets after each response (drain).
-    served_app = wrap_asgi_close_when_draining(served_app)
+    from hermes_cli.web_server_lifecycle import observer_drain_app
+    served_app = observer_drain_app(wrap_asgi_close_when_draining(served_app), app.state)
     forwarded_allow_ips = _dashboard_forwarded_allow_ips(_dash_cfg)
     # Off by default so _ws_client_is_allowed sees the real peer, not X-Forwarded-For. Gated mode
     # runs behind a TLS terminator and needs X-Forwarded-Proto for cookie Secure flags.
@@ -1751,7 +1752,8 @@ def _start_server_runtime(
         if not config.loaded:
             config.load()
         server.lifespan = config.lifespan_class(config)
-        with server.capture_signals():
+        from hermes_cli.web_server_lifecycle import desktop_signal_drain
+        with server.capture_signals(), desktop_signal_drain(server, app):
             await server.startup()
             if server.should_exit:
                 return

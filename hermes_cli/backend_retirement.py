@@ -39,6 +39,12 @@ class RetirementFence:
             self._active += 1
             return True
 
+    def begin_drain(self):
+        """Permanently refuse new work while previously admitted work settles."""
+        with self._lock:
+            self._committed = True
+            self._token = self._token or secrets.token_urlsafe(32)
+
     def release(self):
         with self._lock:
             self._active -= 1
