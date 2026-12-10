@@ -12,7 +12,7 @@ from contextvars import copy_context
 import logging
 from functools import partial
 
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, PermanentStoreError
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ def _due(authority, sid):
             return None
     except AuthorityRefusal:
         raise
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, PermanentStoreError):
         return None  # normal restore logs/refuses malformed receipt data
     try:
         receipt = owned_receipt(authority, sid)[0]

@@ -126,5 +126,7 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
             await adoption.adopt_local_compressions(authority)
     else:
         await adoption.adopt_local_compressions(authority)
-    assert [path for _, path, _ in calls] == [PREFIX, PREFIX + '/' + sid + '/adoption/read', PREFIX + '/' + sid,
-        '/v1/coordination/runtime/sessions/original-cells/records/read']
+    expected = [PREFIX, PREFIX + '/' + sid + '/adoption/read']
+    if damage != 'route':
+        expected += [PREFIX + '/' + sid, '/v1/coordination/runtime/sessions/original-cells/records/read']
+    assert [path for _, path, _ in calls] == expected

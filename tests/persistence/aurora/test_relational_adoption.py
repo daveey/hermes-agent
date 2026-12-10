@@ -87,7 +87,7 @@ def test_proven_conflict_reobserves_both_exact_receipt_and_source_cut():
     assert transport.request.call_args.kwargs['body']['expected_receipt'] == fresh['source']['receipt']
 
 
-@pytest.mark.parametrize('damage', ['owner', 'identity', 'parent', 'cycle', 'revision', 'closed'])
+@pytest.mark.parametrize('damage', ['owner', 'identity', 'parent', 'cycle', 'revision'])
 def test_malformed_or_foreign_cut_never_authorizes_write(damage):
     value = observation()
     row = value['source']['sessions'][-1]
@@ -96,7 +96,7 @@ def test_malformed_or_foreign_cut_never_authorizes_write(damage):
     if damage == 'parent': row['parent_session_id'] = 'foreign'
     if damage == 'cycle': row['id'] = ROOT
     if damage == 'revision': row['runtime_revision'] = True
-    if damage == 'closed': row['ended_at'] = '2026-01-01T00:01:00+00:00'
+
     with pytest.raises((PermanentStoreError, AuthorityRefusal)):
         AdoptionCut.decode(value, OWNER, ROOT)
 
@@ -112,3 +112,12 @@ def test_existing_lineage_requires_server_qualification_before_restore():
     qualified = AdoptionCut.decode(value, OWNER, ROOT)
     assert not qualified.due
     assert qualified.current_record().session_id == 'child'
+
+
+def test_closed_singleton_is_not_compression_work_and_keeps_lifecycle():
+    value = observation()
+    value['source']['sessions'] = value['source']['sessions'][:1]
+    value['source']['sessions'][0]['metadata']['end_reason'] = 'completed'
+    cut = AdoptionCut.decode(value, OWNER, ROOT)
+    assert not cut.due
+    assert cut.current_record().ended_at is not None

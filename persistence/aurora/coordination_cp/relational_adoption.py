@@ -61,22 +61,24 @@ class AdoptionCut:
                     raise bad()
                 if index < len(rows)-1 and (meta.get('end_reason') != 'compression' or row['ended_at'] is None):
                     raise bad()
-            if rows[-1]['ended_at'] is not None:
-                raise AuthorityRefusal('storage_unavailable')
+
             grant = source['adopted_lineage']
             if grant is not None and (type(grant) is not list or any(type(s) is not str for s in grant)):
                 raise bad()
             proposed = canonical_json(dict(saved, lineage=ids, entry=dict(saved['entry'], session_id=ids[-1])))
             return cls(raw, value['cut'], binding, proposed, tuple(rows), grant == ids)
+        except AuthorityRefusal:
+            raise
         except (KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError) as exc:
             raise bad() from exc
 
     @property
     def due(self):
-        return len(self.sessions) > 1 and (not self.qualified or len(self.binding.lineage) != len(self.sessions))
+        return (len(self.sessions) > 1 and self.sessions[-1]['ended_at'] is None
+                and (not self.qualified or len(self.binding.lineage) != len(self.sessions)))
 
     def current_record(self):
-        if self.due:
+        if self.due or len(self.sessions) > 1 and not self.qualified:
             raise AuthorityRefusal('storage_unavailable')
         return session_record(self.sessions[-1])
 
