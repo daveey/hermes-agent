@@ -9,6 +9,7 @@ step outside it. It is a tripwire for review, not a sandbox.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import List, Tuple
@@ -151,10 +152,43 @@ def _desktop_surface_files(plugin_dir: Path) -> list[Path]:
     desktop = plugin_dir / _DESKTOP_DIR
     if desktop.is_dir():
         candidates.extend(desktop.rglob("*.js"))
-    return sorted(
+    return sorted(set(
         f for f in candidates
         if f.is_file() and is_desktop_surface(f.relative_to(plugin_dir).as_posix(), root_entry)
-    )
+    ) | _reachable_desktop_modules(plugin_dir))
+
+
+# Conservative static-import discovery for admission, not an ESM parser. Following extra
+# literal references is safe here; executing code to discover dependencies would not be.
+_STATIC_MODULE = re.compile(r"(?:\bfrom\s*|\bimport\s+)(['\"])([^'\"]+)\1")
+
+
+def _reachable_desktop_modules(plugin_dir: Path) -> set[Path]:
+    """Include nested JS/mjs reachable from the actual published entry, not Node sidecars."""
+    root = plugin_dir if _has_root_entry(plugin_dir) else plugin_dir / _DESKTOP_DIR
+    pending = [root / _ROOT_ENTRY]
+    found: set[Path] = set()
+    resolved_root = root.resolve()
+    while pending:
+        module = pending.pop()
+        if module in found or not module.is_file():
+            continue
+        # The runtime refuses escaping paths; never read them during admission either.
+        if not module.resolve().is_relative_to(resolved_root):
+            continue
+        found.add(module)
+        try:
+            source = module.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for match in _STATIC_MODULE.finditer(_strip_comments(source)):
+            spec = match[2]
+            if not spec.startswith(("./", "../")) or any(char in spec for char in "\\%?#:"):
+                continue
+            dependency = Path(os.path.normpath(module.parent / spec))
+            if dependency.suffix in {".js", ".mjs"} and dependency.is_relative_to(root):
+                pending.append(dependency)
+    return found
 
 
 def desktop_surface_hits(plugin_dir: Path, findings=None) -> list[str]:

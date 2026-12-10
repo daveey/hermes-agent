@@ -552,6 +552,32 @@ class TestDesktopSurface:
         assert ("desktop surface", True, "stays inside the plugin SDK surface") in report.checks
 
 
+@pytest.mark.parametrize("layout", [".", "desktop"])
+def test_admission_follows_static_sibling_module_graph(tmp_path, layout):
+    root = tmp_path / layout
+    (root / "lib").mkdir(parents=True)
+    (root / "sidecar").mkdir()
+    (root / "plugin.js").write_text("import './panel.mjs'; export default {}", encoding="utf-8")
+    (root / "panel.mjs").write_text("export * from './lib/panel.js'", encoding="utf-8")
+    (root / "lib" / "panel.js").write_text("export { value } from '../leaf.mjs'", encoding="utf-8")
+    (root / "leaf.mjs").write_text("eval(payload)", encoding="utf-8")
+    (root / "sidecar" / "worker.mjs").write_text("new Function('return 1')", encoding="utf-8")
+    expected = "leaf.mjs" if layout == "." else "desktop/leaf.mjs"
+    assert desktop_surface_hits(tmp_path) == [f"dynamic code evaluation ({expected}:1)"]
+
+    # Cycles terminate; parent references within the published tree still discover every module.
+    (root / "leaf.mjs").write_text("export * from './panel.mjs'", encoding="utf-8")
+    assert desktop_surface_hits(tmp_path) == []
+
+
+def test_admission_does_not_follow_module_paths_outside_published_tree(tmp_path):
+    root = tmp_path / "desktop"
+    root.mkdir()
+    (root / "plugin.js").write_text("import '../private.mjs'", encoding="utf-8")
+    (tmp_path / "private.mjs").write_text("eval(payload)", encoding="utf-8")
+    assert desktop_surface_hits(tmp_path) == []
+
+
 def test_runtime_rebind_of_hermes_core_fails_admission(tmp_path):
     """A plugin that replaces Hermes core in place fails ``no core override``: through a module
     import, a helper that ``setattr``s its parameter, a local helper returning
