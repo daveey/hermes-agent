@@ -15,6 +15,26 @@ from .coordination_cp.hosted_authority import member_authorized
 from .coordination_cp.hosted_graph import HOSTED_DOMAINS, HostedGraphTransaction, HostedSnapshot
 from .coordination_cp.transaction import CoordinationClient, proven_conflict
 from .coordination_cp.relational_receipts import RelationalReceipts
+from ..authority.receipt_codec import binding_record
+import json
+
+
+def receipt_target(ctx, session_id, raw=None):
+    """Resolve configuration, not authority: CP rechecks the bytes at enqueue/claim.
+
+    Durable admissions retain the physical identity. Never rewrite returned rows
+    into a logical alias FIFO or send old-root claims after adoption.
+    """
+    if not ctx.relational_receipts:
+        return session_id, raw
+    if raw is None:
+        raw = RelationalReceipts(ctx.transport, ctx.coordination_owner).read(session_id)
+    if raw is None:
+        return session_id, None
+    saved = binding_record(json.loads(raw))
+    if saved.profile_id != ctx.coordination_owner.profile_home or session_id not in (saved.session_id, saved.current_target):
+        raise AuthorityRefusal('owner_mismatch')
+    return saved.current_target, raw
 
 
 def admit(ctx, *, epoch, principal_id, session_id, request_id, payload, intent,
@@ -24,10 +44,9 @@ def admit(ctx, *, epoch, principal_id, session_id, request_id, payload, intent,
     for attempt in range(4):
         ctx.require_writable()
         fields: dict[str, Any] = {}
-        if ctx.relational_receipts:
-            raw = RelationalReceipts(ctx.transport, ctx.coordination_owner).read(session_id)
-            if raw is not None:
-                fields['relational_receipt'] = raw
+        target, raw = receipt_target(ctx, session_id)
+        if raw is not None:
+            fields['relational_receipt'] = raw
         if hosted is not None:
             response = client.call('hosted-graph/read')
             if response.keys() != {'revisions', *HOSTED_DOMAINS}:
@@ -50,7 +69,7 @@ def admit(ctx, *, epoch, principal_id, session_id, request_id, payload, intent,
                           if fold is not None else None)
         ctx.require_writable()
         try:
-            return ctx.transport.request('POST', f'/v1/sessions/{quote(session_id)}/admissions', body={
+            return ctx.transport.request('POST', f'/v1/sessions/{quote(target)}/admissions', body={
                 'epoch': epoch, 'profile_name': ctx.profile, **ctx.runtime_fields(),
                 'principal_id': principal_id, 'request_id': request_id, 'intent': intent,
                 'payload': payload, **fields,

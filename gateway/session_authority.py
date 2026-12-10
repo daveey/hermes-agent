@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import partial
@@ -308,6 +309,10 @@ class SessionAuthority:
         return lineage[0] if lineage else session_id
 
     def physical_target(self, ref):
+        live = self.sessions.get(ref.session_id)
+        if live is not None and live.relational_receipt is not None:
+            from persistence.authority.receipt_codec import binding_record
+            return binding_record(json.loads(live.relational_receipt)).current_target
         if is_selected(self, ref.session_id):
             return ref.session_id
         return authority_persistence(self, ref.session_id).lineage.tip(ref.session_id) or ref.session_id
@@ -497,11 +502,11 @@ class SessionAuthority:
                 return
         raise AuthorityRefusal('not_found')
 
-    def _receipt(self, row):
+    def _receipt(self, row, ref=None):
         status, outcome = row['status'], row['outcome']
         if outcome == STEERING:  # handed to the running claim: it reads as that execution until settled
             status, outcome = 'started', None
-        return AdmissionReceipt(row['admission_id'], SessionRef(self.profile_id, row['target_session_id']),
+        return AdmissionReceipt(row['admission_id'], ref or SessionRef(self.profile_id, row['target_session_id']),
                                 row['seq'], status, outcome,
                                 row['owner_epoch'] or epoch_for(self, row['target_session_id']), row['generation'])
 
@@ -740,7 +745,7 @@ class SessionAuthority:
                 committed()  # a queued slash command's ack follows its commit (``_queue_command_turn``)
             mark_producer_admission(self, event, row)
         self._publish_pending(ref)
-        return self._receipt(row)
+        return self._receipt(row, ref)
 
     def _schedule_admitted(self, ref, _receipt=None):
         # tracked_write's ``after``: in the admitting caller's own step (see tracked_write).
@@ -909,7 +914,7 @@ class SessionAuthority:
         # the synchronous read was caught in watchdog stacks stalling every session (#145022).
         store = authority_persistence(self, ref.session_id)
         row = admission_row(await asyncio.to_thread(store.admissions.get, admission_id=admission_id))
-        if row is None or row['target_session_id'] != ref.session_id:
+        if row is None or row['target_session_id'] != self.physical_target(ref):
             raise AuthorityRefusal('not_found')
         from gateway.owner_identity import same_owner
         if not same_owner(row['principal_id'], actor.subject) and 'session:control' not in actor.capabilities:
@@ -923,7 +928,7 @@ class SessionAuthority:
             # Read after the row: a terminal row whose completion is not yet published reads as
             # its claim, so a receipt poller never replays events that lack the completion frame.
             row = live.settling.get(admission_id, row)
-        return self._receipt(row)
+        return self._receipt(row, ref)
 
     async def cancel_queued(self, actor, ref, admission_id):
         before = await self.receipt(actor, ref, admission_id)
@@ -934,7 +939,7 @@ class SessionAuthority:
         # Media collection is its own write txn after the committed, settled cancellation: its
         # failure surfaces to the caller, and an exact retry collects again without re-settling.
         await asyncio.to_thread(release_media, self, admission_id, session_id=ref.session_id)
-        return self._receipt(row)
+        return self._receipt(row, ref)
 
     async def cancel_or_claimed(self, actor, ref, admission_id):
         """Cancel a row the caller read ``queued``: None once cancelled, else the started row the

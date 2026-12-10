@@ -161,10 +161,33 @@ class RelationalBindings(CPBindings):
         return False
 
     def lineage_owner(self, session_id):
-        return self.receipt(session_id).session_id
+        saved = self._local_binding(session_id)
+        return saved.session_id if saved is not None else SessionId(session_id)
 
     def conversation_ids(self, session_id):
-        return list(self.receipt(session_id).lineage)
+        saved = self._local_binding(session_id)
+        return list(saved.lineage) if saved is not None else [SessionId(session_id)]
+
+    def _local_binding(self, session_id):
+        """A child's stamped chat is only a hint; the owner receipt must include it."""
+        adapter = self._receipts()
+        raw = adapter.read(session_id)
+        if raw is not None:
+            return binding_record(json.loads(raw))
+        projection = observe(self._ctx, session_id)
+        if projection is None or not projection.record.chat_id:
+            return None
+        root = projection.record.chat_id
+        if root == session_id:
+            return None
+        raw = adapter.read(root)
+        if raw is None:
+            return None
+        saved = binding_record(json.loads(raw))
+        if (saved.session_id != root or saved.profile_id != self._ctx.coordination_owner.profile_home
+                or session_id not in saved.lineage):
+            return None
+        return saved
 
     def binding_marks(self, session_id, *, lineage_of=None):
         raw = self._receipts().read(session_id)
@@ -173,10 +196,9 @@ class RelationalBindings(CPBindings):
             lineage_owner=self.lineage_owner(lineage_of) if lineage_of is not None and raw is not None else None)
 
     def handoff_head(self, session_id):
-        raw = self._receipts().read(session_id)
-        if raw is None:
+        saved = self._local_binding(session_id)
+        if saved is None:
             return None, SessionId(session_id)
-        saved = binding_record(json.loads(raw))
         return saved.session_id, saved.current_target
 
     def legacy_adoption_scan(self, owner):

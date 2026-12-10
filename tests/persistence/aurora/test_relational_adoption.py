@@ -121,3 +121,39 @@ def test_closed_singleton_is_not_compression_work_and_keeps_lifecycle():
     cut = AdoptionCut.decode(value, OWNER, ROOT)
     assert not cut.due
     assert cut.current_record().ended_at is not None
+
+
+def test_adopted_root_enqueues_claims_and_reads_only_the_physical_fifo(monkeypatch):
+    from persistence.aurora._admission_physical import admit
+    from persistence.aurora._admissions import AuroraAdmissions
+    from persistence.aurora import _runtime_physical
+    value, cut, transport, _, _ = setup()
+    transport.request.side_effect = None
+    transport.request.return_value = {}
+    ctx = SimpleNamespace(transport=transport, coordination_owner=OWNER, relational_receipts=True,
+        read_only=False, require_writable=Mock(), profile='default', runtime_fields=lambda: {'physical_owner': OWNER.wire()})
+    monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed if sid == ROOT else None)
+    admit(ctx, epoch=7, principal_id='owner', session_id=ROOT, request_id='input', payload={},
+          intent='queue', gate=None, replaces=None, supersedes=None, hosted=None, fold=None, api_target=None)
+    assert transport.request.call_args.args == ('POST', '/v1/sessions/child/admissions')
+    assert transport.request.call_args.kwargs['body']['relational_receipt'] == cut.proposed
+    admissions = AuroraAdmissions(ctx)
+    assert admissions.claim(epoch=7, session_id=ROOT, relational_receipt=cut.proposed) is None
+    assert transport.request.call_args.args == ('POST', '/v1/sessions/child/admissions/claim')
+    assert transport.request.call_args.kwargs['body']['relational_receipt'] == cut.proposed
+    read = Mock(return_value=[])
+    monkeypatch.setattr(_runtime_physical, 'admissions', read)
+    assert admissions.list(session_id=ROOT) == []
+    assert read.call_args.kwargs['session_id'] == 'child'
+
+
+def test_child_owner_requires_receipt_membership_not_just_a_stamped_chat(monkeypatch):
+    from persistence.aurora.coordination_cp import relational_bindings
+    _, cut, _, _, bindings = setup()
+    monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed if sid == ROOT else None)
+    monkeypatch.setattr(relational_bindings, 'observe', lambda ctx, sid:
+        SimpleNamespace(record=SimpleNamespace(chat_id=ROOT)))
+    assert bindings.lineage_owner('child') == ROOT
+    assert bindings.handoff_head('child') == (ROOT, 'child')
+    assert bindings.conversation_ids('child') == [ROOT, 'child']
+    assert bindings.handoff_head('unrelated-fork') == (None, 'unrelated-fork')

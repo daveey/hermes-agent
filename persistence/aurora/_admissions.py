@@ -292,6 +292,9 @@ class AuroraAdmissions(UnsupportedRepository):
         _require_text(session_id, "session_id")
         if ctx.coordination_owner is None:
             raise_gate(gate)
+        elif ctx.relational_receipts:
+            from ._admission_physical import receipt_target
+            session_id, relational_receipt = receipt_target(ctx, session_id, relational_receipt)
 
         if head is None and ctx.coordination_owner is None:
             # Explicit head=None asserts that nothing is queued.
@@ -824,6 +827,9 @@ class AuroraAdmissions(UnsupportedRepository):
         if ctx.coordination_owner is not None:
             from ._runtime_physical import admissions
 
+            if ctx.relational_receipts:
+                from ._admission_physical import receipt_target
+                session_id, _ = receipt_target(ctx, session_id)
             return [admission_record(row) for row in admissions(
                 ctx, session_id=session_id, statuses=_PENDING_STATUSES if pending_only else None,
             )]
