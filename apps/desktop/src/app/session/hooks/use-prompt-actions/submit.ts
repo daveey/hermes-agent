@@ -209,6 +209,17 @@ function withFailedSendCard(state: ClientSessionState, err: unknown, fallback: s
   }
 }
 
+function removeSubmittedAttachments(
+  scope: NonNullable<SubmitPromptDeps['scope']>,
+  attachments: ComposerAttachment[],
+  usingComposerAttachments: boolean
+): void {
+  if (usingComposerAttachments) {
+    // Remove only the submitted occurrences, preserving same-id replacements staged later.
+    scope.removeAttachments(attachments)
+  }
+}
+
 function notifySubmitError(err: unknown, fallback: string, submitAttempted: boolean): void {
   if (promptSubmitErrorSurface(err, submitAttempted).errorSurface?.code === 'gateway_disconnected') {
     notify({
@@ -1125,6 +1136,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       let acceptedByServer = false
       let submitAttempted = false
 
+      const requestSubmit = (params: Record<string, unknown>) => {
+        submitAttempted = true
+
+        return requestGateway<SubmitReceipt>('prompt.submit', params, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+      }
+
       try {
         // Attach runs BEFORE prompt.submit, so a stale runtime id fails there
         // first and submit's own recovery never runs — that asymmetry is why
@@ -1259,9 +1276,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                     const params: Record<string, unknown> = { ...prepared.params, session_id: liveId }
 
                     try {
-                      submitAttempted = true
-
-                      return await requestGateway<SubmitReceipt>('prompt.submit', params, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+                      return await requestSubmit(params)
                     } catch (error) {
                       // A retry whose payload no longer matches its admitted original (an attachment send
                       // offered back as text) is that original: settled as the dedupe it is, no new turn.
@@ -1282,7 +1297,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                         async () => {
                           const result = await legacySubmissionPolicy.sendIdentityless<SubmitReceipt>(
                             retryKey, prepared, params,
-                            legacyParams => requestGateway<SubmitReceipt>('prompt.submit', legacyParams, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+                            requestSubmit
                           )
 
                           legacyAccepted = true
@@ -1476,13 +1491,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           storedSessionId: recoverStoredSessionId ?? null
         })
 
-        if (usingComposerAttachments) {
-          // A submit owns only the occurrences that actually reached the
-          // gateway. Tokenized chips match across staging clones; legacy chips
-          // match by exact object identity, so a newer same-id replacement is
-          // preserved while the staged object for a submitted file is removed.
-          scope.removeAttachments(syncedAttachments)
-        }
+        removeSubmittedAttachments(scope, syncedAttachments, usingComposerAttachments)
 
         // Submit landed — the turn now runs (busy stays true), but the submit
         // window is closed, so release the lock for the next (sequential) send.
