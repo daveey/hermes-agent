@@ -551,9 +551,32 @@ class AuroraKanbanClient(_BaseAuroraClient):
             if include_archived:
                 query["include_archived"] = "1"
             gen_stamps = _CARD_STAMP_CACHE.generation()
-            payload = self._request("GET", "/v1/cards", query=query)
-            cards = payload.get("cards")
-            card_list = list(cards) if isinstance(cards, list) else []
+            # CP bounds full-row pages below the requested limit (currently
+            # 50). A short page is not a complete collection: otherwise panel
+            # membership and stamp coverage silently stop at the first page.
+            card_list: list[dict[str, Any]] = []
+            cursors: set[str] = set()
+            page_ids: set[str] = set()
+            while len(card_list) < clamped_limit:
+                query["limit"] = clamped_limit - len(card_list)
+                payload = self._request("GET", "/v1/cards", query=query)
+                cards = payload.get("cards")
+                page = list(cards) if isinstance(cards, list) else []
+                if len(page) > query["limit"]:
+                    raise AuroraKanbanError(503, "Aurora card page exceeds requested limit")
+                ids = {str(c.get("id") or "") for c in page if isinstance(c, Mapping)}
+                if len(ids) != len(page) or "" in ids or page_ids.intersection(ids):
+                    raise AuroraKanbanError(503, "Aurora card page repeats or omits IDs")
+                page_ids.update(ids)
+                card_list.extend(page)
+                if payload.get("has_more") is not True or len(card_list) == clamped_limit:
+                    break
+                cursor = payload.get("next_cursor")
+                if not page or not isinstance(cursor, str) or not cursor or cursor in cursors:
+                    raise AuroraKanbanError(503, "Aurora card continuation is malformed")
+                cursors.add(cursor)
+                query.pop("offset", None)
+                query["after"] = cursor
             scope = self._cache_scope()
             seen_ids: set[str] = set()
             for item in card_list:
