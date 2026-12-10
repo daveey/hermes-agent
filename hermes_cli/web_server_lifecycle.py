@@ -114,7 +114,8 @@ def observer_drain_app(app, state):
 @contextmanager
 def desktop_signal_drain(server, app):
     """Install SIGUSR1 only for this serve lifetime; other signal semantics stay intact."""
-    if not hasattr(signal, "SIGUSR1") or threading.current_thread() is not threading.main_thread():
+    drain_signal = getattr(signal, "SIGUSR1", None)
+    if drain_signal is None or threading.current_thread() is not threading.main_thread():
         yield
         return
     from hermes_cli.backend_retirement import retirement
@@ -135,13 +136,18 @@ def desktop_signal_drain(server, app):
     drain = SignalSelfDrain(quiesce=quiesce, idle=lambda: turn_in_flight() is False,
                             close_idle=_release_draining_idle_leases,
                             finish=lambda: setattr(server, "should_exit", True))
-    previous = signal.getsignal(signal.SIGUSR1)
-    loop.add_signal_handler(signal.SIGUSR1, drain.request)
+    previous = signal.getsignal(drain_signal)
+    try:
+        loop.add_signal_handler(drain_signal, drain.request)
+    except (NotImplementedError, RuntimeError):
+        _log.warning("SIGUSR1 self-drain is unavailable on this event loop")
+        yield
+        return
     try:
         yield
     finally:
-        loop.remove_signal_handler(signal.SIGUSR1)
-        signal.signal(signal.SIGUSR1, previous)
+        loop.remove_signal_handler(drain_signal)
+        signal.signal(drain_signal, previous)
         drain.close()
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -143,6 +144,7 @@ def main() -> int:
     try:
         result = smoke(Path(sys.argv[1]), fence)
     except Exception as exc:
+        logging.getLogger(__name__).exception("Offline smoke failed")
         result = {"ok": False, "error": f"{type(exc).__name__}: {exc}",
                   "offline_violations": fence.violations}
     print(json.dumps(result, sort_keys=True))
