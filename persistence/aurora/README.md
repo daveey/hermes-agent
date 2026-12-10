@@ -7,6 +7,7 @@ outcomes. Same-name profiles in distinct physical homes remain distinct owners;
 canonical session IDs and existing gateway epoch allocation are unchanged.
 No constructor or reader provisions readiness or allocates a gateway epoch.
 
+
 Required invariant for a primary home: `HERMES_AURORA_PRIMARY` selects Aurora
 for sessions, messages, bindings, coordination and runtime admissions over typed
 relational Control Plane endpoints (`/v1/sessions`, `/v1/sessions/{id}/messages`,
@@ -17,6 +18,24 @@ complete deletion** (historical `original_*_cells` bytes archived immutably to
 `s3://hermes-control-plane-blobs-767406518141/transcripts/archives/original-cells-sunset-20261210/`).
 Never backfill `original_compression_cells`, never re-enable `HERMES_AURORA_PHYSICAL_OWNER=1`,
 and see `persistence/aurora/AGENTS.md` for the delete-only freeze rules.
+
+Required invariant: ordinary physical-owner assembly defaults OFF. With no explicit
+rollout override, Hermes reads `GET /v1/hosts/{host}/home-cutover-policy` with the
+canonical absolute `profile_home` query. Host names are the OS hostname, exact and
+case-sensitive (not gateway aliases). Different profiles and `.hermes` versus
+`.bb-hermes` remain distinct keys. Only a configured, strictly boolean ON policy
+with a positive integer revision and matching host/home enables cutover. Missing
+policy/route, malformed replies and CP errors stay OFF; bootstrap readiness and
+`HERMES_AURORA_PRIMARY` alone do not enable it.
+
+Selection is pinned per backend/home for its lifetime, so coordination-owner and
+store assembly cannot disagree if CP changes between calls. Restart/recreate the
+backend to apply policy edits. Existing explicit `HERMES_AURORA_PHYSICAL_OWNER`
+process overrides (then profile/root `aurora-cp.env`) are retained for staged
+rollout and emergency rollback: only `1/true/yes/on` enables; other nonempty values
+stay OFF. OFF selects the remote label adapter, never local SQLite. Explicit
+`open_physical` remains caller-selected and independent of ordinary selection.
+
 
 The canonical exact-key receipt reader is
 `/v1/coordination/runtime/bindings/receipt/read`; a missing or refused canonical

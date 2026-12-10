@@ -42,7 +42,7 @@ else:
 
 
 def run_installed(home, url, *, dead=False):
-    env = dict(os.environ, HERMES_HOME=str(home), HERMES_CONTROL_PLANE_URL=url,
+    env = dict(os.environ, HERMES_AURORA_PHYSICAL_OWNER='1', HERMES_HOME=str(home), HERMES_CONTROL_PLANE_URL=url,
                HERMES_AURORA_CP_URL=url, HERMES_CONTROL_PLANE_TOKEN='fixture-token')
     for flag in ('HERMES_AURORA_PRIMARY', 'HERMES_AURORA_SESSIONS', 'EXPECT_DEAD_CP'):
         env.pop(flag, None)

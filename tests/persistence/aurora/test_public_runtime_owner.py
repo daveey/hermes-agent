@@ -21,7 +21,7 @@ def no_sqlite(monkeypatch):
 
 
 @pytest.fixture
-def install(tmp_path, monkeypatch):
+def install(tmp_path, monkeypatch, physical_owner_enabled):
     root = tmp_path / 'install'
     root.mkdir()
     (root / 'install_id').write_text('a' * 32 + '\n', encoding='utf-8')
@@ -160,7 +160,7 @@ def test_public_owned_reader_observes_but_never_allocates(install):
         backend.close()
 
 
-def test_disposable_home_requires_explicit_existing_physical_identity(tmp_path):
+def test_disposable_home_requires_explicit_existing_physical_identity(tmp_path, physical_owner_enabled):
     wire = Wire([])
     backend = AuroraBackend(transport=AuroraTransport(wire))
     try:

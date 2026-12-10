@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import os
 import platform
+import socket
 import sys
 import sysconfig
 from typing import NamedTuple
@@ -24,6 +25,11 @@ IMAGE_FILE_MACHINE = {0x8664: "amd64", 0xAA64: "arm64", 0x014C: "x86"}
 # The interpreter's own build: on Windows, platform.machine() names the native machine even
 # inside an x64 process emulated on arm64.
 _WINDOWS_BUILD_ARCH = {"win-amd64": "amd64", "win-arm64": "arm64", "win32": "x86"}
+
+
+def hostname() -> str:
+    """Physical host name, without gateway aliases or DNS expansion."""
+    return socket.gethostname()
 
 
 def normalize_arch(raw: str | None) -> str:

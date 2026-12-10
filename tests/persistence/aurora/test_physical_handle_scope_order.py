@@ -134,3 +134,5 @@ def test_context_barrier_is_finite_and_never_replays_failed_or_pending_writes(tm
         assert replace(ctx, usage_order=None).flush_usage_for_read() is True
     finally:
         backend.close()
+
+pytestmark = pytest.mark.usefixtures("physical_owner_enabled")

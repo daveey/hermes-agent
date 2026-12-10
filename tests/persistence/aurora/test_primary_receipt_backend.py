@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,10 @@ class ReceiptTransport(AuroraTransport):
     def request(self, method, path, *, body=None, **kwargs):
         self.calls.append((method, path, kwargs.get('query')))
         assert method == 'GET'
+        if path.endswith('/home-cutover-policy'):
+            from persistence.aurora.home_cutover import hostname
+            return {'host': hostname(), 'profile_home': kwargs['query']['profile_home'],
+                    'physical_owner': True, 'configured': True, 'revision': 1}
         assert path == '/v1/state/session-receipts/logical'
         if isinstance(self.value, Exception):
             raise self.value
@@ -82,7 +87,10 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
         else:
             with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
                 store.bindings.receipt('logical')
-        assert transport.calls == [('GET', '/v1/state/session-receipts/logical', {
+        assert transport.calls == [
+            ('GET', f'/v1/hosts/{socket.gethostname()}/home-cutover-policy',
+             {'profile_home': str(home.resolve())}),
+            ('GET', '/v1/state/session-receipts/logical', {
             'install_id': 'a' * 32, 'profile_home': str(home.resolve()),
         })]
         assert (root / 'state.db').stat().st_size == 0
@@ -146,7 +154,9 @@ def test_primary_cp_refusal_never_retries_or_selects_local(tmp_path, monkeypatch
         with pytest.raises(AuthorityRefusal) as raised:
             store.bindings.receipt('logical')
         assert raised.value is failure
-        assert len(transport.calls) == 1
+        assert len(transport.calls) == 2
+        assert transport.calls[0][1].endswith('/home-cutover-policy')
+        assert transport.calls[1][1] == '/v1/state/session-receipts/logical'
         assert (tmp_path / 'state.db').stat().st_size == 0
     finally:
         backend.close()

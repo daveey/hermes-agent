@@ -232,7 +232,13 @@ def no_sqlite(monkeypatch):
     monkeypatch.setattr(sqlite3.dbapi2, "connect", forbidden)
 
 @pytest.fixture
-def physical_control_plane(control_plane):
+def physical_owner_enabled(monkeypatch):
+    """Qualification opts in explicitly; production defaults remain fail-safe OFF."""
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "1")
+
+
+@pytest.fixture
+def physical_control_plane(control_plane, physical_owner_enabled):
     from tests.persistence.aurora.physical_wire import prepare_home
 
     prepare_home(control_plane)

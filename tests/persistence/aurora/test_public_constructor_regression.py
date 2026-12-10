@@ -74,7 +74,7 @@ def test_legacy_adapter_backend_keeps_supported_label_only_verbs(tmp_path, repos
 
 
 @pytest.mark.parametrize('repository,method,args,kwargs,expected', CASES, ids=[case[1] for case in CASES])
-def test_owned_failure_never_switches_to_label_api(tmp_path, monkeypatch, repository, method, args, kwargs, expected):
+def test_owned_failure_never_switches_to_label_api(tmp_path, monkeypatch, repository, method, args, kwargs, expected, physical_owner_enabled):
     from persistence.aurora.coordination_cp import compression_counters, queue_retire, session_reopen
 
     if repository == 'lineage':

@@ -241,3 +241,4 @@ def test_readonly_usage_refuses_before_any_http(tmp_path):
     finally:
         backend.close()
 
+pytestmark = pytest.mark.usefixtures("physical_owner_enabled")

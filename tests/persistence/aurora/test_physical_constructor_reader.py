@@ -51,3 +51,5 @@ def test_unported_label_routes_refuse_before_transport_not_cross_home_data(cp, o
         assert cp.requests == []
     finally:
         backend.close()
+
+pytestmark = pytest.mark.usefixtures("physical_owner_enabled")

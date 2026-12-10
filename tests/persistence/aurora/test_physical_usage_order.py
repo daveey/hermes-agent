@@ -110,3 +110,5 @@ def test_auxiliary_and_turn_updates_use_same_order(tmp_path):
         if auxiliary.ident is not None:
             auxiliary.join(5)
         backend.close()
+
+pytestmark = pytest.mark.usefixtures("physical_owner_enabled")

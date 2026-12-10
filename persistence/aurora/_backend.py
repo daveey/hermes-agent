@@ -27,11 +27,10 @@ from ._base import Context, PendingTurnLeases, UnsupportedRepository
 from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
 from ._transport import AuroraTransport
+from .home_cutover import physical_owner_enabled
 from .coordination_cp.transaction import Owner
 
 __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"]
-
-_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 
 
 def _aurora_primary(scope: ProfileScope | None) -> bool:
@@ -52,32 +51,6 @@ def _aurora_primary(scope: ProfileScope | None) -> bool:
             return source["HERMES_AURORA_PRIMARY"].strip().lower() in aurora_env.TRUTHY
     return False
 
-
-def _physical_owner_disabled(scope: ProfileScope | None = None) -> bool:
-    """Return True when HERMES_AURORA_PHYSICAL_OWNER explicitly opts out of physical-owner assembly.
-
-    Explicit ``HERMES_AURORA_PHYSICAL_OWNER=0`` must remain honored even on
-    ``HERMES_AURORA_PRIMARY=1`` homes (such as ``hermes-hub``) while legacy/mixed
-    sessions with NULL ``original_compression_cells`` exist; otherwise physical
-    ``HydratedSessionRecords`` / ``TranscriptCut`` reads fail closed with
-    ``HTTP 409 storage_unavailable``.
-    """
-    raw = os.environ.get("HERMES_AURORA_PHYSICAL_OWNER")  # health: allow HX002 -- temporary production rollback gate for B3 physical-owner cutover via systemd EnvironmentFile or aurora-cp.env
-    if raw is not None and raw.strip() != "":
-        return raw.strip().lower() in _DISABLED_VALUES
-    from hermes_cli import aurora_env
-
-    if scope is not None:
-        from hermes_constants import get_default_hermes_root
-
-        file_raw = aurora_env.first_nonempty(
-            ("HERMES_AURORA_PHYSICAL_OWNER",),
-            aurora_env.load_profile_aurora_env(scope.profile_dir),
-            aurora_env.load_profile_aurora_env(get_default_hermes_root(home=scope.profile_dir)),
-        )
-    else:
-        file_raw = str(aurora_env.load_aurora_env_file().get("HERMES_AURORA_PHYSICAL_OWNER") or "")
-    return file_raw.strip().lower() in _DISABLED_VALUES
 
 CAPABILITIES = PersistenceCapabilities(
     full_text_search=True,
@@ -195,7 +168,7 @@ class AuroraStore:
         self.read_only = read_only
         self.executor = backend.executor
         self.aio = AwaitableStore(self)
-        self._physical_readers = force_physical or not _physical_owner_disabled(scope)
+        self._physical_readers = force_physical or backend.physical_owner_enabled(scope)
         if not self._physical_readers:
             self._owner: Owner | None = None
             ctx = Context(
@@ -289,7 +262,18 @@ class AuroraBackend:
         self._executor: Optional[ThreadPoolExecutor] = None
         self._closed = False
         self._physical: dict[str, PhysicalRepositories] = {}
+        self._cutover: dict[str, bool] = {}
         self._turn_leases: dict[str, PendingTurnLeases] = {}
+
+    def physical_owner_enabled(self, scope: ProfileScope) -> bool:
+        """Pin selection for this backend lifetime; CP edits apply to a new backend."""
+        key = str(scope.profile_dir.resolve())
+        with self._lock:
+            if self._closed:
+                raise StoreUnavailable("aurora backend is closed")
+            if key not in self._cutover:
+                self._cutover[key] = physical_owner_enabled(self.transport, scope)
+            return self._cutover[key]
 
     def turn_leases(self, scope: ProfileScope) -> PendingTurnLeases:
         """Per-profile tracker for pre-creation turn leases awaiting Control Plane sync."""
@@ -331,7 +315,7 @@ class AuroraBackend:
         without an install identity retain the legacy disposable-store contract;
         an existing but invalid/unreadable identity must never downgrade or mint.
         """
-        if _physical_owner_disabled(scope) and not _aurora_primary(scope):
+        if not self.physical_owner_enabled(scope) and not _aurora_primary(scope):
             return None
         from hermes_constants import get_default_hermes_root
 

@@ -1,4 +1,4 @@
-"""Tests for the HERMES_AURORA_PHYSICAL_OWNER opt-out gate in AuroraBackend."""
+"""Tests for the HERMES_AURORA_PHYSICAL_OWNER fail-safe cutover gate in AuroraBackend."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -66,8 +66,8 @@ def test_physical_owner_disabled_never_falls_back_to_local_coordination(
         assert not (tmp_path / "aurora-coordination.db").exists()
 
 
-def test_physical_owner_enabled_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("HERMES_AURORA_PHYSICAL_OWNER", raising=False)
+def test_explicit_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "1")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "install_id").write_text("ef08405e74f648ff840c0d10a387843e\n", encoding="utf-8")
     scope = ProfileScope(profile_dir=tmp_path, name="default")
@@ -110,3 +110,109 @@ def test_physical_owner_disabled_via_aurora_cp_env_file(tmp_path: Path, monkeypa
     finally:
         backend.close()
         aurora_env._ENV_FILE_CACHE.clear()
+
+@pytest.mark.parametrize("mode", ["unset", "on", "off", "missing_route", "unavailable"])
+def test_cp_policy_controls_ordinary_assembly(tmp_path, monkeypatch, mode):
+    from persistence.aurora import home_cutover
+    from persistence.core.errors import StoreUnavailable
+
+    monkeypatch.delenv("HERMES_AURORA_PHYSICAL_OWNER", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setattr(home_cutover, "hostname", lambda: "Worker-A")
+    (tmp_path / "install_id").write_text("a" * 32 + "\n")
+    scope = ProfileScope(tmp_path, "default")
+    transport = _StubTransport()
+    original_request = transport.request
+
+    def request(method, path, *, query=None, **kwargs):
+        if path == "/v1/hosts/Worker-A/home-cutover-policy":
+            transport.calls.append((method, path, query))
+            assert method == "GET"
+            assert query == {"profile_home": str(tmp_path)}
+            if mode == "unavailable":
+                raise StoreUnavailable("offline")
+            if mode == "missing_route":
+                return None
+            return {"host": "Worker-A", "profile_home": str(tmp_path),
+                    "physical_owner": mode == "on", "configured": mode != "unset",
+                    "revision": 0 if mode == "unset" else 1, "updated_at": None}
+        return original_request(method, path, query=query, **kwargs)
+
+    monkeypatch.setattr(transport, "request", request)
+    backend = AuroraBackend(transport=transport)
+    try:
+        owner = backend.coordination_owner(scope)
+        store = backend.open(scope)
+        assert (owner is not None) == (mode == "on")
+        assert store._owner == owner
+        assert store.sessions._ctx.coordination_owner == owner
+        if mode != "on":
+            with pytest.raises(CapabilityUnsupported):
+                store.state_meta.get("key")
+        assert transport.calls == [("GET", "/v1/hosts/Worker-A/home-cutover-policy",
+                                    {"profile_home": str(tmp_path)})]
+        assert not (tmp_path / "state.db").exists()
+        assert not (tmp_path / "aurora-coordination.db").exists()
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("physical_owner", "true"), ("physical_owner", 1), ("configured", False),
+    ("configured", 1), ("revision", 0), ("revision", True), ("revision", "1"),
+    ("host", "worker-a"), ("profile_home", "/another-home"),
+])
+def test_malformed_or_foreign_policy_stays_off(tmp_path, monkeypatch, field, value):
+    from persistence.aurora import home_cutover
+
+    monkeypatch.delenv("HERMES_AURORA_PHYSICAL_OWNER", raising=False)
+    monkeypatch.setattr(home_cutover, "hostname", lambda: "Worker-A")
+    policy = {"host": "Worker-A", "profile_home": str(tmp_path),
+              "physical_owner": True, "configured": True, "revision": 1}
+    policy[field] = value
+    transport = _StubTransport()
+    monkeypatch.setattr(transport, "request", lambda *a, **k: policy)
+    assert not home_cutover.physical_owner_enabled(transport, ProfileScope(tmp_path, "default"))
+
+
+@pytest.mark.parametrize("raw", ["1", "TRUE", " yes ", "on", "0", "false", "typo"])
+def test_explicit_override_does_not_read_cp(tmp_path, monkeypatch, raw):
+    from persistence.aurora import home_cutover
+
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", raw)
+    transport = _StubTransport()  # Any HTTP request fails this test.
+    enabled = home_cutover.physical_owner_enabled(transport, ProfileScope(tmp_path, "default"))
+    assert enabled == (raw.strip().lower() in {"1", "true", "yes", "on"})
+    assert transport.calls == []
+
+
+def test_exact_home_keys_and_backend_lifetime_pin(tmp_path, monkeypatch):
+    from persistence.aurora import home_cutover
+
+    monkeypatch.delenv("HERMES_AURORA_PHYSICAL_OWNER", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(home_cutover, "hostname", lambda: "Worker/A")
+    homes = [tmp_path / ".hermes", tmp_path / ".bb-hermes", tmp_path / "profiles" / "coder"]
+    calls = []
+    desired = True
+
+    def request(method, path, *, query):
+        calls.append((method, path, query))
+        return {"host": "Worker/A", "profile_home": query["profile_home"],
+                "configured": True, "physical_owner": desired, "revision": 1}
+
+    transport = _StubTransport()
+    monkeypatch.setattr(transport, "request", request)
+    backend = AuroraBackend(transport=transport)
+    try:
+        scopes = [ProfileScope(home, "default") for home in homes]
+        assert backend.physical_owner_enabled(scopes[0])
+        desired = False
+        assert backend.physical_owner_enabled(scopes[0])
+        assert not backend.physical_owner_enabled(scopes[1])
+        assert not backend.physical_owner_enabled(scopes[2])
+        assert calls == [("GET", "/v1/hosts/Worker%2FA/home-cutover-policy",
+                          {"profile_home": str(home)}) for home in homes]
+    finally:
+        backend.close()

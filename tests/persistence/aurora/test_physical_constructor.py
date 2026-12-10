@@ -253,3 +253,5 @@ def test_store_equality_and_readiness_cache_include_existing_install_identity(tm
     finally:
         first_backend.close()
         second_backend.close()
+
+pytestmark = pytest.mark.usefixtures("physical_owner_enabled")
