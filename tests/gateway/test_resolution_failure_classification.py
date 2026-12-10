@@ -43,6 +43,13 @@ def test_resolution_failure_classification(platform, mode, factory, reason, exit
     text, actual_reason, retryable = _resolution_failure_reply(exc, platform)
     assert actual_reason == reason
     assert retryable is False
+    if reason in {"model_routing", "store_unavailable", "host_error"}:
+        from agent.error_surface import build_error_surface_from_result
+
+        surface = build_error_surface_from_result(
+            {"failed": True, "failure_reason": actual_reason, "failure_retryable": retryable, "error": str(exc)},
+        )
+        assert surface == {"layer": "gateway", "code": reason, "retryable": False}
     if platform == Platform.LOCAL and reason != "rate_limit":
         assert str(exc) in text
     target = tmp_path / "result.json"
