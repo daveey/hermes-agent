@@ -202,6 +202,8 @@ def test_ephemeral_home_runtime_authority_without_reader_cutover(tmp_path, monke
         assert owner is not None
         assert backend.coordination_owner(scope) == owner
         assert store.admissions._ctx.coordination_owner == owner
+        assert store.bindings._ctx.coordination_owner == owner
+        assert store.coordination._ctx.coordination_owner == owner
         assert not store._physical_readers
         assert store.sessions._ctx.coordination_owner is None
         assert store.messages._ctx.coordination_owner is None
@@ -211,6 +213,37 @@ def test_ephemeral_home_runtime_authority_without_reader_cutover(tmp_path, monke
             '/v1/coordination/runtime/latest', '/v1/coordination/runtime/epochs',
         ]
         assert not (root / 'state.db').exists()
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize('profile', ['default', 'coder'])
+def test_worker_isolated_home_retains_prepared_physical_owner_when_env_stripped(tmp_path, monkeypatch, profile):
+    from gateway.run_bootstrap import WORKER_ISOLATED_RUN_MARKER, WORKER_ISOLATED_RUN_PAYLOAD
+
+    root = tmp_path / 'slot' / '.hermes'
+    home = root if profile == 'default' else root / 'profiles' / profile
+    home.mkdir(parents=True)
+    (root / 'install_id').write_text('b' * 32 + '\n')
+    (root / WORKER_ISOLATED_RUN_MARKER).write_bytes(WORKER_ISOLATED_RUN_PAYLOAD)
+    monkeypatch.setenv('HERMES_HOME', str(root))
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    transport = _StubTransport()  # Any /home-cutover-policy HTTP query fails this test.
+    backend = AuroraBackend(transport=transport)
+    try:
+        scope = ProfileScope(home, profile)
+        store = backend.open(scope)
+        owner = backend.coordination_owner(scope)
+        assert owner is not None and owner.install_id == 'b' * 32
+        assert store._physical_readers
+        assert store.runtime._ctx.coordination_owner == owner
+        assert store.admissions._ctx.coordination_owner == owner
+        assert store.bindings._ctx.coordination_owner == owner
+        assert store.coordination._ctx.coordination_owner == owner
+        assert store.state_meta is not None
+        assert store.worker_executions is not None
+        assert transport.calls == []
     finally:
         backend.close()
 

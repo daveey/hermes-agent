@@ -40,6 +40,15 @@ def physical_owner_enabled(transport: AuroraTransport, scope: ProfileScope) -> b
     if override is not None:
         return override
 
+    from gateway.run_bootstrap import is_worker_isolated_home
+    from hermes_constants import get_default_hermes_root
+
+    root = get_default_hermes_root(home=scope.profile_dir)
+    if (is_worker_isolated_home(scope.profile_dir) or is_worker_isolated_home(root)) and (
+        (root / "install_id").is_file() or (scope.profile_dir / "install_id").is_file()
+    ):
+        return True
+
     host = hostname()
     home = str(scope.profile_dir.resolve())
     try:

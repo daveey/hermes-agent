@@ -195,9 +195,8 @@ class AuroraStore:
                 physical = backend.physical(scope)
                 self._owner = physical.owner
                 authority_ctx, repositories = physical.bind(scope, relational_receipts=bool(primary))
-                if primary:
-                    for name in ('bindings', 'coordination'):
-                        setattr(self, name, repositories[name])
+                for name in ('bindings', 'coordination', 'worker_executions', 'routing', 'profile_identity'):
+                    setattr(self, name, repositories[name])
                 for name in ('runtime', 'admissions'):
                     setattr(self, name, _SERVED[name](authority_ctx))
                 self.health = AuroraStorageHealth(scope, backend.transport, context=authority_ctx)
