@@ -154,8 +154,8 @@ test('tokens are encrypted at rest, never plaintext in the store file', () => {
 
   const onDisk = disk.fileText()!
 
-  assert.doesNotMatch(onDisk, /AT-live-abc123/)
-  assert.doesNotMatch(onDisk, /RT-live-xyz789/)
+  assert.ok(!onDisk.includes(TOKENS.accessToken), 'access token must not appear in plaintext')
+  assert.ok(!onDisk.includes(TOKENS.refreshToken!), 'refresh token must not appear in plaintext')
   assert.equal(JSON.parse(onDisk)[GATEWAY].encoding, 'safeStorage')
 })
 
