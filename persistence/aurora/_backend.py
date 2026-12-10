@@ -195,7 +195,8 @@ class AuroraStore:
         self.read_only = read_only
         self.executor = backend.executor
         self.aio = AwaitableStore(self)
-        if not force_physical and _physical_owner_disabled(scope):
+        self._physical_readers = force_physical or not _physical_owner_disabled(scope)
+        if not self._physical_readers:
             self._owner: Owner | None = None
             ctx = Context(
                 backend.transport,
@@ -268,6 +269,7 @@ class AuroraStore:
             isinstance(other, AuroraStore)
             and other.scope == self.scope
             and other._owner == self._owner
+            and other._physical_readers == self._physical_readers
             and other._backend.transport.base_url == self._backend.transport.base_url
         )
 

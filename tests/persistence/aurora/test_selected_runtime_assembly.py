@@ -23,7 +23,9 @@ def no_sqlite(monkeypatch):
 
 
 @pytest.mark.parametrize('readonly', [False, True])
-def test_explicit_physical_handle_preserves_default_rollback(install, monkeypatch, readonly):
+@pytest.mark.parametrize('primary', [False, True])
+def test_explicit_physical_handle_preserves_default_rollback(install, monkeypatch, readonly, primary):
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1' if primary else '0')
     monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
     scope = ProfileScope(install, 'diagnostic-label')
     wire = Wire([latest(605, 8)])
@@ -31,7 +33,8 @@ def test_explicit_physical_handle_preserves_default_rollback(install, monkeypatc
     try:
         default = backend.open(scope)
         selected = backend.open_physical(scope)
-        assert default._owner is None
+        assert (default._owner is not None) == primary
+        assert default.sessions._ctx.coordination_owner is None
         assert selected._owner is not None
         assert selected.scope == default.scope and selected.read_only is readonly
         assert not selected.serves_same_store(default)
@@ -42,7 +45,7 @@ def test_explicit_physical_handle_preserves_default_rollback(install, monkeypatc
         for name in ('sessions', 'runtime', 'admissions', 'messages'):
             assert getattr(selected, name)._ctx.coordination_owner == selected._owner
         assert selected.bindings._ctx.coordination_owner == selected._owner
-        assert backend.open(scope)._owner is None
+        assert (backend.open(scope)._owner is not None) == primary
         assert not list(install.rglob('*.db'))
     finally:
         backend.close()
