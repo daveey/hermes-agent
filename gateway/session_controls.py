@@ -339,6 +339,9 @@ class AuthorityConnection:
         except STORE_FAILURES as exc:
             if getattr(exc, 'cause', None) != 'store_unavailable':
                 raise
+            params = request.get('params')
+            _log_storage_failure(getattr(self.actor, 'profile_id', None), request.get('method'),
+                                 params.get('session_id') if isinstance(params, dict) else None, exc)
             data = {'reason': 'storage_unavailable', 'code': 'storage_unavailable',
                     'cause': 'store_unavailable', 'transient': True}
             if (retry_after_ms := getattr(exc, 'retry_after_ms', None)) is not None:

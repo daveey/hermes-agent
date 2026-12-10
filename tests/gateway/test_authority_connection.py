@@ -194,7 +194,9 @@ async def test_a_sqlite_failure_keeps_the_wire_error_and_logs_its_cause(tmp_path
             reply = await connection.dispatch({'id': 9, 'method': 'session.storage_probe', 'params': {
                 'session_id': 'session-9'}})
         assert reply['error'] == {
-            'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_unavailable'}}
+            'code': 5001, 'message': 'storage_unavailable', 'data': {
+                'reason': 'storage_unavailable', 'code': 'storage_unavailable',
+                'cause': 'store_unavailable', 'transient': True}}
         assert any('session.storage_probe storage failure for profile=test session_id=' in record.getMessage()
                    and 'database is locked' in record.getMessage() for record in caplog.records)
         assert 'StoreUnavailable: database is locked' in caplog.text
