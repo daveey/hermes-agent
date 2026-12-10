@@ -23,14 +23,23 @@ const needle = `async function getFilePathIfBinary(filePath) {
     }
     return null;
 }`
-const replacement = `// Shared by concurrent walks in this builder child, never by unrelated fs users.
+const replacement = `// Directory scans also hold descriptors; share their bound with complete probes.
 const probeWaiters = [];
 let activeProbes = 0;
-async function getFilePathIfBinary(filePath) {
-    // Sixteen complete probes leave room for Node and codesign at a 64-fd limit.
+async function withSigningIo(operation) {
+    // Leave room for Node and codesign at a 64-fd limit, regardless of thread pool size.
     if (activeProbes >= 16) await new Promise(resolve => probeWaiters.push(resolve));
     else activeProbes++;
     try {
+        return await operation();
+    } finally {
+        const next = probeWaiters.shift();
+        if (next) next();
+        else activeProbes--;
+    }
+}
+async function getFilePathIfBinary(filePath) {
+    return withSigningIo(async () => {
         const stat = await fs.promises.stat(filePath);
         if (!stat.isFile()) throw new Error('Path provided was not a file!');
         const file = await fs.promises.open(filePath, 'r');
@@ -42,12 +51,9 @@ async function getFilePathIfBinary(filePath) {
         } finally {
             await file.close();
         }
-    } finally {
-        const next = probeWaiters.shift();
-        if (next) next();
-        else activeProbes--;
-    }
+    });
 }`
+const directoryRead = 'const children = await fs.promises.readdir(dirPath);'
 
 // Transform just the private supplier helper in memory; never mutate node_modules
 // or fs.open. An upstream shape change must fail instead of silently losing the cap.
@@ -56,7 +62,10 @@ registerHooks({
     const loaded = nextLoad(url, context)
     if (url !== utilUrl) return loaded
     const source = loaded.source.toString()
-    if (!source.includes(needle)) throw new Error('osx-sign binary probe shape changed; revalidate the signing adapter')
-    return { ...loaded, source: source.replace(needle, replacement) }
+    if (!source.includes(needle) || !source.includes(directoryRead)) {
+      throw new Error('osx-sign binary probe shape changed; revalidate the signing adapter')
+    }
+    return { ...loaded, source: source.replace(needle, replacement).replace(directoryRead,
+      'const children = await withSigningIo(() => fs.promises.readdir(dirPath));') }
   }
 })

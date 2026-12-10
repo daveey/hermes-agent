@@ -19,7 +19,9 @@ function run(root, body, { patched = true, limit = 64 } = {}) {
   const args = [...(patched ? ['--import', adapter] : []), script]
   const result = spawnSync('/bin/sh', ['-c',
     `ulimit -S -n ${limit} && ulimit -H -n ${limit} && exec "$@"`, 'signing-probe', process.execPath, ...args], {
-    encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', DEBUG: '' }, timeout: 30000
+    // Directory scans consume descriptors too; do not rely on libuv's default
+    // four workers to leave headroom for the sixteen complete binary probes.
+    encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', DEBUG: '', UV_THREADPOOL_SIZE: '128' }, timeout: 30000
   })
   assert.ifError(result.error)
   return result
