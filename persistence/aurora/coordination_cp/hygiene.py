@@ -47,11 +47,52 @@ def _lease(state: ProfileSnapshot, table: str, key: str, value: str) -> dict[str
     return next((r for r in state.workers[table] if r[key] == value), None)
 
 
+def _typed_legacy_session_key(ctx: Context, sid: str) -> str | None:
+    from persistence.conversation.continuation import _is_explicit_fork_child_row
+    from ...core.errors import AuthorityRefusal
+    from .typed_legacy_runtime import observe
+
+    try:
+        observed = observe(ctx, sid)
+    except AuthorityRefusal as exc:
+        if exc.reason == 'storage_unavailable':
+            return None
+        raise
+    if observed is None:
+        return None
+    current = observed.record
+    seen = {sid}
+    while current is not None:
+        parent_id = current.parent_session_id
+        row = {
+            'source': current.source,
+            'model_config': current.model_config,
+            'parent_session_id': parent_id,
+        }
+        if not parent_id or str(parent_id) in seen or _is_explicit_fork_child_row(None, row, include_reset=True):
+            break
+        try:
+            parent_obs = observe(ctx, str(parent_id))
+        except AuthorityRefusal as exc:
+            if exc.reason == 'storage_unavailable':
+                break
+            raise
+        if parent_obs is None or parent_obs.record.end_reason != 'compression':
+            break
+        seen.add(str(parent_id))
+        current = parent_obs.record
+    return str(current.session_id)
+
+
 def _physical_session_key(ctx: Context | None, sid: str) -> str | None:
     if ctx is None:
         return None
     from persistence.conversation.continuation import _is_explicit_fork_child_row
     from .session_records import SessionRecords
+
+    legacy_key = _typed_legacy_session_key(ctx, str(sid))
+    if legacy_key is not None:
+        return legacy_key
 
     sessions = SessionRecords(ctx, str(sid)).rows
     current = sessions.get(str(sid))

@@ -293,6 +293,7 @@ def test_physical_owner_context_keeps_turn_leases_on_profile_graph(cp, control_p
             assert ctx.coordination_owner is owner
             self.rows = sessions
 
+    monkeypatch.setattr('persistence.aurora.coordination_cp.typed_legacy_runtime.observe', lambda ctx, sid: None)
     monkeypatch.setattr('persistence.aurora.coordination_cp.session_records.SessionRecords', FakeSessionRecords)
     owner = Owner('a' * 32, str(control_plane.scope.profile_dir))
     transport = PhysicalTransport(cp.transaction.client.transport, owner)
@@ -342,3 +343,50 @@ def test_physical_owner_context_keeps_turn_leases_on_profile_graph(cp, control_p
     edit_live = Edit(sessions, [], 0, cp.snapshot['workers'], dict(live_native), 50.0, frozenset())
     with pytest.raises(TurnLeaseLost):
         guards(edit_live, 's_comp', holder='h_new', ttl=30.0)
+
+def test_physical_session_key_handles_typed_legacy_sessions_and_compression_chains(monkeypatch):
+    from persistence.aurora.coordination_cp import hygiene as hygiene_mod
+    from persistence.aurora.coordination_cp.typed_legacy_runtime import TypedLegacySession
+    from persistence.core.identity import SessionId
+
+    def make_rec(sid, *, parent=None, end_reason=None, model_config=None, source='desktop'):
+        return SimpleNamespace(
+            session_id=SessionId(sid),
+            source=source,
+            parent_session_id=SessionId(parent) if parent else None,
+            end_reason=end_reason,
+            model_config=model_config,
+        )
+
+    legacy_map = {
+        'legacy-single': TypedLegacySession(make_rec('legacy-single')),
+        'legacy-root': TypedLegacySession(make_rec('legacy-root', end_reason='compression')),
+        'legacy-comp': TypedLegacySession(make_rec('legacy-comp', parent='legacy-root')),
+        'legacy-fork': TypedLegacySession(make_rec(
+            'legacy-fork', parent='legacy-root', model_config={'_reset_from': 'legacy-root'},
+        )),
+        'legacy-orphan': TypedLegacySession(make_rec('legacy-orphan', parent='missing-parent')),
+    }
+    calls = []
+
+    def fake_observe(ctx, sid):
+        calls.append(sid)
+        if sid in ('large-exact', 'missing-parent'):
+            raise AuthorityRefusal('storage_unavailable')
+        return legacy_map.get(sid)
+
+    class FakeSessionRecords:
+        def __init__(self, ctx, sid):
+            self.rows = {
+                'large-exact': {'id': 'large-exact', 'parent_session_id': None, 'end_reason': None, 'model_config': None, 'source': 'desktop'},
+            }
+
+    monkeypatch.setattr('persistence.aurora.coordination_cp.typed_legacy_runtime.observe', fake_observe)
+    monkeypatch.setattr('persistence.aurora.coordination_cp.session_records.SessionRecords', FakeSessionRecords)
+    ctx = SimpleNamespace()
+
+    assert hygiene_mod._physical_session_key(ctx, 'legacy-single') == 'legacy-single'
+    assert hygiene_mod._physical_session_key(ctx, 'legacy-comp') == 'legacy-root'
+    assert hygiene_mod._physical_session_key(ctx, 'legacy-fork') == 'legacy-fork'
+    assert hygiene_mod._physical_session_key(ctx, 'large-exact') == 'large-exact'
+    assert hygiene_mod._physical_session_key(ctx, 'legacy-orphan') == 'legacy-orphan'
