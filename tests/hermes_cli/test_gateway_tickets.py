@@ -433,7 +433,8 @@ def _multiplexing_daemon(tmp_path, names):
         (home / "profiles" / name / "config.yaml").write_text(json.dumps(model))
     env = hermes_child_env(("PATH", "LANG", "TZ", "TIRITH_ENABLED"))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(REPO),
-               PYTHONUNBUFFERED="1")
+               # This fixture serves newly created/renamed homes absent from the root-only CP fixture.
+               HERMES_AURORA_PHYSICAL_OWNER="1", PYTHONUNBUFFERED="1")
     with (tmp_path / "gateway.log").open("w+") as log:
         process = subprocess.Popen([sys.executable, "-m", "tests.fixtures.pytest_gateway"], cwd=REPO, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -491,7 +492,9 @@ def test_the_gateway_takes_a_named_profiles_ticket_on_that_profiles_routes_only(
 
 
 @pytest.mark.platforms("linux")
-def test_the_gateway_takes_profile_management_tickets_on_their_own_routes_only(tmp_path):
+def test_the_gateway_takes_profile_management_tickets_on_their_own_routes_only(tmp_path, monkeypatch):
+    # Profile creation also initializes persistence in the test-side ticket client.
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "1")
     with _multiplexing_daemon(tmp_path, ("beta", "gamma")) as (home, _descriptor), _channel(home) as (hello, ask, _done):
         def ticket(purpose, profile=None):
             reply = ask(json.dumps({"id": 1, "purpose": purpose, **({"profile": profile} if profile else {})}))

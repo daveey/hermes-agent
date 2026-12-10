@@ -416,7 +416,10 @@ def test_a_password_the_calling_environment_also_sets_is_named_and_still_wins_wh
 def test_a_profile_password_never_claims_the_shared_gateway_that_serves_the_profile(tmp_path):
     """Dashboard sign-in belongs to the listener's launch home: a gateway serving several profiles signs
     in with its own home's credentials, so a profile's password must not send the user to restart it."""
-    def prepare(home, _env):
+    def prepare(home, env):
+        # The scratch CP policy covers the root only; opt the named profile into
+        # the same physical-reader path instead of relying on the global default.
+        env["HERMES_AURORA_PHYSICAL_OWNER"] = "1"
         config = json.loads((home / "config.yaml").read_text())
         config["gateway"] = {"multiplex_profiles": True}
         (home / "config.yaml").write_text(json.dumps(config))
@@ -436,7 +439,10 @@ def test_a_profile_password_never_claims_the_shared_gateway_that_serves_the_prof
 def test_with_a_sticky_profile_every_printed_command_names_its_home(tmp_path):
     """After ``hermes profile use work`` a bare ``hermes ...`` runs as ``work``: the commands printed for
     the default home's shared gateway must say ``-p default``, or following them rotates ``work`` again."""
-    def prepare(home, _env):
+    def prepare(home, env):
+        # The scratch CP policy covers the root only; opt the named profile into
+        # the same physical-reader path instead of relying on the global default.
+        env["HERMES_AURORA_PHYSICAL_OWNER"] = "1"
         config = json.loads((home / "config.yaml").read_text())
         config["gateway"] = {"multiplex_profiles": True}
         (home / "config.yaml").write_text(json.dumps(config))

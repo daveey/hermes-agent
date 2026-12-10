@@ -94,6 +94,10 @@ def scratch(tmp_path, request):
         units.mkdir(parents=True)
         (units / "hermes-dashboard.service").write_text(_UNIT, encoding="utf-8")
     env = home_env(home, user)
+    # Exercise the retained physical-reader backend explicitly. Otherwise the
+    # default-OFF policy lookup retries an unavailable CP and appends warnings
+    # during the read-only snapshot, unrelated to migration writes.
+    env["HERMES_AURORA_PHYSICAL_OWNER"] = "1"
     env["XDG_CONFIG_HOME"] = str(user / ".config")
     port = free_port()
     log_path = tmp_path / "serve.log"
