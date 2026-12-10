@@ -267,11 +267,13 @@ def _warm_sidebar_snapshots() -> None:
     from hermes_cli.web_routers.profiles import get_profiles_projects_tree
     from hermes_cli.web_routers.sessions import get_sessions
 
-    # Warm the full preview used by native acceptance, not an empty/short probe.
-    # Tree has a longer stale TTL, so build it first and sessions last.
-    tree = get_profiles_projects_tree(preview_limit=2000, session_limit=2000, profile=None)
-    if tree.get("errors"):
-        raise RuntimeError("Sidebar startup tree read failed")
+    # Native cold boot uses the no-query defaults; promotion also reads the full
+    # preview. They have distinct cache keys, so readiness must build both.
+    # Tree has a longer stale TTL, so build these first and sessions last.
+    for tree in (get_profiles_projects_tree(),
+                 get_profiles_projects_tree(preview_limit=2000, session_limit=2000, profile=None)):
+        if tree.get("errors"):
+            raise RuntimeError("Sidebar startup tree read failed")
     page = get_sessions(limit=100, offset=0, min_messages=0, archived="exclude", order="created",
                         source=None, sources=None, exclude_sources=None, cwd_prefix=None,
                         full=False, profile=None)
