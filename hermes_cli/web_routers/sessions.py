@@ -34,7 +34,7 @@ from hermes_cli.web_routers._common import (
 )
 from persistence.conversation.messages import TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
-from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
+from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced, StoreUnavailable
 from persistence.core.health import StorageState
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
@@ -333,6 +333,9 @@ def _compute_sessions(
     except StoreReplaced as exc:
         # RuntimeError family, not sqlite3: same 503 payload as the analytics reads (#110054).
         raise corrupt_store_status(_session_db_path_for_profile(profile), exc) from exc
+    except StoreUnavailable:
+        # Preserve the outer browse boundary's retryable availability response.
+        raise
     except PersistenceError as exc:
         if isinstance(exc, AuthorityRefusal) and exc.reason == 'storage_unavailable':
             # Read-only classification, not a grant to retry authority mutations.

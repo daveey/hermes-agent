@@ -64,6 +64,20 @@ def flat(cp, monkeypatch):
         yield state
 
 
+def test_flat_budget_exhaustion_is_retryable(flat, monkeypatch):
+    from hermes_cli import web_server_sessions
+    from persistence.core.errors import StoreUnavailable
+
+    def exhausted(*args, **kwargs):
+        raise StoreUnavailable('browse deadline exhausted')
+
+    monkeypatch.setattr(web_server_sessions, '_session_page', exhausted)
+    response = flat.client.get('/api/sessions?limit=100')
+    assert response.status_code == 503
+    assert 'retry' in response.json()['detail'].lower()
+    assert flat.closed == 1
+
+
 @pytest.mark.parametrize('empty', [False, True])
 def test_flat_physical_success_is_distinct_from_unavailable(cp, flat, empty):
     with listing.database('normal') as conn:
