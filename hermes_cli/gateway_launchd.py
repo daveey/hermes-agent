@@ -457,9 +457,10 @@ def generate_launchd_plist() -> str:
         <false/>
     </dict>
 
-    <!-- SuccessfulExit=false parks a clean stop (exit 0), including gateway
-         EX_CONFIG 78 after stderr_timestamp maps it to 0 — launchd cannot
-         honor RestartPreventExitStatus, and KeepAlive=true respawned token
+    <!-- SuccessfulExit=false parks fatal gateway EX_CONFIG 78 after
+         stderr_timestamp maps it to 0. Successful gateway retirement (0)
+         maps to wrapper exit 75, so SIGUSR1 still relaunches; stop unloads
+         the job with bootout. KeepAlive=true would respawn fatal token
          collisions forever (#89477). Exit 75 and crashes still relaunch.
          ThrottleInterval raises launchd's default 10s minimum respawn interval
          to 30s so a crash-looping gateway can't hammer launchd into a rapid

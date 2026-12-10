@@ -192,7 +192,7 @@ def test_main_injects_flag_into_stale_gateway_child(tmp_path, monkeypatch):
         ["--error-log", str(log_path), "--", *stale]
     )
 
-    assert rc == 0
+    assert rc == GATEWAY_SERVICE_RESTART_EXIT_CODE
     recorded = marker_path.read_text(encoding="utf-8").splitlines()
     assert recorded[-1] == "--external-supervisor"
     assert "gateway" in recorded and "run" in recorded
@@ -262,6 +262,15 @@ def test_main_maps_gateway_ex_config_to_clean_stop(tmp_path):
     gateway_tail = ["-m", "hermes_cli.main", "gateway", "run"]
     exit_config = _script(tmp_path, "exit_config.py", f"raise SystemExit({GATEWAY_FATAL_CONFIG_EXIT_CODE})\n")
     exit_restart = _script(tmp_path, "exit_restart.py", f"raise SystemExit({GATEWAY_SERVICE_RESTART_EXIT_CODE})\n")
+    exit_retired = _script(tmp_path, "exit_retired.py", "raise SystemExit(0)\n")
+    rc_retired = stderr_timestamp.main(
+        ["--error-log", str(log_path), "--", sys.executable, exit_retired, *gateway_tail]
+    )
+    rc_other_clean = stderr_timestamp.main(
+        ["--error-log", str(log_path), "--", sys.executable, exit_retired]
+    )
+    assert rc_retired == GATEWAY_SERVICE_RESTART_EXIT_CODE
+    assert rc_other_clean == 0
 
     rc_config = stderr_timestamp.main(
         [

@@ -1312,18 +1312,20 @@ secondary profile's value is ignored.
 
 ## Gateway Restart Drain
 
-When the gateway stops or restarts (SIGTERM, `hermes update`, `hermes gateway stop`, or the final
-phase of `hermes gateway restart` / `/restart`), `agent.restart_drain_timeout` is how many seconds
-it lets in-flight chat turns keep running before it interrupts them:
+For SIGTERM shutdown (`hermes gateway stop`) and final in-chat `/restart` teardown,
+`agent.restart_drain_timeout` controls how long in-flight chat turns may continue before
+interruption. SIGUSR1 retirement (`hermes gateway restart`) instead refuses new work immediately
+and has its own 300-second total deadline, including teardown:
 
 ```yaml
 agent:
   restart_drain_timeout: 0          # default: interrupt in-flight chat turns at once
   cron_drain_timeout: 30            # floor for cron jobs and api_server (/v1) runs
-  restart_after_turn_timeout: 1800  # /restart and `gateway restart` restart when idle; warn (never interrupt) every N s
+  restart_after_turn_timeout: 1800  # /restart only: warn every N s while waiting for idle; not the SIGUSR1 cap
 ```
 
-With the default `0`, a restart interrupts a running turn immediately. The turn settles as
+With the default `0`, SIGTERM shutdown or final `/restart` teardown interrupts a running turn
+immediately; SIGUSR1 retirement still allows admitted work up to its total deadline. The turn settles as
 interrupted and is never run again; the TUI and Desktop show a "Gateway restarting" (or "Gateway
 shutting down") notice on that turn, and you send the message again once Hermes reconnects.
 Queued messages behind it are kept and run in order on the new gateway.
@@ -1335,16 +1337,16 @@ agent:
   restart_drain_timeout: 60
 ```
 
-A longer drain makes every restart and update wait up to that long. `HERMES_RESTART_DRAIN_TIMEOUT`
-overrides the config value.
+A longer drain extends that configurable shutdown phase. `HERMES_RESTART_DRAIN_TIMEOUT`
+overrides this value, not SIGUSR1 retirement's independent 300-second deadline.
 
 :::caution systemd `TimeoutStopSec`
 The generated systemd unit sizes `TimeoutStopSec` from this value: the larger of
 `restart_drain_timeout` and `cron_drain_timeout` + 10 s, plus 30 s of headroom, and at least 60 s
 (`gateway/restart.py`, `resolve_systemd_timeout_stop_sec`). If you raise `restart_drain_timeout`,
 re-run `hermes gateway install` so the unit picks up the new budget. Otherwise systemd SIGKILLs the
-gateway in the middle of its drain. launchd caps its stop timeout at 60 s, so on macOS the drain
-is limited to what fits inside that.
+gateway in the middle of its drain. launchd caps supervisor-driven stopping at 60 s; that stop
+timeout is separate from SIGUSR1 self-retirement's 300-second deadline.
 :::
 
 ## Session Stall Watchdog

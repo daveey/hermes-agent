@@ -250,23 +250,21 @@ Sessions and messages created after the update are not in that snapshot.
 
 ### Why the gateway restart can take a while
 
-The restart happens when the gateway is idle: the running gateway keeps serving normally (new turns, background-process notices and background-subagent completions all still run) and exits at the first moment no work is in flight (chat turns, cron jobs, API runs, background subagents, notify-watched background processes). Live work is never interrupted on a timer: every `agent.restart_after_turn_timeout` seconds (30 minutes by default) the gateway logs a warning naming what it is still waiting on and keeps waiting; only a forced restart stops it. While that wait is in progress the updater prints, every 30 seconds, what the gateway is still holding for — for example:
+On the SIGUSR1 restart path, the gateway immediately refuses new work and stops background
+producers. Already-admitted work may finish, but retirement, including teardown, is capped at
+300 seconds; remaining work is interrupted and the process exits `0`. Passive process watchers
+remain visible without holding this drain open. The supervisor then launches a replacement.
+`agent.restart_after_turn_timeout` does not extend this deadline: it applies to the separate
+in-chat `/restart` policy. A foreground gateway without a supervisor needs starting again.
 
-```
-  → hermes-gateway: draining (up to 1875s)...
-  ⏳ still waiting for idle — 1560s left of this wait (live work is never interrupted; past it the gateway keeps its restart pending)
-     waiting on 1 active work unit(s):
-       • cron job 6ba19dab68df (nightly-scout) in external worker pid 573597, running 6m40s
-     finish or kill the work above to restart now, or `hermes update --force` to stop it now
-```
+The generated launchd service translates a gateway's clean retirement into wrapper exit `75`
+so its failure-only KeepAlive policy relaunches it; fatal configuration errors still park.
+Custom supervisors running Hermes directly must restart clean exits too (systemd
+`Restart=always` or launchd `KeepAlive=true`). See the [external-supervisor restart
+contract](../reference/cli-commands.md#hermes-gateway) before using a custom service.
 
-Chat turns show their session key, model and current tool; cron jobs show the job id, name and the process running them (an external restart-safe worker on systemd installs, otherwise the gateway itself). `hermes gateway status` lists the same units while the gateway is draining. To stop waiting, finish or kill the listed work, or start the update with `hermes update --force`, which stops every gateway at once and interrupts that work (see [Gateway downtime during an update](#gateway-downtime-during-an-update)). A second `hermes update --force` cannot cut short an update that is already waiting: that update holds the update lock, so the second one is refused until it finishes.
-
-The updater's wait is bounded (the `draining (up to …)` figure), the work is not: when that wait runs out on a gateway that is still doing work, the updater and the gateway restart command leave it running and print one line naming what it is still doing. The gateway keeps its restart pending and exits at its first idle moment; its service (systemd, launchd or an external supervisor) then starts it on the new code, and the update's fleet check lists it as `restart pending`, not stale. A gateway started by hand with `gateway run` exits the same way and needs starting again. The pre-swap pause works the same way: it stops nothing that is still working and the update carries on without the pause.
-
-Wedged work does not hold the restart: a chat turn idle past `agent.gateway_timeout`, or a cron run older than the scheduler's in-flight allowance (`max(2 × the job's interval, cron.inflight_max_minutes)`, 30 minutes by default), is excluded from the wait and interrupted by the restart instead.
-
-Work that outlives the gateway does not hold the restart either: a cron run already handed to a worker in its own systemd scope (`systemd-run --user --scope`, the normal case on a systemd install) keeps running when the gateway stops, and its result is delivered from the durable queue by whichever gateway comes up next — so the restart proceeds instead of waiting up to the full cap. A worker that could not get its own scope (no reachable user D-Bus session, see `cron.require_restart_safe_scope`) stays in the gateway's cgroup and is still awaited, because the restart would kill it mid-run.
+This signal path is distinct from the updater's pre-swap pause and forced stop controls;
+those controls do not acquire a new deployment authorization from self-retirement.
 
 ### Missing Windows updater files
 

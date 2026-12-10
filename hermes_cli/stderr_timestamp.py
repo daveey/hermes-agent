@@ -143,14 +143,19 @@ def _prepare_child_command(command: Sequence[str], environ: Mapping[str, str] | 
 def _child_returncode_for_supervisor(command: Sequence[str], returncode: int) -> int:
     """Exit status the launchd wrapper reports for *returncode* from *command*.
 
-    Signal deaths stay 128+N. Gateway EX_CONFIG (78) becomes 0 so
-    ``KeepAlive.SuccessfulExit=false`` parks the job instead of crash-looping;
-    a non-gateway child that happens to exit 78 is left alone.
+    Signal deaths stay 128+N. A gateway's successful retirement (0) becomes 75
+    so ``KeepAlive.SuccessfulExit=false`` relaunches it. Fatal EX_CONFIG (78)
+    still becomes 0 to park configuration conflicts instead of crash-looping.
+    Non-gateway children keep their own exit policy. Service stop uses bootout,
+    which unloads the job rather than relying on a successful child exit.
     """
     if returncode < 0:
         return 128 + abs(returncode)
-    if returncode == _GATEWAY_FATAL_CONFIG_EXIT_CODE and _is_hermes_gateway_run_argv(command):
-        return 0
+    if _is_hermes_gateway_run_argv(command):
+        if returncode == _GATEWAY_FATAL_CONFIG_EXIT_CODE:
+            return 0
+        if returncode == 0:
+            return 75
     return returncode
 
 
