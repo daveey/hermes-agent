@@ -100,6 +100,39 @@ def write_cp_env(home, text):
     (home / "aurora-cp.env").write_text(text, encoding="utf-8")
 
 
+@pytest.mark.parametrize("source", ["process", ".env", "aurora-cp.env"])
+def test_explicit_cp_url_selects_control_plane_without_opt_in(cp_home, monkeypatch, source):
+    if source == "process":
+        monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:18780/")
+        monkeypatch.setenv("HERMES_AURORA_CP_TOKEN", "tok-example")
+    else:
+        (cp_home / source).write_text(
+            "HERMES_AURORA_CP_URL=http://127.0.0.1:18780/\nHERMES_AURORA_CP_TOKEN=tok-example\n",
+            encoding="utf-8",
+        )
+    assert aurora_routing_config(cp_home / "model-routing.sqlite3") == (
+        "http://127.0.0.1:18780", "tok-example", "default")
+    assert aurora_routing_config(cp_home / "profiles" / "coach" / "model-routing.sqlite3") == (
+        "http://127.0.0.1:18780", "tok-example", "profile:coach")
+
+
+@pytest.mark.parametrize("selector", ["0", "false", "no", "off"])
+def test_explicit_cp_url_preserves_opt_out(cp_home, monkeypatch, selector):
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:18780")
+    monkeypatch.setenv("HERMES_AURORA_MODEL_ROUTING", selector)
+    assert aurora_routing_config(cp_home / "model-routing.sqlite3") is None
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8780", "https://cp.example.com"])
+def test_explicit_cp_url_preserves_pytest_live_guard(cp_home, monkeypatch, url):
+    monkeypatch.delenv("HERMES_AURORA_ALLOW_IN_PYTEST", raising=False)
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", url)
+    path = cp_home / "model-routing.sqlite3"
+    assert aurora_routing_config(path) is None
+    monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
+    assert aurora_routing_config(path) == (url, "", "default")
+
+
 def test_aurora_cp_env_selects_control_plane_for_live_path(cp_home):
     write_cp_env(cp_home, "HERMES_AURORA_PRIMARY=1\nHERMES_AURORA_CP_URL=http://127.0.0.1:18780/\n"
                           "HERMES_AURORA_CP_TOKEN=tok-example\n")
@@ -136,7 +169,21 @@ def test_model_routing_env_file_can_force_nonlive_path(cp_home, tmp_path):
         "http://127.0.0.1:18780", "", "default")
 
 
-def test_without_primary_refuses_before_local_io(cp_home):
+@pytest.mark.parametrize("url", ["", "   "])
+def test_empty_cp_url_does_not_enable_routing(cp_home, monkeypatch, url):
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", url)
+    assert aurora_routing_config(cp_home / "model-routing.sqlite3") is None
+
+
+@pytest.mark.parametrize("selector", ["HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES"])
+def test_legacy_selector_still_enables_default_url(cp_home, monkeypatch, selector):
+    monkeypatch.setenv(selector, "1")
+    monkeypatch.setenv("HERMES_AURORA_ALLOW_IN_PYTEST", "1")
+    assert aurora_routing_config(cp_home / "model-routing.sqlite3") == (
+        routing_state._DEFAULT_CP_URL, "", "default")
+
+
+def test_without_cp_url_or_selector_refuses_before_local_io(cp_home):
     write_cp_env(cp_home, "HERMES_AURORA_CP_TOKEN=tok-example\n")
     with pytest.raises(RoutingStoreError, match="requires Aurora"):
         RoutingState(cp_home / "model-routing.sqlite3")

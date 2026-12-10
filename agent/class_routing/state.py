@@ -96,7 +96,12 @@ def aurora_routing_config(path) -> tuple[str, str, str] | None:
         return None
     namespace = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip() or namespace or "default"  # health: allow HX002 -- namespace override
 
-    if not force and aurora_env.first_nonempty(("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES"), *sources).lower() not in _TRUTHY:
+    # An explicitly configured Aurora URL is sufficient for live routing paths;
+    # legacy selectors still support installations using the default URL.
+    configured_url = aurora_env.first_nonempty(("HERMES_AURORA_CP_URL",), *sources)
+    if not configured_url and not force and aurora_env.first_nonempty(
+        ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES"), *sources
+    ).lower() not in _TRUTHY:
         return None
     cp_url = aurora_env.resolve_cp_url(sources=sources, keys=aurora_env.AURORA_URL_ENV_KEYS, default=_DEFAULT_CP_URL)
     if blocked and not force and is_live_control_plane_url(cp_url):
