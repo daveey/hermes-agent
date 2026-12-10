@@ -9,7 +9,10 @@ import copy
 import json
 import time
 
-from ...core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable
+from hermes_cli.control_plane import ControlPlaneError
+
+from ...core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable, TransientStoreError
+from ...core.read_budget import retry_sleep
 from .._worker_graph_rows import DOMAINS, TABLES, bad, snapshots
 
 
@@ -33,6 +36,27 @@ def read(transaction):
     return read_legacy(transaction)
 
 
+def read_page(call, deadline, *args, **body):
+    """Retry only pre-read snapshot admission refusals, never graph publication.
+
+    Keep the identical cursor/revision pin. A later revision conflict still
+    discards the whole collection through the existing transaction boundary.
+    """
+    for delay in (0.05, 0.1, None):
+        if time.monotonic() >= deadline:
+            raise StoreUnavailable('Aurora paginated graph read deadline exceeded')
+        try:
+            return call(*args, **body)
+        except TransientStoreError as exc:
+            cause = exc.__cause__
+            if (delay is None or not isinstance(cause, ControlPlaneError)
+                    or cause.status != 503 or cause.detail != {'detail': 'snapshot_read_busy'}):
+                raise
+            if time.monotonic() + delay >= deadline:
+                raise StoreUnavailable('Aurora paginated graph read deadline exceeded') from exc
+            retry_sleep(delay)
+
+
 def read_legacy(transaction):
     result = {name: {} for name in transaction.domains}
     revisions = None
@@ -43,7 +67,7 @@ def read_legacy(transaction):
             if time.monotonic() >= deadline:
                 raise StoreUnavailable('Aurora paginated graph read deadline exceeded')
             try:
-                page = transaction.client.call('worker-graph/page', graph=kind(transaction),
+                page = read_page(transaction.client.call, deadline, 'worker-graph/page', graph=kind(transaction),
                     table=table.domain + '.' + table.label, after=after, expected_revisions=revisions, limit=256)
             except AuthorityRefusal as exc:
                 if revisions is not None:
@@ -72,7 +96,7 @@ def read_legacy(transaction):
             raise StoreUnavailable('Aurora paginated graph page budget exceeded')
         result[table.domain][table.label] = found
     if transaction.path == 'worker-graph/session-observation':
-        response = transaction.client.call('worker-graph/session-facts', expected_revisions=revisions)
+        response = read_page(transaction.client.call, deadline, 'worker-graph/session-facts', expected_revisions=revisions)
         if response.keys() != {'revisions', 'observation'} or transaction._clocks(response['revisions']) != revisions:
             raise bad()
         result['observation'] = response['observation']
@@ -92,7 +116,7 @@ def read_batches(transaction, batch):
         if time.monotonic() >= deadline:
             raise StoreUnavailable('Aurora paginated graph read deadline exceeded')
         try:
-            reply = batch(graph=kind(transaction), expected_revisions=revisions,
+            reply = read_page(batch, deadline, graph=kind(transaction), expected_revisions=revisions,
                           tables=[dict(table=name, after=after, limit=256) for name, after in pending.items()])
         except AuthorityRefusal as exc:
             if revisions is not None:
@@ -129,7 +153,7 @@ def read_batches(transaction, batch):
                 pending[name] = cursor
         if not pending:
             if transaction.path == 'worker-graph/session-observation':
-                response = transaction.client.call('worker-graph/session-facts', expected_revisions=revisions)
+                response = read_page(transaction.client.call, deadline, 'worker-graph/session-facts', expected_revisions=revisions)
                 if response.keys() != {'revisions', 'observation'} or transaction._clocks(response['revisions']) != revisions:
                     raise bad()
                 result['observation'] = response['observation']
