@@ -57,6 +57,15 @@ with p.live_stores() as stores:
     assert stores == []
 assert p.close_stores_under(home) == 0
 assert p.close_all_stores() == 0
+before = set(home.rglob('*'))
+from hermes_cli import kanban_db, kanban_db_dispatch
+try:
+    kanban_db.build_worker_context(None, 'retired-task')
+except RuntimeError as error:
+    assert 'Local Kanban storage has been retired' in str(error)
+else:
+    raise AssertionError('Retired local Kanban context did not refuse')
+assert set(home.rglob('*')) == before
 try:
     p._assemble('sqlite', {str(home): home / 'state.db'})
 except CapabilityUnsupported:
