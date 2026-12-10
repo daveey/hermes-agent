@@ -65,7 +65,7 @@ class Wire:
 
 
 @pytest.fixture
-def opened(tmp_path, monkeypatch):
+def opened(tmp_path, monkeypatch, physical_owner_enabled):
     (tmp_path/'install_id').write_text('a'*32+'\n')
     def veto(*args, **kwargs):
         pytest.fail('Runtime SQLite '+str(args))
