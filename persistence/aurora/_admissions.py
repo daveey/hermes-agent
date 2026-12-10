@@ -810,6 +810,9 @@ class AuroraAdmissions(UnsupportedRepository):
         session_id: str | None = None,
         include_retired: bool = False,
     ) -> list[AdmissionRecord]:
+        if session_id is not None and self._ctx.coordination_owner is not None and self._ctx.relational_receipts:
+            from ._admission_physical import receipt_target
+            session_id, _ = receipt_target(self._ctx, session_id)
         if admission_id is not None:
             found = self.get(admission_id=admission_id)
             rows = [found] if found is not None else []

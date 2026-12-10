@@ -56,6 +56,31 @@ def test_selected_binding_uses_one_atomic_typed_command_and_exact_saved_bytes():
     assert transaction.ensure_open.call_count >= 2
 
 
+@pytest.mark.parametrize('source', ['subagent', 'tool'])
+def test_worker_child_without_delayed_markers_is_not_a_continuation(source):
+    value = observation()
+    value['source']['sessions'][-1]['source'] = source
+    with pytest.raises(PermanentStoreError):
+        AdoptionCut.decode(value, OWNER, ROOT)
+
+
+@pytest.mark.parametrize('by_id', [False, True])
+def test_match_logical_root_keeps_physical_target_and_other_selectors(monkeypatch, by_id):
+    from persistence.aurora._admissions import AuroraAdmissions
+    from persistence.aurora import _runtime_physical
+    _, cut, transport, _, _ = setup()
+    ctx = SimpleNamespace(transport=transport, coordination_owner=OWNER, relational_receipts=True)
+    monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed if sid == ROOT else None)
+    row = dict(admission_id='admitted', session_id='child', principal_id='owner', request_id='input',
+        status='queued', payload={}, intent='queue', seq=1)
+    monkeypatch.setattr(_runtime_physical, 'admissions', lambda ctx, **kw: [row])
+    admissions = AuroraAdmissions(ctx)
+    selector = {'admission_id': 'admitted'} if by_id else {}
+    found = admissions.match(session_id=ROOT, request_id='input', principal_id='owner', **selector)
+    assert [r.target_session_id for r in found] == ['child']
+    assert admissions.match(session_id=ROOT, request_id='other', **selector) == []
+
+
 @pytest.mark.parametrize('failure', ['unknown', 'malformed', 'revision'])
 def test_unknown_or_malformed_committed_ack_is_not_replayed(failure):
     value, cut, transport, _, bindings = setup()

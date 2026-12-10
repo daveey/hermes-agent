@@ -9,6 +9,38 @@ from gateway import session_local_recovery as recovery
 from persistence.core.errors import AuthorityRefusal
 
 
+@pytest.mark.parametrize('on_loop,catch_up', [(False, True), (True, True), (False, False)])
+def test_warm_relational_restore_joins_existing_adoption_custody(monkeypatch, on_loop, catch_up):
+    from persistence.authority.bindings import SessionBinding
+    binding = SessionBinding(profile_id='home', principal_id='owner', request_id='request',
+        session_id='root', route='route', entry={'session_id': 'root'}, policy={}, lineage=('root',))
+
+    class Bindings:
+        def relational_compression_due(self, sid, *, epoch):
+            assert (sid, epoch) == ('root', 7)
+            return binding
+
+    authority = SimpleNamespace(epoch=7, persistence=SimpleNamespace(bindings=Bindings()))
+    prepared = ({'current': 'child'}, None, None, None, None)
+    prepare = Mock(return_value=prepared)
+    monkeypatch.setattr(recovery, '_relational_preparation', prepare)
+    monkeypatch.setattr(adoption, 'on_owner_loop', lambda: on_loop)
+    write, schedule = Mock(), Mock()
+    monkeypatch.setattr(adoption, '_adopt', write)
+    monkeypatch.setattr(adoption, 'schedule_adoption', schedule)
+    if on_loop or not catch_up:
+        with pytest.raises(recovery._CatchUpPending):
+            recovery.prepare_local_session(authority, 'root', catch_up=catch_up)
+        write.assert_not_called()
+        assert schedule.call_count == int(on_loop and catch_up)
+        prepare.assert_not_called()
+    else:
+        assert recovery.prepare_local_session(authority, 'root') == prepared
+        write.assert_called_once()
+        assert write.call_args.args[:2] == (authority, 'root')
+        schedule.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_relational_prepass_uses_prepared_receipt_without_exact_rehydration(monkeypatch):
     from gateway import session_persistence

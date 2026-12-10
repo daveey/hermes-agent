@@ -69,6 +69,9 @@ class AdoptionCut:
                     raise bad()
                 if index and row.get('parent_session_id') != ids[index-1]:
                     raise bad()
+                if index and (row.get('source') in ('tool', 'subagent')
+                              or meta.get('created_source') in ('tool', 'subagent')):
+                    raise bad()
                 if index < len(rows)-1 and (meta.get('end_reason') != 'compression' or row['ended_at'] is None):
                     raise bad()
 

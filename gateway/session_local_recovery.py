@@ -278,6 +278,18 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     """
     from gateway.session_policy import restore_policy
     try:
+        bindings = authority_persistence(authority).bindings
+        if callable(getattr(type(bindings), 'relational_compression_due', None)):
+            due = bindings.relational_compression_due(sid, epoch=authority.epoch)
+            if due is not None:
+                from gateway.session_local_adoption import _adopt, on_owner_loop, schedule_adoption
+                from persistence.authority.receipt_codec import receipt_of
+                if not catch_up:
+                    raise _CatchUpPending('storage_unavailable')
+                if on_owner_loop():
+                    schedule_adoption(authority, sid, receipt_of(due))
+                    raise _CatchUpPending('storage_unavailable')
+                _adopt(authority, sid, receipt_of(due))
         relational = _relational_preparation(authority, sid)
         if relational is not None:
             return relational
