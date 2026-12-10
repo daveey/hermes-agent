@@ -236,7 +236,8 @@ _SPECS = [
              help="Declare that the card needs no configured capability (an explicit empty list)"),
         _arg("--runs-on", dest="runs_on", default=None, metavar="LABELS",
              help="Machine labels the card needs, comma-separated (e.g. linux, pool:worker)"),
-        _arg("--parent", action="append", default=[], help="Parent task id (repeatable)"),
+        _arg("--parent", "--depends-on", dest="parent", action="append", default=[],
+             help="Dependency task id (repeatable; --parent and --depends-on may be mixed)"),
         _arg("--workspace",
              help="scratch | worktree | worktree:<path> | dir:<path> (default: scratch; "
                   "an explicit 'scratch' also opts out of a project-scoped board's project)"),

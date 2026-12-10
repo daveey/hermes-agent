@@ -162,6 +162,32 @@ def test_kanban_cli_routes_to_aurora_and_never_opens_local_board(aurora, monkeyp
     assert {e["auth"] for *_x, e in aurora.requests} == {"Bearer sekrit"}
 
 
+@pytest.mark.parametrize("flags", [
+    [],
+    ["--parent", "t_aaa"],
+    ["--depends-on", "t_aaa"],
+    ["--depends-on", "t_aaa", "--depends-on", "t_bbb"],
+    ["--parent", "t_aaa", "--depends-on", "t_bbb", "--parent", "t_aaa"],
+])
+def test_create_dependency_aliases_share_one_atomic_request(aurora, monkeypatch, capsys, flags):
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", aurora.url)
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_CARD_ID", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    args = _parse(["create", "Dependency alias", *flags, "--json"])
+    expected = flags[1::2]
+    assert args.parent == expected
+    assert kanban.kanban_command(args) == 0
+    created_id = json.loads(capsys.readouterr().out)["id"]
+    posts = [(path, extra["body"]) for method, path, _query, extra in aurora.requests
+             if method == "POST"]
+    creates = [body for path, body in posts if path == "/v1/cards"]
+    assert len(creates) == 1
+    assert creates[0]["depends_on"] == expected
+    assert "parents" not in creates[0]
+    assert aurora.cards[created_id]["depends_on"] == expected
+    assert not any("dependenc" in path for path, _body in posts)
+
+
 def test_unsupported_verbs_refuse_instead_of_falling_back(aurora, monkeypatch, capsys):
     from hermes_cli import kanban
     monkeypatch.setenv("HERMES_CONTROL_PLANE_URL", aurora.url)
