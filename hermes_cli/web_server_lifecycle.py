@@ -138,7 +138,8 @@ def desktop_signal_drain(server, app):
                             finish=lambda: setattr(server, "should_exit", True))
     previous = signal.getsignal(drain_signal)
     try:
-        loop.add_signal_handler(drain_signal, drain.request)
+        # Guarded by getattr above and NotImplementedError below (scanner is line-based).
+        loop.add_signal_handler(drain_signal, drain.request)  # windows-footgun: ok
     except NotImplementedError:
         _log.warning("SIGUSR1 self-drain is unavailable on this event loop")
         yield
