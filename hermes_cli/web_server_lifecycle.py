@@ -148,7 +148,7 @@ def desktop_signal_drain(server, app):
         yield
     finally:
         loop.remove_signal_handler(drain_signal)
-        signal.signal(drain_signal, previous)
+        signal.signal(drain_signal, signal.SIG_DFL if previous is None else previous)
         drain.close()
 
 

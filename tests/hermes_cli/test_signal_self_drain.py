@@ -105,6 +105,26 @@ async def test_drain_does_not_cancel_non_observer_http_request():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('previous', [None, signal.SIG_DFL])
+async def test_desktop_handler_restores_foreign_or_default_handler(monkeypatch, previous):
+    if not hasattr(signal, 'SIGUSR1'):
+        pytest.skip('SIGUSR1 is unavailable')
+    from hermes_cli.web_server_lifecycle import desktop_signal_drain
+    loop = asyncio.get_running_loop()
+    install, remove, restore = Mock(), Mock(), Mock()
+    monkeypatch.setattr(loop, 'add_signal_handler', install)
+    monkeypatch.setattr(loop, 'remove_signal_handler', remove)
+    monkeypatch.setattr(signal, 'getsignal', lambda sig: previous)
+    monkeypatch.setattr(signal, 'signal', restore)
+    app = SimpleNamespace(state=SimpleNamespace())
+    with desktop_signal_drain(SimpleNamespace(should_exit=False), app):
+        install.assert_called_once()
+        assert isinstance(app.state.signal_drain_event, asyncio.Event)
+    remove.assert_called_once_with(signal.SIGUSR1)
+    restore.assert_called_once_with(signal.SIGUSR1, signal.SIG_DFL)
+
+
+@pytest.mark.asyncio
 async def test_hard_cap_exits_zero_even_if_loop_or_probe_cannot_finish():
     timers = []
     exit_process = Mock()

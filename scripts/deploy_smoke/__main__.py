@@ -25,9 +25,15 @@ def run(mods_dir: Path) -> dict:
                    HERMES_DISABLE_LAZY_INSTALLS="1", HERMES_TEST_ISOLATION="1",
                    GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsmonitor", GIT_CONFIG_VALUE_0="false")
+        # A release/dev launcher can supply locked dependency overlays in sys.path.
+        # Preserve only that import closure, never its credentials or live home.
+        roots = [os.path.abspath(p) for p in sys.path]
+        worker = (f"import sys, runpy; sys.path[:] = {roots!r}; "
+                  f"sys.argv = ['scripts.deploy_smoke.worker', {str(mods_dir.resolve())!r}]; "
+                  "runpy.run_module('scripts.deploy_smoke.worker', run_name='__main__')")
         try:
             proc = subprocess.run(
-                [sys.executable, "-B", "-m", "scripts.deploy_smoke.worker", str(mods_dir.resolve())],
+                [sys.executable, "-B", "-c", worker],
                 cwd=Path(__file__).resolve().parents[2], env=env, capture_output=True,
                 text=True, timeout=9, check=False,
             )

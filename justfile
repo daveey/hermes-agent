@@ -92,6 +92,12 @@ check-plugin-catalog:
 check-nix:
     nix --extra-experimental-features 'nix-command flakes' flake check . --print-build-logs
 
+# Verify standby HTTP routes and real hermes-mods without external I/O
+[group('check')]
+[positional-arguments]
+deploy-smoke *args:
+    scripts/hermes-python -m scripts.deploy_smoke "$@"
+
 # Run the named test files or directories (pytest flags pass through)
 [group('test')]
 [positional-arguments]
