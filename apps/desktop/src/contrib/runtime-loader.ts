@@ -53,6 +53,7 @@ import {
   type PluginKind,
   publishPlugin
 } from './plugins-store'
+import { createPluginModuleGraph, type ModuleImport } from './runtime-module-graph'
 
 interface LoadOptions {
   /** Root-level default-enable CAP: `false` ships the plugin opt-in (inventory
@@ -330,27 +331,25 @@ function inCode(ranges: Array<[number, number]>, at: number): boolean {
   return false
 }
 
-/** Rewrite ONLY mapped import specifiers (@hermes/plugin-sdk, react*) to their
- *  live shim blob URLs — never occurrences inside strings/comments. */
-function rewriteSpecifiers(source: string): string {
+/** Rewrite mapped imports, never occurrences inside strings/comments. */
+function rewriteSpecifiers(source: string, siblings: Record<string, string> = {}): string {
   const map = sdkImportMap()
   const ranges = codeRanges(source)
 
-  return source.replace(importSpecifierRe(), (whole, pre, quote, spec, offset) =>
-    map[spec] && inCode(ranges, Number(offset)) ? `${pre}${quote}${map[spec]}${quote}` : whole
-  )
+  return source.replace(importSpecifierRe(), (whole, pre, quote, spec, offset) => {
+    const url = Object.hasOwn(siblings, spec) ? siblings[spec] : map[spec]
+
+    return url && inCode(ranges, Number(offset)) ? `${pre}${quote}${url}${quote}` : whole
+  })
 }
 
-/** Import specifiers outside the SDK map. Everything that is not
- *  `@hermes/plugin-sdk` / `react*` is refused up-front: a bare package would
- *  only fail later as a cryptic native "Failed to resolve module specifier",
- *  a relative path cannot resolve against the blob: base the module is
- *  evaluated from, and a URL scheme (`import 'https://…'`) is a second stage
- *  the admission lint must never be able to wave through — the loader is the
- *  last tripwire for catalog installs. */
-function unsupportedImports(source: string): string[] {
+/** Collect imports outside the SDK map for graph validation. Static plugin-local
+ *  JS imports are resolved and rewritten to validated Blob URLs; bare packages,
+ *  remote URLs and dynamic siblings are refused before any module evaluates.
+ *  This is an import policy, not a sandbox for trusted plugin code. */
+function unsupportedImports(source: string): ModuleImport[] {
   const map = sdkImportMap()
-  const unsupported = new Set<string>()
+  const unsupported: ModuleImport[] = []
   const ranges = codeRanges(source)
 
   for (const m of source.matchAll(importSpecifierRe())) {
@@ -362,11 +361,11 @@ function unsupportedImports(source: string): string[] {
     }
 
     if (!map[spec]) {
-      unsupported.add(spec)
+      unsupported.push({ specifier: spec, dynamic: m[1].includes('(') })
     }
   }
 
-  return [...unsupported]
+  return unsupported
 }
 
 export function unloadRuntimePlugin(id: string): void {
@@ -398,23 +397,21 @@ export async function loadRuntimePlugin(
   installPluginSdk()
 
   try {
-    const unsupported = unsupportedImports(source)
+    const root = options.file?.replace(/[\\/][^\\/]*$/, '')
 
-    if (unsupported.length > 0) {
-      throw new Error(
-        `unsupported import${unsupported.length > 1 ? 's' : ''}: ${unsupported.join(', ')} — ` +
-          `runtime plugins may only import @hermes/plugin-sdk and react`
-      )
-    }
-
-    const url = URL.createObjectURL(new Blob([rewriteSpecifiers(source)], { type: 'text/javascript' }))
+    const graph = await createPluginModuleGraph(
+      source,
+      root ? path => readPluginSourceText(`${root}/${path}`) : undefined,
+      unsupportedImports,
+      rewriteSpecifiers
+    )
 
     let mod: { default?: HermesPlugin }
     let deadline: ReturnType<typeof setTimeout> | undefined
 
     try {
       mod = await Promise.race([
-        import(/* @vite-ignore */ url) as Promise<{ default?: HermesPlugin }>,
+        import(/* @vite-ignore */ graph.url) as Promise<{ default?: HermesPlugin }>,
         new Promise<never>((_, reject) => {
           deadline = setTimeout(
             () =>
@@ -427,7 +424,7 @@ export async function loadRuntimePlugin(
       ])
     } finally {
       clearTimeout(deadline)
-      URL.revokeObjectURL(url)
+      graph.dispose()
     }
 
     const plugin = mod.default

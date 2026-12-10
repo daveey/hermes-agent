@@ -1,8 +1,8 @@
 """The Webapp serves this host's desktop plugins to the browser's plugin loader.
 
 Native Desktop reads ``<root>/desktop-plugins`` from its own disk. A browser tab's only disk is the
-server, so ``/api/desktop-plugins/*`` answers the same three reads the loader makes (the root, its
-folders, a folder's ``plugin.js`` and package marker), whole, and nothing else. The renderer half is
+server, so ``/api/desktop-plugins/*`` answers the loader's reads (the root, its folders,
+plugin-local JS/MJS modules and top-level markers), whole, and nothing else. The renderer half is
 pinned in ``apps/desktop/src/lib/browser-desktop-plugins.test.ts``.
 """
 import concurrent.futures
@@ -82,18 +82,34 @@ def test_webapp_serves_a_standalone_plugins_install_origin(webapp, hermes_root):
     assert json.loads(read.json()["text"]) == origin
 
 
-def test_webapp_reads_nothing_but_plugin_entries_and_markers(webapp, hermes_root):
+@pytest.mark.parametrize("relative", ["panel.js", "helpers.mjs", "lib/panel.js", "lib/deep/helpers.mjs"])
+def test_webapp_reads_plugin_local_modules_whole(webapp, hermes_root, relative):
+    folder = _install(hermes_root, "modules", "export { default } from './panel.js'")
+    module = folder / relative
+    module.parent.mkdir(parents=True, exist_ok=True)
+    source = "export const label = '模块'\n"
+    module.write_bytes(b"\xef\xbb\xbf" + source.encode("utf-8"))
+
+    read = webapp.get("/api/desktop-plugins/read", params={"path": str(module)})
+
+    assert read.status_code == 200
+    assert read.json() == {"byteSize": module.stat().st_size, "path": str(module),
+                           "text": source, "truncated": False}
+
+
+def test_webapp_reads_nothing_but_plugin_modules_and_markers(webapp, hermes_root):
     folder = _install(hermes_root, "notes", "export default {}")
     (folder / "secrets.txt").write_text("token", encoding="utf-8")
     (folder / "lib").mkdir()
     (folder / "lib" / "plugin.js").write_text("export default {}", encoding="utf-8")
+    (folder / "lib" / ".hermes-package.json").write_text("{}", encoding="utf-8")
     (hermes_root / ".env").write_text("OPENAI_API_KEY=sk-test", encoding="utf-8")
     (hermes_root / "desktop-plugins" / "plugin.js").write_text("loose", encoding="utf-8")
     plugins = (hermes_root / "desktop-plugins").resolve()
 
     for path in (
         folder.resolve() / "secrets.txt",
-        folder.resolve() / "lib" / "plugin.js",
+        folder.resolve() / "lib" / ".hermes-package.json",
         plugins / "plugin.js",
         plugins / ".." / ".env",
         hermes_root.resolve() / ".env",
@@ -109,6 +125,8 @@ def test_a_linked_plugin_folder_loads_like_native_desktop(webapp, hermes_root, t
     checkout = tmp_path / "src" / "foo"
     checkout.mkdir(parents=True)
     (checkout / "plugin.js").write_text("export default { id: 'foo' }", encoding="utf-8")
+    (checkout / "lib").mkdir()
+    (checkout / "lib" / "panel.mjs").write_text("export const x = 1", encoding="utf-8")
     (checkout / "notes.txt").write_text("private", encoding="utf-8")
     plugins = hermes_root / "desktop-plugins"
     plugins.mkdir()
@@ -120,19 +138,24 @@ def test_a_linked_plugin_folder_loads_like_native_desktop(webapp, hermes_root, t
 
     listed = webapp.get("/api/desktop-plugins/list", params={"path": str(link)})
     assert listed.status_code == 200
-    assert {e["name"] for e in listed.json()["entries"]} == {"plugin.js", "notes.txt"}
+    assert {e["name"] for e in listed.json()["entries"]} == {"plugin.js", "notes.txt", "lib"}
     read = webapp.get("/api/desktop-plugins/read", params={"path": str(link / "plugin.js")}).json()
     assert read["text"] == "export default { id: 'foo' }"
+    nested = webapp.get("/api/desktop-plugins/read", params={"path": str(link / "lib" / "panel.mjs")})
+    assert nested.status_code == 200
+    assert nested.json()["text"] == "export const x = 1"
     # The link opens the folder, not the rest of the checkout's files.
     assert webapp.get("/api/desktop-plugins/read", params={"path": str(link / "notes.txt")}).status_code == 404
 
 
-@pytest.mark.parametrize("entry", ["plugin.js", ".hermes-package.json", ".hermes-origin.json"])
+@pytest.mark.parametrize("entry", ["plugin.js", "panel.js", "lib/helpers.mjs",
+                                   ".hermes-package.json", ".hermes-origin.json"])
 def test_a_linked_entry_file_is_never_followed(webapp, hermes_root, entry):
     # Only folders are followed: a linked entry could name `.env`, which /api/fs refuses to read.
     (hermes_root / ".env").write_text("OPENAI_API_KEY=sk-test", encoding="utf-8")
     folder = hermes_root / "desktop-plugins" / "evil"
     folder.mkdir(parents=True)
+    (folder / entry).parent.mkdir(parents=True, exist_ok=True)
     try:
         (folder / entry).symlink_to(hermes_root / ".env")
     except OSError:
@@ -161,14 +184,19 @@ def _swap_entry_for_fifo(folder, hermes_root):
     os.mkfifo(folder / "plugin.js")
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX links and FIFOs")
+@pytest.mark.platforms("posix")
 @pytest.mark.parametrize("swap", [_swap_folder_for_link, _swap_entry_for_link, _swap_entry_for_fifo])
 @pytest.mark.parametrize("nofollow", [True, False])
-def test_a_swap_between_the_checks_and_the_open_fails_closed(webapp, hermes_root, monkeypatch, swap, nofollow):
+@pytest.mark.parametrize("nested", [True, False])
+def test_a_swap_between_the_checks_and_the_open_fails_closed(webapp, hermes_root, monkeypatch, swap, nofollow, nested):
     # The checks pass on a real plugin; the swap lands at the open. Without O_NOFOLLOW (Windows)
     # the open follows a final link too, so only the identity check after it may stop the read.
     (hermes_root / ".env").write_text("OPENAI_API_KEY=sk-test", encoding="utf-8")
     folder = _install(hermes_root, "evil", "export default {}").resolve()
+    if nested:
+        folder = folder / "lib"
+        folder.mkdir()
+        (folder / "plugin.js").write_text("export const x = 1", encoding="utf-8")
     if not nofollow:
         monkeypatch.setattr(desktop_plugins, "_OPEN_FLAGS", desktop_plugins._OPEN_FLAGS & ~getattr(os, "O_NOFOLLOW", 0))
     real_open, pending = os.open, [True]
@@ -190,6 +218,75 @@ def test_a_swap_between_the_checks_and_the_open_fails_closed(webapp, hermes_root
     assert not pending
     assert response.status_code == 404
     assert "sk-test" not in response.text
+
+
+@pytest.mark.parametrize("relative", ["../other/panel.js", "lib/../panel.js", "lib/../../other/panel.js"])
+def test_module_reads_reject_raw_parent_components(webapp, hermes_root, relative):
+    folder = _install(hermes_root, "modules", "export default {}")
+    _install(hermes_root, "other", "export default {}")
+    (folder / "lib").mkdir()
+    (folder / "panel.js").write_text("export const x = 1", encoding="utf-8")
+    (folder.parent / "other" / "panel.js").write_text("private", encoding="utf-8")
+
+    assert webapp.get("/api/desktop-plugins/read", params={"path": str(folder / relative)}).status_code == 404
+
+
+@pytest.mark.parametrize("relative", [".env.js", ".ENV.mjs", ".ssh/panel.js", "lib/.aws/panel.mjs",
+                                      "mcp-tokens/panel.js", ".config/gh/panel.mjs"])
+def test_module_reads_reject_sensitive_paths(webapp, hermes_root, relative):
+    folder = _install(hermes_root, "modules", "export default {}")
+    module = folder / relative
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text("private", encoding="utf-8")
+
+    read = webapp.get("/api/desktop-plugins/read", params={"path": str(module)})
+    assert read.status_code == 404
+    assert "private" not in read.text
+
+
+@pytest.mark.parametrize("destination", ["outside", "sibling", "sensitive"])
+def test_module_directory_links_cannot_escape_or_expose_sensitive_paths(webapp, hermes_root, tmp_path, destination):
+    folder = _install(hermes_root, "modules", "export default {}")
+    destinations = {"outside": tmp_path / "checkout", "sibling": folder.parent / "other",
+                    "sensitive": folder / ".ssh"}
+    secret = destinations[destination]
+    secret.mkdir(parents=True)
+    (secret / "panel.mjs").write_text("private", encoding="utf-8")
+    try:
+        (folder / "lib").symlink_to(secret, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks need privileges here")
+
+    read = webapp.get("/api/desktop-plugins/read", params={"path": str(folder / "lib" / "panel.mjs")})
+    assert read.status_code == 404
+    assert "private" not in read.text
+
+
+def test_module_reads_reject_directories_and_oversized_sources(webapp, hermes_root):
+    folder = _install(hermes_root, "modules", "export default {}")
+    directory = folder / "directory.js"
+    directory.mkdir()
+    module = folder / "large.mjs"
+    with module.open("wb") as handle:
+        handle.truncate(desktop_plugins.PLUGIN_SOURCE_MAX_BYTES + 1)
+
+    assert webapp.get("/api/desktop-plugins/read", params={"path": str(directory)}).status_code == 404
+    assert webapp.get("/api/desktop-plugins/read", params={"path": str(module)}).status_code == 413
+
+
+@pytest.mark.platforms("posix")
+def test_module_reads_reject_a_fifo_without_opening_it(webapp, hermes_root, monkeypatch):
+    folder = _install(hermes_root, "modules", "export default {}")
+    module = folder / "pipe.mjs"
+    os.mkfifo(module)
+    real_open = os.open
+
+    def refuse_fifo_open(path, *args, **kwargs):
+        assert str(path) != str(module), "special files must be rejected before open"
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(desktop_plugins.os, "open", refuse_fifo_open)
+    assert webapp.get("/api/desktop-plugins/read", params={"path": str(module)}).status_code == 404
 
 
 @pytest.mark.parametrize("surface", ["gateway", "dashboard", "serve"])
@@ -241,7 +338,7 @@ def test_a_plugin_installed_through_the_backend_is_served_to_the_browser(webapp,
     assert folders == str((hermes_root / "desktop-plugins").resolve())
     listing = webapp.get("/api/desktop-plugins/list", params={"path": result["path"]}).json()
     # `.git` comes along, as Electron's own clone leaves it: an install keeps its provenance so a later
-    # update can pull. The routes still refuse to read anything but the entry and the package marker.
+    # update can pull. Only modules and top-level markers can be read, not arbitrary checkout files.
     names = sorted(entry["name"] for entry in listing["entries"])
     assert [name for name in names if name != ".git"] == ["panel.js", "plugin.js"]
     assert webapp.get("/api/desktop-plugins/read",
@@ -250,3 +347,6 @@ def test_a_plugin_installed_through_the_backend_is_served_to_the_browser(webapp,
                        params={"path": result["path"] + "/plugin.js"}).json()
     assert entry["text"].startswith("export default { id: 'gizmo' }")
     assert entry["truncated"] is False
+    sibling = webapp.get("/api/desktop-plugins/read", params={"path": result["path"] + "/panel.js"})
+    assert sibling.status_code == 200
+    assert sibling.json()["text"] == "export const x = 1\n"

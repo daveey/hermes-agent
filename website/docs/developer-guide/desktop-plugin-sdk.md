@@ -12,8 +12,8 @@ entries, keybinds, themes — registers into one central registry. Core register
 its surfaces exactly the way a plugin does, so the plugin story is the real one,
 not a bolted-on afterthought.
 
-A **desktop plugin** is a single ESM file that default-exports a `HermesPlugin`.
-It imports one module — `@hermes/plugin-sdk` — and gets everything: the app's
+A **desktop plugin** has an ESM `plugin.js` entry that default-exports a `HermesPlugin`.
+It imports the host module — `@hermes/plugin-sdk` — and gets everything: the app's
 live state, the gateway JSON-RPC door, a scoped REST/socket backend namespace,
 React Query, and the app's own UI kit so plugin UI looks native by default. No
 repo clone, no `pnpm run build`, no patching app source. Drop the file in
@@ -192,8 +192,16 @@ save again.
 :::note No JSX, no build
 The disk file is loaded **uncompiled**, so JSX syntax will not parse. Write UI
 with `jsx()` / `jsxs()` calls from `react/jsx-runtime` (or `React.createElement`).
-The only importable specifiers are `@hermes/plugin-sdk`, `react`, and
-`react/jsx-runtime` — everything else fails to resolve, on purpose.
+Disk plugins can use static sibling imports and re-exports, such as
+`import { Panel } from './panel.js'` and `export * from './lib/helpers.mjs'`.
+Paths resolve relative to the importing module and must stay inside the plugin
+folder. Use explicit `.js` or `.mjs` extensions. The loader validates the entire
+acyclic graph before evaluating it (at most 128 files and 16 MiB total), and
+creates fresh modules on every entry reload. After editing a sibling, run
+**Reload desktop plugins** or save `plugin.js`; sibling-only saves are not watched.
+Cycles and dynamic sibling imports are not supported. The only bare specifiers
+are `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`; other packages and
+remote URLs fail to resolve, on purpose.
 :::
 
 ## The plugin contract
@@ -2592,8 +2600,8 @@ your machine — which is why the disk door only loads local files you (or your
 agent) wrote. For [catalog](../user-guide/features/plugin-catalog.md#trust-model)
 installs the trust comes from admission — a human reviewed the exact pinned
 commit — backed by two tripwires: the `desktop surface` lint at admission and
-the loader's import allowlist (`@hermes/plugin-sdk` and `react*` only; a static
-or dynamic `import` of anything else, including `https:` URLs, fails the load).
+the loader's import policy (SDK/React and validated static plugin-local `.js`/`.mjs`
+  modules only; other packages and remote URLs fail the load).
 Neither is a sandbox. Doors that touch user data outside the app are gated
 on top of that: `ctx.preview.executeJavaScript` needs a declared capability
 and the user's per-origin consent ([Preview page scripts](#preview-page-scripts)).

@@ -4,11 +4,12 @@ Native Desktop reads that folder from its own disk (``desktopPluginsRoot`` in El
 ``fs-ipc.ts``). The Webapp's renderer runs in a browser whose only disk is this server, so the
 browser bridge asks here instead, and the same runtime loader scans, loads and polls it.
 
-The routes answer only what the loader reads: the root, its plugin folders, and each folder's
-``plugin.js`` and ``.hermes-package.json``. Containment is checked on the path as written, then
-symlinks are followed as Electron's ``readDir`` does, so ``desktop-plugins/foo -> ~/src/foo`` loads
-here too. They never go through ``/api/fs``, which follows the profile's SSH workspace and truncates
-at the preview cap. Like Electron, resolving the root first copies agent+desktop packages' desktop
+The routes answer only what the loader reads: the root, its plugin folders, each folder's
+JavaScript modules and install/package markers. Containment is checked on the path as written,
+then against the resolved plugin root, so ``desktop-plugins/foo -> ~/src/foo`` loads here too
+without allowing module paths to escape that checkout. They never go through ``/api/fs``, which
+follows the profile's SSH workspace and truncates at the preview cap. Like Electron, resolving the
+root first copies agent+desktop packages' desktop
 halves into it (``desktop_plugin_halves.py``), the one write these routes make. Webapp only
 (``SurfacePolicy.desktop_plugins``; 404 elsewhere).
 """
@@ -33,9 +34,8 @@ from hermes_constants import get_default_hermes_root
 
 router = APIRouter()
 
-#: The files the loader reads in a plugin folder: its entry, the unified-package marker and a standalone
-#: plugin's install origin.
-_READABLE_FILES = frozenset({"plugin.js", PACKAGE_MARKER, INSTALL_ORIGIN})
+#: Metadata reads remain restricted to the plugin's top level; modules may be nested.
+_READABLE_FILES = frozenset({PACKAGE_MARKER, INSTALL_ORIGIN})
 #: Electron's ``PLUGIN_SOURCE_MAX_BYTES``: a plugin loads whole or not at all, never truncated.
 PLUGIN_SOURCE_MAX_BYTES = 16 * 1024 * 1024
 #: Never follow a final link where the OS can refuse one, and never block on a FIFO.
@@ -43,17 +43,18 @@ _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLO
 
 
 def _inside_root(raw: str) -> tuple[Path, tuple[str, ...]]:
-    """*raw* and its parts below the root, judged as written: no ``..``, at most a folder and a file.
-    Links are not resolved here; a linked plugin folder is followed like native Desktop follows it.
-    The files inside it are not: :func:`_read` refuses a linked entry file, which could name any
-    file on the host, ``.env`` included, past the sensitive-file guard ``/api/fs`` applies."""
+    """Judge containment as written, before following a development checkout's root symlink.
+
+    Parent references must already have been normalized by the loader, never by this API.
+    :func:`_read` additionally confines resolved module parents to that plugin's real root.
+    """
     root = desktop_plugins_root()
+    if "\x00" in raw or ".." in Path(raw).parts:
+        raise HTTPException(status_code=404, detail="Not a desktop plugin path")
     try:
         parts = Path(raw).relative_to(root).parts
     except ValueError:
         raise HTTPException(status_code=404, detail="Not a desktop plugin path") from None
-    if len(parts) > 2 or ".." in parts:
-        raise HTTPException(status_code=404, detail="Not a desktop plugin path")
     return root.joinpath(*parts), parts
 
 
@@ -73,14 +74,20 @@ def _read(raw: str) -> dict:
 
     target, parts = _inside_root(raw)
     not_found = HTTPException(status_code=404, detail="Not a desktop plugin file")
-    if len(parts) != 2 or parts[1] not in _READABLE_FILES:
+    if len(parts) < 2 or not (
+        target.suffix in {".js", ".mjs"} or (len(parts) == 2 and parts[1] in _READABLE_FILES)
+    ):
         raise not_found
     # Follow a linked plugin folder, never a linked file in it. The file actually opened must be the
     # regular file at the entry's real, non-sensitive path, checked again after the open, so swapping
     # the entry or its folder for a link mid-read fails closed, with or without O_NOFOLLOW.
     try:
-        entry = target.parent.resolve(strict=True) / parts[1]
-        if _is_sensitive_path(entry) or not stat.S_ISREG(os.lstat(entry).st_mode):
+        # Only the first path component may select a checkout outside desktop-plugins.
+        plugin_root = target.parents[len(parts) - 2].resolve(strict=True)
+        entry = target.parent.resolve(strict=True) / parts[-1]
+        if not entry.is_relative_to(plugin_root):
+            raise not_found
+        if _is_sensitive_path(target) or _is_sensitive_path(entry) or not stat.S_ISREG(os.lstat(entry).st_mode):
             raise not_found
         fd = os.open(entry, _OPEN_FLAGS)
     except OSError:
