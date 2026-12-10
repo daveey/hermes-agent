@@ -98,8 +98,9 @@ class AuroraAdmissions(UnsupportedRepository):
     _name = "admissions"
     _protocol = AdmissionRepository
 
-    def __init__(self, ctx: Context) -> None:
+    def __init__(self, ctx: Context, *, read_context: Context | None = None) -> None:
         super().__init__(ctx)
+        self._read_ctx = read_context if read_context is not None else ctx
         from .coordination_cp.receipt_storage import ResultStorage
         from .coordination_cp.snapshots import Snapshots
 
@@ -978,7 +979,7 @@ class AuroraAdmissions(UnsupportedRepository):
         from ..conversation.sessions import SessionQuery, SessionWindow
         from ._sessions import AuroraSessions
 
-        sessions = AuroraSessions(self._ctx)
+        sessions = AuroraSessions(self._read_ctx)
         entries = sessions.list_sessions(
             SessionQuery(
                 sources=("webhook",),

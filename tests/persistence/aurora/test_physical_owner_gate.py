@@ -66,6 +66,35 @@ def test_physical_owner_disabled_never_falls_back_to_local_coordination(
         assert not (tmp_path / "aurora-coordination.db").exists()
 
 
+@pytest.mark.parametrize("profile", ["default", "coder"])
+def test_rollback_primary_webhook_recovery_uses_labelled_session_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
+) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    (tmp_path / "install_id").write_text("a" * 32 + "\n")
+    home = tmp_path if profile == "default" else tmp_path / "profiles" / profile
+    home.mkdir(parents=True, exist_ok=True)
+    transport = _StubTransport()
+    backend = AuroraBackend(transport=transport)
+    try:
+        store = backend.open(ProfileScope(home, profile))
+        assert store.admissions._ctx.coordination_owner == store._owner
+        assert store._owner is not None
+        assert store.admissions.unfinalized_webhook_admissions() == []
+        assert len(transport.calls) == 1
+        method, path, query = transport.calls[0]
+        assert (method, path) == ("GET", "/v1/sessions")
+        assert query is not None
+        assert query["profile_name"] == profile
+        assert query["sources"] == "webhook"
+        assert query["archived"] == "include"
+        assert not any("/v1/coordination/" in path for _, path, _ in transport.calls)
+    finally:
+        backend.close()
+
+
 def test_explicit_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "1")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

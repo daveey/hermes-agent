@@ -23,6 +23,7 @@ from ..core.capabilities import PersistenceCapabilities
 from ..core.context import ProfileScope
 from ..core.errors import CapabilityUnsupported, StoreUnavailable
 from ..core.health import StorageProbe, StorageState
+from ._admissions import AuroraAdmissions
 from ._base import Context, PendingTurnLeases, UnsupportedRepository
 from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
@@ -213,8 +214,8 @@ class AuroraStore:
                     'hosted_room_attachments',
                 ):
                     setattr(self, name, repositories[name])
-                for name in ('runtime', 'admissions'):
-                    setattr(self, name, _SERVED[name](authority_ctx))
+                self.runtime = _SERVED['runtime'](authority_ctx)
+                self.admissions = AuroraAdmissions(authority_ctx, read_context=ctx)
                 self.health = AuroraStorageHealth(scope, backend.transport, context=authority_ctx)
             return
 
