@@ -199,7 +199,19 @@ class AuroraStore:
                 # New rows need the same owner as runtime mutations even while
                 # conversation readers remain on the rollback routes.
                 self.sessions = AuroraSessions(ctx, creation_context=authority_ctx)
-                for name in ('bindings', 'coordination', 'worker_executions', 'routing', 'profile_identity'):
+                for name in (
+                    'bindings',
+                    'coordination',
+                    'worker_executions',
+                    'routing',
+                    'profile_identity',
+                    'hosted_rooms',
+                    'hosted_room_peers',
+                    'hosted_room_replicas',
+                    'hosted_room_driver',
+                    'hosted_room_policy',
+                    'hosted_room_attachments',
+                ):
                     setattr(self, name, repositories[name])
                 for name in ('runtime', 'admissions'):
                     setattr(self, name, _SERVED[name](authority_ctx))

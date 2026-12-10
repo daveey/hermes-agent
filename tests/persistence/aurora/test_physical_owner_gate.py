@@ -338,3 +338,33 @@ def test_exact_home_keys_and_backend_lifetime_pin(tmp_path, monkeypatch):
                           {"profile_home": str(home)}) for home in homes]
     finally:
         backend.close()
+
+
+def test_rollback_primary_binds_hosted_rooms_repositories(tmp_path, monkeypatch):
+    from persistence.aurora._base import UnsupportedRepository
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    (tmp_path / "install_id").write_text("a" * 32 + "\n")
+    scope = ProfileScope(tmp_path, "default")
+    transport = _StubTransport()
+    backend = AuroraBackend(transport=transport)
+    try:
+        store = backend.open(scope)
+        assert store._physical_readers is False
+        assert type(store.usage).__name__ == "AuroraUsage"
+        for name in (
+            "hosted_rooms",
+            "hosted_room_peers",
+            "hosted_room_replicas",
+            "hosted_room_driver",
+            "hosted_room_policy",
+            "hosted_room_attachments",
+        ):
+            repo = getattr(store, name)
+            assert not isinstance(repo, UnsupportedRepository), f"{name} must be bound in primary rollback mode"
+        with pytest.raises(CapabilityUnsupported):
+            store.state_meta.get("key")
+    finally:
+        backend.close()
