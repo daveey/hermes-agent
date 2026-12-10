@@ -80,6 +80,11 @@ class ResourceWatch:
 
     def _store(self, uri: str, result) -> bool:
         ttl = mcp_field(result, "ttl_ms", "ttlMs", 30_000)
+        # Pydantic SDKs may default ttl_ms to zero even when the server omitted
+        # ttlMs. Only an explicitly supplied zero opts out of the default TTL.
+        supplied = getattr(result, "model_fields_set", None)
+        if supplied is not None and not {"ttl_ms", "ttlMs"}.intersection(supplied):
+            ttl = 30_000
         if ttl is None:
             ttl = 30_000
         # Malformed hints must not create infinite lifetimes or crash a successful read.

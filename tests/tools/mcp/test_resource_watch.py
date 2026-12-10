@@ -407,6 +407,29 @@ async def test_default_ttl_is_a_thirty_second_ceiling(ttl):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_zero", [False, True])
+async def test_wire_ttl_omission_is_not_explicit_zero(monkeypatch, explicit_zero):
+    debounce = Debounce(monkeypatch)
+    wire = {"contents": [{"uri": "file:///resource", "text": "value"}]}
+    response = types.ReadResourceResult.model_validate(
+        {**wire, **({"ttlMs": 0} if explicit_zero else {})})
+    now = [0.0]
+    session = Session(response)
+    watch = ResourceWatch(session, can_subscribe=True, clock=lambda: now[0])
+    try:
+        await watch.read("a")
+        await watch.read("a")
+        await debounce.fire(watch)
+        assert session.read_resource.await_count == (2 if explicit_zero else 1)
+        assert session.remote == (set() if explicit_zero else {"a"})
+        now[0] = 30.0
+        await watch.read("a")
+        assert session.read_resource.await_count == (3 if explicit_zero else 2)
+    finally:
+        await watch.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("response", [result(ttl=0), object(),
                                       result("x" * (16 * 1024 * 1024))])
 async def test_uncacheable_reads_do_not_consume_watch_slots(monkeypatch, response):
