@@ -196,6 +196,77 @@ def test_draining_owner_still_answers_status_and_cancel_of_admitted_cron_work(tm
         db.close()
 
 
+def test_cron_submit_fresh_admission_checks_owns_session_not_get(tmp_path, monkeypatch):
+    """Fresh cron.submit must check existence via sessions.owns_session(sid) rather than
+    sessions.get(sid), which hydrates full session records on Aurora and fails with
+    storage_unavailable when the owner cut exceeds the hydration budget."""
+    from cron import jobs
+    from gateway import run, session_cron
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_authority import SessionAuthority
+    from gateway.session_contract import SessionActor
+    from persistence.authority.bindings import local_session_id
+    from persistence.core.errors import AuthorityRefusal
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr(jobs, 'get_job', lambda jid: {'id': jid, 'prompt': 'p', 'model': 'm'})
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {'model': {}, 'platform_toolsets': {'cli': []}})
+    db = storage_handle(tmp_path)
+    persistence = storage_handle(tmp_path)
+    runner = SimpleNamespace(_draining=False, session_store=SessionStore(tmp_path / 'sessions', GatewayConfig()),
+                             adapters={})
+    authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='test', persistence=persistence,
+                                 epoch=db.runtime.begin_epoch(instance_id='test'))
+    runner.session_authority = authority
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    actor = SessionActor('owner', str(tmp_path), frozenset({'session:create', 'session:submit', 'session:control'}), 'viewer')
+
+    owns_calls = []
+    real_owns = persistence.sessions.owns_session
+
+    def spy_owns(sid):
+        owns_calls.append(sid)
+        return real_owns(sid)
+
+    real_get = persistence.sessions.get
+    committed = False
+
+    def guarded_get(sid):
+        if not committed:
+            raise AuthorityRefusal('storage_unavailable')
+        return real_get(sid)
+
+    monkeypatch.setattr(persistence.sessions, 'owns_session', spy_owns)
+    monkeypatch.setattr(persistence.sessions, 'get', guarded_get)
+
+    from gateway import session_local
+    real_commit = session_local.commit_local_session
+
+    def spy_commit(*args, **kwargs):
+        nonlocal committed
+        result = real_commit(*args, **kwargs)
+        committed = True
+        return result
+
+    monkeypatch.setattr(session_local, 'commit_local_session', spy_commit)
+
+    params = {'job_id': 'job', 'request_id': 'fire-owns', 'extra_prompt': None}
+    expected_sid = local_session_id(authority.profile_id, session_cron.CRON_PRINCIPAL_ID,
+                                    session_cron.cron_request_id('job', 'fire-owns'))
+
+    async def probe():
+        receipt = await session_cron.operation(authority, 'submit', params, actor)
+        assert receipt['session_id'] == expected_sid
+        assert owns_calls == [expected_sid]
+
+    try:
+        asyncio.run(probe())
+    finally:
+        db.close()
+        persistence.close()
+
+
 # Explicit historical cron consumer; production constructors remain Aurora-only.
 from tests.fixtures import cron_sqlite as _cron_oracles
 local_cron_oracle = _cron_oracles.local_cron_oracle

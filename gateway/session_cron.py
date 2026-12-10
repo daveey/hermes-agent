@@ -125,7 +125,7 @@ def _create(authority, actor, params):
         raise AuthorityRefusal('invalid_params')
     execution_id, request_id = request_id, cron_request_id(jid, request_id)
     sid = local_session_id(authority.profile_id, actor.subject, request_id)
-    if authority_persistence(authority).sessions.get(sid) is not None:
+    if authority_persistence(authority).sessions.owns_session(sid):
         return restore_local_session(authority, sid), request_id
     if ':' in execution_id:
         # Fresh admissions only: ``cron:<job>:<execution>`` then splits at its one ``:`` after the
