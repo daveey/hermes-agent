@@ -36,6 +36,8 @@ export const ERROR_CODE_KEYS = [
   'server_error',
   'timeout',
   'stream_drop',
+  // Desktop lost the submit acknowledgement; delivery is unknown, not refused.
+  'gateway_disconnected',
   'ssl_cert_verification',
   // A firewall/CDN in front of the endpoint refused the request (usually by
   // User-Agent) before it reached the model: not a key problem, and not retryable.
@@ -424,6 +426,7 @@ const CODE_ACTIONS: Partial<Record<ErrorCodeKey, ErrorCardActions>> = {
   SESSION_OWNER_BUSY: { primary: 'retry' },
   // It may already be queued: re-sending could run it twice, so no action.
   SESSION_OWNER_UNCONFIRMED: { primary: null },
+  gateway_disconnected: { primary: null },
   cron_session_read_only: { primary: 'start_new_session' },
   session_read_only: { primary: 'start_new_session' },
   workspace_unavailable: { primary: 'retry', secondary: 'start_new_session' },

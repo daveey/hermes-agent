@@ -442,6 +442,7 @@ export async function withGatewayReconnectSubmit<T>(
     }
 
     options.onUncertain?.()
+
     const wait = await waitForGatewayReconnect({
       budgetMs: options.budgetMs,
       driftReason: options.driftReason
@@ -538,6 +539,15 @@ function gatewayReason(error: unknown): unknown {
 // deterministic: drop Retry, offer a new session), or the gateway owner is mid-turn and could not
 // queue the send (#140385, transient: Retry once the turn ends), or the chat is stored history
 // nothing can continue (deterministic). Empty for any other error.
+export function promptSubmitErrorSurface(error: unknown, submitAttempted: boolean): { errorSurface?: ErrorSurface } {
+  // Attachment staging can disconnect before the message was ever sent.
+  if (submitAttempted && isGatewayDisconnectError(error)) {
+    return { errorSurface: { layer: 'gateway', code: 'gateway_disconnected', retryable: false } }
+  }
+
+  return ownershipErrorSurface(error)
+}
+
 export function ownershipErrorSurface(error: unknown): { errorSurface?: ErrorSurface } {
   if (isSessionNotOwnedError(error)) {
     return { errorSurface: { layer: 'gateway', code: 'SESSION_NOT_OWNED', retryable: false } }
@@ -958,6 +968,7 @@ export function isVisibleUserMessage(message: ChatMessage): boolean {
  */
 export function isFailedUserTurn(messages: readonly ChatMessage[], index: number): boolean {
   const next = messages[index + 1]
+
   // A free-plan refusal comes AFTER admission. The receipt (live) or SQLite
   // row id (hydrated) proves this particular prompt exists, even when an
   // earlier turn has identical text. Rewind that row, don't append a duplicate.

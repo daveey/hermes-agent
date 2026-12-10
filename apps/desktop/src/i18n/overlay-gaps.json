@@ -1,4 +1,6 @@
 {
+  "assistant.thread.errorCodes.gateway_disconnected.body": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
+  "assistant.thread.errorCodes.gateway_disconnected.title": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "desktop.cardSteeringPlaceholder": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "desktop.cardSteeringSent": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "desktop.cardSteeringFailed": ["ar","de","es","fr","ja","ru","zh","zh-hant"],

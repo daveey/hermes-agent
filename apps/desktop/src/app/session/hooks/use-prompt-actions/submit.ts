@@ -68,7 +68,7 @@ import {
   isSessionBusyError,
   isTargetSessionBusy,
   isVoiceStoppedReceipt,
-  ownershipErrorSurface,
+  promptSubmitErrorSurface,
   refusalDroppedImages,
   releaseSubmitInFlight,
   SessionRecoveryAborted,
@@ -183,7 +183,7 @@ function answerRefusedSend(options: SubmitTextOptions | undefined, answer: { rol
 }
 
 /** A refused send answered in the thread: the error card after the user's bubble, the turn idle. */
-function withFailedSendCard(state: ClientSessionState, err: unknown, fallback: string): ClientSessionState {
+function withFailedSendCard(state: ClientSessionState, err: unknown, fallback: string, submitAttempted: boolean): ClientSessionState {
   const occurredAt = Date.now() / 1000
 
   const card: ChatMessage = {
@@ -191,7 +191,7 @@ function withFailedSendCard(state: ClientSessionState, err: unknown, fallback: s
     role: 'assistant',
     parts: [],
     error: inlineErrorMessage(err, fallback) || fallback,
-    ...ownershipErrorSurface(err),
+    ...promptSubmitErrorSurface(err, submitAttempted),
     branchGroupId: state.pendingBranchGroup ?? undefined,
     completedAt: occurredAt,
     timestamp: occurredAt
@@ -209,8 +209,21 @@ function withFailedSendCard(state: ClientSessionState, err: unknown, fallback: s
   }
 }
 
+function notifySubmitError(err: unknown, fallback: string, submitAttempted: boolean): void {
+  if (promptSubmitErrorSurface(err, submitAttempted).errorSurface?.code === 'gateway_disconnected') {
+    notify({
+      kind: 'error',
+      title: translateNow('assistant.thread.errorCodes.gateway_disconnected.title'),
+      message: translateNow('assistant.thread.errorCodes.gateway_disconnected.body')
+    })
+  } else {
+    notifyError(err, fallback)
+  }
+}
+
 function handleSubmitCatch(params: {
   acceptedByServer: boolean
+  submitAttempted: boolean
   attachments: Parameters<typeof unstageRefusedImages>[3]
   copy: SubmitPromptDeps['copy']
   dropOptimistic: (id: string) => void
@@ -244,7 +257,7 @@ function handleSubmitCatch(params: {
   }
 
   if (params.queueAdmission) {
-    notifyError(params.err, params.copy.promptFailed)
+    notifySubmitError(params.err, params.copy.promptFailed, params.submitAttempted)
 
     return false
   }
@@ -254,7 +267,7 @@ function handleSubmitCatch(params: {
     card: () =>
       params.updateSessionState(
         params.failedSessionId,
-        state => withFailedSendCard(state, params.err, params.copy.promptFailed),
+        state => withFailedSendCard(state, params.err, params.copy.promptFailed, params.submitAttempted),
         params.targetStoredSessionId
       )
   })
@@ -266,7 +279,7 @@ function handleSubmitCatch(params: {
   }
 
   if (params.targetIsCurrentView()) {
-    notifyError(params.err, params.copy.promptFailed)
+    notifySubmitError(params.err, params.copy.promptFailed, params.submitAttempted)
   }
 
   return false
@@ -1110,6 +1123,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       }
 
       let acceptedByServer = false
+      let submitAttempted = false
 
       try {
         // Attach runs BEFORE prompt.submit, so a stale runtime id fails there
@@ -1228,6 +1242,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           noteMessageSent($sessionTiles.get().find(tile => tile.runtimeId === sessionId)?.workspaceMode ?? 'sessions')
 
           const submitSessionId = sessionId
+
           const { result, sessionId: receiptSessionId } = await withGatewayReconnectSubmit(
             () =>
               withSessionNotFoundResume<SubmitReceipt>(
@@ -1244,6 +1259,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                     const params: Record<string, unknown> = { ...prepared.params, session_id: liveId }
 
                     try {
+                      submitAttempted = true
+
                       return await requestGateway<SubmitReceipt>('prompt.submit', params, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
                     } catch (error) {
                       // A retry whose payload no longer matches its admitted original (an attachment send
@@ -1475,6 +1492,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       } catch (err) {
         return handleSubmitCatch({
           acceptedByServer,
+          submitAttempted,
           attachments,
           copy,
           dropOptimistic,

@@ -2,6 +2,12 @@ import type { Translations } from './types'
 
 type ThreadCopy = Translations['assistant']['thread']
 
+// A lost submit acknowledgement is not proof that the backend failed the reply.
+export const enGatewayDisconnected: ThreadCopy['errorCodes']['gateway_disconnected'] = {
+  title: 'Connection dropped while waiting for the reply',
+  body: 'Your message may still have been delivered to Hermes. After reconnecting, check this thread before retrying.'
+}
+
 // The error card's layer fallbacks (lib/error-surface-copy.ts): used when a failure code has no own entry.
 export const enErrorLayers: Pick<ThreadCopy, 'errorLayerBodies' | 'errorLayers'> = {
   errorLayers: {

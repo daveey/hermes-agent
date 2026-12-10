@@ -1,9 +1,11 @@
+import { enGatewayDisconnected } from './en_error_layers'
 import type { Translations } from './types'
 
 type ThreadCopy = Translations['assistant']['thread']
 
 // The error card's per-code title and body (lib/error-surface-copy.ts), keyed by error_surface.code.
 export const enErrorCodes: ThreadCopy['errorCodes'] = {
+  gateway_disconnected: enGatewayDisconnected,
   auth: {
     title: provider => `${provider} rejected your API key`,
     body: () => 'The saved key is invalid or was revoked. Update it, then send your message again.'
