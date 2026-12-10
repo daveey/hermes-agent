@@ -1,6 +1,7 @@
 import { randomUuid, SLASH_COMMAND_RE } from '@hermes/shared'
-import { type RefObject, useLayoutEffect, useRef } from 'react'
+import { type RefObject, useLayoutEffect, useRef, useState } from 'react'
 
+import { inlineErrorMessage } from '@/app/session/hooks/use-prompt-actions/utils'
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { translateNow, useI18n } from '@/i18n'
 import { isSlashCommandText } from '@/lib/chat-runtime'
@@ -16,7 +17,7 @@ import {
   isFreshDraftScope,
   takeSessionDraft
 } from '@/store/composer'
-import { type ComposerDraftRetry, draftRetry } from '@/store/composer-draft-retry'
+import { type ComposerDraftRetry, draftRetry, matchingDraftRetry } from '@/store/composer-draft-retry'
 import { resetBrowseState } from '@/store/composer-input-history'
 import { journalOutgoingSend, type OutgoingSend } from '@/store/composer-outbox'
 import { enqueueQueuedPrompt, type QueuedPromptEntry, serverOwnsComposerQueue } from '@/store/composer-queue'
@@ -142,6 +143,12 @@ export function useComposerSubmit({
   const copy = t.desktop
   const replyPaused = useReplyPaused(activeQueueSessionKey, sessionId)
 
+  const [failedSend, setFailedSend] = useState<{
+    scope: string | null
+    reason: string
+    retry: ComposerDraftRetry
+  } | null>(null)
+
   // Shared send primitive: fire onSubmit, and if the gateway rejects (accepted
   // === false) or throws, re-stash the draft so the words survive. Repaint it
   // only while the same session still owns the visible composer; a late reject
@@ -163,6 +170,8 @@ export function useComposerSubmit({
 
     let restoreScope = submittedScope
     const submittedAttachments = attachments ?? []
+    let failureReason: string | undefined
+    setFailedSend(null)
 
     let outgoing: OutgoingSend | undefined
 
@@ -198,6 +207,14 @@ export function useComposerSubmit({
       if ((isFreshDraftScope(draftScopeRef.current) ? null : draftScopeRef.current) === restoreScope) {
         loadIntoComposer(text, submittedAttachments)
       }
+
+      if (failureReason) {
+        setFailedSend({
+          scope: restoreScope,
+          reason: failureReason,
+          retry: draftRetry(submissionId, text, submittedAttachments)
+        })
+      }
     }
 
     // A hidden submit is machine text (a setup note, never something the user
@@ -218,6 +235,13 @@ export function useComposerSubmit({
           ...(attachments ? { attachments } : {}),
           composerScope: submittedScope,
           ...assignment,
+          ...(!displayKind && !onRejected
+            ? {
+                onSendFailure: (reason: string) => {
+                  failureReason = reason
+                }
+              }
+            : {}),
           ...(displayKind ? { displayKind } : {})
         })
       )
@@ -231,7 +255,10 @@ export function useComposerSubmit({
           stashAt(submittedScope, '', [])
         }
       })
-      .catch(rejected)
+      .catch(err => {
+        failureReason = inlineErrorMessage(err, copy.promptFailed) || copy.promptFailed
+        rejected()
+      })
       .finally(() => outgoing?.retire())
   }
 
@@ -761,5 +788,33 @@ export function useComposerSubmit({
     refocusAfterSend(editorHadFocus)
   }
 
-  return { dispatchSubmit, queueDraft, steerDraft, submitDraft }
+  // The notice belongs to the restored draft, not the session as a whole. Never replay a
+  // captured payload over newer edits, another pane's attachments, or a different chat.
+  const matchesFailedSend = (text: string) =>
+    Boolean(
+      failedSend &&
+      failedSend.scope === (isFreshDraftScope(draftScopeRef.current) ? null : draftScopeRef.current) &&
+      matchingDraftRetry(failedSend.retry, pathifyRefs(text), scope.attachments.$attachments.get())
+    )
+
+  const retryFailedSend = () => {
+    if (disabled || inputDisabled || busy || queueEdit || changesBackend(backendTransition)) {
+      return
+    }
+
+    const text = editorRef.current ? composerPlainText(editorRef.current) : draftRef.current
+
+    if (matchesFailedSend(text)) {
+      submitDraft()
+    }
+  }
+
+  return {
+    dispatchSubmit,
+    queueDraft,
+    steerDraft,
+    submitDraft,
+    retryFailedSend,
+    sendFailure: matchesFailedSend(draftRef.current) ? failedSend?.reason : undefined
+  }
 }

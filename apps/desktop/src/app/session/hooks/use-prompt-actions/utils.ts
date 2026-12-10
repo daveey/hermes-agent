@@ -1025,6 +1025,8 @@ export interface SubmitTextOptions {
   composerScope?: string | null
   /** This submit's fresh draft acquired a stored key. Never fired for navigation. */
   onComposerScopeAssigned?: (scope: string) => void
+  /** The owning composer offers inline recovery after restoring this refused send. */
+  onSendFailure?: (reason: string) => void
   /** What the transcript shows for this send, when it differs from the text
    *  the agent receives. A `/skill` invocation expands into the whole skill
    *  body — model-facing scaffolding the UI must never render — so the slash

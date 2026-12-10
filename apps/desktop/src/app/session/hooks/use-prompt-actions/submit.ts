@@ -175,7 +175,7 @@ function composerRestoresSend(options: SubmitTextOptions | undefined): boolean {
 /** How the thread answers a refused send: rolled back whole (redesign, words back in the composer),
  *  else the bubble stays with an error card. */
 function answerRefusedSend(options: SubmitTextOptions | undefined, answer: { rollBack: () => void; card: () => void }) {
-  if ($failedSendRollsBack.get() && composerRestoresSend(options)) {
+  if (($failedSendRollsBack.get() || options?.onSendFailure) && composerRestoresSend(options)) {
     answer.rollBack()
   } else {
     answer.card()
@@ -290,7 +290,7 @@ function handleSubmitCatch(params: {
   }
 
   if (params.targetIsCurrentView()) {
-    notifySubmitError(params.err, params.copy.promptFailed, params.submitAttempted)
+    reportSendFailure(params.options, params.err, params.copy.promptFailed, params.submitAttempted)
   }
 
   return false
@@ -355,6 +355,14 @@ async function refreshTargetCronGate(target: string | null | undefined, selected
   )
 
   return selected.current === viewBeforeGate
+}
+
+function reportSendFailure(options: SubmitTextOptions | undefined, err: unknown, fallback: string, submitAttempted = false): void {
+  if (options?.onSendFailure) {
+    options.onSendFailure(inlineErrorMessage(err, fallback) || fallback)
+  } else {
+    notifySubmitError(err, fallback, submitAttempted)
+  }
 }
 
 function legacyTargetBusy(serverQueue: boolean, options: SubmitTextOptions | undefined, target: string | null, busy: boolean): boolean {
@@ -886,7 +894,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           await resumeStoredSession(routedId)
         } catch (err) {
           if (targetIsCurrentView()) {
-            notifyError(err, copy.promptFailed)
+            reportSendFailure(options, err, copy.promptFailed)
           }
 
           return abortForSessionSwitch(null)
@@ -1005,7 +1013,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           }
         } catch (err) {
           if (targetIsCurrentView()) {
-            notifyError(err, copy.promptFailed)
+            reportSendFailure(options, err, copy.promptFailed)
           }
 
           // A target stored conversation is not a new-chat draft. If its

@@ -51,6 +51,7 @@ import { COMPOSER_AREAS } from './contrib'
 import { ComposerControls, ComposerModelRow } from './controls'
 import { ComposerDirectiveActions } from './directive-actions'
 import { COMPOSER_DROP_ACTIVE_CLASS, COMPOSER_DROP_FADE_CLASS } from './drop-affordance'
+import { FailedSendNotice } from './failed-send-notice'
 import { markActiveComposer } from './focus'
 import { HelpHint } from './help-hint'
 import { useAtCompletions } from './hooks/use-at-completions'
@@ -426,7 +427,7 @@ export function ChatBar({
 
   // The submit engine — the orchestration seam where draft + queue meet. Owns
   // the submit decision tree, the send-with-restore primitive, and steer.
-  const { queueDraft, steerDraft, submitDraft } = useComposerSubmit({
+  const { queueDraft, retryFailedSend, sendFailure, steerDraft, submitDraft } = useComposerSubmit({
     busyInputMode,
     activeQueueSessionKey,
     activeQueueSessionKeyRef,
@@ -1434,6 +1435,11 @@ export function ChatBar({
                     additions beside the "+" menu and before the controls.
                     All four render nothing until something contributes. */}
                   <ComposerTopSlot sessionId={sessionId} />
+                  <FailedSendNotice
+                    disabled={disabled || inputDisabled || busy || Boolean(queueEdit)}
+                    onRetry={retryFailedSend}
+                    reason={sendFailure}
+                  />
                   <RestoredDraftNotice
                     freshDraft={activeQueueSessionKey === null}
                     onUndone={clearDraft}

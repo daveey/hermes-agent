@@ -1,5 +1,6 @@
+import { JsonRpcGatewayError } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { act, cleanup, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { startTransition, Suspense, useLayoutEffect, useRef } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 
@@ -8,6 +9,7 @@ import { NEW_CHAT_ROUTE, routeSessionId, sessionRoute } from '@/app/routes'
 import { usePromptActions } from '@/app/session/hooks/use-prompt-actions'
 import { useSessionActions } from '@/app/session/hooks/use-session-actions'
 import { useSessionStateCache } from '@/app/session/hooks/use-session-state-cache'
+import { en } from '@/i18n/en'
 import {
   announceNewSessionDraftKey,
   clearSessionDraft,
@@ -30,8 +32,10 @@ import {
   setSessions,
   setYoloActive
 } from '@/store/session'
-import { _resetSessionOwnerHoldsForTests } from '@/store/session-states'
+import { $sessionStates, _resetSessionOwnerHoldsForTests } from '@/store/session-states'
+import { $shellChoice } from '@/store/shell-variant'
 
+import { FailedSendNotice } from '../failed-send-notice'
 import { composerPlainText } from '../rich-editor'
 import type { ChatBarProps } from '../types'
 
@@ -96,6 +100,8 @@ const busyRef = { current: false }
 const getRouteToken = () => `${route ? sessionRoute(route) : NEW_CHAT_ROUTE}::`
 
 interface HarnessProps {
+  directResume?: boolean
+  resumeStoredSession?: (id: string) => Promise<void>
   pendingScope?: string
   suspend?: Promise<void>
   onSubmit?: ChatBarProps['onSubmit']
@@ -109,7 +115,7 @@ function PendingNavigation({ suspend }: Pick<HarnessProps, 'suspend'>) {
   return null
 }
 
-function Harness({ pendingScope, suspend, onSubmit }: HarnessProps) {
+function Harness({ directResume, pendingScope, resumeStoredSession, suspend, onSubmit }: HarnessProps) {
   const active = useStore($activeSessionId)
   const selected = useStore($selectedStoredSessionId)
   const attachments = useStore(mainComposerScope.$attachments)
@@ -161,9 +167,11 @@ function Harness({ pendingScope, suspend, onSubmit }: HarnessProps) {
     openMemoryGraph: () => {},
     refreshSessions: async () => {},
     requestGateway: request,
-    resumeStoredSession: async () => {
-      throw new Error('unexpected resume')
-    },
+    resumeStoredSession:
+      resumeStoredSession ??
+      (async () => {
+        throw new Error('unexpected resume')
+      }),
     startFreshSessionDraft: () => {},
     sttEnabled: false
   })
@@ -190,7 +198,13 @@ function Harness({ pendingScope, suspend, onSubmit }: HarnessProps) {
     onCancel: () => {},
     onSteer: actions.redirectPrompt,
     onSteerHidden: actions.injectHiddenPrompt,
-    onSubmit: onSubmit ?? actions.submitText,
+    onSubmit:
+      onSubmit ??
+      ((text, options) =>
+        actions.submitText(text, {
+          ...options,
+          ...(directResume ? { storedSessionId: selected } : {})
+        })),
     queueCurrentDraft: () => false,
     queueEdit: null,
     queuedPrompts: [],
@@ -205,6 +219,7 @@ function Harness({ pendingScope, suspend, onSubmit }: HarnessProps) {
   return (
     <>
       <div contentEditable data-testid="editor" ref={draft.editorRef} />
+      <FailedSendNotice disabled={false} onRetry={submit.retryFailedSend} reason={submit.sendFailure} />
       <PendingNavigation suspend={suspend} />
     </>
   )
@@ -280,6 +295,8 @@ afterEach(() => {
   setBusy(false)
   setAwaitingResponse(false)
   setMessages([])
+  $shellChoice.set(null)
+  $sessionStates.set({})
 })
 
 it('keeps a late rejected B submit out of A’s draft and next ordinary Send (#66661)', async () => {
@@ -352,6 +369,7 @@ it('restores text and attachments by the loaded draft owner, not an uncommitted 
   const rendered = seed({ onSubmit })
   act(() => handles.submit.submitDraft())
   expect(onSubmit).toHaveBeenCalledWith(expect.stringContaining('draft B'), {
+    onSendFailure: expect.any(Function),
     submission_id: expect.any(String),
     attachments: [attachmentB],
     composerScope: 'stored-B'
@@ -390,6 +408,7 @@ it('restores text and attachments by the loaded draft owner, not an uncommitted 
   onSubmit.mockResolvedValueOnce(false)
   await act(async () => handles.submit.submitDraft())
   expect(onSubmit).toHaveBeenLastCalledWith(expect.stringContaining('draft B'), {
+    onSendFailure: expect.any(Function),
     submission_id: expect.any(String),
     attachments: [attachmentB],
     composerScope: 'stored-B'
@@ -545,7 +564,10 @@ it('a new identical message never adopts an unconfirmed send; the restored draft
   const admitted = new Set<string>()
   let loseAck = true
   vi.mocked(requestGatewayForProfile).mockImplementation(async (_profile, method, params) => {
-    if (method !== 'prompt.submit') { throw new Error(`unexpected ${method}`) }
+    if (method !== 'prompt.submit') {
+      throw new Error(`unexpected ${method}`)
+    }
+
     const id = String((params as Record<string, unknown>).submission_id)
     const replay = admitted.has(id)
     admitted.add(id)
@@ -557,7 +579,12 @@ it('a new identical message never adopts an unconfirmed send; the restored draft
 
     return { admission_id: id, status: replay ? 'terminal' : 'started' }
   })
-  const ids = () => vi.mocked(requestGatewayForProfile).mock.calls.map(([, , params]) => String((params as Record<string, unknown>).submission_id))
+
+  const ids = () =>
+    vi
+      .mocked(requestGatewayForProfile)
+      .mock.calls.map(([, , params]) => String((params as Record<string, unknown>).submission_id))
+
   stashSessionDraft('stored-B', 'continue', [])
   seed()
 
@@ -593,4 +620,129 @@ it('a new identical message never adopts an unconfirmed send; the restored draft
   await act(async () => handles.submit.submitDraft())
   await waitFor(() => expect(ids()).toHaveLength(4))
   expect(ids()[3]).toBe(ids()[2])
+})
+
+it.each([true, false])(
+  'inline prompt.submit failure restores once and Retry preserves identity and attachments (redesign=%s)',
+  async redesigned => {
+    $shellChoice.set(redesigned)
+    const reason = 'Gateway disconnected before acknowledgement'
+    vi.mocked(requestGatewayForProfile)
+      .mockRejectedValueOnce(new JsonRpcGatewayError(reason, { code: 4000 }))
+      .mockImplementation(async (_profile, _method, params) => ({
+        status: 'started',
+        submission_id: params?.submission_id
+      }))
+
+    const attachment = {
+      id: 'url-1',
+      occurrenceId: 'occ-1',
+      kind: 'url' as const,
+      label: 'Reference',
+      refText: 'https://example.com/notes'
+    }
+
+    stashSessionDraft('stored-B', 'read these notes', [attachment])
+    seed()
+
+    act(() => handles.submit.submitDraft())
+    expect((await screen.findByRole('alert')).textContent).toContain(reason)
+    expect(editorText()).toBe('read these notes')
+    expect(mainComposerScope.$attachments.get()).toHaveLength(1)
+    expect(handles.cache.sessionStateByRuntimeIdRef.current.get('rt-B')?.messages).toHaveLength(0)
+
+    const retry = screen.getByRole('button', { name: en.common.retry })
+    act(() => {
+      fireEvent.click(retry)
+      fireEvent.click(retry)
+    })
+    await waitFor(() => expect(requestGatewayForProfile).toHaveBeenCalledTimes(2))
+    const calls = vi.mocked(requestGatewayForProfile).mock.calls
+    expect(calls.map(([profile, method]) => [profile, method])).toEqual([
+      ['default', 'prompt.submit'],
+      ['default', 'prompt.submit']
+    ])
+    expect(calls[1][2]).toMatchObject({
+      session_id: 'rt-B',
+      text: calls[0][2]?.text,
+      submission_id: calls[0][2]?.submission_id
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
+    await waitFor(() => expect(editorText()).toBe(''))
+    expect(mainComposerScope.$attachments.get()).toHaveLength(0)
+    expect(
+      handles.cache.sessionStateByRuntimeIdRef.current.get('rt-B')?.messages.filter(m => m.role === 'user')
+    ).toHaveLength(1)
+  }
+)
+
+it.each(['routed', 'direct'] as const)(
+  'inline pre-submit %s resume failure retries the same conversation without creating one',
+  async phase => {
+    const reason = 'Could not resume this conversation'
+
+    const resumeStoredSession = vi.fn(async () => {
+      setActiveSessionId('rt-B')
+    })
+
+    if (phase === 'routed') {
+      resumeStoredSession.mockRejectedValueOnce(new Error(reason))
+    }
+
+    vi.mocked(requestGatewayForProfile).mockImplementation(async (_profile, method) => {
+      if (method === 'session.resume') {
+        return { session_id: 'rt-B' }
+      }
+
+      if (method === 'prompt.submit') {
+        return { status: 'started' }
+      }
+
+      throw new Error(`unexpected ${method}`)
+    })
+
+    if (phase === 'direct') {
+      vi.mocked(requestGatewayForProfile).mockRejectedValueOnce(new Error(reason))
+    }
+
+    stashSessionDraft('stored-B', 'continue our conversation', [])
+    seed({ directResume: phase === 'direct', resumeStoredSession })
+    act(() => setActiveSessionId(null))
+    act(() => handles.submit.submitDraft())
+
+    expect((await screen.findByRole('alert')).textContent).toContain(reason)
+    expect(editorText()).toBe('continue our conversation')
+    expect(vi.mocked(requestGatewayForProfile).mock.calls.some(([, method]) => method === 'prompt.submit')).toBe(false)
+    act(() => fireEvent.click(screen.getByRole('button', { name: en.common.retry })))
+    await waitFor(() =>
+      expect(vi.mocked(requestGatewayForProfile).mock.calls.some(([, method]) => method === 'prompt.submit')).toBe(true)
+    )
+    expect(
+      vi.mocked(requestGatewayForProfile).mock.calls.find(([, method]) => method === 'prompt.submit')?.[2]
+    ).toMatchObject({
+      session_id: 'rt-B',
+      text: 'continue our conversation'
+    })
+    expect(requestGatewayForAgent).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alert')).toBeNull()
+  }
+)
+
+it('Retry cannot send a stale failed draft after an edit or session switch', async () => {
+  vi.mocked(requestGatewayForProfile).mockRejectedValue(new JsonRpcGatewayError('Send rejected', { code: 4000 }))
+  stashSessionDraft('stored-B', 'retry these words', [])
+  stashSessionDraft('stored-A', 'A has its own draft', [])
+  seed()
+  act(() => handles.submit.submitDraft())
+  await screen.findByRole('alert')
+  const staleRetry = handles.submit.retryFailedSend
+  // DOM edits may precede the render that removes the notice.
+  handles.draft.editorRef.current!.textContent = 'new unsent words'
+  act(() => staleRetry())
+  expect(requestGatewayForProfile).toHaveBeenCalledTimes(1)
+  act(() => navigate('A'))
+  expect(screen.queryByRole('alert')).toBeNull()
+  act(() => staleRetry())
+  expect(requestGatewayForProfile).toHaveBeenCalledTimes(1)
+  expect(editorText()).toBe('A has its own draft')
 })
