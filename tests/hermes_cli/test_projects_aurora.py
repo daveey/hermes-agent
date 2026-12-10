@@ -54,9 +54,9 @@ def test_explicit_disposable_database_refuses_retired_storage(home, tmp_path, mo
     assert not path.exists()
 
 
-def test_explicit_primary_false_refuses_retired_storage(home, monkeypatch):
+def test_explicit_projects_false_refuses_retired_storage(home, monkeypatch):
     (home / "aurora-cp.env").write_text("HERMES_AURORA_PRIMARY=1\n")
-    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    monkeypatch.setenv("HERMES_AURORA_PROJECTS", "0")
     with pytest.raises(StoreUnavailable, match="retired"):
         projects_db.connect()
     assert not (home / "projects.db").exists()

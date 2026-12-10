@@ -26,15 +26,13 @@ def open_primary(path: Path):
     profile = home.name if home != root else "default"
     # Root defaults are inherited by named profiles, then profile files and process env win.
     sources = [
-        aurora_env.read_dotenv_file(base / filename, allow_empty=True)
+        aurora_env.load_profile_aurora_env(base, filename, allow_empty=True)
         for base in dict.fromkeys((root, home))
         for filename in (".env", "aurora-cp.env")
     ]
     sources.append(dict(os.environ))
     sources.reverse()
-    primary = next((source["HERMES_AURORA_PRIMARY"] for source in sources
-                    if "HERMES_AURORA_PRIMARY" in source), "")
-    if primary.strip().lower() not in aurora_env.TRUTHY:
+    if not aurora_env.retired_store_enabled("HERMES_AURORA_PROJECTS", sources):
         return None
 
     url = aurora_env.resolve_cp_url(sources=sources, keys=aurora_env.AURORA_URL_ENV_KEYS, default=aurora_env.DEFAULT_CP_URL)

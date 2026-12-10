@@ -107,7 +107,7 @@ def test_dotenv_primary_syntax_is_not_sqlite_fallback(tmp_path, monkeypatch, dec
     # Parsing must not install file values in the multiplexed process environment.
     assert "HERMES_AURORA_PRIMARY" not in os.environ
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
-    assert primary_config(tmp_path) is None
+    assert primary_config(tmp_path) is not None
 
 
 def test_config_files_and_scope_bind_active_home(tmp_path, monkeypatch):
@@ -126,7 +126,7 @@ def test_config_files_and_scope_bind_active_home(tmp_path, monkeypatch):
     assert primary_config(a).scope == first.scope
     assert primary_config(b).scope != first.scope
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
-    assert primary_config(a) is None
+    assert primary_config(a) is not None
 
 
 def test_connection_transactions_and_no_replay(monkeypatch):
@@ -282,12 +282,12 @@ def test_activation_receipt_cannot_be_copied_to_another_home(tmp_path):
 
 
 
-def test_process_primary_false_still_overrides_valid_activation(monkeypatch):
+def test_process_primary_false_preserves_retired_store_activation(monkeypatch):
     from cron.storage.config import live_primary_config
     home = get_hermes_home()
     assert live_primary_config(home) is not None
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
-    assert live_primary_config(home) is None
+    assert live_primary_config(home) is not None
 
 
 def test_unreadable_activation_receipt_does_not_reopen_sqlite():
@@ -355,7 +355,7 @@ def test_same_source_token_alias_order_is_preserved(tmp_path, monkeypatch):
         "HERMES_CONTROL_PLANE_TOKEN=legacy\n")
     assert primary_config(tmp_path).token == "canonical"
 
-@pytest.mark.parametrize("selection", [None, "0"])
+@pytest.mark.parametrize("selection", ["0", "false"])
 @pytest.mark.parametrize("store,filename", [
     (executions, "executions.db"), (incidents, "executions.db"),
     (notepad, "notepad.db"), (delivery_queue, "deliveries.db"),
@@ -365,10 +365,7 @@ def test_unselected_cron_refuses_even_with_retained_source(selection, store, fil
     path = home / "cron" / filename
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"retained legacy source")
-    if selection is None:
-        monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
-    else:
-        monkeypatch.setenv("HERMES_AURORA_PRIMARY", selection)
+    monkeypatch.setenv("HERMES_AURORA_CRON", selection)
 
     def forbidden(*args, **kwargs):
         pytest.fail("runtime cron attempted to open the retired local engine")

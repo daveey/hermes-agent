@@ -19,10 +19,10 @@ class PrimaryConfig:
     scope: str
 
 
-def primary_config(home: Path) -> PrimaryConfig | None:
+def primary_config(home: Path, *, store_flag: str = "HERMES_AURORA_CRON") -> PrimaryConfig | None:
     """Process > home .env > home CP file > default-root CP file for named profiles.
 
-    PRIMARY=0 disables selection at any higher-precedence source.
+    The subsystem opt-out is independent of the session PRIMARY switch.
 
     The scope hashes hostname + canonical home path, not the launch profile or PID. Moving a home
     or renaming a host requires an explicit data migration; restarts and profile multiplexing do not.
@@ -32,25 +32,19 @@ def primary_config(home: Path) -> PrimaryConfig | None:
 
     root = get_default_hermes_root().expanduser().resolve()
     # Only direct named profiles inherit CP credentials, never arbitrary descendant homes.
-    root_file = (aurora_env.read_dotenv_file(root / "aurora-cp.env", allow_empty=True)
+    root_file = (aurora_env.load_profile_aurora_env(root, allow_empty=True)
                  if home.is_dir() and home.parent == root / "profiles" else {})
-    aurora_file = aurora_env.read_dotenv_file(home / "aurora-cp.env", allow_empty=True)
-    home_file = aurora_env.read_dotenv_file(home / ".env", allow_empty=True)
-    values = root_file | aurora_file | home_file | dict(os.environ)
-    selected = values.get("HERMES_AURORA_PRIMARY", "").strip().lower() in aurora_env.TRUTHY
-    if "HERMES_AURORA_CRON" in values:
-        declaration = values["HERMES_AURORA_CRON"].strip().lower()
-        if declaration not in aurora_env.TRUTHY | {"0", "false", "no", "off"}:
-            raise StoreUnavailable("invalid HERMES_AURORA_CRON declaration")
-        selected = declaration in aurora_env.TRUTHY
-    if not selected:
-        return None
+    aurora_file = aurora_env.load_profile_aurora_env(home, allow_empty=True)
+    home_file = aurora_env.load_profile_aurora_env(home, ".env", allow_empty=True)
     # Resolve aliases within each source before considering a lower-precedence source.
     sources = (os.environ, home_file, aurora_file, root_file)
+    if not aurora_env.retired_store_enabled(store_flag, sources):
+        return None
     token = aurora_env.resolve_cp_token(sources=sources, keys=aurora_env.PRIMARY_TOKEN_ENV_KEYS) or ""
     identity = socket.gethostname() + "\0" + str(home)
     scope = "home-" + hashlib.sha256(identity.encode()).hexdigest()
-    url = values.get("HERMES_AURORA_CP_URL", "").strip() or aurora_env.DEFAULT_CP_URL
+    url = aurora_env.resolve_cp_url(sources=sources, keys=aurora_env.AURORA_URL_ENV_KEYS,
+                                    default=aurora_env.DEFAULT_CP_URL)
     return PrimaryConfig(url.rstrip("/"), token, scope)
 
 

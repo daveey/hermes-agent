@@ -11,9 +11,14 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from cron.storage.config import primary_config
+from cron.storage.config import primary_config as _primary_config
 from cron.storage.connection import Connection as ScopedConnection, Cursor
 from hermes_constants import get_hermes_home
+
+
+def primary_config(home: Path):
+    """Metrics selection is independent of cron's explicit opt-out."""
+    return _primary_config(home, store_flag="HERMES_AURORA_SHARED_METRICS")
 
 
 def receipt_path(home: Path) -> Path:

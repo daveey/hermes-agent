@@ -18,7 +18,8 @@ def homes(tmp_path, monkeypatch):
     profile = root / "profiles" / "alpha"
     profile.mkdir(parents=True)
     monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
-    for key in ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_CP_URL", "HERMES_AURORA_CP_TOKEN",
+    for key in ("HERMES_AURORA_PRIMARY", "HERMES_AURORA_CRON", "HERMES_AURORA_CP_URL",
+                "HERMES_CONTROL_PLANE_URL", "HERMES_AURORA_CP_TOKEN",
                 "HERMES_CP_API_TOKEN", "HERMES_CONTROL_PLANE_TOKEN"):
         monkeypatch.delenv(key, raising=False)
     (root / "aurora-cp.env").write_text(
@@ -66,11 +67,11 @@ def test_profile_override_precedence(homes, monkeypatch, source, token_key):
 
 def test_explicit_disable_overrides_root(homes, monkeypatch):
     root, profile = homes
-    (profile / ".env").write_text("HERMES_AURORA_PRIMARY=0\n")
+    (profile / ".env").write_text("HERMES_AURORA_CRON=0\n")
     assert primary_config(profile) is None
     assert primary_config(root) is not None
     (profile / ".env").unlink()
-    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    monkeypatch.setenv("HERMES_AURORA_CRON", "0")
     assert primary_config(profile) is None
     assert live_primary_config(profile) is None
     assert primary_config(root) is None

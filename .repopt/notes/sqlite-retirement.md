@@ -4,6 +4,13 @@ Required invariant: production acquires no SQLite engine, including external
 file conveniences; retained API request identities never become duplicate work.
 Only explicit unit or offline migration paths may carry an engine.
 
+Retired cron, projects and shared-metrics stores select Aurora from a configured
+CP URL without PRIMARY/SESSIONS opt-in. Explicit subsystem false declarations
+still opt out; missing credentials/receipts and pytest live-Aurora guards remain
+refusals, not SQLite fallbacks. PRIMARY/SESSIONS retain the separate session
+backend boundary. Watcher and migration fixtures must use subsystem opt-outs
+instead of assuming PRIMARY=0 disables these stores.
+
 Retire external SQLite conveniences explicitly rather than hiding runtime
 imports behind an allowlist or a migration-named runtime module. Keep old
 contract oracles opt-in and test production refusal independently.

@@ -145,7 +145,7 @@ def test_failed_home_keeps_last_good_and_cache_prunes_unwatched_homes(project_wa
     assert set(server._project_home_signals) == {str(root)}
 
 
-def test_failed_aurora_home_does_not_block_sqlite_home(project_watch, monkeypatch):
+def test_url_selected_home_ignores_shadow_and_survives_failed_peer(project_watch, monkeypatch):
     root, coder, state, events = project_watch
     monkeypatch.delenv("HERMES_AURORA_PRIMARY")
     with (coder / "aurora-cp.env").open("a") as env:
@@ -154,8 +154,11 @@ def test_failed_aurora_home_does_not_block_sqlite_home(project_watch, monkeypatc
     server._broadcast_watched_changes(now=0)
     (root / "projects.db").write_text("local project write")
     server._broadcast_watched_changes(now=2)
+    assert events == []
+    state["default"] = 1
+    server._broadcast_watched_changes(now=4)
     assert events == [("projects.changed", {})]
-    assert state["requests"] == ["coder", "coder"]
+    assert state["requests"] == ["default", "coder"] * 3
 
 
 def test_missing_primary_token_never_uses_sqlite_shadow(project_watch):

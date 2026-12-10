@@ -321,9 +321,9 @@ def test_apply_requires_quiet_source(stores):
         migration.migrate(home, apply=True, connection_factory=lambda _: sqlite3.connect(remote))
 
 
-def test_primary_disabled_refuses_import(stores, monkeypatch):
+def test_cron_disabled_refuses_import(stores, monkeypatch):
     home, remote = stores
-    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "0")
+    monkeypatch.setenv("HERMES_AURORA_CRON", "0")
     with pytest.raises(RuntimeError, match="not selected"):
         migration.migrate(home, connection_factory=lambda _: sqlite3.connect(remote))
 

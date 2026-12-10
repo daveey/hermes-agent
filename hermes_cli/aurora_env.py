@@ -128,11 +128,31 @@ def read_env_file(path: Path) -> dict[str, str]:
     return parsed
 
 
-def load_profile_aurora_env(home: Path, filename: str = "aurora-cp.env") -> dict[str, str]:
+def load_profile_aurora_env(home: Path, filename: str = "aurora-cp.env", *, allow_empty: bool = False) -> dict[str, str]:
     """Read ``<home>/<filename>`` for a bound profile, guarding real ``~/.hermes`` under pytest."""
     if not _pytest_guard.allow_profile_env_file(home, filename):
         return {}
-    return read_dotenv_file(home / filename)
+    return read_dotenv_file(home / filename, allow_empty=allow_empty)
+
+
+def retired_store_enabled(flag: str, sources: Sequence[Mapping[str, str]]) -> bool:
+    """Select retired stores without widening the session PRIMARY boundary.
+
+    A subsystem declaration overrides URL activation. Legacy PRIMARY=1 remains
+    supported, but PRIMARY=0 only opts out of the session backend. Selection is
+    configuration-only; the transport still enforces the pytest live-CP guard.
+    """
+    for source in sources:
+        if flag in source:
+            declaration = source[flag].strip().lower()
+            if declaration not in TRUTHY | FALSY:
+                from persistence.core.errors import StoreUnavailable
+
+                raise StoreUnavailable(f"invalid {flag} declaration")
+            return declaration in TRUTHY
+    return bool(resolve_cp_url(sources=sources, keys=AURORA_URL_ENV_KEYS)) or (
+        first_nonempty(("HERMES_AURORA_PRIMARY",), *sources).lower() in TRUTHY
+    )
 
 
 def is_aurora_kanban_home(home: Path) -> bool:
