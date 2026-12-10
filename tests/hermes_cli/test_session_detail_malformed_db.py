@@ -29,7 +29,7 @@ class _Store:
 
     def __init__(self, resolve_id):
         self.closed = False
-        self.sessions = SimpleNamespace(resolve_id=resolve_id)
+        self.sessions = SimpleNamespace(resolve_id=resolve_id, get=lambda sid: resolve_id(sid))
 
     def close(self):
         self.closed = True

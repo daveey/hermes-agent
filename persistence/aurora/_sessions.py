@@ -695,6 +695,32 @@ class AuroraSessions(UnsupportedRepository):
             return None
         return rec.last_activity_at if rec.last_activity_at is not None else rec.started_at
 
+    def list_sessions_with_count(
+        self,
+        query: SessionQuery,
+        count_query: SessionCountQuery,
+        window: SessionWindow = SessionWindow(limit=20),
+        *,
+        compact_rows: bool = False,
+    ) -> tuple[tuple[SessionListEntry, ...], int]:
+        """Compute a display page and total from one request-local catalogue.
+
+        Keep the count query explicit: display totals intentionally need not
+        match the page's hidden/search/pinned filters or pagination. The
+        observation is never retained on this repository or shared with another
+        call. Selected records still pass the usual bounded-source validation.
+        """
+        if self._ctx.coordination_owner is not None:
+            from .coordination_cp.catalog_listing import CatalogListing
+
+            listing = CatalogListing(self._ctx)
+            entries = listing.list(query, window, compact_rows)
+            return entries, listing.counts.count(count_query)
+        return (
+            self.list_sessions(query, window, compact_rows=compact_rows),
+            self.count_sessions(count_query),
+        )
+
     def count_sessions(self, query: SessionCountQuery = SessionCountQuery()) -> int:
         if self._ctx.coordination_owner is not None:
             from .coordination_cp.catalog_listing import CatalogListing

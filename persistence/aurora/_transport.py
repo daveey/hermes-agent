@@ -211,7 +211,9 @@ class AuroraTransport:
                     return None
                 if delay is not None and self._is_retryable_get_error(exc):
                     logger.warning("Aurora %s %s transient failure (%s); retrying in %.2fs", method, path, exc, delay)
-                    time.sleep(delay)
+                    from persistence.core.read_budget import retry_sleep
+
+                    retry_sleep(delay)
                     continue
                 raise self._translate(exc, status, entity, entity_id) from exc
         if not isinstance(out, dict):

@@ -513,6 +513,22 @@ def _session_rows(store, *, limit: int, offset: int = 0, order_by_last_active: b
     return [entry.as_list_row() for entry in entries]
 
 
+def _session_page(store, *, limit, offset, order_by_last_active, compact_rows, **filters):
+    """Share Aurora's request-local catalogue observation, retaining other providers."""
+    from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
+
+    count_query = SessionCountQuery(**_listing_filters(**filters), exclude_children=True)
+    combined = getattr(store.sessions, "list_sessions_with_count", None)
+    if combined is None:
+        rows = _session_rows(store, limit=limit, offset=offset, order_by_last_active=order_by_last_active,
+                             compact_rows=compact_rows, include_pinned=True, **filters)
+        return rows, store.sessions.count_sessions(count_query)
+    query = SessionQuery(**_listing_filters(**filters), include_pinned=True,
+                         order=SessionOrder.LAST_ACTIVE if order_by_last_active else SessionOrder.STARTED_AT)
+    entries, total = combined(query, count_query, SessionWindow(limit=limit, offset=offset), compact_rows=compact_rows)
+    return [entry.as_list_row() for entry in entries], total
+
+
 # In-process throttle for the opportunistic auto-archive trigger, keyed by
 # profile: bounds the config.yaml read to once per window; the sweep itself is
 # throttled far more coarsely by state_meta (sessions.min_interval_hours).

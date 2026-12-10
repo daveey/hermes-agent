@@ -20,6 +20,7 @@ from fastapi.responses import StreamingResponse
 
 from hermes_cli.session_listing import stamp_automated, subagent_listing_scope
 from hermes_cli.swr_cache import SWRCache
+from hermes_cli.web_routers.browse_response import conditional_browse
 from hermes_cli.web_deps import LateState, late
 from hermes_constants import get_hermes_home
 from hermes_cli.web_routers.session_notices import router as notices_router
@@ -202,6 +203,18 @@ def _with_db(profile: Optional[str], fn: Callable, *, read_only: bool):
     return _with_session_maintenance(profile, run)
 
 
+def _browse_read(fn, *args, **kwargs):
+    """Carry one budget across assembly, readiness, hydration and transport retries."""
+    from persistence.core.read_budget import read_budget
+    from persistence.core.errors import StoreUnavailable
+
+    try:
+        with read_budget():
+            return fn(*args, **kwargs)
+    except StoreUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Session store read timed out or is unavailable; retry") from exc
+
+
 def _serving_profile(profile: Optional[str]) -> str:
     """The profile name rows are stamped with: the requested one, else the
     serving process's own — so default-profile rows never circulate unowned."""
@@ -235,23 +248,23 @@ def get_sessions(
     limit: int = Query(20, ge=0, le=100), offset: int = Query(0, ge=0), min_messages: int = 0,
     archived: str = "exclude", order: str = "created", source: str | None = None, sources: str | None = None,
     exclude_sources: str | None = None, cwd_prefix: str | None = None, full: bool = False,
-    profile: Optional[str] = None):
+    profile: Optional[str] = None, request: Request = None):
     """List sessions; opt-in startup snapshots use the same scoped read as cold requests."""
     params = dict(limit=limit, offset=offset, min_messages=min_messages, archived=archived,
                   order=order, source=source, sources=sources, exclude_sources=exclude_sources,
                   cwd_prefix=cwd_prefix, full=full, profile=profile)
-    compute = lambda: _compute_sessions(
+    compute = lambda: _browse_read(_compute_sessions,
         limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
         source=source, sources=sources, exclude_sources=exclude_sources, cwd_prefix=cwd_prefix,
         full=full, profile=profile)
     if full or not getattr(_app.state, "warm_sidebar", False):
-        return compute()
+        return conditional_browse(compute(), request)
     key = (str(get_hermes_home()), *params.values())
     result = _SESSION_LIST_SWR_CACHE.get_or_compute(key, compute)
     now = time.time()
     for row in result["sessions"]:
         row["is_active"] = _is_active(row, now)
-    return result
+    return conditional_browse(result, request)
 
 
 def _compute_sessions(
@@ -284,7 +297,9 @@ def _compute_sessions(
                 exclude_sources=exclude_list or None, cwd_prefix=(cwd_prefix or None),
                 min_message_count=min_message_count, include_archived=include_archived,
                 archived_only=archived_only, include_subagents=include_subagents)
-            sessions = _session_rows(
+            from hermes_cli.web_server_sessions import _session_page
+
+            sessions, total = _session_page(
                 store,
                 limit=limit,
                 offset=offset,
@@ -292,9 +307,7 @@ def _compute_sessions(
                 # Skip the system_prompt blob inside SQLite too (pairs with
                 # _strip_session_list_rows below).
                 compact_rows=not full,
-                include_pinned=True,
                 **scope)
-            total = store.sessions.count_sessions(SessionCountQuery(**_listing_filters(**scope), exclude_children=True))
             now = time.time()
             row_profile = profile_name or _cron_default_profile()
             for s in sessions:
@@ -673,10 +686,17 @@ async def get_session_stats(profile: Optional[str] = None):
 
 
 @manage_router.get("/api/sessions/{session_id}")
-async def get_session_detail(session_id: str, profile: Optional[str] = None):
+async def get_session_detail(session_id: str, profile: Optional[str] = None, request: Request = None):
     def _detail(store):
-        sid = _resolve_session_id(store, session_id)
-        record = store.sessions.get(sid) if sid else None
+        # Exact IDs are the common path; resolving a prefix scans the full catalogue.
+        try:
+            record = store.sessions.get(session_id)
+        except (CorruptStoreError, StoreReplaced) as exc:
+            raise corrupt_store_status(_session_db_path_for_profile(profile), exc) from exc
+        sid = session_id
+        if record is None:
+            sid = _resolve_session_id(store, session_id)
+            record = store.sessions.get(sid) if sid else None
         if record is None:
             raise HTTPException(status_code=404, detail=_NOT_FOUND)
         session = record.as_session_row()
@@ -696,7 +716,8 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
             session["scheduler_owned"] = owned
         return session
 
-    return await asyncio.to_thread(_with_db, profile, _detail, read_only=True)
+    result = await asyncio.to_thread(_browse_read, _with_db, profile, _detail, read_only=True)
+    return conditional_browse(result, request)
 
 
 @manage_router.get("/api/sessions/{session_id}/mutation-snapshot")
@@ -946,7 +967,7 @@ def _timeline_session_id(store, session_id: str, owner: str) -> str:
     if not owned(session_id):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     sid = store.lineage.resolve_resume_target(session_id)
-    if not owned(sid):
+    if sid != session_id and not owned(sid):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     return sid
 
@@ -955,6 +976,7 @@ def _timeline_session_id(store, session_id: str, owner: str) -> str:
 async def get_session_timeline(
     session_id: str, profile: Optional[str] = None,
     limit: int = Query(500, ge=1, le=500), after_row_id: int = Query(0, ge=0),
+    request: Request = None,
 ):
     """Prompt metadata only, including compacted display history (never rewind rows).
 
@@ -973,7 +995,8 @@ async def get_session_timeline(
                                "returned": timeline.returned, "total": timeline.total,
                                "has_more": timeline.has_more, "next_cursor": timeline.next_cursor}}
 
-    return await asyncio.to_thread(_with_db, profile, _read, read_only=True)
+    result = await asyncio.to_thread(_browse_read, _with_db, profile, _read, read_only=True)
+    return conditional_browse(result, request)
 
 
 @manage_router.get("/api/sessions/{session_id}/messages/around")
