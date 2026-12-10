@@ -25,9 +25,11 @@ import { loadNativeTokenSet, type NativeTokenStoreIo, persistNativeTokenSet } fr
 
 const GATEWAY = 'https://gw.example.com'
 
+// Persistence only requires distinct nonempty values, not credential-shaped strings.
+// Keep these literal fixtures visibly synthetic; full-image scanning has no test exemptions.
 const TOKENS: NativeTokenSet = {
-  accessToken: 'AT-live-abc123',
-  refreshToken: 'RT-live-xyz789',
+  accessToken: 'test-access',
+  refreshToken: 'test-refresh',
   expiresAt: 1_893_456_000,
   provider: 'nous',
   userId: 'u-42'
@@ -102,8 +104,8 @@ test('a fresh load restores both tokens and preserves expiry, provider and user'
 
   const loaded = loadNativeTokenSet(GATEWAY, createFakeDisk(first.fileText()).io)!
 
-  assert.equal(loaded.accessToken, 'AT-live-abc123')
-  assert.equal(loaded.refreshToken, 'RT-live-xyz789')
+  assert.equal(loaded.accessToken, 'test-access')
+  assert.equal(loaded.refreshToken, 'test-refresh')
   // Still a number after the JSON round trip, not "1893456000".
   assert.equal(loaded.expiresAt, 1_893_456_000)
   assert.equal(typeof loaded.expiresAt, 'number')
@@ -166,7 +168,7 @@ test('persisting one gateway leaves other gateways intact', () => {
 
   const restarted = createFakeDisk(disk.fileText())
 
-  assert.equal(loadNativeTokenSet(GATEWAY, restarted.io)!.accessToken, 'AT-live-abc123')
+  assert.equal(loadNativeTokenSet(GATEWAY, restarted.io)!.accessToken, 'test-access')
   assert.equal(loadNativeTokenSet(other, restarted.io)!.accessToken, 'AT-other')
 })
 
