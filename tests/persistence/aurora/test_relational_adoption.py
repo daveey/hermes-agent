@@ -133,6 +133,7 @@ def test_adopted_root_enqueues_claims_and_reads_only_the_physical_fifo(monkeypat
     ctx = SimpleNamespace(transport=transport, coordination_owner=OWNER, relational_receipts=True,
         read_only=False, require_writable=Mock(), profile='default', runtime_fields=lambda: {'physical_owner': OWNER.wire()})
     monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed if sid == ROOT else None)
+    monkeypatch.setattr(_runtime_physical, 'admissions', lambda ctx, **kwargs: [])
     admit(ctx, epoch=7, principal_id='owner', session_id=ROOT, request_id='input', payload={},
           intent='queue', gate=None, replaces=None, supersedes=None, hosted=None, fold=None, api_target=None)
     assert transport.request.call_args.args == ('POST', '/v1/sessions/child/admissions')
@@ -211,3 +212,33 @@ def test_qualified_closed_child_preserves_lifecycle_without_adoption():
     assert record.session_id == 'child'
     assert record.ended_at is not None
     assert record.end_reason == 'completed'
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_completed_request_before_adoption_keeps_original_fifo_on_retry(monkeypatch, changed):
+    from persistence.aurora._admission_physical import admit
+    from persistence.aurora._admissions import AuroraAdmissions
+    from persistence.aurora import _runtime_physical
+    _, cut, transport, _, _ = setup()
+    transport.reset_mock()
+    ctx = SimpleNamespace(transport=transport, coordination_owner=OWNER, relational_receipts=True,
+        read_only=False, require_writable=Mock())
+    original = dict(admission_id='admitted', session_id=ROOT, principal_id='owner', request_id='input',
+        status='terminal', outcome='completed', payload={'text': 'original'}, intent='queue', seq=1)
+    monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed)
+    read = Mock(return_value=[original])
+    monkeypatch.setattr(_runtime_physical, 'admissions', read)
+    monkeypatch.setattr(_runtime_physical, 'observation', lambda ctx: {'epoch': 7})
+    kwargs = dict(epoch=7, principal_id='owner', session_id=ROOT, request_id='input',
+        payload={'text': 'changed' if changed else 'original'}, intent='queue', gate=None,
+        replaces=None, supersedes=None, hosted=None, fold=None, api_target=None)
+    if changed:
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            admit(ctx, **kwargs)
+    else:
+        assert admit(ctx, **kwargs) == {'admission': original, 'replayed': True}
+        found = AuroraAdmissions(ctx).find(principal_id='owner', session_id=ROOT, request_id='input')
+        assert found.admission_id == 'admitted'
+        assert found.target_session_id == ROOT
+    transport.request.assert_not_called()
+    assert read.call_args.kwargs == {'request_id': 'input', 'principal_id': 'owner'}

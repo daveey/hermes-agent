@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 from ...authority.bindings import SessionBinding, local_session_id
 from ...authority.receipt_codec import binding_record
@@ -50,6 +51,15 @@ class AdoptionCut:
                 raise bad()
             for index, row in enumerate(rows):
                 meta = row['metadata']
+                started = datetime.fromisoformat(row['started_at'])
+                ended = row['ended_at']
+                reason = meta.get('end_reason')
+                if (started.utcoffset() is None
+                        or reason is not None and type(reason) is not str
+                        or ended is None and reason is not None):
+                    raise bad()
+                if ended is not None and datetime.fromisoformat(ended).utcoffset() is None:
+                    raise bad()
                 if (row['coordination_install_id'] != owner.install_id
                         or row['coordination_profile_home'] != owner.profile_home
                         or 'original_compression_cells' in row

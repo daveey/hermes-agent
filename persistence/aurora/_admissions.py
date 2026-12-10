@@ -790,6 +790,12 @@ class AuroraAdmissions(UnsupportedRepository):
     # ── reads ──
 
     def find(self, *, principal_id: str, session_id: str, request_id: str) -> AdmissionRecord | None:
+        if self._ctx.coordination_owner is not None and self._ctx.relational_receipts:
+            from ._admission_physical import prior_admission, receipt_target
+            _, raw = receipt_target(self._ctx, session_id)
+            prior = prior_admission(self._ctx, raw, principal_id=principal_id, request_id=request_id)
+            if prior is not None:
+                return admission_record(prior)
         for row in self.list(session_id=session_id, pending_only=False):
             if row.principal_id == principal_id and row.request_id == request_id:
                 return row

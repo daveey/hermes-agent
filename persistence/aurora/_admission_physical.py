@@ -37,6 +37,21 @@ def receipt_target(ctx, session_id, raw=None):
     return saved.current_target, raw
 
 
+def prior_admission(ctx, raw, *, principal_id, request_id):
+    """Find an immutable request identity on older FIFOs, never replay it anew."""
+    if raw is None:
+        return None
+    from ._runtime_physical import admissions
+    saved = binding_record(json.loads(raw))
+    if len(saved.lineage) == 1:
+        return None
+    rows = admissions(ctx, request_id=request_id, principal_id=principal_id)
+    found = [row for row in rows if (row.get('target_session_id') or row.get('session_id')) in saved.lineage[:-1]]
+    if len(found) > 1:
+        raise AuthorityRefusal('admission_conflict')
+    return found[0] if found else None
+
+
 def admit(ctx, *, epoch, principal_id, session_id, request_id, payload, intent,
           gate, replaces, supersedes, hosted, fold, api_target) -> dict[str, Any]:
     client = CoordinationClient(ctx.transport, ctx.coordination_owner)
@@ -45,6 +60,19 @@ def admit(ctx, *, epoch, principal_id, session_id, request_id, payload, intent,
         ctx.require_writable()
         fields: dict[str, Any] = {}
         target, raw = receipt_target(ctx, session_id)
+        prior = prior_admission(ctx, raw, principal_id=principal_id, request_id=request_id)
+        if prior is not None:
+            from ._runtime_physical import observation
+            from ._codec import admission_record
+            from ..authority.vocabulary import ADMITTED_REQUEST_CONFLICT, retry_input
+            if observation(ctx)['epoch'] != epoch:
+                raise AuthorityRefusal('stale_epoch')
+            record = admission_record(prior)
+            if retry_input(record.payload) != retry_input(payload) or record.intent != intent:
+                raise AuthorityRefusal('admission_conflict', **ADMITTED_REQUEST_CONFLICT)
+            if record.status != 'terminal':
+                raise AuthorityRefusal('storage_unavailable')
+            return {'admission': prior, 'replayed': True}
         if raw is not None:
             fields['relational_receipt'] = raw
         if hosted is not None:

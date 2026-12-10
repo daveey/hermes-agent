@@ -914,7 +914,12 @@ class SessionAuthority:
         # the synchronous read was caught in watchdog stacks stalling every session (#145022).
         store = authority_persistence(self, ref.session_id)
         row = admission_row(await asyncio.to_thread(store.admissions.get, admission_id=admission_id))
-        if row is None or row['target_session_id'] != self.physical_target(ref):
+        live = self.sessions.get(ref.session_id)
+        targets = (ref.session_id,)
+        if live is not None and live.relational_receipt is not None:
+            from persistence.authority.receipt_codec import binding_record
+            targets = binding_record(json.loads(live.relational_receipt)).lineage
+        if row is None or row['target_session_id'] not in targets:
             raise AuthorityRefusal('not_found')
         from gateway.owner_identity import same_owner
         if not same_owner(row['principal_id'], actor.subject) and 'session:control' not in actor.capabilities:
