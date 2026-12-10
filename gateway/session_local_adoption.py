@@ -63,8 +63,17 @@ def _adopt(authority, sid, receipt):
 async def adopt_before_restore(authority, sid, *, tracked=True):
     """Commit *sid*'s due catch-up in a worker, so the restore that follows only reads.
 
-    ``tracked=False``: an authority still being built, not yet published for retirement to join."""
-    receipt = await asyncio.to_thread(_due, authority, sid)
+    ``tracked=False``: an authority still being built, not yet published for retirement to join.
+
+    A refused due check (no relational receipt, unknown execution) commits nothing and returns
+    False: the restore that follows judges the receipt itself and answers with a typed refusal.
+    Raising here instead crashed the first ``session.*`` RPC on any un-restored session (archive,
+    rename) with an untyped ``request_failed``."""
+    try:
+        receipt = await asyncio.to_thread(_due, authority, sid)
+    except AuthorityRefusal as exc:
+        logger.info('Local session %s: compression prepass refused (%s); restore judges it', sid, exc.reason)
+        return False
     return await _commit_due(authority, sid, receipt, tracked=tracked)
 
 

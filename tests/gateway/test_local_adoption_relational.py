@@ -47,6 +47,16 @@ def test_prepass_preserves_nonrelational_compression_and_relational_refusals(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['storage_unavailable', 'unknown_execution'])
+async def test_restore_prepass_refusal_commits_nothing_and_never_raises(monkeypatch, reason):
+    """A first session.* RPC (archive) on an un-restored session must reach its handler: the
+    prepass refusal used to escape dispatch as an untyped request_failed."""
+    monkeypatch.setattr(recovery, '_relational_preparation', Mock(side_effect=AuthorityRefusal(reason)))
+    monkeypatch.setattr(adoption, '_adopt', Mock(side_effect=AssertionError('compression write')))
+    assert await adoption.adopt_before_restore(SimpleNamespace(), 'root', tracked=False) is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('damage', [None, 'route', 'unknown'])
 async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
     import json
