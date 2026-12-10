@@ -144,7 +144,14 @@ def _owner_ref(authority, ref, params):
     if params.get('operation') not in _OWNER_AUTHORIZED:
         return ref
     from gateway.session_contract import SessionRef
-    owner = authority_persistence(authority).bindings.lineage_owner(ref.session_id)
+    bindings = authority_persistence(authority).bindings
+    if callable(getattr(bindings, 'relational_local_receipt', None)):
+        # Typed relational rows may predate creation receipts. The optional
+        # owner observation preserves absence without weakening restore policy.
+        owner, _ = bindings.handoff_head(ref.session_id)
+        owner = owner or ref.session_id
+    else:
+        owner = bindings.lineage_owner(ref.session_id)
     if owner == ref.session_id and params.get('operation') == 'delete':
         from gateway.session_route_recovery import messaging_owner_ref
         return messaging_owner_ref(authority, ref)
