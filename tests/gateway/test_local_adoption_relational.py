@@ -1,0 +1,113 @@
+"""Compression preparation honors the relational receipt's qualified read path."""
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from gateway import session_local_adoption as adoption
+from gateway import session_local_recovery as recovery
+from persistence.core.errors import AuthorityRefusal
+
+
+@pytest.mark.asyncio
+async def test_relational_prepass_uses_prepared_receipt_without_exact_rehydration(monkeypatch):
+    authority = SimpleNamespace()
+    prepared = ({'_relational_receipt': 'retained'}, None, None, None, None)
+    prepare = Mock(return_value=prepared)
+    monkeypatch.setattr(recovery, '_relational_preparation', prepare)
+    monkeypatch.setattr(recovery, 'owned_receipt', Mock(side_effect=AssertionError('exact hydration')))
+    monkeypatch.setattr(adoption, '_adopt', Mock(side_effect=AssertionError('compression write')))
+    assert await adoption.adopt_before_restore(authority, 'root', tracked=False) is True
+    prepare.assert_called_once_with(authority, 'root')
+
+
+def test_prepass_preserves_nonrelational_compression_and_relational_refusals(monkeypatch):
+    from gateway import session_persistence
+
+    authority = SimpleNamespace()
+    receipt = dict(profile_id='home', principal_id='owner', request_id='request',
+                   session_id='root', route='route', entry={}, policy={})
+    prepare = Mock(return_value=None)
+    owned = Mock(return_value=(receipt, None, None, None))
+    bindings = SimpleNamespace(compression_adoptable=Mock(return_value=True))
+    monkeypatch.setattr(recovery, '_relational_preparation', prepare)
+    monkeypatch.setattr(recovery, 'owned_receipt', owned)
+    monkeypatch.setattr(session_persistence, 'authority_persistence', lambda _: SimpleNamespace(bindings=bindings))
+    assert adoption._due(authority, 'root') is receipt
+    bindings.compression_adoptable.assert_called_once_with(adoption._binding(receipt))
+    bindings.compression_adoptable.return_value = False
+    assert adoption._due(authority, 'root') is None
+    prepare.side_effect = AuthorityRefusal('unknown_execution')
+    with pytest.raises(AuthorityRefusal, match='unknown_execution'):
+        adoption._due(authority, 'root')
+    assert owned.call_count == 2
+    prepare.side_effect = ValueError('route mismatch')
+    assert adoption._due(authority, 'root') is None
+    assert owned.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('damage', [None, 'route', 'unknown'])
+async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
+    import json
+    from dataclasses import asdict
+
+    from gateway.session import build_session_key
+    from gateway.session_policy import LocalSessionPolicy
+    from persistence.aurora._sessions import AuroraSessions
+    from persistence.aurora.coordination_cp.relational_bindings import RelationalBindings
+    from persistence.aurora.coordination_cp.relational_receipts import PREFIX
+    from persistence.aurora.coordination_cp.transaction import Owner
+    from persistence.aurora.coordination_cp.typed_legacy_runtime import ENDPOINT, PROVENANCE
+    from persistence.authority.bindings import local_session_id
+
+    home = '/fixture/home'
+    sid = local_session_id(home, 'owner', 'request')
+    route = 'agent:main:local:dm:' + sid
+    policy = asdict(LocalSessionPolicy(source='cli', platform='cli', cwd='/fixture', model='fixture',
+        toolsets=(), config_json='{}', request_json='{}', terminal_json='{"TERMINAL_CWD":"/fixture"}'))
+    raw = json.dumps(dict(profile_id=home, principal_id='owner', request_id='request',
+        session_id=sid, route='foreign' if damage == 'route' else route, lineage=[sid],
+        entry=dict(session_id=sid, session_key=route, created_at='2026-01-01T00:00:00',
+            updated_at='2026-01-01T00:00:00', origin=dict(platform='local', chat_id=sid, user_id='owner')),
+        policy=policy))
+    owner = Owner('a' * 32, home)
+    row = dict(id=sid, source='cli', started_at='2026-01-01T00:00:00+00:00', ended_at=None,
+        coordination_install_id=owner.install_id, coordination_profile_home=home,
+        metadata=dict(session_key=route, chat_id=sid, user_id='owner', _cp_legacy_projection=dict(
+            version=1, install_id=owner.install_id, provenance=PROVENANCE, representation='typed_legacy')))
+    calls = []
+
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        assert method in ('GET', 'POST')
+        if path == PREFIX:
+            return {'items': [{'session_id': sid, 'receipt': raw}], 'next_cursor': None}
+        if path == PREFIX + '/' + sid:
+            return {'receipt': raw}
+        assert path == '/v1/coordination/runtime/sessions/original-cells/records/read'
+        assert kwargs['body']['allow_typed_legacy'] is True
+        return dict(representation='typed_legacy', provenance=PROVENANCE,
+            exact_originals_available=False, session=row, messages_endpoint=ENDPOINT)
+
+    ctx = SimpleNamespace(coordination_owner=owner, transport=SimpleNamespace(request=request))
+    transaction = SimpleNamespace(client=SimpleNamespace(owner=owner), ensure_open=lambda **kw: None)
+    bindings = RelationalBindings(transaction, ctx)
+    admissions = SimpleNamespace(list=lambda **kw: [SimpleNamespace(status='unknown')] if damage == 'unknown' else [])
+    authority = SimpleNamespace(persistence=SimpleNamespace(bindings=bindings, admissions=admissions),
+        runner=SimpleNamespace(session_store=SimpleNamespace(_generate_session_key=build_session_key)))
+    monkeypatch.setattr(AuroraSessions, 'get', Mock(side_effect=AssertionError('exact hydration')))
+    monkeypatch.setattr(adoption, '_adopt', Mock(side_effect=AssertionError('compression write')))
+    if damage is None:
+        prepared = recovery._relational_preparation(authority, sid)
+        assert prepared[0]['_relational_typed'] is True
+        assert prepared[0]['_relational_receipt'] == raw
+        assert prepared[4].model == 'fixture'
+        calls.clear()
+    if damage == 'unknown':
+        with pytest.raises(AuthorityRefusal, match='unknown_execution'):
+            await adoption.adopt_local_compressions(authority)
+    else:
+        await adoption.adopt_local_compressions(authority)
+    assert [path for _, path, _ in calls] == [PREFIX, PREFIX + '/' + sid,
+        '/v1/coordination/runtime/sessions/original-cells/records/read']

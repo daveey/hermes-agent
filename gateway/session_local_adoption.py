@@ -36,8 +36,17 @@ def _binding(receipt):
 
 def _due(authority, sid):
     """*sid*'s stored receipt when a catch-up would commit for it on this owner, else None. Read-only."""
-    from gateway.session_local_recovery import owned_receipt
+    from gateway.session_local_recovery import _relational_preparation, owned_receipt
     from gateway.session_persistence import authority_persistence
+    try:
+        # Relational recovery already qualifies the retained receipt and refuses
+        # unknown execution. It has no original compression cells to adopt.
+        if _relational_preparation(authority, sid) is not None:
+            return None
+    except AuthorityRefusal:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None  # normal restore logs/refuses malformed receipt data
     try:
         receipt = owned_receipt(authority, sid)[0]
         return receipt if authority_persistence(authority).bindings.compression_adoptable(_binding(receipt)) else None
