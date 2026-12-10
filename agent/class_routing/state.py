@@ -68,17 +68,6 @@ def aurora_routing_config(path) -> tuple[str, str, str] | None:
     )
 
     path = Path(path)
-    explicit = os.environ.get("HERMES_AURORA_MODEL_ROUTING", "").strip().lower()  # health: allow HX002 -- routing store cutover flag
-    if explicit in _FALSY:
-        return None
-    force = explicit in _TRUTHY or (
-        os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _TRUTHY  # health: allow HX002 -- stores force override
-    )
-    namespace = _live_namespace(path)
-    if namespace is None and not force:
-        return None
-    namespace = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip() or namespace or "default"  # health: allow HX002 -- namespace override
-
     blocked = pytest_live_aurora_blocked()
     raw_home = os.environ.get("HERMES_HOME", "").strip()
     default_home = Path.home() / ".hermes"  # health: allow HX001 -- root holding .env and aurora-cp.env
@@ -95,6 +84,17 @@ def aurora_routing_config(path) -> tuple[str, str, str] | None:
             continue
         sources.append(_read_env_file(env_dir / ".env"))
         sources.append(_read_env_file(env_dir / "aurora-cp.env"))
+
+    explicit = aurora_env.first_nonempty(("HERMES_AURORA_MODEL_ROUTING",), *sources).lower()
+    if explicit in _FALSY:
+        return None
+    force = explicit in _TRUTHY or (
+        os.environ.get("HERMES_AURORA_STORES_FORCE", "").strip().lower() in _TRUTHY  # health: allow HX002 -- stores force override
+    )
+    namespace = _live_namespace(path)
+    if namespace is None and not force:
+        return None
+    namespace = os.environ.get("HERMES_AURORA_STORE_NAMESPACE", "").strip() or namespace or "default"  # health: allow HX002 -- namespace override
 
     if not force and aurora_env.first_nonempty(("HERMES_AURORA_PRIMARY", "HERMES_AURORA_STORES"), *sources).lower() not in _TRUTHY:
         return None

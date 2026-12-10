@@ -184,11 +184,15 @@ def _cause_chain(exc: BaseException):
 
 def _resolution_failure_reply(exc: Exception, platform: Platform) -> tuple[str, str, bool]:
     """``(chat text, failure_reason, retryable)`` for a model/credential resolution failure before the turn."""
+    from agent.class_routing.policy import ModelRoutingError
+    from agent.class_routing.state import RoutingStoreError
     from agent.error_classifier import FailoverReason
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error
     from hermes_cli.runtime_provider_custom import LocalRuntimeUnavailableError
-    from persistence.core.errors import AuthorityRefusal
+    from persistence.core.errors import AuthorityRefusal, StoreUnavailable
     auth_permanent = FailoverReason.auth_permanent.value
+    links = list(_cause_chain(exc))
+    local_text = f"⚠️ {exc}"
     if isinstance(exc, LocalRuntimeUnavailableError):
         # The chosen model is configured; its local server is down. Not a credential verdict, so
         # the client must not offer "Update API key" or sign-in: the sentence names the fix.
@@ -209,24 +213,25 @@ def _resolution_failure_reply(exc: Exception, platform: Platform) -> tuple[str, 
         # /login — the profile's own credentials were never in play.
         return (f"⚠️ This session's launch credentials are no longer available ({exc.reason}), so this "
                 "message wasn't processed. Start a new session from the CLI to bind them again.", auth_permanent, False)
-    if is_rate_limited_auth_error(exc.__cause__):
+    if any(isinstance(link, (RoutingStoreError, ModelRoutingError)) for link in links):
+        return local_text, "model_routing", False
+    if any(isinstance(link, StoreUnavailable) for link in links):
+        return local_text, "store_unavailable", False
+    if any(isinstance(link, AuthError) and is_rate_limited_auth_error(link) for link in links):
         # Quota cap with valid credentials: /login cannot help; name the reset window (#89401).
         from gateway.run import _gateway_provider_error_reply
-        return _gateway_provider_error_reply(str(exc)), auth_permanent, False
-    if platform == Platform.LOCAL:
-        # The local operator reads the terminal: the resolver's own sentence ("provider 'custom'
-        # resolved without credentials ...") is the diagnosis; /login is not.
-        return f"⚠️ {exc}", auth_permanent, False
-    links = list(_cause_chain(exc))
-    host = any(isinstance(link, OSError) for link in links)
+        return _gateway_provider_error_reply(str(exc)), FailoverReason.rate_limit.value, False
     auth = any(isinstance(link, AuthError) for link in links)
-    if host and not auth:
-        # A host-side failure (a CA bundle deleted under a long-lived process, an unreadable file)
-        # with no credential verdict: /login cannot fix it, the gateway log can (#140344).
-        # host_error sits on the gateway layer, so clients don't offer "Switch provider"; not retryable,
-        # since a deleted bundle or unreadable store fails the same way until the host is fixed.
-        return t("gateway.errors.generic_failed"), "host_error", False
-    return t("gateway.errors.no_credentials"), auth_permanent, False
+    if any(isinstance(link, OSError) for link in links) and not auth:
+        # Host failures are not credential verdicts, including on the local CLI.
+        text = local_text if platform == Platform.LOCAL else t("gateway.errors.generic_failed")
+        return text, "host_error", False
+    if platform == Platform.LOCAL:
+        # Keep the resolver's diagnostic for the terminal operator, but only revoke real credentials.
+        return local_text, auth_permanent if auth else "host_error", False
+    if auth:
+        return t("gateway.errors.no_credentials"), auth_permanent, False
+    return t("gateway.errors.generic_failed"), "host_error", False
 
 
 
