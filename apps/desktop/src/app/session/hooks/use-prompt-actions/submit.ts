@@ -1275,7 +1275,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           noteMessageSent($sessionTiles.get().find(tile => tile.runtimeId === sessionId)?.workspaceMode ?? 'sessions')
 
           const submitSessionId = sessionId
-
           const { result, sessionId: receiptSessionId } = await withGatewayReconnectSubmit(
             () =>
               withSessionNotFoundResume<SubmitReceipt>(

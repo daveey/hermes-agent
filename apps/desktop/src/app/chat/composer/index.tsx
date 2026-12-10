@@ -427,7 +427,7 @@ export function ChatBar({
 
   // The submit engine — the orchestration seam where draft + queue meet. Owns
   // the submit decision tree, the send-with-restore primitive, and steer.
-  const { queueDraft, retryFailedSend, sendFailure, steerDraft, submitDraft } = useComposerSubmit({
+  const { queueDraft, retryDisabled, retryFailedSend, sendFailure, steerDraft, submitDraft } = useComposerSubmit({
     busyInputMode,
     activeQueueSessionKey,
     activeQueueSessionKeyRef,
@@ -1431,15 +1431,9 @@ export function ChatBar({
                   )}
                   data-slot="composer-fade"
                 >
-                  {/* Contribution seams: banners above, a row below, inline
-                    additions beside the "+" menu and before the controls.
-                    All four render nothing until something contributes. */}
+                  {/* Contribution slots render only when a plugin contributes. */}
                   <ComposerTopSlot sessionId={sessionId} />
-                  <FailedSendNotice
-                    disabled={disabled || inputDisabled || busy || Boolean(queueEdit)}
-                    onRetry={retryFailedSend}
-                    reason={sendFailure}
-                  />
+                  <FailedSendNotice disabled={retryDisabled} onRetry={retryFailedSend} reason={sendFailure} />
                   <RestoredDraftNotice
                     freshDraft={activeQueueSessionKey === null}
                     onUndone={clearDraft}

@@ -549,6 +549,7 @@ describe('useComposerSubmit busy-turn routing', () => {
 
     await waitFor(() =>
       expect(onSubmit).toHaveBeenCalledWith('/compress preserve context', {
+        onSendFailure: expect.any(Function),
         submission_id: expect.any(String),
         composerScope: 'stored-session'
       })
@@ -600,6 +601,7 @@ describe('useComposerSubmit busy-turn routing', () => {
 
     await waitFor(() =>
       expect(onSubmit).toHaveBeenCalledWith('ordinary question', {
+        onSendFailure: expect.any(Function),
         submission_id: expect.any(String),
         attachments: [],
         composerScope: 'stored-session'
@@ -635,6 +637,7 @@ describe('useComposerSubmit busy-turn routing', () => {
 
     await waitFor(() =>
       expect(onSubmit).toHaveBeenCalledWith('look at @terminal:`zsh:23-58`', {
+        onSendFailure: expect.any(Function),
         submission_id: expect.any(String),
         attachments: [],
         composerScope: 'stored-session'
@@ -1221,6 +1224,7 @@ describe('useComposerSubmit with a blocking prompt parked on the session', () =>
 
     await waitFor(() =>
       expect(onSubmit).toHaveBeenCalledWith('/status', {
+        onSendFailure: expect.any(Function),
         submission_id: expect.any(String),
         composerScope: 'stored-session'
       })

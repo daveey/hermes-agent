@@ -797,8 +797,9 @@ export function useComposerSubmit({
       matchingDraftRetry(failedSend.retry, pathifyRefs(text), scope.attachments.$attachments.get())
     )
 
+  const retryDisabled = disabled || inputDisabled || busy || Boolean(queueEdit) || changesBackend(backendTransition)
   const retryFailedSend = () => {
-    if (disabled || inputDisabled || busy || queueEdit || changesBackend(backendTransition)) {
+    if (retryDisabled) {
       return
     }
 
@@ -814,6 +815,7 @@ export function useComposerSubmit({
     queueDraft,
     steerDraft,
     submitDraft,
+    retryDisabled,
     retryFailedSend,
     sendFailure: matchesFailedSend(draftRef.current) ? failedSend?.reason : undefined
   }
