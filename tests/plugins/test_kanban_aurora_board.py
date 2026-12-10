@@ -220,13 +220,13 @@ def test_default_board_omits_detail_metadata_not_cards(board_env, cp_http, no_sq
     assert response.json()["done_total"] == 100
     assert response.json()["source"] == "aurora"
     assert len(response.content) < 2 * 1024 * 1024
-    assert all(row["metadata"] == {} and row["metadata_omitted"] is True
+    assert all(row["metadata"] == {"workflow_template_id": "ship", "current_step_key": "build"} and row["metadata_omitted"] is True
                for row in out["ready"] + out["done"])
-    # Full-history opt-in and the source records remain lossless.
+    # Unlimited history is still a preview; source records remain lossless.
     full = columns(client.get(URL, params={"done_limit": 0}))
     assert len(full["done"]) == 100
-    assert full["ready"][0]["metadata"] == metadata
-    assert "metadata_omitted" not in full["ready"][0]
+    assert full["ready"][0]["metadata"] == {"workflow_template_id": "ship", "current_step_key": "build"}
+    assert full["ready"][0]["metadata_omitted"] is True
     assert cp_http.cards[0]["metadata"] == metadata
 
 
@@ -597,3 +597,34 @@ def test_disabled_feature_refuses_instead_of_opening_retained_board(board_env, c
     assert client.get(URL).status_code == 503
     assert cp_http.calls == []
     assert retained.read_bytes() == b"retained local board"
+
+@pytest.mark.parametrize("params", [{}, {"done_limit": 0}, {"include_archived": "true"}])
+def test_thousand_card_summary_budget_and_badges(board_env, cp_http, no_sqlite, params):
+    client, _ = board_env
+    heavy = {key: {"history": "x" * 4096} for key in (
+        "circuit_breaker", "completion", "actionability_deadline", "continuation",
+        "consolidated_tracking_obligations")}
+    cp_http.cards = [card(f"t_{i:016x}", body="Card preview " * 1000, metadata=heavy,
+                          circuit_breaker={"tripped": False}) for i in range(1000)]
+    cp_http.cards[0].update(
+        status="blocked", assignee="builder", tenant="product", priority=10,
+        holds=[{"kind": "human", "title": "Approve"}],
+        circuit_breaker={"tripped": True}, red=True, block_kind="needs_input",
+        metadata={**heavy, "role": "builder", "human_request": {
+            "question": "Proceed?", "choices": [{"id": "yes", "label": "Yes"}]}},
+    )
+    response = client.get(URL, params=params)
+    out = columns(response)
+    rows = [row for group in out.values() for row in group]
+    assert len(rows) == 1000
+    assert len(response.content) < 500 * 1024, len(response.content)
+    blocked = out["blocked"][0]
+    assert blocked["holds"] == cp_http.cards[0]["holds"]
+    assert blocked["circuit_breaker"]["tripped"] is True
+    assert blocked["human_request"]["question"] == "Proceed?"
+    assert (blocked["lane"], blocked["tenant"], blocked["assignee"]) == ("hermes", "product", "builder")
+    assert blocked["metadata"] == {"role": "builder"}
+    assert blocked["needs_you"] is True
+    assert all(len(row["body"]) <= 120 and row["body_truncated"] for row in rows)
+    assert all(query.get("view") == ["summary"] for path, query in cp_http.calls if path == "/v1/cards")
+    assert cp_http.cards[1]["metadata"] == heavy

@@ -137,6 +137,34 @@ def _empty_counts() -> dict[str, int]:
     return {col: 0 for col in (*BOARD_COLUMNS, "archived")}
 
 
+def _board_summary(item: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep board badges/state; do not repeat drawer defaults per card."""
+    metadata = item["metadata"]
+    item["metadata"] = {key: metadata[key] for key in (
+        "role", "non_blocking", "workflow_template_id", "current_step_key",
+    ) if key in metadata}
+    item["metadata_omitted"] = True
+    item["body"] = item["body"][:120]
+    if raw.get("body_truncated") or len(str(raw.get("body") or "")) > 120:
+        item["body_truncated"] = True
+    for key in ("circuit_breaker", "holds", "waits", "is_deferred",
+                "effectively_deferred", "transitively_stuck", "stranded_dependency"):
+        if key in raw:
+            item[key] = raw[key]
+    if isinstance(item.get("circuit_breaker"), Mapping):
+        item["circuit_breaker"] = {"tripped": bool(item["circuit_breaker"].get("tripped"))}
+    item["age"] = {key: value for key, value in item["age"].items() if value is not None}
+    for key in ("consecutive_failures", "unmet_dependencies", "comment_count"):
+        if not item.get(key):
+            item.pop(key, None)
+    # These belong to task detail, not the board render contract.
+    for key in ("result", "last_failure_error", "max_runtime_seconds", "max_retries",
+                "workspace_kind", "branch_name", "created_by"):
+        item.pop(key, None)
+    return {key: value for key, value in item.items()
+            if value is not None and value != [] and value != {}}
+
+
 def translate_board(
     cards: Sequence[Mapping[str, Any]],
     lanes: Sequence[Mapping[str, Any]] | None = None,
@@ -188,12 +216,10 @@ def translate_board(
             bucket = status if status in columns else "todo"
 
         item = ak.translate_card(raw, now_s=now)
-        if done_limit > 0 and not include_archived and item["metadata"]:
-            # The board needs derived attention/placement fields, not unbounded
-            # continuation evidence. The task drawer and full-history opt-in
-            # retain the complete metadata; never mutate the source record.
-            item["metadata"] = {}
-            item["metadata_omitted"] = True
+        # Board rows are previews, including the unlimited history traversal.
+        # Derive attention/routing before discarding detail-only metadata. The
+        # drawer fetches the full record independently.
+        item = _board_summary(item, raw)
         if status == "cancelled":
             item["status"] = "archived"
             item["aurora_status"] = status
@@ -202,7 +228,7 @@ def translate_board(
     for tasks in columns.values():
         tasks.sort(key=lambda d: (-d["priority"], d["created_at"] or 0, d["id"]))
     columns["done"].sort(key=lambda d: d["id"], reverse=True)
-    columns["done"].sort(key=lambda d: (d["completed_at"] is None, -(d["completed_at"] or 0)))
+    columns["done"].sort(key=lambda d: (d.get("completed_at") is None, -(d.get("completed_at") or 0)))
     done_total = len(columns["done"]) if done_total is None else done_total
     if done_limit > 0 and done_total > done_limit:
         columns["done"] = columns["done"][:done_limit]

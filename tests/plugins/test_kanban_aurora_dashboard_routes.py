@@ -285,7 +285,8 @@ def test_board_metadata_projection_keeps_attention_and_full_drawer(aurora_client
     assert task["needs_you"] is True
     assert task["human_request"]["question"] == "Approve bounded operation?"
     assert task["human_request"]["choices"] == [{"id": "yes", "label": "Yes"}]
-    assert task["metadata"] == {} and task["metadata_omitted"] is True
+    assert task["metadata"] == {"workflow_template_id": "wf_ship", "current_step_key": "implement"}
+    assert task["metadata_omitted"] is True
     detail = client.get("/api/plugins/kanban/tasks/t_open_1")
     assert detail.status_code == 200
     assert detail.json()["task"]["metadata"] == metadata
@@ -311,10 +312,10 @@ def test_aurora_task_crud_links_bulk_and_aux_routes(aurora_client_env):
     assert "body_truncated" not in created.json()["task"]
     fake.cards[new_id]["result"] = long_result
 
-    # Board list view keeps 200-char card previews, while GET /tasks/{id} returns full untruncated drawer fields.
+    # Board list view keeps 120-char card previews, while GET /tasks/{id} returns full untruncated drawer fields.
     board_tasks = [t for col in client.get("/api/plugins/kanban/board").json()["columns"] for t in col["tasks"] if t["id"] == new_id]
     assert len(board_tasks) == 1
-    assert len(board_tasks[0]["body"]) == 200
+    assert len(board_tasks[0]["body"]) == 120
     assert board_tasks[0].get("body_truncated") is True
 
     link_resp = client.post("/api/plugins/kanban/links", json={"parent_id": "t_open_1", "child_id": new_id})

@@ -593,7 +593,7 @@ class AuroraKanbanClient(_BaseAuroraClient):
         after: str | None = None
         for _ in range(200):
             payload = self._request("GET", "/v1/cards", query={
-                "order": "id_asc", "include_terminal": include_terminal, "limit": 500, "after": after,
+                "view": "summary", "order": "id_asc", "include_terminal": include_terminal, "limit": 500, "after": after,
             })
             page, cursor = _board_page(payload, after)
             cards.extend(page)
@@ -615,7 +615,7 @@ class AuroraKanbanClient(_BaseAuroraClient):
         for _ in range(200):
             limit = min(500, done_limit - len(cards))
             payload = self._request("GET", "/v1/cards", query={
-                "status": "done", "include_terminal": True, "order": "completed_desc",
+                "view": "summary", "status": "done", "include_terminal": True, "order": "completed_desc",
                 "limit": limit, "after": after, "include_total": True,
                 "effective_tenant": tenant, "workflow_template_id": workflow_template_id,
                 "current_step_key": current_step_key,
@@ -873,8 +873,8 @@ def translate_card(
     updated_s = _parse_iso_epoch_s(card.get("updated_at"))
     completed_s = _parse_iso_epoch_s(card.get("completed_at"))
     lease_expires_ms = _parse_iso_epoch_ms(card.get("lease_expires_at"))
-    body_full = str(card.get("body") or "")
-    body_truncated = False
+    body_full = str(card.get("body") or card.get("body_preview") or "")
+    body_truncated = bool(card.get("body_truncated"))
     body_out = body_full
     if preview_chars > 0 and len(body_full) > preview_chars:
         body_out = body_full[:preview_chars]
