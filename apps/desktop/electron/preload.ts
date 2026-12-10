@@ -377,6 +377,7 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   },
   readFileText: filePath => ipcRenderer.invoke('hermes:readFileText', filePath),
   readPluginSource: (filePath: string) => ipcRenderer.invoke('hermes:readPluginSource', filePath),
+  readPluginModule: (root: string, filePath: string) => ipcRenderer.invoke('hermes:readPluginModule', root, filePath),
   selectPaths: options => ipcRenderer.invoke('hermes:selectPaths', options),
   selectSavePath: options => ipcRenderer.invoke('hermes:selectSavePath', options),
   saveTextFileAs: request => ipcRenderer.invoke('hermes:saveTextFileAs', request),

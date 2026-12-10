@@ -12,7 +12,16 @@ const read = vi.fn()
 beforeEach(() => {
   restore = routeBlobImportsToDataUrls()
   read.mockReset()
-  vi.stubGlobal('window', { ...window, hermesDesktop: { readPluginSource: read } })
+  vi.stubGlobal('window', {
+    ...window,
+    hermesDesktop: {
+      readPluginModule: (pluginRoot: string, file: string) => {
+        expect(pluginRoot).toBe(root)
+
+        return read(file)
+      }
+    }
+  })
 })
 
 afterEach(() => {
@@ -23,6 +32,14 @@ afterEach(() => {
 })
 
 describe('disk sibling module graphs', () => {
+  it('refuses sibling reads on older shells instead of falling back to an unconfined reader', async () => {
+    vi.stubGlobal('window', { ...window, hermesDesktop: { readPluginSource: read } })
+    const source = "import './value.js'; export default { id: 'modules', register() {} }"
+
+    expect(await loadRuntimePlugin(source, 'modules', { file: `${root}/plugin.js` })).toBeNull()
+    expect(read).not.toHaveBeenCalled()
+    expect($pluginRecords.get().modules.error).toContain('Update Hermes Desktop')
+  })
   it('evaluates static imports, side effects, nested re-exports and a shared module once; reloads fresh', async () => {
     const files: Record<string, string> = {
       'barrel.js': "export { value } from './lib/value.mjs'; export * from './shared.js'",

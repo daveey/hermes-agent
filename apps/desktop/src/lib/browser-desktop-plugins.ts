@@ -6,6 +6,7 @@ type DesktopPluginsBridge = Pick<
   | 'readDir'
   | 'readFileText'
   | 'readPluginSource'
+  | 'readPluginModule'
   | 'reconcileDesktopPlugins'
   | 'reconcileDesktopPluginsReport'
 >
@@ -47,6 +48,7 @@ export function createBrowserDesktopPluginsBridge({ api, files }: BrowserDesktop
     readDir: path => (inside(path) ? get('list', path) : files.readDir(path)),
     readFileText: path => (inside(path) ? readFile(path) : files.readFileText(path)),
     readPluginSource: readFile,
+    readPluginModule: (_root, file) => readFile(file),
     // The server copies agent+desktop packages' desktop halves into the folder, as Electron does, and
     // names the ones it refused, so an install whose half was refused is not reported as installed.
     reconcileDesktopPlugins: async () => (await reconcile()).touched,

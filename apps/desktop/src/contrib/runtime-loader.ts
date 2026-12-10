@@ -401,7 +401,17 @@ export async function loadRuntimePlugin(
 
     const graph = await createPluginModuleGraph(
       source,
-      root ? path => readPluginSourceText(`${root}/${path}`) : undefined,
+      root
+        ? async path => {
+            const reader = window.hermesDesktop?.readPluginModule
+
+            if (!reader) {
+              throw new Error('Update Hermes Desktop to load sibling plugin modules safely')
+            }
+
+            return (await reader(root, `${root}/${path}`)).text
+          }
+        : undefined,
       unsupportedImports,
       rewriteSpecifiers
     )
