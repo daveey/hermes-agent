@@ -271,6 +271,28 @@ def test_aurora_board_reads_and_filters_never_touch_sqlite(aurora_client_env):
     assert {"default", "ops"} <= set(names)
 
 
+def test_board_metadata_projection_keeps_attention_and_full_drawer(aurora_client_env):
+    client, fake, _home = aurora_client_env
+    metadata = {"continuation": {"checkpoint": "x" * 4096},
+                "workflow_template_id": "wf_ship", "current_step_key": "implement"}
+    fake.cards["t_open_1"]["metadata"] = metadata
+    fake.cards["t_open_1"].update(status="blocked", red=True,
+        blocking_question="Approve bounded operation?", blocking_choices=[{"id": "yes", "label": "Yes"}])
+    response = client.get("/api/plugins/kanban/board?workflow_template_id=wf_ship&current_step_key=implement")
+    assert response.status_code == 200
+    task = next(t for col in response.json()["columns"] for t in col["tasks"])
+    assert task["id"] == "t_open_1"
+    assert task["needs_you"] is True
+    assert task["human_request"]["question"] == "Approve bounded operation?"
+    assert task["human_request"]["choices"] == [{"id": "yes", "label": "Yes"}]
+    assert task["metadata"] == {} and task["metadata_omitted"] is True
+    detail = client.get("/api/plugins/kanban/tasks/t_open_1")
+    assert detail.status_code == 200
+    assert detail.json()["task"]["metadata"] == metadata
+    assert "metadata_omitted" not in detail.json()["task"]
+    assert fake.cards["t_open_1"]["metadata"] == metadata
+
+
 def test_aurora_task_crud_links_bulk_and_aux_routes(aurora_client_env):
     client, fake, home = aurora_client_env
 

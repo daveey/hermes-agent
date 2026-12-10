@@ -206,6 +206,30 @@ def test_invalid_done_limit_refuses_before_remote_read(board_env, cp_http, no_sq
     assert cp_http.calls == []
 
 
+def test_default_board_omits_detail_metadata_not_cards(board_env, cp_http, no_sqlite):
+    client, _ = board_env
+    # Continuation/handoff evidence grows independently of the visible card.
+    metadata = {"continuation": {"checkpoint": "x" * 4096},
+                "workflow_template_id": "ship", "current_step_key": "build"}
+    cp_http.cards = [card(f"open_{i:04d}", metadata=metadata) for i in range(650)] + [
+        card(f"done_{i:04d}", status="done", metadata=metadata) for i in range(100)]
+    response = client.get(URL, params={"workflow_template_id": "ship", "current_step_key": "build"})
+    out = columns(response)
+    assert len(out["ready"]) == 650
+    assert len(out["done"]) == 80
+    assert response.json()["done_total"] == 100
+    assert response.json()["source"] == "aurora"
+    assert len(response.content) < 2 * 1024 * 1024
+    assert all(row["metadata"] == {} and row["metadata_omitted"] is True
+               for row in out["ready"] + out["done"])
+    # Full-history opt-in and the source records remain lossless.
+    full = columns(client.get(URL, params={"done_limit": 0}))
+    assert len(full["done"]) == 100
+    assert full["ready"][0]["metadata"] == metadata
+    assert "metadata_omitted" not in full["ready"][0]
+    assert cp_http.cards[0]["metadata"] == metadata
+
+
 @pytest.mark.parametrize("limit", [80, 650])
 def test_default_queries_bound_terminal_history(board_env, cp_http, no_sqlite, limit):
     client, _ = board_env

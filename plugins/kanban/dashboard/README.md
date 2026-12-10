@@ -51,6 +51,14 @@ client writes invalidate it with a generation fence against late refreshes.
 `get_board_snapshot` remains a full-history reader. A bounded view cannot
 truncate full history or renew stale raw inventory through a second cache.
 
+Positive-limit, non-archive board responses omit arbitrary card metadata after
+deriving attention, human requests and placement fields and applying workflow
+filters. Such cards have `metadata={}` and `metadata_omitted=true`; this prevents
+continuation/handoff evidence from making the default polling response unbounded.
+No cards are removed by this projection and the default done limit remains 80.
+`GET /api/plugins/kanban/tasks/{id}`, `done_limit=0` and archive opt-in retain full
+metadata. The source records are unchanged.
+
 `source=aurora` identifies this inventory. `latest_event_id=0` is the existing
 sentinel, not an Aurora feed watermark or a SQLite event cursor. This change
 does not implement event delivery, initialize/backfill history, alter physical

@@ -188,6 +188,12 @@ def translate_board(
             bucket = status if status in columns else "todo"
 
         item = ak.translate_card(raw, now_s=now)
+        if done_limit > 0 and not include_archived and item["metadata"]:
+            # The board needs derived attention/placement fields, not unbounded
+            # continuation evidence. The task drawer and full-history opt-in
+            # retain the complete metadata; never mutate the source record.
+            item["metadata"] = {}
+            item["metadata_omitted"] = True
         if status == "cancelled":
             item["status"] = "archived"
             item["aurora_status"] = status
