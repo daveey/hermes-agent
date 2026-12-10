@@ -1,4 +1,4 @@
-"""External drain-control marker contract (dashboard → gateway).
+"""External marker drains and process-local SIGUSR1 retirement (dashboard → gateway).
 
 No control channel exists into a running gateway, so begin/cancel-drain writes
 (or removes) ``{HERMES_HOME}/.drain_request.json`` and a gateway watcher reacts;
@@ -45,6 +45,55 @@ def restart_wait_open(runner) -> bool:
     descriptor = getattr(runner, "session_runtime_descriptor", None) or {}
     return (bool(getattr(runner, "_draining", False)) and bool(getattr(runner, "_running", False))
             and descriptor.get("drain_reason") == RESTART_WAIT_REASON)
+
+
+def gateway_signal_drain(runner):
+    """Retire without invoking restart-when-idle's open-admission/warning-only wait.
+
+    Keep the watchdog armed through the existing writer-quiescence teardown. No store is
+    checkpointed by the deadline thread: interrupted writers recover on the next owner.
+    """
+    from hermes_cli.web_server_lifecycle import SignalSelfDrain
+    from gateway.run_api import close_idle_gateway_transports, quiesce_dashboard_background
+    import asyncio
+
+    existing = getattr(runner, "_signal_drain", None)
+    if existing is not None:
+        return existing
+
+    def quiesce():
+        _log.info("SIGUSR1 received: draining gateway active turns, then exiting for supervisor restart "
+                  "(300s total cap); not an in-process config reload")
+        runner._signal_self_drain = True
+        runner._draining = True
+        runner._running = False
+        descriptor = getattr(runner, "session_runtime_descriptor", None)
+        if descriptor is not None:
+            descriptor.update(state="draining", capabilities=[], drain_reason=RESTART_WAIT_REASON)
+        stop = getattr(runner, "_signal_drain_cron_stop", None)
+        if stop is not None:
+            stop.set()
+        # Dashboard lifespan loops are separate from the messaging runner's watchers.
+        quiesce_dashboard_background(runner)
+        from gateway.run_runtime import drain_gateway_runtime
+        runner._signal_drain_quiesce_task = asyncio.create_task(drain_gateway_runtime(runner))
+
+    def idle():
+        # Settle ingress withdrawal before teardown can release its resources. Active turns are
+        # never cancelled here; the same runtime drain is used by the ordinary stop path.
+        task = runner._signal_drain_quiesce_task
+        if not task.done():
+            return False
+        task.result()
+        return runner._active_work_count() == 0
+
+    def finish():
+        runner._signal_drain_stop_task = asyncio.create_task(runner.stop())
+
+    drain = SignalSelfDrain(quiesce=quiesce, idle=idle,
+                            close_idle=close_idle_gateway_transports, finish=finish)
+    runner._signal_drain = drain  # strong owner; repeated signals never reset its deadline
+    return drain
 
 
 # The requests a client needs during that wait to find, open and answer the conversation parked on

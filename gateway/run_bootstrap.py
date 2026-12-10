@@ -501,6 +501,9 @@ def _start_gateway_start_cron_and_housekeeping(runner):
     from cron.scheduler_provider import (
         InProcessCronScheduler, resolve_cron_scheduler, scheduler_for_profile_mode)
     cron_stop = threading.Event()
+    runner._signal_drain_cron_stop = cron_stop
+    if getattr(runner, "_signal_self_drain", False):
+        cron_stop.set()
     # ONE gateway process per host multiplexes every profile, so its cron ticker owns EVERY
     # profile's store — `gateway.multiplex_profiles` gates adapters, not cron. Gating the tick set
     # on that flag left every non-launch profile's jobs in a store no ticker visited: they

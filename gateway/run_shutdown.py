@@ -54,6 +54,8 @@ def _exit_with_failure_verdict(runner) -> bool:
 
 def _resolve_gateway_exit_verdict(runner, signal_initiated_shutdown: bool) -> bool:
     """Resolve the process verdict after either startup abort or normal shutdown."""
+    if getattr(runner, "_signal_self_drain", False):
+        return True  # retirement is successful, including its bounded deadline
     if _exit_with_failure_verdict(runner):
         return False
     if runner.exit_code is not None:
@@ -2096,7 +2098,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             arm_shutdown_watchdog(
                 _effective_watchdog_leash(self), done_event=_watchdog_done,
-                snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
+                snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx),
+                exit_code=0 if getattr(self, "_signal_self_drain", False) else 1,
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
             await GatewayRunner._stop_begin_teardown(self, ctx)

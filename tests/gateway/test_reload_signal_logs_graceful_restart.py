@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import signal
+from unittest.mock import Mock
 
 import pytest
 
@@ -47,9 +48,17 @@ class _AbortedStartupRunner:
         self.restart_calls.append({"detached": detached, "via_service": via_service})
         return True
 
+    def _active_work_count(self):
+        return 0
+
 
 @pytest.mark.asyncio
 async def test_sigusr1_handler_installed_by_start_gateway_logs_graceful_restart(tmp_path, monkeypatch, caplog):
+    from functools import partial
+    from hermes_cli import web_server_lifecycle
+    timer = Mock()
+    monkeypatch.setattr(web_server_lifecycle, "SignalSelfDrain", partial(
+        web_server_lifecycle.SignalSelfDrain, timer_factory=Mock(return_value=timer)))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     for target, value in (
         ("gateway.status.get_running_pid", lambda: None),
@@ -78,10 +87,18 @@ async def test_sigusr1_handler_installed_by_start_gateway_logs_graceful_restart(
     await gateway_run.start_gateway(config=GatewayConfig(), replace=False, verbosity=None)
 
     handler, args = installed[signal.SIGUSR1]
-    with caplog.at_level(logging.INFO, logger="gateway.run"):
-        handler(*args)
-
-    assert runners[0].restart_calls == [{"detached": False, "via_service": True}]
+    try:
+        with caplog.at_level(logging.INFO, logger="gateway.drain_control"):
+            handler(*args)
+        assert runners[0].restart_calls == []
+        assert runners[0]._signal_self_drain
+        assert runners[0]._draining
+        assert "300s total cap" in caplog.text
+        await runners[0]._signal_drain_quiesce_task
+        await runners[0]._signal_drain._task
+        await runners[0]._signal_drain_stop_task
+    finally:
+        runners[0]._signal_drain.close()
 
 
 @pytest.fixture(autouse=True)

@@ -4490,16 +4490,9 @@ async def _wait_for_pid_exit(pid: int, attempts: int, delay: float) -> bool:
 
 
 def _start_gateway_make_restart_signal_handler(runner):
-    """Build the SIGUSR1 handler: log what the signal means, then the drain-aware service restart."""
-    def restart_signal_handler():
-        # systemd's `reload` verb (ExecReload=kill -USR1) lands here too; say so, because operators
-        # expect `reload` to mean an in-process config reload, not a drain-and-relaunch (#117267).
-        logger.info(
-            "SIGUSR1 received (systemctl reload / hermes gateway restart): performing a graceful "
-            "gateway restart — drain active turns, exit, supervisor relaunches. Not an in-process "
-            "config reload.")
-        runner.request_restart(detached=False, via_service=True)
-    return restart_signal_handler
+    """SIGUSR1 retires this process; ordinary /restart retains restart-when-idle semantics."""
+    from gateway.drain_control import gateway_signal_drain
+    return gateway_signal_drain(runner).request
 
 
 def _claim_host_gateway_role(force: bool = False) -> None:

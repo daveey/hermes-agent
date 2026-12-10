@@ -152,6 +152,8 @@ class GatewayDashboardMount:
                 return self.web
             if self._closed:
                 raise RuntimeError("gateway API stopped")
+            if getattr(self.runner, "_signal_self_drain", False):
+                raise RuntimeError("gateway API draining")
             if self._web_import_error is not None:
                 raise RuntimeError(f"dashboard web module unavailable: {self._web_import_error}")
             import importlib
@@ -189,6 +191,8 @@ class GatewayDashboardMount:
                 self.web = None
                 raise
             self.web, self._lifespan = web, lifespan
+            if getattr(self.runner, "_signal_self_drain", False):
+                quiesce_dashboard_background(self.runner)
             return web
 
     async def close(self) -> None:
@@ -365,6 +369,26 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
     )
 
 
+def quiesce_dashboard_background(runner) -> None:
+    """Wake observers and stop dashboard producers without ending the active-turn lifespan."""
+    event = getattr(runner, "_signal_drain_event", None)
+    if event is not None:
+        event.set()
+    mount = getattr(getattr(runner, "session_api", None), "app", None)
+    if isinstance(mount, GatewayDashboardMount) and mount.loaded:
+        stop = getattr(mount.state, "quiesce_background", None)
+        if stop is not None:
+            stop()
+
+
+def close_idle_gateway_transports() -> None:
+    """Use the session reaper's busy-session fences; never import a cold TUI during drain."""
+    server = sys.modules.get("tui_gateway.server")
+    if server is not None:
+        server._release_idle_session_leases(idle_s=0.0)
+        server._close_idle_ws_transports()
+
+
 def warm_gateway_dashboard(runner) -> None:
     """Mount the dashboard in the background once the gateway is READY (supervised gateways, whose
     clients — Desktop, the dashboard SPA — call its routes right away). Never raises."""
@@ -460,7 +484,14 @@ class GatewayRuntimeAPI:
     ``bound_host`` / ``auth_required`` / ``trusted_public_hosts``).
     """
     def __init__(self, app, runner, web_app):
-        self.app, self.runner, self.web_app = app, runner, web_app
+        from hermes_cli.web_server_lifecycle import observer_drain_app
+        event = getattr(runner, '_signal_drain_event', None)
+        if event is None:
+            event = runner._signal_drain_event = asyncio.Event()
+        if getattr(runner, '_signal_self_drain', False):
+            event.set()
+        self.app = observer_drain_app(app, types.SimpleNamespace(signal_drain_event=event))
+        self.runner, self.web_app = runner, web_app
 
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'websocket':
@@ -533,7 +564,8 @@ class GatewayRuntimeAPI:
             # opened before the wait is cut as before: its client reconnects to the next owner, and a
             # held one (a kanban worker polling its card) would otherwise pin the drain to its cap.
             if ((descriptor['state'] != 'ready' or self.runner._draining) and not allow_draining
-                    and not (admitted_in_wait and restart_wait_open(self.runner))):
+                    and not (admitted_in_wait and restart_wait_open(self.runner))
+                    and not getattr(self.runner, '_signal_self_drain', False)):
                 return {'type': 'websocket.disconnect', 'code': 1013}
             return message
 

@@ -245,8 +245,8 @@ def test_update_drain_hint_names_the_draining_profile(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("opened_in_wait", [False, True])
-async def test_restart_wait_cuts_sockets_opened_before_it(tmp_path, monkeypatch, opened_in_wait):
+@pytest.mark.parametrize("opened_in_wait,signal_drain", [(False, False), (True, False), (False, True)])
+async def test_restart_wait_cuts_sockets_opened_before_it(tmp_path, monkeypatch, opened_in_wait, signal_drain):
     """Only a socket admitted INTO the restart wait outlives it. One opened while the owner was ready
     (a kanban worker polling its card's receipt) is cut when the wait opens, as before #139041, so its
     client reconnects to the next owner instead of pinning the drain to its cap."""
@@ -265,6 +265,9 @@ async def test_restart_wait_cuts_sockets_opened_before_it(tmp_path, monkeypatch,
 
     def open_restart_wait():
         runner._draining = True
+        if signal_drain:
+            runner._signal_self_drain = True
+            runner._running = False
         runner.session_runtime_descriptor.update(state="draining", drain_reason="restart_wait")
 
     if opened_in_wait:
@@ -302,7 +305,7 @@ async def test_restart_wait_cuts_sockets_opened_before_it(tmp_path, monkeypatch,
              "headers": [(b"sec-websocket-protocol", ("hermes-gateway-v1, hermes-gateway-ticket." + ticket).encode())],
              "subprotocols": ["hermes-gateway-v1", "hermes-gateway-ticket." + ticket]}
     await GatewayRuntimeAPI(fallback, runner, web.app)(scope, receive, send)
-    if opened_in_wait:
+    if opened_in_wait or signal_drain:
         assert received == [("text", frame), ("disconnect", 1000)], received
     else:
         assert received == [("disconnect", 1013)], received
