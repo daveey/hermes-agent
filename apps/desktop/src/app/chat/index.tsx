@@ -78,6 +78,7 @@ import { shouldShowIntro } from './intro-visibility'
 import { useChatLanding, useClassicIntro, useComposerLanding } from './landing'
 import { ProfileTag } from './profile-tag'
 import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
+import { ResumeReconnectBanner, useResumeThreadLoading } from './resume-reconnect-banner'
 import { isRouteSessionMismatch, routedSessionHasHistory } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
@@ -424,13 +425,17 @@ export function ChatRuntimeBoundary({
   // still names older marks, so the entry point must stay live here too.
   const olderAvailable = history.page ? history.page.olderAvailable : windowed || restBackfillAvailable
   const isHistorical = Boolean(history.page)
+
   const freeLimit = useFreePlanLimitOwner({
-    messages, busy, isHistorical,
+    messages,
+    busy,
+    isHistorical,
     sessionId: runtimeId,
     storedId,
     view,
     reload: onReload
   })
+
   const newerAvailable = history.page?.newerAvailable ?? false
   const { revealRow, returnToLatest } = history
   const historicalMessages = history.page?.messages
@@ -507,8 +512,10 @@ const ChatViewContent = memo(function ChatViewContent({
   requestModelOptionsForOwner,
   onToggleSelectedPin,
   onDeleteSelectedSession,
-  onCancel, onChangeCwd,
-  onAddContextRef, onAddUrl,
+  onCancel,
+  onChangeCwd,
+  onAddContextRef,
+  onAddUrl,
   onAttachImageBlob,
   onAttachDroppedItems,
   onAttachPastedText,
@@ -668,18 +675,8 @@ const ChatViewContent = memo(function ChatViewContent({
   const landing = useChatLanding(introShown, introHoldsThread, setupChat, introPersonality, introSeed)
   const composerLanding = useComposerLanding(landing.centered, isPrimary, composerScope.target, gatewayOpen)
 
-  // Session is still loading if the route references a session we haven't
-  // resumed yet. Brand-new routed drafts are empty on purpose once a runtime
-  // is bound. A session the list already knows has history must keep the
-  // loader up until a display-authoritative transcript arrives — including
-  // the unproven warm-cache hold, where the runtime is bound but messages
-  // are still suppressed.
-  //
-  // resumeExhausted: the bounded auto-retry in use-route-resume gave up on this
-  // routed session (gateway RPC + REST fallback failed through every attempt).
-  // Suppress the loader and show an explicit error + manual Retry instead of
-  // spinning forever. Gated on the route matching so a stale latch from another
-  // session can't blank the current one.
+  // Permanent errors exhaust the bounded retry; transient outages keep their
+  // inline status and transcript instead of the loader or exhausted overlay.
   const resumeExhausted = isPrimary && isRoutedSessionView && resumeExhaustedSessionId === routedSessionId
   const readOnly = useHasReadOnlyStoredTranscript(routedSessionId)
   const routedHasHistory = routedSessionHasHistory(routedSessionId, sessions)
@@ -694,7 +691,10 @@ const ChatViewContent = memo(function ChatViewContent({
     routedSessionView: isRoutedSessionView
   })
 
-  const threadLoading = threadLoadingState(loadingSession, busy, awaitingResponse, lastVisibleIsUser)
+  const threadLoading = useResumeThreadLoading(
+    routedSessionId,
+    threadLoadingState(loadingSession, busy, awaitingResponse, lastVisibleIsUser)
+  )
 
   const showChatBar = useShowChatBar({
     loadingSession,
@@ -774,6 +774,7 @@ const ChatViewContent = memo(function ChatViewContent({
         <ChatSwitchIndicator failure={profileSwitchFailure} syncing={hydrationSyncProfile} target={switchTarget} />
       )}
 
+      <ResumeReconnectBanner enabled={isPrimary} onRetryResume={onRetryResume} sessionId={routedSessionId} />
       <PromptOverlays sessionId={activeSessionId} />
 
       <ChatRuntimeBoundary
@@ -848,7 +849,8 @@ const ChatViewContent = memo(function ChatViewContent({
                 profile={modelOptionsProfile || activeGatewayProfile}
                 queueSessionKey={queueSessionKey}
                 sessionId={activeSessionId}
-                state={chatBarState} storedTranscriptId={selectedSessionId}
+                state={chatBarState}
+                storedTranscriptId={selectedSessionId}
               />
             </Suspense>
           </FloatingComposerSurface>

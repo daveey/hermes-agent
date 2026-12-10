@@ -1,4 +1,6 @@
-import { clearNotifications, notifyError } from '@/store/notifications'
+import { atom } from 'nanostores'
+
+import { clearNotifications, dismissNotification, notifyError } from '@/store/notifications'
 import { setResumeExhaustedSessionId, setResumeFailedSessionId, setResumeReattachSessionId } from '@/store/session'
 import { $sessionTiles, closeSessionTile } from '@/store/session-states'
 
@@ -44,6 +46,72 @@ const RESUME_RETRY_MAX_MS = 8_000
 
 export function resumeRetryDelayMs(attempt: number): number {
   return Math.min(RESUME_RETRY_MAX_MS, RESUME_RETRY_BASE_MS * 2 ** attempt)
+}
+
+export interface ResumeReconnectState {
+  sessionId: string
+  attempt: number
+  attempting: boolean
+  retryAt: number | null
+}
+
+// Transient outages never become the terminal, transcript-covering error.
+// Keep the incident alive across attempts so the inline notice does not flash.
+export const $resumeReconnect = atom<ResumeReconnectState | null>(null)
+
+export function isTransientResumeError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return typeof error === 'string' && /storage_unavailable|ECONNREFUSED|timed?\s*out|timeout/i.test(error)
+  }
+
+  const value = error as { code?: unknown; status?: unknown; message?: unknown; cause?: unknown; data?: unknown }
+
+  // A refusal remains permanent even if its explanatory text mentions an
+  // earlier timeout. Never turn auth, missing-session or worker guards into
+  // an endless transport retry.
+  if ([400, 401, 403, 404, 4132, -32601, -32602].includes(Number(value.status ?? value.code))) {
+    return false
+  }
+
+  let data = ''
+
+  try {
+    data = JSON.stringify(value.data ?? null)
+  } catch {
+    // Error metadata is not necessarily JSON-serializable.
+  }
+
+  const description = [value.code, value.status, value.message, data].join(' ')
+
+  return (
+    /storage_unavailable|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|timed?\s*out|timeout|failed to fetch|fetch failed|network error|networkerror|could not connect to hermes gateway|socket is not open|gateway.*(?:closed|disconnected|not connected)|connection.*(?:closed|refused|lost)|\b(?:408|429|502|503|504)\b/i.test(
+      description
+    ) ||
+    (value.cause !== undefined && value.cause !== error && isTransientResumeError(value.cause))
+  )
+}
+
+export function reconnectResumeFailed(sessionId: string): void {
+  const previous = $resumeReconnect.get()
+  const attempt = previous?.sessionId === sessionId ? previous.attempt + 1 : 0
+
+  setResumeFailedSessionId(current => (current === sessionId ? null : current))
+  setResumeExhaustedSessionId(current => (current === sessionId ? null : current))
+  setResumeReattachSessionId(sessionId)
+  dismissNotification(resumeFailedToastId(sessionId))
+  $resumeReconnect.set({ sessionId, attempt, attempting: false, retryAt: Date.now() + resumeRetryDelayMs(attempt) })
+}
+
+/** Missing history is recoverable during storage outages, never an empty success. */
+export function latchMissingResumeTranscript(sessionId: string, error: unknown, discardProvisional: () => void): void {
+  if (isTransientResumeError(error)) {
+    reconnectResumeFailed(sessionId)
+
+    return
+  }
+
+  discardProvisional()
+  setResumeFailedSessionId(sessionId)
 }
 
 export const resumeFailedToastId = (storedSessionId: string) => `resume-failed:${storedSessionId}`

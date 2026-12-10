@@ -4901,6 +4901,13 @@ export const en: Translations = {
       "Too many bots are running at once for this computer's limit. Raise the limit in Settings → Advanced, or wait for one to finish and retry.",
     poolSlotTimeoutOpenSettings: 'Open Advanced Settings',
     resumeRetry: 'Retry',
+    resumeReconnect: {
+      title: 'Hub / Control Plane temporarily unavailable.',
+      trying: 'Trying again…',
+      countdown: seconds => `Retrying in ${seconds}s.`,
+      preserved: 'Your conversation is still here.',
+      retryNow: 'Retry now'
+    },
     nothingToBranch: 'Nothing to branch',
     branchNeedsChat: 'Start or resume a chat before branching.',
     sessionBusy: 'Session busy',

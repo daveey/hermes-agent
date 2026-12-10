@@ -5575,6 +5575,13 @@ export const frOverrides = {
       "Tous les emplacements de backend local sont occupés. Augmentez le nombre de backends de bots maintenus actifs dans Paramètres → Avancé, ou réessayez après l'éviction d'un backend inactif.",
     poolSlotTimeoutOpenSettings: 'Ouvrir les paramètres avancés',
     resumeRetry: 'Réessayer',
+    resumeReconnect: {
+      title: 'Hub / Control Plane temporairement indisponible.',
+      trying: 'Nouvelle tentative…',
+      countdown: seconds => `Nouvelle tentative dans ${seconds} s.`,
+      preserved: 'Votre conversation est toujours là.',
+      retryNow: 'Réessayer maintenant'
+    },
     nothingToBranch: 'Aucune branche possible',
     branchNeedsChat: 'Démarrez ou reprenez une conversation avant de créer une branche.',
     sessionBusy: 'Session occupée',

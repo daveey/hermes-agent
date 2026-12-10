@@ -9,6 +9,7 @@ import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import { NO_PROJECT_ID } from '@/app/chat/sidebar/projects/workspace-groups'
 import { resolveSessionRpcOwner } from '@/app/contrib/wiring-routing'
 import { $terminalTakeover, setTerminalTakeover } from '@/app/right-sidebar/store'
+import { $resumeReconnect } from '@/app/session/hooks/use-session-actions/resume-latches'
 import { group } from '@/components/pane-shell/tree/model'
 import { $activeTreeGroup, $layoutTree, noteActiveTreeGroup, revealTreePane } from '@/components/pane-shell/tree/store'
 import {
@@ -2045,7 +2046,7 @@ describe('resumeSession failure recovery', () => {
     expect(state?.streamId).toBe(state?.messages.find(message => message.pending)?.id)
   })
 
-  it('arms $resumeFailedSessionId when resume RPC and REST fallback both fail', async () => {
+  it('arms reconnect without terminal failure when resume RPC and REST fallback both fail', async () => {
     // session.resume rejects (e.g. timeout against a wedged backend)...
     const requestGateway = vi.fn(async (method: string) => {
       if (method === 'session.resume') {
@@ -2060,9 +2061,8 @@ describe('resumeSession failure recovery', () => {
 
     await runResume(requestGateway)
 
-    // The window is no longer silently stranded: the failure latch is armed for
-    // the stored session, which use-route-resume consumes to retry.
-    expect($resumeFailedSessionId.get()).toBe('stored-1')
+    expect($resumeFailedSessionId.get()).toBeNull()
+    expect($resumeReconnect.get()).toMatchObject({ sessionId: 'stored-1', attempting: false })
   })
 
   it('does NOT arm the failure latch when the resume RPC fails but the REST fallback paints history', async () => {

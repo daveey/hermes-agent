@@ -5567,6 +5567,13 @@ export const deOverrides = {
       'Alle Backend-Plätze für lokale Profile sind belegt. Erhöhen Sie „Warme Bot-Backends“ unter Einstellungen → Erweitert, oder versuchen Sie es erneut, nachdem ein inaktives Backend entfernt wurde.',
     poolSlotTimeoutOpenSettings: 'Erweiterte Einstellungen öffnen',
     resumeRetry: 'Erneut versuchen',
+    resumeReconnect: {
+      title: 'Hub / Control Plane vorübergehend nicht verfügbar.',
+      trying: 'Erneuter Versuch…',
+      countdown: seconds => `Neuer Versuch in ${seconds} s.`,
+      preserved: 'Deine Unterhaltung ist weiterhin da.',
+      retryNow: 'Jetzt erneut versuchen'
+    },
     nothingToBranch: 'Nichts zum Abzweigen',
     branchNeedsChat: 'Starten Sie einen Chat oder setzen Sie ihn fort, bevor Sie abzweigen.',
     sessionBusy: 'Session beschäftigt',

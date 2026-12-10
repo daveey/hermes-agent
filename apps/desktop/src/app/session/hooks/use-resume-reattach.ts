@@ -1,10 +1,13 @@
 import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useEffect, useRef } from 'react'
 
+import { $gatewayReadyAt } from '@/store/live-sync'
 import { dismissNotification } from '@/store/notifications'
 import { $resumeReattachSessionId } from '@/store/session'
 
+import { watchResumeHealth } from './resume-health-recovery'
 import {
+  $resumeReconnect,
   MAX_RESUME_RETRIES,
   type ResumeAttemptOptions,
   resumeFailedToastId,
@@ -48,7 +51,54 @@ export function useResumeReattach({
   selectedStoredSessionIdRef
 }: ResumeReattachOptions): void {
   const reattachSessionId = useStore($resumeReattachSessionId)
+  const reconnect = useStore($resumeReconnect)
   const attemptsRef = useRef<{ count: number; sessionId: null | string }>({ count: 0, sessionId: null })
+
+  useEffect(() => {
+    if (!reconnect || reconnect.sessionId !== routedSessionId || currentView !== 'chat' || reconnect.attempting) {
+      return
+    }
+
+    const sessionId = reconnect.sessionId
+    let dispatched = false
+
+    const retry = () => {
+      if (
+        dispatched ||
+        $resumeReconnect.get() !== reconnect ||
+        creatingSessionRef.current ||
+        selectedStoredSessionIdRef.current !== sessionId
+      ) {
+        return
+      }
+
+      dispatched = true
+      void resumeSession(sessionId, true, undefined, { reattach: true })
+    }
+
+    // Unlike permanent failures, outages keep retrying at the capped delay.
+    // Deadlines survive unrelated renders; a readiness/online signal skips
+    // the wait. The resume itself owns the in-flight latch and next deadline.
+    const timer = setTimeout(retry, Math.max(0, (reconnect.retryAt ?? Date.now()) - Date.now()))
+    const unlistenReady = $gatewayReadyAt.listen(retry)
+    const unlistenHealth = watchResumeHealth(sessionId, retry)
+    window.addEventListener('online', retry)
+
+    return () => {
+      clearTimeout(timer)
+      unlistenReady()
+      unlistenHealth()
+      window.removeEventListener('online', retry)
+    }
+  }, [
+    activeSessionIdRef,
+    creatingSessionRef,
+    currentView,
+    reconnect,
+    resumeSession,
+    routedSessionId,
+    selectedStoredSessionIdRef
+  ])
 
   useEffect(() => {
     const attempts = attemptsRef.current
@@ -66,6 +116,7 @@ export function useResumeReattach({
     }
 
     if (
+      reconnect?.sessionId === routedSessionId ||
       currentView !== 'chat' ||
       gatewayState !== 'open' ||
       !routedSessionId ||
@@ -99,6 +150,7 @@ export function useResumeReattach({
     currentView,
     gatewayState,
     reattachSessionId,
+    reconnect,
     resumeSession,
     routedSessionId,
     selectedStoredSessionIdRef

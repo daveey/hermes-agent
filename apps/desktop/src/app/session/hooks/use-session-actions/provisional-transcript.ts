@@ -9,6 +9,12 @@ import {
   transcriptTailVersion
 } from '@/store/transcript-tail-cache'
 
+/** A cached tail is display-only, not history to graft onto: authoritative
+ * reads must replace it wholesale, while genuinely rendered history survives. */
+export function provisionalReconcileMessages(current: ChatMessage[], provisional: ChatMessage[] | null): ChatMessage[] {
+  return provisional !== null && current === provisional ? [] : current
+}
+
 export function transcriptRestScope(
   owner: SessionProfileRoute | undefined,
   stored: SessionInfo | undefined,

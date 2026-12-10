@@ -5549,6 +5549,13 @@ export const esOverrides = {
       'Hay demasiados bots en ejecución a la vez para el límite de este equipo. Sube el límite en Configuración → Avanzado o espera a que termine uno y reinténtalo.',
     poolSlotTimeoutOpenSettings: 'Abrir configuración avanzada',
     resumeRetry: 'Reintentar',
+    resumeReconnect: {
+      title: 'Hub / Control Plane no disponible temporalmente.',
+      trying: 'Reintentando…',
+      countdown: seconds => `Reintentando en ${seconds} s.`,
+      preserved: 'Tu conversación sigue aquí.',
+      retryNow: 'Reintentar ahora'
+    },
     nothingToBranch: 'No hay nada que ramificar',
     branchNeedsChat: 'Inicia o reanuda un chat antes de ramificar.',
     sessionBusy: 'Sesión ocupada',

@@ -4329,6 +4329,13 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     poolSlotTimeoutBody: string
     poolSlotTimeoutOpenSettings: string
     resumeRetry: string
+    resumeReconnect?: {
+      title: string
+      trying: string
+      countdown: (seconds: number) => string
+      preserved: string
+      retryNow: string
+    }
     nothingToBranch: string
     branchNeedsChat: string
     sessionBusy: string

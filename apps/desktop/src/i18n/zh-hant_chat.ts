@@ -448,6 +448,13 @@ export const zhHantChat = {
       '所有本機設定檔後端插槽目前都在使用中。請在「設定」→「進階」中增加 Warm Bot Backends，或等待閒置後端被移除後重試。',
     poolSlotTimeoutOpenSettings: '開啟進階設定',
     resumeRetry: '重試',
+    resumeReconnect: {
+      title: 'Hub / Control Plane 暫時無法使用。',
+      trying: '正在重試…',
+      countdown: seconds => `${seconds}秒後重試。`,
+      preserved: '你的對話仍保留在這裡。',
+      retryNow: '立即重試'
+    },
     nothingToBranch: '沒有可分支的內容',
     branchNeedsChat: '分支前請先開始或繼續一個聊天。',
     sessionBusy: '工作階段忙碌中',

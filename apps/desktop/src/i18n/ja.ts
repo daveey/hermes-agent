@@ -3784,6 +3784,13 @@ export const jaOverrides = {
       'すべてのローカルプロファイルバックエンドスロットが使用中です。「設定」→「詳細設定」で「Warm Bot Backends」を増やすか、アイドル状態のバックエンドが解放された後に再試行してください。',
     poolSlotTimeoutOpenSettings: '詳細設定を開く',
     resumeRetry: '再試行',
+    resumeReconnect: {
+      title: 'Hub / Control Plane は一時的に利用できません。',
+      trying: '再試行中…',
+      countdown: seconds => `${seconds}秒後に再試行します。`,
+      preserved: '会話は保持されています。',
+      retryNow: '今すぐ再試行'
+    },
     nothingToBranch: 'ブランチするものがありません',
     branchNeedsChat: 'ブランチする前にチャットを開始または再開してください。',
     sessionBusy: 'セッションが使用中',

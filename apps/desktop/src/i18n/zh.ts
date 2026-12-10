@@ -4760,6 +4760,13 @@ export const zhOverrides = {
       '所有本地配置后端槽位都在使用中。请在“设置”→“高级”中增加 Warm Bot Backends，或等待空闲后端被驱逐后重试。',
     poolSlotTimeoutOpenSettings: '打开高级设置',
     resumeRetry: '重试',
+    resumeReconnect: {
+      title: 'Hub / Control Plane 暂时不可用。',
+      trying: '正在重试…',
+      countdown: seconds => `${seconds}秒后重试。`,
+      preserved: '你的对话仍保留在这里。',
+      retryNow: '立即重试'
+    },
     nothingToBranch: '没有可分支的内容',
     branchNeedsChat: '分支前请先开始或恢复一个对话。',
     sessionBusy: '会话忙碌中',

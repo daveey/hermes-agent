@@ -3933,6 +3933,13 @@ export const ruOverrides = {
       'Все слоты локальных бэкендов профилей заняты. Увеличьте Warm Bot Backends в «Настройки» → «Дополнительно» или повторите попытку после освобождения неактивного бэкенда.',
     poolSlotTimeoutOpenSettings: 'Открыть расширенные настройки',
     resumeRetry: 'Повторить',
+    resumeReconnect: {
+      title: 'Hub / Control Plane временно недоступен.',
+      trying: 'Повторная попытка…',
+      countdown: seconds => `Повтор через ${seconds} с.`,
+      preserved: 'Ваша переписка сохранена здесь.',
+      retryNow: 'Повторить сейчас'
+    },
     nothingToBranch: 'Нечего ветвить',
     branchNeedsChat: 'Начните или возобновите чат перед ветвлением.',
     sessionBusy: 'Сеанс занят',

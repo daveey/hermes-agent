@@ -425,6 +425,13 @@ export const arChat = {
       'جميع خانات الواجهات الخلفية المحلية للملفات الشخصية مشغولة. زد عدد Warm Bot Backends من الإعدادات ← متقدم، أو أعد المحاولة بعد إزالة واجهة خلفية خاملة.',
     poolSlotTimeoutOpenSettings: 'فتح الإعدادات المتقدمة',
     resumeRetry: 'إعادة المحاولة',
+    resumeReconnect: {
+      title: 'Hub / Control Plane غير متاح مؤقتًا.',
+      trying: 'جارٍ إعادة المحاولة…',
+      countdown: seconds => `إعادة المحاولة خلال ${seconds} ث.`,
+      preserved: 'محادثتك لا تزال هنا.',
+      retryNow: 'إعادة المحاولة الآن'
+    },
     nothingToBranch: 'لا يوجد ما يمكن تفريعه',
     branchNeedsChat: 'يحتاج التفريع إلى محادثة',
     sessionBusy: 'الجلسة مشغولة',

@@ -1,7 +1,6 @@
 import { mergeUsage, randomUuid } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { type MutableRefObject, useCallback, useEffect, useMemo, useRef } from 'react'
-import type { NavigateFunction } from 'react-router'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 
 import { NO_PROJECT_ID } from '@/app/chat/sidebar/projects/workspace-groups'
 import {
@@ -129,7 +128,6 @@ import {
   type TileDock
 } from '@/store/session-states'
 import { broadcastSessionsChanged } from '@/store/session-sync'
-import { withForegroundSessionResume } from '@/store/session-tail-prewarm'
 import { forgetSessionUnread } from '@/store/session-unread'
 import { $archivedSessions } from '@/store/sidebar-archive'
 import { restoreSessionTodosFromSnapshot } from '@/store/todos'
@@ -154,8 +152,14 @@ import { markSessionCreatedThisRun, sessionCreatedThisRun } from './created-this
 import { clearNotificationsForDeletion, sessionDeletionPolicy } from './deletion-owner'
 import { captureDisplayHydration } from './display-hydration'
 import { adoptNewSessionDraft } from './draft-adoption'
+import type { BranchLoadedSessionOptions, SessionActionsOptions } from './options'
 import { reconcilePersistedLiveTurn } from './persisted-live-turn'
-import { provisionalTranscriptPaint, saveSessionTranscriptTail, transcriptRestScope } from './provisional-transcript'
+import {
+  provisionalReconcileMessages,
+  provisionalTranscriptPaint,
+  saveSessionTranscriptTail,
+  transcriptRestScope
+} from './provisional-transcript'
 import { rememberedOwnerForResume } from './remembered-owner'
 import { restorePendingApproval } from './restore-pending-approval'
 import {
@@ -172,7 +176,15 @@ import {
   recoveredTurnFields,
   rereadPageAfterResumeBarrier
 } from './resume-barrier-reread'
-import { clearResumeLatches, clearResumeToasts, notifyResumeFailed, type ResumeAttemptOptions } from './resume-latches'
+import {
+  clearResumeLatches,
+  clearResumeToasts,
+  isTransientResumeError,
+  latchMissingResumeTranscript,
+  notifyResumeFailed,
+  reconnectResumeFailed,
+  type ResumeAttemptOptions
+} from './resume-latches'
 import {
   ambientResumeConnectionId,
   openResumeGateway,
@@ -191,6 +203,7 @@ import { probeGoneSessionVerdict } from './resume-verdicts'
 import { backgroundRuntimeOptions, runtimeOwner, runtimeOwnerProfile } from './runtime-owner'
 import { createGatewaySession, desktopSessionCreateParams } from './session-create-request'
 import { applyStoredUsage, publishWarmSessionRuntime } from './session-usage'
+import { trackResumeSession } from './tracked-resume'
 import {
   createPersistedDisplayTranscriptProvenance,
   hasPersistedDisplayTranscriptProvenance,
@@ -223,45 +236,7 @@ import {
   upsertOptimisticSession,
   upsertUnlistedSessionOwner
 } from './utils'
-
-interface SessionActionsOptions {
-  activeSessionId: string | null
-  activeSessionIdRef: MutableRefObject<string | null>
-  busyRef: MutableRefObject<boolean>
-  creatingSessionRef: MutableRefObject<boolean>
-  ensureSessionState: (sessionId: string, storedSessionId?: string | null) => ClientSessionState
-  getRouteToken: () => string
-  getRoutedStoredSessionId: () => null | string
-  holdSessionTranscriptView?: (runtimeId: string) => () => void
-  navigate: NavigateFunction
-  onFreshDraftRouteIntent?: () => void
-  requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
-  resetViewSync: () => void
-  // Live route session id from the router. Used to drop creatingSessionRef only
-  // after navigate to a freshly created/forked stored id has actually landed
-  // (setTimeout(0) cleared the guard before the route caught up — #66057).
-  routedSessionId: string | null
-  runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
-  selectedStoredSessionId: string | null
-  selectedStoredSessionIdRef: MutableRefObject<string | null>
-  sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>>
-  syncSessionStateToView: (sessionId: string, state: ClientSessionState) => void
-  updateSessionState: (
-    sessionId: string,
-    updater: (state: ClientSessionState) => ClientSessionState,
-    storedSessionId?: string | null
-  ) => ClientSessionState
-}
-
-export interface BranchLoadedSessionOptions {
-  busy: boolean
-  contextDrift?: () => null | string
-  cwd?: string
-  messageId?: string
-  messages: ChatMessage[]
-  runtimeId: null | string
-  storedSessionId: null | string
-}
+export type { BranchLoadedSessionOptions } from './options'
 
 // How long we keep creatingSessionRef after create/fork navigate before giving up
 // if the router never lands on the pending stored id (stuck navigate / lost race).
@@ -1647,7 +1622,13 @@ export function useSessionActions({
               })
 
               const persistedTranscriptPromise = shouldRefreshPersistedTranscript
-                ? getLatestSessionMessages(storedSessionId, sessionRestScope).catch(() => null)
+                ? getLatestSessionMessages(storedSessionId, sessionRestScope).catch(error => {
+                    if (isCurrentResume() && isTransientResumeError(error)) {
+                      reconnectResumeFailed(storedSessionId)
+                    }
+
+                    return null
+                  })
                 : null
 
               // The persisted REST transcript is the display authority: a live
@@ -1852,19 +1833,19 @@ export function useSessionActions({
               return
             }
           } catch (error) {
-            // The cached runtime id was minted by a prior backend instance. A
-            // pooled profile backend that gets idle-reaped (pruneSecondaryGateways)
-            // and respawned across a profile swap mints fresh ids, so this mapping
-            // now 404s ("session not found"). Drop it and fall through to a full
-            // resume that rebinds a live runtime id. A transient timeout or
-            // transport error is NOT proof that the session is dead: keep the
-            // cache and optimistic turn intact for the next reconnect attempt.
+            // Only a gone-session verdict invalidates the warm runtime mapping.
+            // A transient activation error preserves the cache and retries live
+            // attachment, rather than presenting degraded cache as success.
             if (!isCurrentResume()) {
               return
             }
 
             if (!isSessionGoneError(error)) {
               publishDegradedWarmCache()
+
+              if (isTransientResumeError(error)) {
+                reconnectResumeFailed(storedSessionId)
+              }
 
               return
             }
@@ -1898,14 +1879,7 @@ export function useSessionActions({
       provisional.paint(sessionRestScope)
       const cachedTailPaint = provisional.messages
 
-      // The reconciler's notion of "what was already on screen": a durable
-      // cached paint is provisional, not history — report empty so the
-      // authoritative transcript replaces it wholesale.
-      const viewMessagesForReconcile = (): ChatMessage[] => {
-        const current = $messages.get()
-
-        return cachedTailPaint !== null && current === cachedTailPaint ? [] : current
-      }
+      const viewMessagesForReconcile = () => provisionalReconcileMessages($messages.get(), cachedTailPaint)
 
       // A history load is not a live turn. Do not mark the incoming session
       // busy — running ≠ loading, and a leftover true locked the composer.
@@ -1987,13 +1961,15 @@ export function useSessionActions({
         resumePromise.catch(() => undefined)
 
         let prefetchedResult: SessionMessagesResponse | null = null
+        let prefetchError: unknown = null
 
         try {
           if (prefetchPromise) {
             prefetchedResult = await prefetchPromise
           }
-        } catch {
+        } catch (error) {
           // Non-fatal: gateway resume below can still hydrate the session.
+          prefetchError = error
         }
 
         // The socket can drop and redial while REST is in flight. Painting now
@@ -2013,7 +1989,12 @@ export function useSessionActions({
           displayRead.owns() &&
           (!prefetchedResult.session_id || prefetchedResult.session_id === stored.id)
         ) {
-          saveSessionTranscriptTail(storedSessionId, toChatMessages(prefetchedResult.messages), sessionRestScope, stored)
+          saveSessionTranscriptTail(
+            storedSessionId,
+            toChatMessages(prefetchedResult.messages),
+            sessionRestScope,
+            stored
+          )
         }
 
         // Paint the persisted transcript as soon as REST returns instead of
@@ -2030,7 +2011,12 @@ export function useSessionActions({
             : viewMessagesForReconcile()
 
           // Tail page + previously backfilled prefix (same-session re-resume).
-          prefetchedPage = await graftTranscriptPage(prefetchedResult, previousMessages, storedSessionId, sessionRestScope)
+          prefetchedPage = await graftTranscriptPage(
+            prefetchedResult,
+            previousMessages,
+            storedSessionId,
+            sessionRestScope
+          )
           prefetchedTranscriptMessages = prefetchedPage.transcript
           localSnapshot = prefetchedPage.snapshot
           prefetchApplied = true
@@ -2172,35 +2158,22 @@ export function useSessionActions({
         // is safer than surfacing the in-flight turn alone). Recovery only
         // ever appends, so this matches the final transcript's emptiness.
         //
-        // "Should have a transcript" is not the cached sessions-list row alone.
-        // That row is a cache of backend truth and lags the two flows that
-        // report a vanished thread: after a wake/reconnect the list can still
-        // carry the respawned backend's session at message_count 0, and a
-        // compression tip can show 0 rows while the stored transcript is
-        // intact. Conditioning the latch on it alone paints a blank thread
-        // UNLATCHED — no retry, no error, just an empty chat that looks like
-        // lost history. The resume RPC is authoritative and always reports the
-        // stored size (`message_count`, filled from state.db even when
-        // `messages_omitted`), so treat it — and a non-empty REST page — as the
-        // other rungs of the same ladder.
+        // List counts can lag a wake or compression; include the authoritative
+        // RPC size and REST page so omitted history never becomes empty success.
         const saidToHaveTranscript =
           sessionShouldHaveTranscript(stored) ||
           (resumed.message_count || 0) > 0 ||
           Boolean(prefetchedResult?.messages.length)
 
         if (saidToHaveTranscript && preferredMessages.length === 0) {
-          // Roll back a provisional cached-tail paint and drop its entry: the
-          // latched attempt painted no history from any source, so the
-          // display-only cache must not survive to mask the retry (or the next
-          // wake) as a transcript that loaded.
-          if (cachedTailPaint !== null && $messages.get() === cachedTailPaint) {
-            setMessages([])
-            dropTranscriptTail(storedSessionId, sessionRestScope)
-          }
-
+          latchMissingResumeTranscript(storedSessionId, prefetchError, () => {
+            if (cachedTailPaint !== null && $messages.get() === cachedTailPaint) {
+              setMessages([])
+              dropTranscriptTail(storedSessionId, sessionRestScope)
+            }
+          })
           setActiveSessionId(null)
           activeSessionIdRef.current = null
-          setResumeFailedSessionId(storedSessionId)
           resumedRunning = false
 
           return
@@ -2417,6 +2390,15 @@ export function useSessionActions({
           }
         }
 
+        // A storage/transport outage says nothing about whether this session
+        // exists. Retry even when REST also failed (or only a cached tail is
+        // visible), without the bounded permanent-error overlay or a toast.
+        if (isTransientResumeError(err)) {
+          reconnectResumeFailed(storedSessionId)
+
+          return
+        }
+
         // The session is genuinely gone (deleted, or a stale id from a wiped /
         // rotated backend): the resume RPC and the authoritative REST transcript
         // both 404. There's nothing to recover — silently drop to a fresh draft
@@ -2498,7 +2480,19 @@ export function useSessionActions({
     ]
   )
 
-  const trackedResumeSession = useMemo(() => withForegroundSessionResume(resumeSession), [resumeSession])
+  const trackedResumeSession = useMemo(
+    () =>
+      trackResumeSession(resumeSession, sessionId => {
+        const requestId = resumeRequestRef.current + 1
+        const routeToken = getRouteToken()
+
+        return () =>
+          resumeRequestRef.current === requestId &&
+          selectedStoredSessionIdRef.current === sessionId &&
+          resumeRouteStillCurrent(routeToken, getRouteToken(), sessionId)
+      }),
+    [getRouteToken, resumeSession, selectedStoredSessionIdRef]
+  )
 
   // Shared fork: create a child session seeded with `branchMessages`, linked to
   // `parentStoredId` so it nests under its parent, then open it as its own tab
