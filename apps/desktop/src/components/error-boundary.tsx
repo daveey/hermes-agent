@@ -3,6 +3,7 @@ import { Component, type ErrorInfo, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { ErrorState } from '@/components/ui/error-state'
 import { useI18n } from '@/i18n'
+import { desktopRum } from '@/lib/desktop-rum'
 import { requestSendDiagnostics } from '@/store/send-diagnostics'
 import { requestClassicRecovery } from '@/store/shell-presentation'
 
@@ -60,6 +61,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
+    desktopRum.error('react_error_boundary')
     const label = this.props.label ?? ''
     const tag = label ? `[error-boundary:${label}]` : '[error-boundary]'
     console.error(tag, error, info.componentStack)
