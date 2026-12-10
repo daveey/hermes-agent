@@ -10,6 +10,33 @@ description: "Durable SQLite-backed task board for coordinating multiple Hermes 
 
 Hermes Kanban is a durable task board, shared across all your Hermes profiles, that lets multiple named agents collaborate on work without fragile in-process subagent swarms. Every task is a row in `~/.hermes/kanban.db`; every handoff is a row anyone can read and write; every worker is a full OS process with its own identity.
 
+### Typed Aurora intake
+
+With Aurora configured, select typed admission with `--kind`:
+
+```bash
+hermes kanban create "Fix settings rendering" --lane hermes --kind code \
+  --repo owner/repo --touch-path src/settings.py
+```
+
+Kinds are `code`, `ops`, `incident`, and `research`. Code requires a repository
+and 1–5 repository-relative leaf files (`--touch-path` repeats); directories and
+globs are not accepted. Agent `kanban_create` uses `card_kind`, `repo`, and
+`touch_paths` for the same route. No assignee is required on Aurora.
+
+Intake uses `POST /v1/intake/cards`, leaving scheduling and approval to CP; it does
+not accept legacy execution, provider/model, or status overrides. Omit `--kind`
+for the existing legacy creation interface. Intake-specific fields without a kind
+are refused. Only older loopback test stubs returning 404/405 may fall back to
+`POST /v1/cards`; deployed CP errors never bypass admission.
+
+A `409 duplicate_open_card_candidate` lists matching open cards and their branch
+and touch paths. Attach context with `hermes kanban comment CARD_ID "context"`.
+For genuinely different work, use `--confirm-distinct-from CARD_ID[,CARD_ID...]`
+(agent: `confirm_distinct_from` array). `--coalesce-comment "context"` (agent:
+`coalesce_comment`) appends context if CP coalesces an active subject. The receipt
+preserves `created: false` and the existing card ID; plain CLI says “Coalesced into”.
+
 ### Read-only Aurora actionability census
 
 ### Opt-in local worktree retry checkpoint

@@ -432,11 +432,16 @@ KANBAN_CREATE_SCHEMA = _schema(
     ),
     {
         "title": _prop("string", "Short task title (required)."),
+        "card_kind": {"type": "string", "enum": ["code", "ops", "incident", "research"],
+                      "description": "Use typed Aurora intake; code requires repo and 1..5 leaf touch_paths."},
+        "repo": _prop("string", "Repository owner/name for typed intake."),
+        "touch_paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 5,
+                        "description": "Repository-relative leaf files, not directories or globs."},
+        "confirm_distinct_from": {"type": "array", "items": {"type": "string"},
+                                  "description": "Candidate card ids this work is genuinely distinct from."},
+        "coalesce_comment": _prop("string", "Context appended when intake coalesces into an active subject."),
         "assignee": _prop("string", (
-                "Profile name that should execute this task "
-                "(e.g. 'researcher-a', 'reviewer', 'writer'). "
-                "Required — tasks without an assignee are never "
-                "dispatched."
+                "Optional profile hint. Aurora schedules unassigned cards by lane and capabilities."
         )),
         "body": _prop("string", (
                 "Opening post: full spec, acceptance criteria, "
@@ -498,14 +503,8 @@ KANBAN_CREATE_SCHEMA = _schema(
         )),
         "initial_status": {
             "type": "string",
-            "enum": ["running", "blocked"],
-            "description": (
-                "Initial card status. Use 'blocked' for tasks that "
-                "require immediate human ops (R3 gate) to skip the "
-                "brief running-to-blocked transition. 'running' "
-                "preserves the usual dispatch path."
-            ),
-            "default": "running",
+            "enum": ["ready", "blocked"],
+            "description": "Legacy creation only: ready by default; blocked requires human ops. Omit for typed intake.",
         },
         "skills": {
             "type": "array",
@@ -556,7 +555,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "to a different one. Requires 'model'."
         )),
     },
-    ["title", "assignee"],
+    ["title"],
 )
 
 KANBAN_UNBLOCK_SCHEMA = _schema(

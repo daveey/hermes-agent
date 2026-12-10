@@ -130,6 +130,11 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     title = str(getattr(args, "title", "") or "").strip()
     if not title:
         return _cli_err("kanban create: title is required")
+    if getattr(args, "card_kind", None) and (
+        getattr(args, "goal_mode", False) or getattr(args, "goal_max_turns", None) is not None
+        or getattr(args, "session_id", None)
+    ):
+        return _cli_err("typed intake does not accept goal or session execution overrides")
     from hermes_cli.kanban_cli_body import read_body
 
     body_in, body_error = read_body(args)
@@ -212,6 +217,11 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
         human_request=hr,
         metadata=_create_stamp(status, parents) or None,
         extra_fields=extra_fields,
+        card_kind=getattr(args, "card_kind", None),
+        repo=getattr(args, "repo", None),
+        touch_paths=getattr(args, "touch_paths", None),
+        confirm_distinct_from=ak._parse_caps_arg(getattr(args, "confirm_distinct_from", None)),
+        coalesce_comment=getattr(args, "coalesce_comment", None),
         client=cli,
     )
     _stamp_created(cli, res, actor=actor)
@@ -220,7 +230,7 @@ def _cli_create(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
         # Top-level ``id`` like the SQLite path's ``create --json``: hermes-hub reads it as the receipt's task id.
         print(json.dumps({"id": card_id, **res} if card_id else res, indent=2))
     else:
-        print(f"Created {card_id}")
+        print(f"{'Created' if res.get('created', True) else 'Coalesced into'} {card_id}")
     return 0
 
 

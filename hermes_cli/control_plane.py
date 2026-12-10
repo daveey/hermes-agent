@@ -88,6 +88,24 @@ class ControlPlaneError(RuntimeError):
         self.status = status
         self.detail = detail
 
+    def __str__(self) -> str:
+        detail = self.detail
+        if isinstance(detail, Mapping):
+            detail = detail.get("detail", detail)
+        if self.status == 409 and isinstance(detail, Mapping) and detail.get("code") == "duplicate_open_card_candidate":
+            lines = ["HTTP 409 duplicate_open_card_candidate: matching open cards:"]
+            for card in detail.get("candidates", []):
+                lines.append(
+                    f"  {card.get('id')} [{card.get('status')}] {card.get('title')} "
+                    f"branch={card.get('branch_name') or card.get('branch') or '-'} "
+                    f"touch_paths={json.dumps(card.get('touch_paths') or [])}"
+                )
+            lines.append("Attach context with hermes kanban comment <card_id> <text>; "
+                         "if genuinely distinct, pass --confirm-distinct-from <card_id>[,...] "
+                         "(tool: confirm_distinct_from).")
+            return "\n".join(lines)
+        return super().__str__()
+
     @property
     def status_code(self) -> Optional[int]:
         return self.status
@@ -350,6 +368,46 @@ class _BaseAuroraClient:
         """Full Aurora card envelope (``card``, ``runs``, ``comments``, ``events``, ``dependencies``)."""
         out = self._call("GET", f"/v1/cards/{_q(card_id)}")
         return out if isinstance(out, dict) else {"card": out}
+
+    def schedule_card(
+        self, *, lane: str, card_kind: str, title: str, body: str = "",
+        repo: Optional[str] = None, touch_paths: Optional[list[str]] = None,
+        priority: int = 500, depends_on: Optional[list[str]] = None,
+        created_by: str = "agent", idempotency_key: Optional[str] = None,
+        confirm_distinct_from: Optional[list[str]] = None,
+        coalesce_comment: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Typed intake; preserve the created=False receipt when an active subject coalesces."""
+        paths = list(touch_paths or [])
+        if card_kind not in ("code", "ops", "incident", "research"):
+            raise ValueError("card_kind must be code, ops, incident, or research")
+        if not lane.strip() or not title.strip():
+            raise ValueError("lane and title are required")
+        if len(paths) > 5 or (card_kind == "code" and (not repo or not paths)):
+            raise ValueError("code intake requires repo and 1..5 leaf touch_paths")
+        if any(not p or p.startswith("/") or p.endswith("/") or "\\" in p
+               or any(c in p for c in "*?[]") or any(x in ("", ".", "..") for x in p.split("/"))
+               for p in paths):
+            raise ValueError("touch_paths must be repository-relative leaf files, not directories or globs")
+        payload = dict(lane=lane, card_kind=card_kind, title=title, body=body,
+                       repo=repo, touch_paths=paths, priority=priority,
+                       depends_on=list(depends_on or []), created_by=created_by,
+                       idempotency_key=idempotency_key,
+                       confirm_distinct_from=list(confirm_distinct_from or []),
+                       coalesce_comment=coalesce_comment)
+        try:
+            out = self._call("POST", "/v1/intake/cards", body=payload)
+        except ControlPlaneError as exc:
+            # Only pre-intake loopback fixtures may use the old writer. Never bypass
+            # admission on a deployed CP or retry conflicts/validation/unknown outcomes.
+            host = urllib.parse.urlsplit(self.base_url).hostname
+            if host not in ("localhost", "127.0.0.1", "::1") or exc.status not in (404, 405):
+                raise
+            out = self._call("POST", "/v1/cards", body=payload)
+        self._invalidate_cache()
+        if isinstance(out, dict) and isinstance(out.get("card"), dict):
+            return out
+        return {"created": True, "card": out if isinstance(out, dict) else {}}
 
     def create_card_envelope(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         out = self._call("POST", "/v1/cards", body=dict(payload))

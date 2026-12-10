@@ -360,7 +360,27 @@ def _tool_create(
     for k, v in optional_fields.items():
         if v not in (None, ""):
             payload[k] = v
-    raw_resp = cli.create_card_envelope(payload)
+    card_kind = a.get("card_kind")
+    if card_kind:
+        legacy_fields = ("assignee", "runs_on", "requires", "skills", "model", "provider",
+                         "model_override", "provider_override", "reasoning_effort", "branch",
+                         "branch_name", "project", "project_id", "tenant", "metadata", "session_id",
+                         "completion_contract", "max_runtime_seconds", "workspace_path", "goal_mode", "goal_max_turns")
+        if (status not in ("ready", "todo") or hr or a.get("workspace_kind", "scratch") != "scratch"
+                or any(a.get(k) for k in legacy_fields)):
+            raise ValueError("typed intake does not accept legacy execution/status/approval overrides")
+        raw_resp = cli.schedule_card(
+            lane=lane, card_kind=card_kind, title=title, body=payload["body"],
+            repo=a.get("repo"), touch_paths=_coerce_list(a.get("touch_paths")),
+            priority=payload["priority"], depends_on=parents, created_by=payload["created_by"],
+            idempotency_key=a.get("idempotency_key"),
+            confirm_distinct_from=_coerce_list(a.get("confirm_distinct_from")),
+            coalesce_comment=_redact_opt(a.get("coalesce_comment")),
+        )
+    else:
+        if any(a.get(k) for k in ("repo", "touch_paths", "confirm_distinct_from", "coalesce_comment")):
+            raise ValueError("intake fields require card_kind")
+        raw_resp = cli.create_card_envelope(payload)
     card = raw_resp.get("card") if isinstance(raw_resp.get("card"), dict) else {}
     _stamp_created(cli, raw_resp, actor=actor)
     card_id = card.get("id") if isinstance(card, dict) else None
@@ -368,6 +388,7 @@ def _tool_create(
         "ok": True,
         "source": "aurora",
         "task_id": card_id,
+        "created": raw_resp.get("created", True),
         "status": card.get("status") if isinstance(card, dict) else status,
         "card": card,
     })
@@ -1035,8 +1056,9 @@ def try_tool_dispatch(
         return handler(a, cli=cli, tid=tid, default_tid=default_tid, actor=actor, env=src_env)
     except ControlPlaneError as exc:
         extra: dict[str, Any] = {"status": exc.status, "detail": exc.detail}
-        if isinstance(exc.detail, Mapping) and exc.detail.get("code"):
-            extra["code"] = exc.detail["code"]
+        detail = exc.detail.get("detail", exc.detail) if isinstance(exc.detail, Mapping) else exc.detail
+        if isinstance(detail, Mapping) and detail.get("code"):
+            extra["code"] = detail["code"]
         return _err(str(exc), **extra)
     except ValueError as exc:
         return _err(f"{tool_name}: {exc}")

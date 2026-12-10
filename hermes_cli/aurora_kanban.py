@@ -1242,9 +1242,14 @@ def create_card_from_fields(
     human_request: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
     extra_fields: Mapping[str, Any] | None = None,
+    card_kind: str | None = None,
+    repo: str | None = None,
+    touch_paths: list[str] | None = None,
+    confirm_distinct_from: list[str] | None = None,
+    coalesce_comment: str | None = None,
     client: AuroraKanbanClient | None = None,
 ) -> dict[str, Any]:
-    """Create a live Aurora-native card via ``POST /v1/cards`` and return Desktop-translated ``task``.
+    """Create a live Aurora card; explicit ``card_kind`` selects tight ``/v1/intake/cards``.
 
     ``extra_fields`` carries optional ``POST /v1/cards`` columns (``tenant``, ``project_id``,
     ``completion_contract``, ``max_runtime_seconds``); ``None``/empty values are omitted."""
@@ -1295,7 +1300,22 @@ def create_card_from_fields(
     for key, value in (extra_fields or {}).items():
         if value not in (None, "") and key not in payload:
             payload[key] = value
-    resp = cli.create_card(payload)
+    if card_kind:
+        if (status not in ("ready", "todo") or model_override or provider_override or human_request
+                or assignee or caps or skills or branch_name or block_kind
+                or workspace_kind != "scratch" or reasoning_effort
+                or any(v not in (None, "") for v in (extra_fields or {}).values())):
+            raise ValueError("typed intake does not accept legacy execution/status/approval overrides")
+        resp = cli.schedule_card(
+            lane=resolved_lane, card_kind=card_kind, title=title, body=body, repo=repo,
+            touch_paths=touch_paths, priority=priority, depends_on=depends_on,
+            created_by=created_by, idempotency_key=idempotency_key,
+            confirm_distinct_from=confirm_distinct_from, coalesce_comment=coalesce_comment,
+        )
+    else:
+        if repo or touch_paths or confirm_distinct_from or coalesce_comment:
+            raise ValueError("intake fields require --kind / card_kind")
+        resp = cli.create_card(payload)
     card = resp.get("card") or resp.get("task") or {}
     return {
         "created": bool(resp.get("created", True)),

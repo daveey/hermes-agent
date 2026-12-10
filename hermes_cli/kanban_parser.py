@@ -223,6 +223,13 @@ _SPECS = [
          )),
     _cmd("create", [
         _arg("title", help="Task title"),
+        _arg("--kind", dest="card_kind", choices=["code", "ops", "incident", "research"],
+             help="Use typed Aurora intake (code requires repo and 1..5 leaf touch paths)"),
+        _arg("--repo", help="Repository owner/name for typed intake"),
+        _arg("--touch-path", dest="touch_paths", action="append",
+             help="Repository-relative leaf file (repeat 1..5 times for code intake)"),
+        _arg("--confirm-distinct-from", help="Comma-separated candidate card ids; assert genuinely distinct work"),
+        _arg("--coalesce-comment", help="Context to append when intake coalesces into an active subject"),
         _HUMAN_REQUEST,
         _arg("--body", help="Optional opening post"),
         _arg("--body-file", metavar="PATH",
