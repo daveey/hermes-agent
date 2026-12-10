@@ -1,6 +1,6 @@
-import { $sessionTiles, closeSessionTile } from '@/store/session-states'
 import { clearNotifications, notifyError } from '@/store/notifications'
 import { setResumeExhaustedSessionId, setResumeFailedSessionId, setResumeReattachSessionId } from '@/store/session'
+import { $sessionTiles, closeSessionTile } from '@/store/session-states'
 
 export interface ResumeAttemptOptions {
   authoritativeSnapshot?: boolean
