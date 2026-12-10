@@ -1,19 +1,22 @@
 import { hermesApi } from '@/api/client'
 import { isBrowserHostedDesktop } from '@/lib/platform'
-import { createRum } from '@/lib/rum'
+import { desktopRum, setRumSender } from '@/lib/rum'
 
-export const desktopRum = createRum(async events => {
+export { desktopRum }
+
+setRumSender(async events => {
   // Browser API authentication failures may navigate to login. Never let
   // background instrumentation change the visitor's foreground experience.
-  if (isBrowserHostedDesktop() || !navigator.onLine) return
+  if (isBrowserHostedDesktop() || !navigator.onLine) {return}
   await hermesApi({ path: '/api/metrics/rum', method: 'POST', body: { events } })
 })
 
 export function installDesktopRum() {
-  if (isBrowserHostedDesktop()) return () => {}
+  if (isBrowserHostedDesktop()) {return () => {}}
   const rejection = () => desktopRum.error('unhandled_rejection')
   window.addEventListener('unhandledrejection', rejection)
   const timer = window.setInterval(() => { void desktopRum.flush() }, 30_000)
+
   return () => {
     window.clearInterval(timer)
     window.removeEventListener('unhandledrejection', rejection)

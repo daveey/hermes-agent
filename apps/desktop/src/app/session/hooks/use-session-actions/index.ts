@@ -32,6 +32,7 @@ import {
 import { markReasoningEffortPending } from '@/lib/chat-runtime'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
+import { desktopRum } from '@/lib/rum'
 import { latestSessionTodoSnapshot } from '@/lib/todos'
 import { setSessionYolo } from '@/lib/yolo-session'
 import { $clarifyRequests, clearClarifyRequest } from '@/store/clarify'
@@ -1167,6 +1168,7 @@ export function useSessionActions({
       const routeToken = getRouteToken()
       resumeRequestRef.current = requestId
       const resumedSameSelectedSession = selectedStoredSessionIdRef.current === storedSessionId
+      const finishSwitch = resumedSameSelectedSession ? undefined : desktopRum.time('session_switch')
 
       // A route change is drift only when it leads AWAY from this session. A
       // caller that navigates and resumes in one tick (branch → child) starts
@@ -2327,6 +2329,7 @@ export function useSessionActions({
             $clarifyRequests.get()[resumed.session_id]?.requestId,
           stripPendingClarify: true
         })
+        finishSwitch?.()
       } catch (err) {
         if (!isCurrentResume()) {
           return

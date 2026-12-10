@@ -1,6 +1,7 @@
 // Thin client for the Aurora control plane's drawer state (`/v1/state`, `/v1/state/stream`,
 // `/v1/state/actions`).
 // Aurora owns the board; the desktop only renders its snapshot and posts operator actions.
+import { desktopRum, type RumReason } from './rum'
 
 export type AuroraCardStatus =
   'triage' | 'todo' | 'ready' | 'running' | 'blocked' | 'review' | 'scheduled' | 'done' | 'archived' | string
@@ -114,6 +115,7 @@ export function normalizeState(raw: unknown): AuroraState {
 }
 
 export async function fetchAuroraState(opts: AuroraClientOptions, sessionId?: string): Promise<AuroraState> {
+  const finish = desktopRum.time('board_load')
   const f = opts.fetchImpl ?? fetch
   const q = sessionId ? `?session=${encodeURIComponent(sessionId)}` : ''
   const res = await f(`${root(opts.baseUrl)}/v1/state${q}`, { headers: headers(opts.token) })
@@ -122,7 +124,10 @@ export async function fetchAuroraState(opts: AuroraClientOptions, sessionId?: st
     throw new Error(`Aurora /v1/state HTTP ${res.status}`)
   }
 
-  return normalizeState(await res.json())
+  const state = normalizeState(await res.json())
+  finish()
+
+  return state
 }
 
 /** Exact card detail also works after the card leaves the open-card inventory. */
@@ -290,6 +295,8 @@ export function subscribeAuroraState(
     let backoff = retryMs
 
     while (!ctrl.signal.aborted) {
+      let reason: RumReason = 'transport_error'
+
       try {
         const h = headers(opts.token)
         h.Accept = 'text/event-stream'
@@ -301,6 +308,7 @@ export function subscribeAuroraState(
         const res = await f(url, { headers: h, signal: ctrl.signal })
 
         if (!res.ok || !res.body) {
+          reason = !res.ok ? 'http_error' : 'missing_body'
           throw new Error(`Aurora /v1/state/stream HTTP ${res.status}`)
         }
 
@@ -313,6 +321,8 @@ export function subscribeAuroraState(
           const { done, value } = await reader.read()
 
           if (done) {
+            reason = 'eof'
+
             break
           }
 
@@ -335,6 +345,7 @@ export function subscribeAuroraState(
         return
       }
 
+      desktopRum.reconnect(reason)
       await new Promise(resolve => setTimeout(resolve, backoff))
       backoff = Math.min(backoff * 2, 30_000)
     }

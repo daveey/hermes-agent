@@ -12,6 +12,7 @@ import { map, type MapStore } from 'nanostores'
 
 import type { HermesApiRequest } from '@/global'
 import { desktopClientIdentity } from '@/lib/client-identity'
+import { desktopRum } from '@/lib/rum'
 
 import {
   CanonicalDesktopProtocol,
@@ -58,6 +59,7 @@ const CANONICAL_PROMPT_EVENTS: Record<string, 'approval' | 'clarify'> = {
   'approval.request': 'approval',
   'clarify.request': 'clarify'
 }
+
 // Socket states in which a prompt's answer cannot leave this window (dropped, failed, redialing).
 const SOCKET_DOWN: ReadonlySet<ConnectionState> = new Set(['closed', 'connecting', 'error'])
 
@@ -182,6 +184,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
         if (generation !== this.connectionGeneration || SOCKET_DOWN.has(super.connectionState)) {
           return false
         }
+
         settled = true
 
         // A clarify reply without an answer (skip, Stop, cancel) is the empty answer the
@@ -532,6 +535,15 @@ export class HermesGateway extends JsonRpcGatewayClient {
     timeoutMs?: number,
     signal?: AbortSignal
   ): Promise<T> {
+    return desktopRum.request(method, () => this.requestObserved<T>(method, params, timeoutMs, signal))
+  }
+
+  private async requestObserved<T>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs?: number,
+    signal?: AbortSignal
+  ): Promise<T> {
     const generation = this.connectionGeneration
     const deadline = requestDeadline(timeoutMs)
 
@@ -649,7 +661,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
           await this.request('session.rewind', rewind.rewind, remainingRequestBudget(deadline, signal), signal)
         }
 
-        return this.request<T>('prompt.submit', rewind.submit, remainingRequestBudget(deadline, signal), signal)
+        return this.requestObserved<T>('prompt.submit', rewind.submit, remainingRequestBudget(deadline, signal), signal)
       })()
     }
 

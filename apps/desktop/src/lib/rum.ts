@@ -10,13 +10,16 @@ export type RumEvent =
 export function createRum(send: (events: RumEvent[]) => Promise<unknown>, now = () => performance.now()) {
   let queue: RumEvent[] = []
   let sending = false
+
   const enqueue = (event: RumEvent) => {
-    if (queue.length < 100) queue.push(event)
+    if (queue.length < 100) {queue.push(event)}
   }
+
   return {
     action(action: RumAction, duration_seconds: number) {
-      if (!['session_switch', 'board_load', 'prompt_submit', 'cold_boot'].includes(action)) return
-      if (!Number.isFinite(duration_seconds) || duration_seconds < 0 || duration_seconds > 3600) return
+      if (!['session_switch', 'board_load', 'prompt_submit', 'cold_boot'].includes(action)) {return}
+
+      if (!Number.isFinite(duration_seconds) || duration_seconds < 0 || duration_seconds > 3600) {return}
       enqueue({ type: 'action', action, duration_seconds })
     },
     reconnect(reason: RumReason) {
@@ -32,17 +35,36 @@ export function createRum(send: (events: RumEvent[]) => Promise<unknown>, now = 
     time(action: RumAction) {
       const start = now()
       let finished = false
+
       return () => {
-        if (finished) return
+        if (finished) {return}
         finished = true
         this.action(action, (now() - start) / 1000)
+      }
+    },
+    async request<T>(method: string, run: () => Promise<T>): Promise<T> {
+      const finish = method === 'prompt.submit' ? this.time('prompt_submit') : undefined
+
+      try {
+        return await run()
+      } catch (error) {
+        // Match the RPC channel's timeout, never forward arbitrary error text.
+        if (error instanceof Error && /^(request timed out after \d+s:|Hermes gateway request timed out$)/.test(error.message)) {
+          this.error('rpc_timeout')
+        }
+
+        throw error
+      } finally {
+        finish?.()
       }
     },
     async flush() {
       const events = queue
       queue = []
-      if (sending || !events.length) return
+
+      if (sending || !events.length) {return}
       sending = true
+
       try {
         await send(events)
       } catch {
@@ -52,4 +74,22 @@ export function createRum(send: (events: RumEvent[]) => Promise<unknown>, now = 
       }
     }
   }
+}
+
+// Low-level clients import this module, never desktop-rum (which imports the
+// API client). The composition root supplies delivery without an import cycle.
+let sender: (events: RumEvent[]) => Promise<unknown> = async () => {}
+export const desktopRum = createRum(events => sender(events))
+
+export function setRumSender(send: typeof sender) {
+  sender = send
+}
+
+let ready = false
+
+export function noteDesktopReady() {
+  if (ready) {return}
+  ready = true
+  // Navigation-relative, not hook-mount-relative; reconnects never reset it.
+  desktopRum.action('cold_boot', performance.now() / 1000)
 }

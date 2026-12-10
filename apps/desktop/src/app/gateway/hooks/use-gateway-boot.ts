@@ -21,6 +21,7 @@ import { probeGatewayLiveness } from '@/lib/gateway-liveness-policy'
 import { resolveDesktopGatewayWsUrl } from '@/lib/gateway-ws-url'
 import { hostHas } from '@/lib/host-capabilities'
 import { browserLaunchProfile } from '@/lib/platform'
+import { desktopRum, noteDesktopReady } from '@/lib/rum'
 import {
   BACKEND_BOOT_WAIT_TIMEOUT_MS,
   RECONNECT_ATTEMPT_TIMEOUT_MS,
@@ -1315,6 +1316,9 @@ export function useGatewayBoot({
         // The connected→disconnected edge after a healthy boot, not a switch or our own manual close.
         if (openedAt !== null && bootCompleted && !$gatewaySwitching.get() && ownCloseReason !== 'manual') {
           noteBackendDrop(ownCloseReason === 'timeout' ? 'timeout' : null)
+
+          // A dropped SSH-backed route, not proof the SSH process itself died.
+          if (primaryConnection?.remoteKind === 'ssh') {desktopRum.error('ssh_drop')}
         }
 
         ownCloseReason = null
@@ -1337,6 +1341,7 @@ export function useGatewayBoot({
     const offEvent = gateway.onEvent(event => {
       // The composer reads the wire per owner connection; the primary's own route names it.
       if (event.type === 'gateway.ready') {
+        noteDesktopReady()
         recordConnectionWire(primaryWireSource($primaryGatewayRoute.get(), $connection.get()), gateway.sessionWire)
       }
 
