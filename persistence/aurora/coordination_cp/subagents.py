@@ -16,6 +16,8 @@ from ...authority.subagents import (
     DelegationRoute, GaveUpCompletion, GiveUpOutcome, SubagentLimits, SubagentRecord, SubagentState, SubagentWrite,
 )
 from ...core.identity import DelegationId, JsonValue, SessionId
+from ...core.errors import PermanentStoreError
+from .._base import Context
 from . import subagent_rows as sr
 from .delegations import find as delegation
 from .json_extract import extract
@@ -87,7 +89,8 @@ class _RouteMoved(Exception):
 
 
 class CPSubagents:
-    def __init__(self, transaction: GraphTransaction) -> None:
+    def __init__(self, transaction: GraphTransaction, ctx: Context | None = None) -> None:
+        self._transaction, self._ctx = transaction, ctx
         self._ledger_transaction = transaction
 
     def get_subagent(self, *, subagent_id: str) -> SubagentRecord | None:
@@ -166,6 +169,20 @@ class CPSubagents:
         return self._ledger_transaction.run(reduce, write=True)
 
     def mark_subagents_gateway_shutdown(self, *, owner_pid: int) -> int:
+        if self._ctx is not None:
+            # Use the parent handle, not the ledger's whole-domain CAS. This
+            # command neither acquires an epoch nor rewrites unrelated rows.
+            with self._transaction._lock:
+                self._transaction.ensure_open(write=True)
+                result = self._transaction.client.call('subagents/gateway-shutdown',
+                    owner_pid=owner_pid, preserve_epoch=self._transaction.preserve_epoch)
+            if (result.keys() != {'revision', 'updated'}
+                    or type(result['revision']) is not int or not 0 < result['revision'] < 2**63
+                    or type(result['updated']) is not int or not 0 <= result['updated'] < 2**63):
+                raise PermanentStoreError('Invalid physical shutdown acknowledgement')
+            return result['updated']
+        # Explicit graph-only injection remains a compatibility fixture; a
+        # refused physical command must never fall back to this reducer.
         def reduce(state):
             selected = [r for r in sr.rows(state) if r['state'] == 'running' and r['owner_pid'] == owner_pid]
             for row in selected:

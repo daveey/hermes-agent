@@ -262,8 +262,12 @@ class CPBindings(BindingSessions):
 
     def release_handed_off_receipts(self, *, epoch: int, lanes: frozenset[str]) -> dict[str, tuple[str, str]]:
         if self._ctx is not None:
-            self._transaction.ensure_open(write=True)
-            result = self._transaction.client.call('bindings/release-handed-off', epoch=epoch, lanes=sorted(lanes))
+            # PRIMARY may not allocate or advance an epoch during startup.
+            # Enforce the same predicate inside CP's atomic authority cut.
+            with self._transaction._lock:
+                self._transaction.ensure_open(write=True)
+                result = self._transaction.client.call('bindings/release-handed-off',
+                    epoch=epoch, lanes=sorted(lanes), preserve_epoch=self._transaction.preserve_epoch)
             if (result.keys() != {'revision', 'handed_off'}
                     or type(result['revision']) is not int or not 0 < result['revision'] < 2**63
                     or not isinstance(result['handed_off'], dict)):
