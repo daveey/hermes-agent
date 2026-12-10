@@ -44,18 +44,12 @@ def test_public_catalogue_preserves_transport_refusal(cp, reader, reason):
 @pytest.fixture
 def flat(cp, monkeypatch):
     repo = AuroraSessions(cp.ctx)
-    state = SimpleNamespace(closed=0, counts=0, total=0)
-
-    def count(query):
-        # Counting and health have separate physical cuts; isolate those here
-        # without replacing the public listing reader or its HTTP transport.
-        state.counts += 1
-        return state.total
+    # Listing and counting share the real physical observation and transport.
+    state = SimpleNamespace(closed=0, total=0)
 
     def close():
         state.closed += 1
 
-    monkeypatch.setattr(repo, 'count_sessions', count)
     store = SimpleNamespace(sessions=repo, close=close)
     monkeypatch.setattr(sessions, '_open_session_db_for_profile', lambda *a, **k: store)
     monkeypatch.setattr(sessions, '_session_db_path_for_profile', lambda *a: cp.ctx.scope.profile_dir / 'state.db')
@@ -82,7 +76,7 @@ def test_flat_physical_success_is_distinct_from_unavailable(cp, flat, empty):
     assert response.status_code == 200
     assert response.json()['total'] == flat.total
     assert len(response.json()['sessions']) == flat.total
-    assert flat.closed == flat.counts == 1
+    assert flat.closed == 1
     from tests.persistence.aurora.listing_wire import METADATA_PATH, PATH
     assert len(cp.requests) == (2 if empty else 8)
     assert [path for path, _ in cp.requests].count(METADATA_PATH) == 1
@@ -106,7 +100,7 @@ def test_flat_physical_refusals_are_not_empty_or_retried(cp, flat, status, reaso
     if expected == 503:
         assert response.json() == {'detail': {'reason': 'storage_unavailable'}}
     assert 'sessions' not in response.json()
-    assert flat.closed == 1 and flat.counts == 0
+    assert flat.closed == 1
     assert len(cp.requests) == 1
     assert not cp.ctx.scope.profile_dir.exists()
 
@@ -131,7 +125,7 @@ def test_malformed_source_remains_permanent_and_http500(cp, flat, damage):
     assert response.status_code == 500
     assert 'sessions' not in response.json()
     assert len(cp.requests) == 2  # One explicit reader call, then one route call.
-    assert flat.closed == 1 and flat.counts == 0
+    assert flat.closed == 1
 
 
 @pytest.mark.parametrize('damage', ['envelope', 'row', 'clock'])
@@ -161,8 +155,8 @@ def test_reason_attribute_without_authority_type_is_not_unavailable(cp, flat, mo
     def refuse(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(AuroraSessions, 'list_sessions', refuse)
+    monkeypatch.setattr(AuroraSessions, 'list_sessions_with_count', refuse)
     response = flat.client.get('/api/sessions?limit=100')
     assert response.status_code == 500
-    assert flat.closed == 1 and flat.counts == 0
+    assert flat.closed == 1
     assert cp.requests == []
