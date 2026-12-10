@@ -151,6 +151,35 @@ def _packaged_desktop_current_for_head(desktop_dir: Path, project_root: Path) ->
     return not _desktop_build_needed(desktop_dir, project_root, source_mode=False)
 
 
+def install_prebuilt_desktop_app(desktop_dir: Path, project_root: Path, app: Path) -> Optional[Path]:
+    """Copy, validate and swap an optional prebuilt; any failure falls back to building."""
+    from hermes_cli.desktop_build_reuse import prebuilt_desktop_app_mismatch
+
+    if sys.platform != "darwin":
+        return None
+    staging_dir = _desktop_staging_dir(desktop_dir)
+    try:
+        live_exe = _desktop_packaged_executable(desktop_dir)
+        root_name = (_desktop_unpacked_root(live_exe, desktop_dir / "release").name
+                     if live_exe is not None else "mac")
+        staged_app = staging_dir / root_name / "Hermes.app"
+        _stage_macos_bundle_copy(app, staged_app)
+        reason = prebuilt_desktop_app_mismatch(staged_app, desktop_dir, project_root)
+        if reason:
+            print(f"  ⚠ Prebuilt desktop app not used ({reason}); building it instead")
+            return None
+        # Already strictly verified: do not re-sign the cached publisher identity.
+        exe = _swap_staged_desktop_app(desktop_dir, staging_dir)
+        if exe is not None:
+            print(f"  ✓ Installed the prebuilt desktop app ({app})")
+        return exe
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(f"  ⚠ Prebuilt desktop app not used ({exc}); building it instead")
+        return None
+    finally:
+        _discard_desktop_staging(staging_dir)
+
+
 def _desktop_packaged_executable(desktop_dir: Path) -> Optional[Path]:
     """Return the current platform's unpacked Electron app executable."""
     return _desktop_packaged_executable_in(desktop_dir / "release")

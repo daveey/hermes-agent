@@ -20,6 +20,42 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from hermes_platform.resolver import locate_command
+
+
+def prebuilt_desktop_app_mismatch(app: Path, desktop_dir: Path, project_root: Path) -> Optional[str]:
+    """Validate the copied prebuilt, including the identity of the app it replaces."""
+    from hermes_cli import main_desktop as desktop
+    from hermes_cli.source_build import source_product_current
+    from hermes_cli.steward import read_install_stamp
+    from hermes_cli.version_info import _run_git
+
+    if sys.platform != "darwin":
+        return "prebuilt desktop apps are only supported on macOS"
+    if not (app / "Contents/MacOS/Hermes").is_file():
+        return f"no app at {app}"
+    resources = app / "Contents/Resources"
+    commit = read_install_stamp(resources).get("commit")
+    head = _run_git(project_root, "rev-parse", "HEAD")
+    if not isinstance(commit, str) or not commit or commit != head:
+        return f"built from {str(commit)[:10]}, HEAD is {str(head)[:10]}"
+    dist = resources / "app.asar.unpacked/dist"
+    if not dist.is_dir() or desktop._renderer_bundle_torn(dist):
+        return "renderer bundle missing or incomplete"
+    if desktop._packaged_node_pty_missing(dist):
+        return "no node-pty native binary"
+    if not source_product_current(project_root, "desktop", dist):
+        return "its build receipt does not match this checkout's desktop inputs"
+    codesign = next(iter(locate_command("codesign").command), None)
+    if not codesign or desktop._codesign_verify(codesign, app, check=False).returncode != 0:
+        return "signature does not verify (codesign --verify --deep --strict)"
+    live_exe = desktop._desktop_packaged_executable(desktop_dir)
+    if live_exe is not None:
+        installed = desktop._macos_signature_summary(codesign, live_exe.parents[2])
+        if installed is not None:
+            return desktop._macos_signing_downgrade_error(installed, desktop._macos_signature_summary(codesign, app))
+    return None
+
 
 def _stamp_drift(project_root: Path, baked: Path, env: dict) -> Optional[list[str]]:
     """Fields a build at HEAD would bake differently, or None when that cannot be told."""

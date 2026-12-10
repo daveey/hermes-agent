@@ -368,7 +368,8 @@ def _rebuild_served_webapp(project_root: Path, publish_stage) -> None:
 def _build_desktop_product(project_root: Path, env: dict, publish_stage) -> None:
     from hermes_cli.desktop_build_reuse import packaged_desktop_reusable
     from hermes_cli.main_desktop import (
-        _packaged_desktop_current_for_head, _refresh_installed_desktop_apps, build_prepared_desktop)
+        _packaged_desktop_current_for_head, _refresh_installed_desktop_apps, build_prepared_desktop,
+        install_prebuilt_desktop_app)
 
     desktop_dir = project_root / "apps/desktop"
     if _packaged_desktop_current_for_head(desktop_dir, project_root):
@@ -387,10 +388,13 @@ def _build_desktop_product(project_root: Path, env: dict, publish_stage) -> None
         build_lock = DesktopBuildLock(project_root)
         build_lock.acquire(wait=True)
         try:
-            build_prepared_desktop(
-                desktop_dir, source_mode=False,
-                pnpm=shutil.which("pnpm", path=env["PATH"]), env=env, icons=project_root,
-            )
+            prebuilt = os.environ.get("HERMES_DESKTOP_PREBUILT_APP", "").strip()  # health: allow HX002 -- restored updater IPC from 7e83ac8bf41, not a user setting
+            if not (prebuilt and install_prebuilt_desktop_app(
+                    desktop_dir, project_root, Path(prebuilt).expanduser())):
+                build_prepared_desktop(
+                    desktop_dir, source_mode=False,
+                    pnpm=shutil.which("pnpm", path=env["PATH"]), env=env, icons=project_root,
+                )
         finally:
             build_lock.release()
     # A current release/ can still sit beside a stale installed copy (an earlier

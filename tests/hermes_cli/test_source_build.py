@@ -457,6 +457,123 @@ def test_packaged_desktop_is_reused_only_while_it_names_head(tmp_path, monkeypat
     assert not reused()
 
 
+def test_update_uses_prebuilt_under_build_lock_or_falls_back(tmp_path, monkeypatch):
+    from hermes_cli import desktop_build_lock, desktop_build_reuse, main_desktop, source_build
+
+    desktop_dir = tmp_path / "apps/desktop"
+    desktop_dir.mkdir(parents=True)
+    monkeypatch.setattr(main_desktop, "_packaged_desktop_current_for_head", lambda *_a: False)
+    monkeypatch.setattr(desktop_build_reuse, "packaged_desktop_reusable", lambda *_a: None)
+    events = []
+    monkeypatch.setattr(desktop_build_lock.DesktopBuildLock, "acquire", lambda *_a, **_k: events.append("lock"))
+    monkeypatch.setattr(desktop_build_lock.DesktopBuildLock, "release", lambda *_a: events.append("unlock"))
+    monkeypatch.setattr(main_desktop, "_refresh_installed_desktop_apps", lambda *_a: events.append("refresh"))
+    monkeypatch.setattr(main_desktop, "build_prepared_desktop", lambda *_a, **_k: events.append("build"))
+    app = tmp_path / "cached/Hermes.app"
+    monkeypatch.setenv("HERMES_DESKTOP_PREBUILT_APP", str(app))
+
+    def install(desktop, root, cached):
+        assert (desktop, root, cached) == (desktop_dir, tmp_path, app)
+        assert events[-1] == "lock"
+        events.append("swap")
+        return app
+
+    monkeypatch.setattr(main_desktop, "install_prebuilt_desktop_app", install)
+    source_build._build_desktop_product(tmp_path, {"PATH": os.environ["PATH"]}, lambda _s: None)
+    assert events == ["lock", "swap", "unlock", "refresh"]
+    events.clear()
+    monkeypatch.setattr(main_desktop, "install_prebuilt_desktop_app", lambda *_a: None)
+    source_build._build_desktop_product(tmp_path, {"PATH": os.environ["PATH"]}, lambda _s: None)
+    assert events == ["lock", "build", "unlock", "refresh"]
+    events.clear()
+    monkeypatch.delenv("HERMES_DESKTOP_PREBUILT_APP")
+    monkeypatch.setattr(main_desktop, "install_prebuilt_desktop_app", lambda *_a: pytest.fail("no prebuilt requested"))
+    source_build._build_desktop_product(tmp_path, {"PATH": os.environ["PATH"]}, lambda _s: None)
+    assert events == ["lock", "build", "unlock", "refresh"]
+
+
+def _prebuilt_fixture(tmp_path, monkeypatch):
+    from hermes_cli import desktop_build_reuse, main_desktop, source_build
+    from hermes_cli.version_info import _run_git
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git[:3], "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "one"], check=True)
+    head = _run_git(root, "rev-parse", "HEAD")
+
+    def app_at(base, marker, commit):
+        app = base / "mac/Hermes.app"
+        (app / "Contents/MacOS").mkdir(parents=True)
+        (app / "Contents/MacOS/Hermes").write_text(marker)
+        (app / "Contents/Resources/app.asar.unpacked/dist").mkdir(parents=True)
+        (app / "Contents/Resources/install-stamp.json").write_text(json.dumps({"commit": commit}))
+        return app
+
+    desktop_dir = root / "apps/desktop"
+    app_at(desktop_dir / "release", "previous app", "0" * 40)
+    prebuilt = app_at(tmp_path / "cache", "prebuilt app", head)
+    monkeypatch.setenv("HERMES_DESKTOP_PREBUILT_APP", str(prebuilt))
+    monkeypatch.setattr(source_build, "source_product_current", lambda *_a: True)
+    monkeypatch.setattr(main_desktop, "_renderer_bundle_torn", lambda _d: False)
+    monkeypatch.setattr(main_desktop, "_packaged_node_pty_missing", lambda _d: False)
+    monkeypatch.setattr(main_desktop, "_codesign_verify", lambda *_a, **_k: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(desktop_build_reuse, "locate_command",
+                        lambda _command: SimpleNamespace(command=("/usr/bin/codesign",)))
+    monkeypatch.setattr(main_desktop, "_macos_signature_summary",
+                        lambda *_a: {"team": "PUBLISHER", "identifier": "app.hermes", "verified": True})
+    monkeypatch.setattr(main_desktop, "_stage_macos_bundle_copy",
+                        lambda src, dst: shutil.copytree(src, dst, symlinks=True))
+    monkeypatch.setattr(main_desktop, "_refresh_installed_desktop_apps", lambda _d: None)
+    monkeypatch.setattr(main_desktop, "_packaged_desktop_current_for_head", lambda *_a: False)
+    built = []
+    monkeypatch.setattr(main_desktop, "build_prepared_desktop", lambda *a, **k: built.append(k))
+    return root, desktop_dir, prebuilt, built
+
+
+@pytest.mark.platforms("macos")
+def test_update_swaps_verified_prebuilt_without_mutating_cache(tmp_path, monkeypatch):
+    from hermes_cli.source_build import _build_desktop_product
+
+    root, desktop_dir, prebuilt, built = _prebuilt_fixture(tmp_path, monkeypatch)
+    _build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _s: None)
+    assert built == []
+    assert (desktop_dir / "release/mac/Hermes.app/Contents/MacOS/Hermes").read_text() == "prebuilt app"
+    assert (prebuilt / "Contents/MacOS/Hermes").read_text() == "prebuilt app"
+    assert not list(desktop_dir.glob(".staging-*"))
+    assert not (desktop_dir / "release/mac.previous").exists()
+
+
+@pytest.mark.platforms("macos")
+@pytest.mark.parametrize("failure", ["commit", "inputs", "signature", "team", "adhoc", "copy"])
+def test_prebuilt_mismatch_falls_back_without_changing_live_app(tmp_path, monkeypatch, failure):
+    from hermes_cli import main_desktop, source_build
+
+    root, desktop_dir, prebuilt, built = _prebuilt_fixture(tmp_path, monkeypatch)
+
+    def signature(_codesign, app):
+        return {"team": "PUBLISHER" if app == desktop_dir / "release/mac/Hermes.app" else
+                (None if failure == "adhoc" else "OTHER"), "identifier": "app.hermes", "verified": True}
+
+    def fail_copy(*_a):
+        raise OSError("copy failed")
+
+    failures = {
+        "commit": lambda: (prebuilt / "Contents/Resources/install-stamp.json").write_text(json.dumps({"commit": "f" * 40})),
+        "inputs": lambda: monkeypatch.setattr(source_build, "source_product_current", lambda *_a: False),
+        "signature": lambda: monkeypatch.setattr(main_desktop, "_codesign_verify", lambda *_a, **_k: subprocess.CompletedProcess([], 1)),
+        "team": lambda: monkeypatch.setattr(main_desktop, "_macos_signature_summary", signature),
+        "adhoc": lambda: monkeypatch.setattr(main_desktop, "_macos_signature_summary", signature),
+        "copy": lambda: monkeypatch.setattr(main_desktop, "_stage_macos_bundle_copy", fail_copy),
+    }
+    failures[failure]()
+    source_build._build_desktop_product(root, {"PATH": os.environ["PATH"]}, lambda _s: None)
+    assert len(built) == 1
+    assert (desktop_dir / "release/mac/Hermes.app/Contents/MacOS/Hermes").read_text() == "previous app"
+    assert not list(desktop_dir.glob(".staging-*"))
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_update_rebuilds_the_webapp_bundle_a_home_serves(tmp_path, monkeypatch, enabled):
     """``hermes update`` rebuilds ``apps/desktop/dist-webapp``, with the function ``hermes webapp``
