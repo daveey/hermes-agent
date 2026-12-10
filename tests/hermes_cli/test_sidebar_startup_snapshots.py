@@ -62,9 +62,11 @@ def test_readiness_waits_for_real_snapshots_then_cold_http_hits_memory(sidebar_a
             monkeypatch.setattr(profiles, "_compute_profiles_projects_tree", forbidden)
             monkeypatch.setattr(sessions, "_compute_sessions", forbidden)
             started = time.monotonic()
-            result = client.get("/api/profiles/projects/tree?preview_limit=2000")
-            assert result.status_code == 200
-            assert result.json()["scoped_session_ids"] == ["session"]
+            for path in ("/api/profiles/projects/tree",
+                         "/api/profiles/projects/tree?preview_limit=2000"):
+                result = client.get(path)
+                assert result.status_code == 200
+                assert result.json()["scoped_session_ids"] == ["session"]
             result = client.get("/api/sessions?limit=100")
             assert result.status_code == 200
             assert result.json()["sessions"][0]["id"] == "session"
@@ -79,17 +81,19 @@ def test_readiness_waits_for_real_snapshots_then_cold_http_hits_memory(sidebar_a
         finally:
             release.set()
         future.result(timeout=10)
-    assert [name for name, _ in calls] == ["tree", "sessions"]
-    assert calls[0][1] == {"preview_limit": 2000, "session_limit": 2000, "profile": None}
-    assert calls[1][1]["limit"] == 100
+    assert [name for name, _ in calls] == ["tree", "tree", "sessions"]
+    assert calls[0][1] == {"preview_limit": 3, "session_limit": 2000, "profile": None}
+    assert calls[1][1] == {"preview_limit": 2000, "session_limit": 2000, "profile": None}
+    assert calls[2][1]["limit"] == 100
 
 
-@pytest.mark.parametrize("failure", ["tree", "sessions", "exception"])
+@pytest.mark.parametrize("failure", ["tree", "full_tree", "sessions", "exception"])
 def test_failed_warm_read_never_reports_ready(sidebar_app, monkeypatch, failure):
-    def tree(**_kwargs):
+    def tree(**kwargs):
         if failure == "exception":
             raise RuntimeError("unavailable")
-        return {"projects": [], "errors": [{"profile": "default"}] if failure == "tree" else []}
+        failed = failure == "tree" or (failure == "full_tree" and kwargs["preview_limit"] == 2000)
+        return {"projects": [], "errors": [{"profile": "default"}] if failed else []}
     monkeypatch.setattr(profiles, "_compute_profiles_projects_tree", tree)
     monkeypatch.setattr(sessions, "_compute_sessions", lambda **_kwargs: {
         "sessions": [], "storage": {"default": "corrupt"} if failure == "sessions" else {}})
