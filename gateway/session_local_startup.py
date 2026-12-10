@@ -65,7 +65,9 @@ def _prepare(authority, schedule):
             persistence = authority_persistence(authority, sid)
             _, targets = stores.setdefault(id(persistence), (persistence, {}))
             receipt = prepared[sid][0][0]
-            target = receipt.get('entry', {}).get('session_id', sid)
+            # Only relational receipts move the durable FIFO to the physical
+            # child. Legacy compression keeps admissions addressed to the root.
+            target = receipt['entry']['session_id'] if receipt.get('_relational_receipt') is not None else sid
             targets[target] = sid
         for persistence, targets in stores.values():
             for row in persistence.admissions.list_pending():

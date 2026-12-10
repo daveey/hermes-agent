@@ -97,13 +97,14 @@ async def test_receipt_readers_overlap_are_bounded_and_keep_context(monkeypatch)
 
 
 @pytest.mark.parametrize('adopted', [False, True])
-def test_pending_cuts_keep_selected_store_shadows_separate(monkeypatch, adopted):
+@pytest.mark.parametrize('relational', [False, True])
+def test_pending_cuts_keep_selected_store_shadows_separate(monkeypatch, adopted, relational):
     calls = []
 
     def persistence(name):
         def pending():
             calls.append(name)
-            return [SimpleNamespace(target_session_id=f'{sid}-child' if adopted else sid,
+            return [SimpleNamespace(target_session_id=f'{sid}-child' if adopted and relational else sid,
                                     admission_id=f'{name}-{sid}', status='queued')
                     for sid in ('default-a', 'default-b', 'selected-a', 'selected-b')]
         return SimpleNamespace(admissions=SimpleNamespace(list_pending=pending))
@@ -117,13 +118,14 @@ def test_pending_cuts_keep_selected_store_shadows_separate(monkeypatch, adopted)
     monkeypatch.setattr(recovery, 'local_receipt_ids', lambda owner: ids)
     monkeypatch.setattr(recovery, 'prepare_local_session',
                         lambda owner, sid, **kwargs: (
-                            {'entry': {'session_id': f'{sid}-child' if adopted else sid}}, None, sid, None, None))
+                            {'entry': {'session_id': f'{sid}-child' if adopted else sid},
+                             **({'_relational_receipt': '{}'} if relational else {})}, None, sid, None, None))
     prepared, pending, _, _, retry = startup._prepare(authority, False)
     assert set(prepared) == set(ids) and retry == []
     assert {sid: [r.admission_id for r in rows] for sid, rows in pending.items()} == {
         sid: [f'{"physical" if sid.startswith("selected") else "default"}-{sid}'] for sid in ids}
     assert calls == ['default', 'physical']
-    assert all(row.target_session_id == (f'{sid}-child' if adopted else sid)
+    assert all(row.target_session_id == (f'{sid}-child' if adopted and relational else sid)
                for sid, rows in pending.items() for row in rows)
 
 
