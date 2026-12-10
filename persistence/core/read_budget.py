@@ -1,7 +1,7 @@
 """Request-local browse budget; never mutates a shared transport's timeout.
 
-The budget bounds new network calls/retries, not CPU work or a peer trickling
-bytes within a socket read. Callers must still bound their result windows.
+The budget spans network calls and retries; interactive HTTP consumes response
+bodies within the remaining wall deadline. Callers must still bound CPU work.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -10,6 +10,10 @@ import time
 from persistence.core.errors import StoreUnavailable
 
 _deadline: ContextVar[float | None] = ContextVar("browse_deadline", default=None)
+
+
+def budget_active() -> bool:
+    return _deadline.get() is not None
 
 
 def remaining_timeout(timeout: float) -> float:

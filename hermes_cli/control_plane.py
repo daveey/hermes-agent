@@ -262,9 +262,14 @@ class _BaseAuroraClient:
         for name, value in (extra_headers or {}).items():
             req.add_header(name, value)
         try:
-            from persistence.core.read_budget import remaining_timeout
+            from persistence.core.read_budget import budget_active, remaining_timeout
 
-            return urllib.request.urlopen(req, timeout=remaining_timeout(timeout or self._request_timeout()))
+            request_timeout = remaining_timeout(timeout or self._request_timeout())
+            if budget_active():
+                from persistence.core.deadline_http import open_url
+
+                return open_url(req, timeout=request_timeout)
+            return urllib.request.urlopen(req, timeout=request_timeout)
         except urllib.error.HTTPError as exc:
             if pass_304 and exc.code == 304:
                 return None

@@ -288,6 +288,10 @@ class StoreUnavailable(PersistenceError):
 
     cause = "store_unavailable"
 
+    def __init__(self, *args: object, retry_after_ms: int | None = None) -> None:
+        super().__init__(*args)
+        self.retry_after_ms = retry_after_ms
+
 
 class StoreReplaced(PersistenceError, RuntimeError):
     """The physical store was replaced underneath a live handle; the handle is fenced and must be re-acquired. The agent's flush diverts its batch to the transcript rescue on this condition."""

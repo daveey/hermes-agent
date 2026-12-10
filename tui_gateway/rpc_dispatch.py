@@ -2,7 +2,54 @@
 
 from __future__ import annotations
 
+import contextlib
+
 from .method_ctx import bind_module
+
+
+_INTERACTIVE_READ_METHODS = frozenset({
+    "session.list", "session.most_recent", "session.resume", "session.history",
+    "session.active_list", "session.status", "session.usage", "session.context_breakdown",
+    "session.events.since", "session.events.stats", "session.control.read",
+    "session.foreign.list", "session.foreign.preview", "subagent.list", "subagent.tail",
+    "spawn_tree.list", "delegation.status", "config.get", "model.options",
+})
+
+
+def _runtime_storage_error(rid, exc: BaseException, *, code: int = 5000) -> dict | None:
+    """Preserve runtime outage metadata without overwriting the shared store-open error.
+
+    Transient describes availability, not whether a failed write is safe to replay.
+    Other persistence failures retain their existing handlers (corruption is not an outage).
+    """
+    from persistence.core.errors import PersistenceError
+    from storage_user_copy import storage_failure_details
+
+    if not isinstance(exc, PersistenceError) or exc.cause != "store_unavailable":
+        return None
+    data = {"code": "storage_unavailable", "cause": exc.cause,
+            "transient": True, "details": storage_failure_details(exc)}
+    if (retry_after_ms := getattr(exc, "retry_after_ms", None)) is not None:
+        data["retry_after_ms"] = retry_after_ms
+    return _err(rid, code, "Session storage is temporarily unavailable. Try again shortly.", data=data)
+
+
+def _raise_runtime_storage_error(exc: BaseException) -> None:
+    """Optional read fallbacks must not turn a remote outage into a successful empty view."""
+    from persistence.core.errors import PersistenceError
+
+    if isinstance(exc, PersistenceError) and exc.cause == "store_unavailable":
+        raise exc
+
+
+@contextlib.contextmanager
+def _optional_storage_read():
+    """Keep optional legacy fallbacks, but never hide a transient storage outage."""
+    try:
+        yield
+    except Exception as exc:
+        _raise_runtime_storage_error(exc)
+        logger.debug("optional storage read failed", exc_info=True)
 
 
 def handle_request(req: dict) -> dict | None:
@@ -29,10 +76,19 @@ def _handle_admitted_request(req: dict) -> dict | None:
         if problem is not None:
             return _err(rid, 4000, problem)
     from hermes_cli.config_backend import ConfigBackendUnavailable, ConfigIgnoredError
+    from persistence.core.errors import PersistenceError
+    from persistence.core.read_budget import read_budget
 
     token = _current_rpc_method.set(method)
     try:
-        response = fn(rid, params)
+        # One deadline spans store/context creation and every read in the handler,
+        # including resume's eager history path. Never change a shared transport timeout.
+        with read_budget() if method in _INTERACTIVE_READ_METHODS else contextlib.nullcontext():
+            response = fn(rid, params)
+    except PersistenceError as exc:
+        if (response := _runtime_storage_error(rid, exc)) is None:
+            raise
+        return response
     except ProfileUnavailableError as exc:
         return _err(rid, 4064, str(exc))
     except SessionNotOwned as exc:  # an off-turn transcript writer lost its idle-released chat: nothing written

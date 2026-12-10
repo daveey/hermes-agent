@@ -16,6 +16,7 @@ a transport exception:
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 import urllib.parse
@@ -94,6 +95,48 @@ _GET_RETRY_DELAYS_S = (0.15, 0.5, 1.0)
 Missing = Callable[[], Exception]
 
 
+class _CircuitBreaker:
+    """Generation fences keep old in-flight successes from closing a newer outage.
+
+    No network work or sleeps hold the lock. One attempt probes after the cooldown;
+    even cancellation releases that probe. A refusal is connectivity, not an outage.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.failures = 0
+        self.generation = 0
+        self.open_until = 0.0
+        self.probing = False
+
+    def enter(self) -> tuple[int, bool]:
+        with self.lock:
+            now = time.monotonic()
+            if self.open_until:
+                if now < self.open_until or self.probing:
+                    raise StoreUnavailable("Aurora circuit open; retry later",
+                                           retry_after_ms=max(1, math.ceil((self.open_until - now) * 1000)))
+                self.probing = True
+                return self.generation, True
+            return self.generation, False
+
+    def finish(self, ticket: tuple[int, bool], failed: bool) -> None:
+        with self.lock:
+            generation, probe = ticket
+            if generation != self.generation:
+                return
+            if failed:
+                self.failures += 1
+                if probe or self.failures >= 3:
+                    self.open_until = time.monotonic() + 2.5
+                    self.probing = False
+                    self.generation += 1
+            elif probe or not self.open_until:
+                self.failures = 0
+                self.open_until = 0.0
+                self.probing = False
+
+
 def quote(value: str) -> str:
     """A path segment, fully percent-encoded (an id may hold ``/``)."""
     return urllib.parse.quote(str(value), safe="")
@@ -129,6 +172,7 @@ class AuroraTransport:
         self._lock = threading.Lock()
         self._closed = False
         self._observations = ConditionalObservations()
+        self._circuit = _CircuitBreaker()
 
     @property
     def base_url(self) -> str:
@@ -201,7 +245,7 @@ class AuroraTransport:
                 kwargs: dict[str, Any] = {"query": query_dict, "body": body}
                 if headers is not None:
                     kwargs["headers"] = dict(headers)
-                out = client.request(method, path, **kwargs)
+                out = self._attempt(client, method, path, kwargs)
                 break
             except ControlPlaneError as exc:
                 status = exc.status
@@ -219,6 +263,25 @@ class AuroraTransport:
         if not isinstance(out, dict):
             raise PermanentStoreError(f"aurora {method} {path}: expected a JSON object, got {type(out).__name__}")
         return out
+
+    def _attempt(self, client: Any, method: str, path: str, kwargs: dict) -> Any:
+        from hermes_cli.control_plane import ControlPlaneError
+        from persistence.core.read_budget import remaining_timeout
+
+        remaining_timeout(15.0)
+        ticket = self._circuit.enter()
+        failed = True
+        try:
+            result = client.request(method, path, **kwargs)
+            failed = False
+            remaining_timeout(15.0)
+            return result
+        except ControlPlaneError as exc:
+            failed = (exc.status in {408, 502, 503, 504}
+                      or (exc.status is None and self._is_retryable_get_error(exc)))
+            raise
+        finally:
+            self._circuit.finish(ticket, failed)
 
     @staticmethod
     def _translate(exc: Any, status: Optional[int], entity: str, entity_id: str) -> Exception:

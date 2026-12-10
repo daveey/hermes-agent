@@ -322,6 +322,7 @@ def _get_db():
             # use, not import time (#112692). See _launch_home.
             _db, _db_error = open_persistence(profile_scope(home=_launch_home()), eager=True), None
         except Exception as exc:
+            _raise_runtime_storage_error(exc)
             _db_error = str(exc)
             logger.warning("TUI session store unavailable — continuing without state.db features: %s", exc)
             return None
@@ -358,6 +359,7 @@ def _open_profile_session_db(profile_home):
     try:
         return open_persistence(scope, eager=True)
     except Exception as exc:
+        _raise_runtime_storage_error(exc)
         raise RuntimeError(
             f"profile session store unavailable: {store_location(scope) or scope.profile_dir}: {exc}") from exc
 
@@ -391,6 +393,7 @@ def _profile_db(params: dict | None = None, *, writer: bool = False):
                 db = _open_session_db_at_path(db_path, read_only=True)
             owns = True
         except Exception as exc:
+            _raise_runtime_storage_error(exc)
             logger.warning("TUI profile session store unavailable for %s: %s", profile, exc)
             db, owns = None, False
     try:

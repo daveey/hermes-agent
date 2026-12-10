@@ -457,7 +457,7 @@ def _(rid, params: dict, persistence) -> dict:
         # per-session scan and would turn one listing call into hundreds of them.
         return _ok(rid, {"sessions": [_session_row_summary(s) for s in rows]})
     except Exception as e:
-        return _err(rid, 5006, str(e))
+        return _runtime_storage_error(rid, e, code=5006) or _err(rid, 5006, str(e))
 
 
 @method("session.most_recent")
@@ -473,7 +473,8 @@ def _(rid, params: dict) -> dict:
             for row in rows[:1]:
                 return _ok(rid, {"session_id": row.get("id"), "title": row.get("title") or "",
                                  "started_at": row.get("started_at") or 0, "source": row.get("source") or ""})
-        except Exception:
+        except Exception as exc:
+            _raise_runtime_storage_error(exc)
             logger.exception("session.most_recent failed")
         return _ok(rid, {"session_id": None})
 
@@ -661,7 +662,8 @@ def _resume_adopt_stranded(ctx: _Resume) -> None:
             ctx.found = _row_of(ctx.persistence.sessions.get(donor_row["id"]))
             if ctx.found:
                 ctx.target = ctx.found["id"]
-    except Exception:
+    except Exception as exc:
+        _raise_runtime_storage_error(exc)
         logger.exception("stranded-session adoption failed for %s", ctx.target)
 
 
@@ -692,7 +694,8 @@ def _resume_materialize_minted(ctx: _Resume) -> None:
     except RetiredSessionError:
         ctx.retired = True
         logger.info("resume of %s: deleted while materializing; the deletion fence held", ctx.target)
-    except Exception:
+    except Exception as exc:
+        _raise_runtime_storage_error(exc)
         logger.warning("failed to materialize session row for %s", ctx.target, exc_info=True)
 
 
@@ -716,7 +719,7 @@ def _resume_locate(ctx: _Resume) -> dict | None:
     if ctx.owns_db:
         _resume_adopt_stranded(ctx)
     if not ctx.found and not ctx.lazy:
-        with contextlib.suppress(Exception):
+        with _optional_storage_read():
             ctx.retired = bool(ctx.persistence.runtime.retired_session(ctx.target))
     if not ctx.found and ctx.materialize and not ctx.lazy and not ctx.retired and _is_server_minted_key(ctx.target) \
             and not _any_live_session_claims_key(ctx.target):
@@ -733,7 +736,7 @@ def _resume_follow_tip(ctx: _Resume) -> None:
     if not ctx.found or ctx.lazy:
         return
     tip = ctx.target
-    with contextlib.suppress(Exception):
+    with _optional_storage_read():
         from bots.roster_probe import BOT_CHAT_TITLE
         if (ctx.found.get("title") or "").strip() == BOT_CHAT_TITLE:
             tip = ctx.persistence.lineage.tip(ctx.target) or ctx.target
@@ -767,6 +770,7 @@ def _resume_guard(ctx: _Resume) -> dict | None:
     except ResumeTooLarge as exc:
         return _err(ctx.rid, 4130, str(exc))
     except Exception as exc:
+        _raise_runtime_storage_error(exc)
         logger.warning("resume safety check failed for %s (proceeding without guard): %s", ctx.target, exc)
     return None
 
@@ -812,7 +816,7 @@ def _resume_lazy(ctx: _Resume) -> dict:
         # repair_alternation heals a durable ``user;user`` once here.
         history = ctx.child_history(repair=True)
     except Exception as e:
-        return _err(ctx.rid, 5000, resume_failed_message(e))
+        return _runtime_storage_error(ctx.rid, e) or _err(ctx.rid, 5000, resume_failed_message(e))
     record = ctx.record(source, cwd, history, lazy=True, todo_state=_todo_state_from_history(history))
     if (reused := ctx.claim(sid, record)) is not None:
         return reused
@@ -823,7 +827,8 @@ def _resume_lazy(ctx: _Resume) -> dict:
     display = history
     try:
         display = ctx.child_history(repair=False)
-    except Exception:
+    except Exception as exc:
+        _raise_runtime_storage_error(exc)
         logger.debug("child-watch display projection read failed", exc_info=True)
     return _resume_response(ctx, sid, record, info=_lazy_resume_info(cwd, profile=ctx.profile), display=display,
                             count_source=display, running=running, status="streaming" if running else "idle")
@@ -858,7 +863,7 @@ def _resume_cold(ctx: _Resume) -> dict:
     try:
         history, display_history, raw_history = ctx.restore()
     except Exception as e:
-        return _err(ctx.rid, 5000, resume_failed_message(e))
+        return _runtime_storage_error(ctx.rid, e) or _err(ctx.rid, 5000, resume_failed_message(e))
     with _profile_build_scope(ctx.profile_home):
         overrides = _stored_session_runtime_overrides(ctx.found)
     record = ctx.record(source, cwd, history, overrides, display_history_prefix=ctx.display_prefix(),
@@ -889,7 +894,7 @@ def _resume_eager(ctx: _Resume) -> dict:
                 context_cwd_is_launch_artifact=(source in _LAUNCH_CWD_NOT_A_WORKSPACE and not ctx.profile_resume_cwd),
                 auth_user_id=_transport_auth_user_id(current_transport()), **stored_runtime_overrides)
         except Exception as e:
-            return _err(ctx.rid, 5000, resume_failed_message(e))
+            return _runtime_storage_error(ctx.rid, e) or _err(ctx.rid, 5000, resume_failed_message(e))
     with _session_resume_lock:
         live = _find_live_session_by_key(ctx.target, ctx.profile_home)
         if live is not None:
@@ -926,7 +931,7 @@ def _resume_eager(ctx: _Resume) -> dict:
             if ctx.owns_db:
                 with _sessions_lock:
                     _sessions.pop(sid, None)
-            return _err(ctx.rid, 5000, resume_failed_message(e))
+            return _runtime_storage_error(ctx.rid, e) or _err(ctx.rid, 5000, resume_failed_message(e))
         session = _sessions.get(sid) or {}
     return _resume_response(
         ctx, sid, session, info=_session_info(agent, session), display=display_history, count_source=raw_history,
@@ -939,10 +944,9 @@ def _(rid, params: dict) -> dict:
     if not (target := params.get("session_id", "")):
         return _err(rid, 4006, "session_id required")
     ctx = _Resume(rid, params, target)
-    # Profile scope: a DEDICATED handle we own until the agent takes it; else the shared launch db.
-    ctx.db, ctx.owns_db = _profile_session_db(ctx.profile_home)
-    ctx.persistence = _persistence_beside(ctx.db)
     try:
+        ctx.db, ctx.owns_db = _profile_session_db(ctx.profile_home)
+        ctx.persistence = _persistence_beside(ctx.db)
         if ctx.db is None:
             return _db_unavailable_error(rid, code=5000)
         if (resp := _resume_locate(ctx)) is not None:
@@ -1885,12 +1889,8 @@ def _(rid, params: dict, session: dict) -> dict:
         from persistence.conversation.messages import ConversationRequest
         with _session_db(session) as db, _persistence_for(db) as persistence:
             if persistence is not None:
-                # include_row_ids: the durable row id is how clients address a persisted turn (reactions,
-                # truncation targets); _history_to_messages forwards it.
-                with contextlib.suppress(Exception):
-                    # The projection in _history_to_messages only forwards row_id when the row carries a
-                    # stamp, so an unstamped read here silently strips the one durable address clients can
-                    # use. See #87059.
+                with _optional_storage_read():
+                    # Include stamps so _history_to_messages forwards durable reaction/truncation addresses.
                     history = [m.as_openai_message() for m in persistence.messages.read_conversation(
                         row_session, ConversationRequest(include_lineage=True, include_row_ids=True))]
     return _ok(rid, {"count": len(history), "messages": _history_to_messages(history, profile_home=session.get("profile_home"))})
