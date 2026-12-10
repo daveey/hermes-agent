@@ -249,6 +249,48 @@ def test_render_finish_script_does_not_restart_on_clean_exit(tmp_path) -> None:
     assert finish_exit(137) == 0   # SIGKILL crash — s6 restarts
 
 
+@pytest.mark.parametrize("code,expected", [(0, 0), (78, 125), (1, 0)])
+def test_s6_finish_consumes_retirement_without_unparking_next_clean_stop(tmp_path, code, expected):
+    import subprocess
+
+    marker = tmp_path / "supervise" / "signal-retirement"
+    marker.parent.mkdir()
+    marker.touch()
+    script = tmp_path / "finish"
+    script.write_text(S6ServiceManager._render_finish_script())
+    result = subprocess.run(["sh", str(script), str(code)], cwd=tmp_path, check=False)
+    assert result.returncode == expected
+    assert not marker.exists()
+    assert subprocess.run(["sh", str(script), "0"], cwd=tmp_path, check=False).returncode == 125
+
+
+@pytest.mark.parametrize("uid", [0, 1000])
+def test_s6_run_clears_prior_retirement_before_exec(tmp_path, uid):
+    import os
+    import subprocess
+
+    service = tmp_path / "service"
+    (service / "supervise").mkdir(parents=True)
+    marker = service / "supervise" / "signal-retirement"
+    marker.touch()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Exercise the real rendered shell, with only installed commands/data paths substituted.
+    for name, body in {
+        "id": f"#!/bin/sh\necho {uid}\n",
+        "s6-setuidgid": '#!/bin/sh\nshift\nexec "$@"\n',
+        "hermes": '#!/bin/sh\ntest ! -e "$HERMES_S6_RETIREMENT_MARKER"\n',
+    }.items():
+        command = bin_dir / name
+        command.write_text(body)
+        command.chmod(0o755)
+    script = service / "run"
+    script.write_text(S6ServiceManager._render_run_script("default", {}).replace("/opt/data", str(tmp_path)))
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    assert subprocess.run(["sh", str(script)], cwd=service, env=env, check=False).returncode == 0
+    assert not marker.exists()
+
+
 
 
 

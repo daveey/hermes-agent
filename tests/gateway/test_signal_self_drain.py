@@ -22,7 +22,10 @@ def timers(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_signal_stops_producers_without_releasing_shutdown_or_interrupting_turn(timers):
+async def test_signal_stops_producers_without_releasing_shutdown_or_interrupting_turn(timers, monkeypatch, tmp_path):
+    marker = tmp_path / "signal-retirement"
+    monkeypatch.setenv("HERMES_S6_SUPERVISED_CHILD", "1")
+    monkeypatch.setenv("HERMES_S6_RETIREMENT_MARKER", str(marker))
     active = [1]
     stopped = asyncio.Event()
     runner = SimpleNamespace(
@@ -53,6 +56,7 @@ async def test_signal_stops_producers_without_releasing_shutdown_or_interrupting
     try:
         drain.request()
         drain.request()
+        assert marker.is_file()  # accepted before teardown or the hard exit can run
         assert gateway_signal_drain(runner) is drain
         assert not runner._running and runner._draining
         assert not restart_wait_open(runner)
@@ -74,6 +78,7 @@ async def test_signal_stops_producers_without_releasing_shutdown_or_interrupting
         factory.return_value.cancel.assert_not_called()  # covers shutdown tail, too
         callback(0)
         exit_process.assert_called_once_with(0)
+        assert marker.is_file()  # finish, not the gateway, consumes the receipt
         assert _resolve_gateway_exit_verdict(runner, False) is True
     finally:
         drain.close()

@@ -16,6 +16,7 @@ import contextlib
 import functools
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -65,6 +66,14 @@ def gateway_signal_drain(runner):
         _log.info("SIGUSR1 received: draining gateway active turns, then exiting for supervisor restart "
                   "(300s total cap); not an in-process config reload")
         runner._signal_self_drain = True
+        # s6 parks ordinary exit 0; this run-local receipt permits only signal retirement
+        # to restart. The run script clears it before exec and finish consumes it on any exit.
+        marker = os.environ.get("HERMES_S6_RETIREMENT_MARKER")  # health: allow HX002 -- supervisor-issued per-run custody path, not a user setting
+        if marker and os.environ.get("HERMES_S6_SUPERVISED_CHILD") == "1":
+            try:
+                Path(marker).touch()
+            except OSError:
+                _log.exception("Cannot mark s6 signal retirement for supervisor restart")
         runner._draining = True
         runner._running = False
         descriptor = getattr(runner, "session_runtime_descriptor", None)

@@ -355,6 +355,15 @@ and fatal configuration `78` to wrapper `0` to park configuration conflicts.
 `hermes gateway stop` unloads that job with `bootout`. Without a matching
 supervisor policy, SIGUSR1 leaves a directly supervised gateway stopped.
 
+The generated systemd unit already uses `Restart=always` (including exit `0`),
+`ExecReload=/bin/kill -USR1 $MAINPID`, and parks fatal configuration exit `78`.
+Docker Compose uses `restart: unless-stopped`. The generated per-profile s6
+service distinguishes accepted SIGUSR1 retirement from ordinary clean stops:
+the gateway stamps a service-local receipt before teardown, and `finish`
+consumes it to permit restart on retirement `0`. Unmarked `0` and fatal `78`
+still park, preventing reconnect loops; each new run clears stale receipts.
+An explicit s6 down request still prevents relaunch.
+
 `hermes gateway enroll` accepts `--token`, `--connector-url`, `--gateway-id`, and `--wake-url`. It exchanges the enrollment token with the connector and writes the resulting `GATEWAY_RELAY_ID`, `GATEWAY_RELAY_SECRET`, `GATEWAY_RELAY_DELIVERY_KEY`, optional `GATEWAY_RELAY_URL`, and (when `--wake-url` is given) `GATEWAY_RELAY_WAKE_URL` values to the active profile's `.env`.
 
 :::tip WSL users
