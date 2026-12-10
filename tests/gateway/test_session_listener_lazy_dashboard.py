@@ -13,6 +13,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+from nix.tests.aurora_cp import startup_cp
+
 REPO = Path(__file__).resolve().parents[2]
 
 _PROBE = textwrap.dedent("""
@@ -62,7 +64,7 @@ _PROBE = textwrap.dedent("""
             out["rebind"] = int((await asyncio.wait_for(reader.readline(), 10)).split()[1])
             writer.close()
             out["before_http"] = "hermes_cli.web_server" in sys.modules
-            async with httpx.AsyncClient(base_url=handle.api_origin, trust_env=False) as client:
+            async with httpx.AsyncClient(base_url=handle.api_origin, trust_env=False, timeout=30) as client:
                 out["status"] = (await client.get("/api/status")).status_code
                 out["rebind_http"] = (await client.get("/api/status", headers={"Host": "attacker.invalid"})).status_code
             out["after_http"] = "hermes_cli.web_server" in sys.modules
@@ -84,8 +86,13 @@ def test_session_listener_serves_native_ws_before_importing_the_dashboard(tmp_pa
     home.mkdir()
     env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG", "TZ", "HERMES_RUNTIME_DIR", "TMPDIR"}}
     env.update(HOME=str(tmp_path), HERMES_HOME=str(home), PYTHONPATH=str(REPO))
-    proc = subprocess.run([sys.executable, "-c", _PROBE, str(home)], cwd=str(REPO), env=env,
-                          capture_output=True, text=True, timeout=120, check=False)
+    (home / 'install_id').write_text('a' * 32 + '\n')
+    with startup_cp(home) as cp:
+        cp.dispatch('POST', '/v1/coordination/bootstrap/ensure',
+                    dict(install_id='a' * 32, profile_home=str(home.resolve())))
+        env.update(cp.env)
+        proc = subprocess.run([sys.executable, "-c", _PROBE, str(home)], cwd=str(REPO), env=env,
+                              capture_output=True, text=True, timeout=120, check=False)
     lines = [ln for ln in (proc.stdout + proc.stderr).splitlines() if ln.startswith("RESULT ")]
     assert proc.returncode == 0 and lines, proc.stderr[-3000:]
     out = json.loads(lines[-1][len("RESULT "):])

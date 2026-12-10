@@ -15,8 +15,9 @@ from tests.persistence.aurora.test_binding_receipts_physical import receipt
 
 
 class ReceiptTransport(AuroraTransport):
-    def __init__(self, value):
+    def __init__(self, value, *, physical_readers=True):
         self.value = value
+        self.physical_readers = physical_readers
         self.calls = []
         self._closed = False
         self._client = None
@@ -31,7 +32,7 @@ class ReceiptTransport(AuroraTransport):
         if path.endswith('/home-cutover-policy'):
             from persistence.aurora.home_cutover import hostname
             return {'host': hostname(), 'profile_home': kwargs['query']['profile_home'],
-                    'physical_owner': True, 'configured': True, 'revision': 1}
+                    'physical_owner': self.physical_readers, 'configured': True, 'revision': 1}
         assert path == '/v1/state/session-receipts/logical'
         if isinstance(self.value, Exception):
             raise self.value
@@ -58,8 +59,7 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
     (home / 'state.db').touch()
     monkeypatch.setenv('HERMES_HOME', str(root))
     monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
-    if not physical_readers:
-        monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+
     monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
     if primary_source == 'process':
         monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
@@ -67,7 +67,7 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
         target = root if primary_source == 'root_file' else home
         (target / 'aurora-cp.env').write_text('HERMES_AURORA_PRIMARY=1\n')
     scope = ProfileScope(profile_dir=home, name=profile)
-    transport = ReceiptTransport(json.dumps(receipt()) if present else None)
+    transport = ReceiptTransport(json.dumps(receipt()) if present else None, physical_readers=physical_readers)
     backend = AuroraBackend(transport=transport)
 
     assert not hasattr(backend, 'local')

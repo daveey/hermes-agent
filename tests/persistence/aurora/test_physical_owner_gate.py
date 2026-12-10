@@ -112,13 +112,14 @@ def test_physical_owner_disabled_via_aurora_cp_env_file(tmp_path: Path, monkeypa
         aurora_env._ENV_FILE_CACHE.clear()
 
 @pytest.mark.parametrize("mode", ["unset", "on", "off", "missing_route", "unavailable"])
-def test_cp_policy_controls_ordinary_assembly(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("primary", [False, True])
+def test_cp_policy_controls_ordinary_assembly(tmp_path, monkeypatch, mode, primary):
     from persistence.aurora import home_cutover
     from persistence.core.errors import StoreUnavailable
 
     monkeypatch.delenv("HERMES_AURORA_PHYSICAL_OWNER", raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1" if primary else "0")
     monkeypatch.setattr(home_cutover, "hostname", lambda: "Worker-A")
     (tmp_path / "install_id").write_text("a" * 32 + "\n")
     scope = ProfileScope(tmp_path, "default")
@@ -144,9 +145,13 @@ def test_cp_policy_controls_ordinary_assembly(tmp_path, monkeypatch, mode):
     try:
         owner = backend.coordination_owner(scope)
         store = backend.open(scope)
-        assert (owner is not None) == (mode == "on")
+        assert (owner is not None) == (primary or mode == "on")
         assert store._owner == owner
-        assert store.sessions._ctx.coordination_owner == owner
+        assert store._physical_readers == (mode == "on")
+        assert store.sessions._ctx.coordination_owner == (owner if mode == "on" else None)
+        if primary:
+            assert store.runtime._ctx.coordination_owner == owner
+            assert store.bindings._ctx.coordination_owner == owner
         if mode != "on":
             with pytest.raises(CapabilityUnsupported):
                 store.state_meta.get("key")

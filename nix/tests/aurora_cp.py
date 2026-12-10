@@ -10,7 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
+from socket import gethostname
 
 GRAPH_TABLES = dict(metadata=('entries',),
     authority=('receipts', 'targets', 'routing', 'peers', 'epochs'),
@@ -156,6 +157,26 @@ def startup_cp(home: Path):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
+
+        def do_GET(self):
+            if self.headers.get('Authorization') != 'Bearer packaged-startup-test':
+                self.send_error(401)
+                return
+            target = urlsplit(self.path)
+            if (target.path != f'/v1/hosts/{quote(gethostname(), safe="")}/home-cutover-policy'
+                    or parse_qs(target.query) != {'profile_home': [str(home.resolve())]}):
+                self.send_error(404)
+                return
+            # This isolated fixture qualifies the retained physical-reader path;
+            # it does not authorize enabling that path on any deployed home.
+            data = json.dumps(dict(host=gethostname(), profile_home=str(home.resolve()),
+                                   configured=True, physical_owner=True, revision=1)).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(data)
 
         def do_POST(self):
             if self.headers.get('Authorization') != 'Bearer packaged-startup-test':
