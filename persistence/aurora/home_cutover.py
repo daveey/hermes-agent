@@ -14,13 +14,8 @@ logger = logging.getLogger(__name__)
 _ENABLED = frozenset({"1", "true", "yes", "on"})
 
 
-def physical_owner_enabled(transport: AuroraTransport, scope: ProfileScope) -> bool:
-    """Honor explicit rollout overrides; otherwise only a valid CP opt-in enables.
-
-    Missing policy/route, unreadable policy and malformed responses stay OFF.
-    This selects remote label assembly, never a local SQLite fallback. Bootstrap
-    readiness is independent and cannot authorize cutover.
-    """
+def physical_owner_override(scope: ProfileScope) -> bool | None:
+    """Resolve an explicit rollout override, distinct from an absent CP policy."""
     from hermes_cli import aurora_env
     from hermes_constants import get_default_hermes_root
 
@@ -33,6 +28,17 @@ def physical_owner_enabled(transport: AuroraTransport, scope: ProfileScope) -> b
         )
     if raw and raw.strip():
         return raw.strip().lower() in _ENABLED
+    return None
+
+
+def physical_owner_enabled(transport: AuroraTransport, scope: ProfileScope) -> bool:
+    """Honor overrides; missing, unreadable or malformed CP policy stays OFF.
+
+    Reader cutover is independent of runtime authority and never selects SQLite.
+    """
+    override = physical_owner_override(scope)
+    if override is not None:
+        return override
 
     host = hostname()
     home = str(scope.profile_dir.resolve())

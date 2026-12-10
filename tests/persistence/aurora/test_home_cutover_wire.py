@@ -13,8 +13,12 @@ from persistence.aurora import home_cutover
 
 
 @pytest.mark.parametrize("mode", ["unset", "on", "off", "missing_route", "permission_denied"])
-def test_policy_wire(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("primary", [None, "0"])
+def test_policy_wire(tmp_path, monkeypatch, mode, primary):
     monkeypatch.delenv("HERMES_AURORA_PHYSICAL_OWNER", raising=False)
+    monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
+    if primary is not None:
+        monkeypatch.setenv("HERMES_AURORA_PRIMARY", primary)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "fixture-token")
     monkeypatch.setattr(home_cutover, "hostname", lambda: "Worker-A")
@@ -48,8 +52,13 @@ def test_policy_wire(tmp_path, monkeypatch, mode):
     try:
         scope = ProfileScope(home, "name with spaces")
         store = backend.open(scope)
-        assert (store._owner is not None) == (mode == "on")
+        assert (store._owner is not None) == (primary is None or mode == "on")
         assert backend.coordination_owner(scope) == store._owner
+        assert store.runtime._ctx.coordination_owner == store._owner
+        assert store.admissions._ctx.coordination_owner == store._owner
+        assert store._physical_readers == (mode == "on")
+        assert (store.sessions._ctx.coordination_owner is not None) == (mode == "on")
+        assert (store.messages._ctx.coordination_owner is not None) == (mode == "on")
         assert calls == [("/v1/hosts/Worker-A/home-cutover-policy",
                           {"profile_home": [str(home)]}, "Bearer fixture-token")]
         assert not home.exists()

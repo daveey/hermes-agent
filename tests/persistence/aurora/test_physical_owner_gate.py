@@ -163,6 +163,90 @@ def test_cp_policy_controls_ordinary_assembly(tmp_path, monkeypatch, mode, prima
         backend.close()
 
 
+@pytest.mark.parametrize('profile', ['default', 'coder'])
+def test_ephemeral_home_runtime_authority_without_reader_cutover(tmp_path, monkeypatch, profile):
+    from persistence.aurora import home_cutover
+
+    root = tmp_path / '.hermes'
+    home = root if profile == 'default' else root / 'profiles' / profile
+    home.mkdir(parents=True)
+    (root / 'install_id').write_text('a' * 32 + '\n')
+    monkeypatch.setenv('HERMES_HOME', str(root))
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    monkeypatch.setattr(home_cutover, 'hostname', lambda: 'Worker-A')
+    calls = []
+
+    def request(method, path, *, query=None, body=None, **kwargs):
+        calls.append((method, path, query, body))
+        if path == '/v1/hosts/Worker-A/home-cutover-policy':
+            assert method == 'GET'
+            assert query == {'profile_home': str(home)}
+            return {'configured': False, 'physical_owner': False, 'revision': 0}
+        assert method == 'POST'
+        assert body['install_id'] == 'a' * 32
+        assert body['profile_home'] == str(home)
+        if path == '/v1/coordination/runtime/latest':
+            return {'epoch': None, 'revision': 0}
+        assert path == '/v1/coordination/runtime/epochs'
+        assert body['expected_revision'] == 0
+        return {'epoch': 1, 'revision': 1, 'instance_id': body['instance_id']}
+
+    transport = _StubTransport()
+    monkeypatch.setattr(transport, 'request', request)
+    backend = AuroraBackend(transport=transport)
+    try:
+        scope = ProfileScope(home, profile)
+        store = backend.open(scope)
+        owner = store.runtime._ctx.coordination_owner
+        assert owner is not None
+        assert backend.coordination_owner(scope) == owner
+        assert store.admissions._ctx.coordination_owner == owner
+        assert not store._physical_readers
+        assert store.sessions._ctx.coordination_owner is None
+        assert store.messages._ctx.coordination_owner is None
+        assert store.runtime.begin_epoch(instance_id='ephemeral-gateway') == 1
+        assert [path for _, path, _, _ in calls] == [
+            '/v1/hosts/Worker-A/home-cutover-policy',
+            '/v1/coordination/runtime/latest', '/v1/coordination/runtime/epochs',
+        ]
+        assert not (root / 'state.db').exists()
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize('flag', ['HERMES_AURORA_PRIMARY', 'HERMES_AURORA_PHYSICAL_OWNER'])
+@pytest.mark.parametrize('raw', ['0', 'false', 'off'])
+@pytest.mark.parametrize('source', ['process', 'root_file', 'profile_file'])
+def test_runtime_authority_fallback_honors_explicit_opt_out(tmp_path, monkeypatch, flag, raw, source):
+    from persistence.aurora import home_cutover
+
+    home = tmp_path / 'profiles' / 'coder'
+    home.mkdir(parents=True)
+    (tmp_path / 'install_id').write_text('a' * 32 + '\n')
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    monkeypatch.setattr(home_cutover, 'hostname', lambda: 'Worker-A')
+    if source == 'process':
+        monkeypatch.setenv(flag, raw)
+    else:
+        target = tmp_path if source == 'root_file' else home
+        (target / 'aurora-cp.env').write_text(f'{flag}={raw}\n')
+    transport = _StubTransport()
+    monkeypatch.setattr(transport, 'request', lambda *a, **k: {'configured': False})
+    backend = AuroraBackend(transport=transport)
+    try:
+        scope = ProfileScope(home, 'coder')
+        store = backend.open(scope)
+        assert backend.coordination_owner(scope) is None
+        assert store.runtime._ctx.coordination_owner is None
+        assert store.admissions._ctx.coordination_owner is None
+        assert store.sessions._ctx.coordination_owner is None
+    finally:
+        backend.close()
+
+
 @pytest.mark.parametrize("field,value", [
     ("physical_owner", "true"), ("physical_owner", 1), ("configured", False),
     ("configured", 1), ("revision", 0), ("revision", True), ("revision", "1"),

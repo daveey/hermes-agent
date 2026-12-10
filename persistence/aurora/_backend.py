@@ -27,14 +27,14 @@ from ._base import Context, PendingTurnLeases, UnsupportedRepository
 from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
 from ._transport import AuroraTransport
-from .home_cutover import physical_owner_enabled
+from .home_cutover import physical_owner_enabled, physical_owner_override
 from .coordination_cp.transaction import Owner
 
 __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"]
 
 
-def _aurora_primary(scope: ProfileScope | None) -> bool:
-    """Resolve primary selection for the requested home, not the launch profile."""
+def _aurora_primary(scope: ProfileScope | None) -> bool | None:
+    """Resolve primary selection, preserving unset versus explicit opt-out."""
     from hermes_cli import aurora_env
     from hermes_constants import get_default_hermes_root
 
@@ -49,7 +49,7 @@ def _aurora_primary(scope: ProfileScope | None) -> bool:
     for source in sources:
         if "HERMES_AURORA_PRIMARY" in source:
             return source["HERMES_AURORA_PRIMARY"].strip().lower() in aurora_env.TRUTHY
-    return False
+    return None
 
 
 CAPABILITIES = PersistenceCapabilities(
@@ -187,15 +187,17 @@ class AuroraStore:
                 else:
                     repository = _unsupported(name, protocol, ctx)
                 setattr(self, name, repository)
-            if _aurora_primary(scope):
+            primary = _aurora_primary(scope)
+            if primary or backend.coordination_owner(scope) is not None:
                 # Reader rollback is independent of receipt and runtime authority.
                 # Keep labelled conversations above, but never assemble primary
                 # receipt/admission writers without their physical owner.
                 physical = backend.physical(scope)
                 self._owner = physical.owner
-                authority_ctx, repositories = physical.bind(scope, relational_receipts=True)
-                for name in ('bindings', 'coordination'):
-                    setattr(self, name, repositories[name])
+                authority_ctx, repositories = physical.bind(scope, relational_receipts=bool(primary))
+                if primary:
+                    for name in ('bindings', 'coordination'):
+                        setattr(self, name, repositories[name])
                 for name in ('runtime', 'admissions'):
                     setattr(self, name, _SERVED[name](authority_ctx))
                 self.health = AuroraStorageHealth(scope, backend.transport, context=authority_ctx)
@@ -203,7 +205,7 @@ class AuroraStore:
 
         physical = backend.physical(scope)
         self._owner = physical.owner
-        ctx, repositories = physical.bind(scope, relational_receipts=_aurora_primary(scope))
+        ctx, repositories = physical.bind(scope, relational_receipts=bool(_aurora_primary(scope)))
         self.health = AuroraStorageHealth(scope, backend.transport, context=ctx)
 
         for name, protocol in typing.get_type_hints(PersistenceStore).items():
@@ -315,8 +317,10 @@ class AuroraBackend:
         without an install identity retain the legacy disposable-store contract;
         an existing but invalid/unreadable identity must never downgrade or mint.
         """
-        if not self.physical_owner_enabled(scope) and not _aurora_primary(scope):
-            return None
+        if not self.physical_owner_enabled(scope):
+            primary = _aurora_primary(scope)
+            if primary is False or (primary is None and physical_owner_override(scope) is False):
+                return None
         from hermes_constants import get_default_hermes_root
 
         root = get_default_hermes_root(home=scope.profile_dir).resolve()
