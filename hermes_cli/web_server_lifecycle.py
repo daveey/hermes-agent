@@ -139,7 +139,7 @@ def desktop_signal_drain(server, app):
     previous = signal.getsignal(drain_signal)
     try:
         loop.add_signal_handler(drain_signal, drain.request)
-    except (NotImplementedError, RuntimeError):
+    except NotImplementedError:
         _log.warning("SIGUSR1 self-drain is unavailable on this event loop")
         yield
         return

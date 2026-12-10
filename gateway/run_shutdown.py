@@ -53,26 +53,21 @@ def _exit_with_failure_verdict(runner) -> bool:
 
 
 def _resolve_gateway_exit_verdict(runner, signal_initiated_shutdown: bool) -> bool:
-    """Resolve the process verdict after either startup abort or normal shutdown."""
+    """Resolve process exit: retirement succeeds; other exits retain existing policy."""
     if getattr(runner, "_signal_self_drain", False):
-        return True  # retirement is successful, including its bounded deadline
+        return True
     if _exit_with_failure_verdict(runner):
         return False
     if runner.exit_code is not None:
         raise SystemExit(runner.exit_code)
     if signal_initiated_shutdown and not runner._restart_requested:
-        logger.info(
-            "Exiting with code 1 (signal-initiated shutdown without restart "
-            "request) so the service manager can revive the gateway."
-        )
+        logger.info("Exiting with code 1 (signal-initiated shutdown without restart "
+                    "request) so the service manager can revive the gateway.")
         return False
     # Older restart paths may not set ``runner.exit_code``; retain the service-restart fallback.
     if runner._restart_via_service:
-        logger.info(
-            "Exiting with code %d (service-restart requested) so the service "
-            "manager relaunches the gateway.",
-            GATEWAY_SERVICE_RESTART_EXIT_CODE,
-        )
+        logger.info("Exiting with code %d (service-restart requested) so the service "
+                    "manager relaunches the gateway.", GATEWAY_SERVICE_RESTART_EXIT_CODE)
         raise SystemExit(GATEWAY_SERVICE_RESTART_EXIT_CODE)
     return True
 

@@ -34,18 +34,17 @@ class OfflineFence:
         self.violations: list[str] = []
 
     def __call__(self, event: str, args: tuple) -> None:
-        refused = False
-        if event == "socket.connect":
-            address = args[1]
-            refused = not (isinstance(address, tuple) and address[:2] == ("127.0.0.1", self.port))
-        elif event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"}:
-            refused = args[0] != "127.0.0.1"
-        elif event == "socket.bind":
-            refused = args[1] not in (("127.0.0.1", 0), ("::1", 0))
-        elif event == "subprocess.Popen":
-            refused = not _read_only_git(args[1])
-        elif event in {"os.system", "os.posix_spawn", "os.fork", "socket.sendto", "socket.sendmsg"}:
-            refused = True
+        checks = {
+            "socket.connect": lambda: not (isinstance(args[1], tuple)
+                                           and args[1][:2] == ("127.0.0.1", self.port)),
+            "socket.bind": lambda: args[1] not in (("127.0.0.1", 0), ("::1", 0)),
+            "subprocess.Popen": lambda: not _read_only_git(args[1]),
+        }
+        dns_events = {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"}
+        forbidden = {"os.system", "os.posix_spawn", "os.fork", "socket.sendto", "socket.sendmsg"}
+        check = checks.get(event)
+        refused = (check() if check is not None else
+                   (event in dns_events and args[0] != "127.0.0.1") or event in forbidden)
         if refused:
             detail = f"offline smoke refused {event}: {args!r}"
             self.violations.append(detail)
