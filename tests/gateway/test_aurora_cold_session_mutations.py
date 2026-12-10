@@ -106,6 +106,27 @@ def _make_authority(tmp_path: Path, row, *, remote: bool = True, profile: str = 
     return authority, store, mutated
 
 
+def _relational_bindings(tmp_path, *, failure=None, reply=None):
+    from hermes_cli.control_plane import ControlPlaneError
+    from persistence.aurora._transport import AuroraTransport
+    from persistence.aurora.coordination_cp.relational_bindings import RelationalBindings
+    from persistence.aurora.coordination_cp.transaction import Owner
+    from persistence.aurora.coordination_cp.transport import PhysicalTransport
+
+    owner = Owner('a' * 32, str(tmp_path))
+    client = Mock()
+    if reply is None:
+        client.request.side_effect = failure or ControlPlaneError('missing', status=404)
+    else:
+        client.request.return_value = reply
+    ctx = SimpleNamespace(transport=PhysicalTransport(AuroraTransport(client=client), owner),
+                          coordination_owner=owner)
+    bindings = RelationalBindings(SimpleNamespace(ensure_open=Mock(), client=SimpleNamespace(owner=owner)), ctx)
+    bindings.authorize_history = Mock(return_value=False)
+    return bindings
+
+
+@pytest.mark.parametrize('source', ['desktop', 'cron'])
 @pytest.mark.parametrize(
     ("operation", "payload"),
     [
@@ -115,10 +136,13 @@ def _make_authority(tmp_path: Path, row, *, remote: bool = True, profile: str = 
         ("delete", {}),
     ],
 )
-def test_aurora_cold_owner_controls_succeed(tmp_path, operation, payload):
+def test_aurora_cold_owner_controls_succeed(tmp_path, operation, payload, source):
     sid = "20261203_041500_deadbeef"
-    row = _make_row(sid, source="desktop", user_id=None, chat_id=None)
+    row = _make_row(sid, source=source, user_id=None, chat_id=None)
     authority, store, mutated = _make_authority(tmp_path, row, remote=True)
+    # Exercise the typed receipt adapter: historical cold rows have no creation
+    # receipt, unlike newly created canonical local sessions.
+    store.bindings = _relational_bindings(tmp_path)
     actor = _make_actor()
     ref = SessionRef("default", sid)
     params = {
@@ -139,6 +163,32 @@ def test_aurora_cold_owner_controls_succeed(tmp_path, operation, payload):
     assert mutated[0]["command"].operation == operation
     authority.authorize.assert_not_called()
     store.bindings.authorize_history.assert_not_called()
+
+
+@pytest.mark.parametrize('failure_kind', ['permission', 'conflict', 'unavailable', 'envelope', 'json'])
+def test_relational_owner_lookup_failure_never_reaches_writer(tmp_path, failure_kind):
+    from hermes_cli.control_plane import ControlPlaneError
+    from persistence.core.errors import PersistenceError
+
+    sid = 'cron_historical_run'
+    authority, store, mutated = _make_authority(tmp_path, _make_row(sid, source='cron'))
+    if failure_kind in {'envelope', 'json'}:
+        store.bindings = _relational_bindings(tmp_path, reply={} if failure_kind == 'envelope' else {'receipt': '{bad'})
+    else:
+        status = {'permission': 401, 'conflict': 409, 'unavailable': 503}[failure_kind]
+        store.bindings = _relational_bindings(tmp_path, failure=ControlPlaneError('refused', status=status))
+    params = {'request_id': 'req-refused', 'expected_revision': 1, 'operation': 'archive', 'payload': {'archived': True}}
+    with pytest.raises((PersistenceError, ValueError)):
+        asyncio.run(mutate_session(authority, _make_actor(), SessionRef('default', sid), params))
+    assert mutated == []
+
+
+def test_optional_owner_lookup_does_not_authorize_receiptless_restore(tmp_path):
+    sid = 'cron_historical_run'
+    bindings = _relational_bindings(tmp_path)
+    assert bindings.handoff_head(sid) == (None, sid)
+    with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+        bindings.relational_local_receipt(sid)
 
 
 def test_aurora_cold_delete_allows_missing_row_for_receipt_replay(tmp_path):
