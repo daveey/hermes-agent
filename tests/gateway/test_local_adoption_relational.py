@@ -11,6 +11,8 @@ from persistence.core.errors import AuthorityRefusal
 
 @pytest.mark.asyncio
 async def test_relational_prepass_uses_prepared_receipt_without_exact_rehydration(monkeypatch):
+    from gateway import session_persistence
+    monkeypatch.setattr(session_persistence, 'authority_persistence', lambda _: SimpleNamespace(bindings=SimpleNamespace()))
     authority = SimpleNamespace()
     prepared = ({'_relational_receipt': 'retained'}, None, None, None, None)
     prepare = Mock(return_value=prepared)
@@ -51,6 +53,8 @@ def test_prepass_preserves_nonrelational_compression_and_relational_refusals(mon
 async def test_restore_prepass_refusal_commits_nothing_and_never_raises(monkeypatch, reason):
     """A first session.* RPC (archive) on an un-restored session must reach its handler: the
     prepass refusal used to escape dispatch as an untyped request_failed."""
+    from gateway import session_persistence
+    monkeypatch.setattr(session_persistence, 'authority_persistence', lambda _: SimpleNamespace(bindings=SimpleNamespace()))
     monkeypatch.setattr(recovery, '_relational_preparation', Mock(side_effect=AuthorityRefusal(reason)))
     monkeypatch.setattr(adoption, '_adopt', Mock(side_effect=AssertionError('compression write')))
     assert await adoption.adopt_before_restore(SimpleNamespace(), 'root', tracked=False) is False
@@ -82,7 +86,8 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
             updated_at='2026-01-01T00:00:00', origin=dict(platform='local', chat_id=sid, user_id='owner')),
         policy=policy))
     owner = Owner('a' * 32, home)
-    row = dict(id=sid, source='cli', started_at='2026-01-01T00:00:00+00:00', ended_at=None,
+    row = dict(id=sid, source='cli', parent_session_id=None, runtime_revision=1,
+        started_at='2026-01-01T00:00:00+00:00', ended_at=None,
         coordination_install_id=owner.install_id, coordination_profile_home=home,
         metadata=dict(session_key=route, chat_id=sid, user_id='owner', _cp_legacy_projection=dict(
             version=1, install_id=owner.install_id, provenance=PROVENANCE, representation='typed_legacy')))
@@ -95,6 +100,8 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
             return {'items': [{'session_id': sid, 'receipt': raw}], 'next_cursor': None}
         if path == PREFIX + '/' + sid:
             return {'receipt': raw}
+        if path == PREFIX + '/' + sid + '/adoption/read':
+            return {'source': {'receipt': raw, 'adopted_lineage': None, 'sessions': [row]}, 'cut': 'a' * 64}
         assert path == '/v1/coordination/runtime/sessions/original-cells/records/read'
         assert kwargs['body']['allow_typed_legacy'] is True
         return dict(representation='typed_legacy', provenance=PROVENANCE,
@@ -104,7 +111,7 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
     transaction = SimpleNamespace(client=SimpleNamespace(owner=owner), ensure_open=lambda **kw: None)
     bindings = RelationalBindings(transaction, ctx)
     admissions = SimpleNamespace(list=lambda **kw: [SimpleNamespace(status='unknown')] if damage == 'unknown' else [])
-    authority = SimpleNamespace(persistence=SimpleNamespace(bindings=bindings, admissions=admissions),
+    authority = SimpleNamespace(epoch=7, persistence=SimpleNamespace(bindings=bindings, admissions=admissions),
         runner=SimpleNamespace(session_store=SimpleNamespace(_generate_session_key=build_session_key)))
     monkeypatch.setattr(AuroraSessions, 'get', Mock(side_effect=AssertionError('exact hydration')))
     monkeypatch.setattr(adoption, '_adopt', Mock(side_effect=AssertionError('compression write')))
@@ -119,5 +126,5 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
             await adoption.adopt_local_compressions(authority)
     else:
         await adoption.adopt_local_compressions(authority)
-    assert [path for _, path, _ in calls] == [PREFIX, PREFIX + '/' + sid,
+    assert [path for _, path, _ in calls] == [PREFIX, PREFIX + '/' + sid + '/adoption/read', PREFIX + '/' + sid,
         '/v1/coordination/runtime/sessions/original-cells/records/read']

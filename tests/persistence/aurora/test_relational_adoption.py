@@ -1,0 +1,114 @@
+"""Typed adoption preserves exact configuration and does not replay unknown writes."""
+import json
+import threading
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from persistence.authority.bindings import local_session_id
+from persistence.aurora.coordination_cp.relational_adoption import AdoptionCut, adopt
+from persistence.aurora.coordination_cp.relational_bindings import RelationalBindings
+from persistence.aurora.coordination_cp.relational_receipts import RelationalReceipts, PREFIX
+from persistence.aurora.coordination_cp.transaction import Owner
+from persistence.core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable
+
+OWNER = Owner('a' * 32, '/fixture/home')
+ROOT = local_session_id(OWNER.profile_home, 'owner', 'request')
+
+
+def observation():
+    receipt = dict(profile_id=OWNER.profile_home, principal_id='owner', request_id='request',
+        session_id=ROOT, route='local-route', policy={'literal': 'unchanged'},
+        entry={'session_id': ROOT, 'session_key': 'local-route', 'literal': [1, '2']})
+    rows = [dict(id=sid, parent_session_id=parent, source='cli',
+        coordination_install_id=OWNER.install_id, coordination_profile_home=OWNER.profile_home,
+        runtime_revision=3, started_at='2026-01-01T00:00:00+00:00',
+        ended_at='2026-01-01T00:01:00+00:00' if parent is None else None,
+        metadata=dict(session_key='local-route', chat_id=ROOT, user_id='owner',
+                      end_reason='compression' if parent is None else None))
+        for sid, parent in [(ROOT, None), ('child', ROOT)]]
+    return {'source': {'receipt': json.dumps(receipt, indent=2), 'adopted_lineage': None, 'sessions': rows}, 'cut': 'a' * 64}
+
+
+def setup(value=None):
+    value = observation() if value is None else value
+    cut = AdoptionCut.decode(value, OWNER, ROOT)
+    transport = Mock()
+    transport.request.side_effect = [value, {'receipt': cut.proposed, 'target_session_id': 'child', 'runtime_revision': 4}]
+    transaction = SimpleNamespace(_lock=threading.RLock(), ensure_open=Mock(), client=SimpleNamespace(owner=OWNER))
+    ctx = SimpleNamespace(transport=transport, coordination_owner=OWNER)
+    return value, cut, transport, transaction, RelationalBindings(transaction, ctx)
+
+
+def test_selected_binding_uses_one_atomic_typed_command_and_exact_saved_bytes():
+    value, cut, transport, transaction, bindings = setup()
+    bindings.adopt_untracked_compression(epoch=7, session_id=ROOT, expected=cut.binding)
+    assert transport.request.call_count == 2
+    read, write = transport.request.call_args_list
+    assert read.args == ('POST', PREFIX + '/' + ROOT + '/adoption/read')
+    assert write.args == ('POST', PREFIX + '/' + ROOT + '/adoption')
+    assert write.kwargs['body'] == {**OWNER.wire(), 'epoch': 7,
+        'expected_receipt': value['source']['receipt'], 'expected_cut': value['cut'], 'receipt': cut.proposed}
+    saved = json.loads(value['source']['receipt'])
+    assert json.loads(cut.proposed) == dict(saved, lineage=[ROOT, 'child'], entry=dict(saved['entry'], session_id='child'))
+    assert transaction.ensure_open.call_count >= 2
+
+
+@pytest.mark.parametrize('failure', ['unknown', 'malformed', 'revision'])
+def test_unknown_or_malformed_committed_ack_is_not_replayed(failure):
+    value, cut, transport, _, bindings = setup()
+    ack = {'receipt': cut.proposed, 'target_session_id': 'child', 'runtime_revision': True}
+    transport.request.side_effect = [value, StoreUnavailable('unknown') if failure == 'unknown' else
+        {} if failure == 'malformed' else ack]
+    with pytest.raises((StoreUnavailable, PermanentStoreError)):
+        bindings.adopt_untracked_compression(epoch=7, session_id=ROOT, expected=cut.binding)
+    assert transport.request.call_count == 2
+
+
+def test_proven_conflict_reobserves_both_exact_receipt_and_source_cut():
+    value, cut, transport, _, bindings = setup()
+    conflict = AuthorityRefusal('revision_conflict')
+    from hermes_cli.control_plane import ControlPlaneError
+    conflict.__cause__ = ControlPlaneError('CAS refused', status=409)
+    from persistence.aurora.coordination_cp.transaction import proven_conflict
+    # Match the transport's actual structured proof, never infer safety from prose.
+
+    fresh = deepcopy(value)
+    fresh['cut'] = 'b' * 64
+    fresh['source']['receipt'] = json.dumps(json.loads(cut.raw), separators=(',', ':'))
+    transport.request.side_effect = [value, conflict, fresh,
+        {'receipt': cut.proposed, 'target_session_id': 'child', 'runtime_revision': 4}]
+    if not proven_conflict(conflict):
+        pytest.fail('fixture must supply real conflict proof')
+    bindings.adopt_untracked_compression(epoch=7, session_id=ROOT, expected=cut.binding)
+    assert transport.request.call_args.kwargs['body']['expected_cut'] == 'b' * 64
+    assert transport.request.call_args.kwargs['body']['expected_receipt'] == fresh['source']['receipt']
+
+
+@pytest.mark.parametrize('damage', ['owner', 'identity', 'parent', 'cycle', 'revision', 'closed'])
+def test_malformed_or_foreign_cut_never_authorizes_write(damage):
+    value = observation()
+    row = value['source']['sessions'][-1]
+    if damage == 'owner': row['coordination_install_id'] = 'b' * 32
+    if damage == 'identity': row['metadata']['user_id'] = 'foreign'
+    if damage == 'parent': row['parent_session_id'] = 'foreign'
+    if damage == 'cycle': row['id'] = ROOT
+    if damage == 'revision': row['runtime_revision'] = True
+    if damage == 'closed': row['ended_at'] = '2026-01-01T00:01:00+00:00'
+    with pytest.raises((PermanentStoreError, AuthorityRefusal)):
+        AdoptionCut.decode(value, OWNER, ROOT)
+
+
+def test_existing_lineage_requires_server_qualification_before_restore():
+    value = observation()
+    cut = AdoptionCut.decode(value, OWNER, ROOT)
+    value['source']['receipt'] = cut.proposed
+    pending = AdoptionCut.decode(value, OWNER, ROOT)
+    assert pending.due
+    with pytest.raises(AuthorityRefusal): pending.current_record()
+    value['source']['adopted_lineage'] = [ROOT, 'child']
+    qualified = AdoptionCut.decode(value, OWNER, ROOT)
+    assert not qualified.due
+    assert qualified.current_record().session_id == 'child'

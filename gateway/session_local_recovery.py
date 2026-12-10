@@ -195,7 +195,7 @@ def _relational_preparation(authority, sid):
         return None
     from gateway.session_policy import restore_policy
 
-    binding, record, raw, typed = bindings.relational_local_receipt(sid)
+    binding, record, raw, typed = bindings.relational_local_receipt(sid, epoch=getattr(authority, 'epoch', None))
     if any(row.status == 'unknown' for row in authority_persistence(authority).admissions.list(session_id=sid)):
         raise AuthorityRefusal('unknown_execution')
     receipt, source, route, entry = owned_receipt(authority, sid, receipt=_receipt_dict(binding), stored=record)

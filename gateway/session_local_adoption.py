@@ -39,8 +39,12 @@ def _due(authority, sid):
     from gateway.session_local_recovery import _relational_preparation, owned_receipt
     from gateway.session_persistence import authority_persistence
     try:
-        # Relational recovery already qualifies the retained receipt and refuses
-        # unknown execution. It has no original compression cells to adopt.
+        bindings = authority_persistence(authority).bindings
+        if callable(getattr(type(bindings), 'relational_compression_due', None)):
+            from persistence.authority.receipt_codec import receipt_of
+            due = bindings.relational_compression_due(sid, epoch=authority.epoch)
+            if due is not None:
+                return receipt_of(due)
         if _relational_preparation(authority, sid) is not None:
             return None
     except AuthorityRefusal:

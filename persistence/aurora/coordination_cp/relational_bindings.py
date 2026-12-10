@@ -18,6 +18,7 @@ from .._coordination_payloads import _encode_json
 from .bindings import CPBindings
 from .relational_receipts import RelationalReceipts
 from .typed_legacy_runtime import observe
+from . import relational_adoption
 
 
 class RelationalBindings(CPBindings):
@@ -41,18 +42,25 @@ class RelationalBindings(CPBindings):
                 raise
             raise AuthorityRefusal('storage_unavailable') from exc
 
-    def relational_local_receipt(self, session_id):
+    def relational_local_receipt(self, session_id, *, epoch=None):
         """A positively labelled runtime observation, never exact-read fallback."""
         if self._ctx is None:
             raise AuthorityRefusal('owner_mismatch')
         raw = self.raw_receipt(session_id)
         saved = binding_record(json.loads(raw))
-        if (saved.session_id != session_id or saved.lineage != (session_id,)
-                or saved.current_target != session_id):
+        if saved.session_id != session_id:
             raise AuthorityRefusal('storage_unavailable')
         if saved.legacy_session_id != session_id and saved.session_id != local_session_id(
                 saved.profile_id, saved.principal_id, saved.request_id):
             raise AuthorityRefusal('storage_unavailable')
+        if saved.lineage != (session_id,) or saved.current_target != session_id:
+            if epoch is None:
+                from .._runtime_physical import observation
+                epoch = observation(self._ctx)['epoch']
+            cut = relational_adoption.observe(self._receipts(), session_id, epoch=epoch)
+            if cut.raw != raw:
+                raise AuthorityRefusal('revision_conflict')
+            return saved, cut.current_record(), raw, True
         projection = observe(self._ctx, session_id)
         if projection is None:
             from .._sessions import AuroraSessions
@@ -183,8 +191,13 @@ class RelationalBindings(CPBindings):
     def reset_target(self, **kwargs):
         raise AuthorityRefusal('storage_unavailable')
 
-    def adopt_untracked_compression(self, **kwargs):
-        raise AuthorityRefusal('storage_unavailable')
+    def relational_compression_due(self, session_id, *, epoch):
+        cut = relational_adoption.observe(self._receipts(), session_id, epoch=epoch)
+        return cut.binding if cut.due else None
+
+    def adopt_untracked_compression(self, *, epoch, session_id, expected):
+        relational_adoption.adopt(self._transaction, self._receipts(write=True),
+                                 epoch=epoch, session_id=session_id, expected=expected)
 
     def quarantine_receipt(self, **kwargs):
         # Do not silently delete explicit configuration after a transient refusal.
