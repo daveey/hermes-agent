@@ -96,13 +96,15 @@ async def test_receipt_readers_overlap_are_bounded_and_keep_context(monkeypatch)
         scope.reset(token)
 
 
-def test_pending_cuts_keep_selected_store_shadows_separate(monkeypatch):
+@pytest.mark.parametrize('adopted', [False, True])
+def test_pending_cuts_keep_selected_store_shadows_separate(monkeypatch, adopted):
     calls = []
 
     def persistence(name):
         def pending():
             calls.append(name)
-            return [SimpleNamespace(target_session_id=sid, admission_id=f'{name}-{sid}', status='queued')
+            return [SimpleNamespace(target_session_id=f'{sid}-child' if adopted else sid,
+                                    admission_id=f'{name}-{sid}', status='queued')
                     for sid in ('default-a', 'default-b', 'selected-a', 'selected-b')]
         return SimpleNamespace(admissions=SimpleNamespace(list_pending=pending))
 
@@ -114,12 +116,15 @@ def test_pending_cuts_keep_selected_store_shadows_separate(monkeypatch):
     ids = ['default-a', 'selected-a', 'default-b', 'selected-b']
     monkeypatch.setattr(recovery, 'local_receipt_ids', lambda owner: ids)
     monkeypatch.setattr(recovery, 'prepare_local_session',
-                        lambda owner, sid, **kwargs: ({}, None, sid, None, None))
+                        lambda owner, sid, **kwargs: (
+                            {'entry': {'session_id': f'{sid}-child' if adopted else sid}}, None, sid, None, None))
     prepared, pending, _, _, retry = startup._prepare(authority, False)
     assert set(prepared) == set(ids) and retry == []
     assert {sid: [r.admission_id for r in rows] for sid, rows in pending.items()} == {
         sid: [f'{"physical" if sid.startswith("selected") else "default"}-{sid}'] for sid in ids}
     assert calls == ['default', 'physical']
+    assert all(row.target_session_id == (f'{sid}-child' if adopted else sid)
+               for sid, rows in pending.items() for row in rows)
 
 
 @pytest.mark.asyncio

@@ -63,12 +63,14 @@ def _prepare(authority, schedule):
         stores = {}
         for sid in pending:
             persistence = authority_persistence(authority, sid)
-            _, targets = stores.setdefault(id(persistence), (persistence, set()))
-            targets.add(sid)
+            _, targets = stores.setdefault(id(persistence), (persistence, {}))
+            receipt = prepared[sid][0][0]
+            target = receipt.get('entry', {}).get('session_id', sid)
+            targets[target] = sid
         for persistence, targets in stores.values():
             for row in persistence.admissions.list_pending():
                 if row.target_session_id in targets:
-                    pending[row.target_session_id].append(row)
+                    pending[targets[row.target_session_id]].append(row)
     closes = persisted_closes(authority) if schedule else {}
     orphans = [sid for sid, rows in pending.items()
                if not is_selected(authority, sid) and not any(r.status == 'unknown' for r in rows)]

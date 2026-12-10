@@ -239,8 +239,14 @@ def test_qualified_closed_child_preserves_lifecycle_without_adoption():
     assert record.end_reason == 'completed'
 
 
-@pytest.mark.parametrize('changed', [False, True])
-def test_completed_request_before_adoption_keeps_original_fifo_on_retry(monkeypatch, changed):
+@pytest.mark.parametrize('retry_payload', [
+    {'text': 'original', 'count': 1},
+    {'text': 'original', 'count': 1, 'surface_v1': {'client': {'version': 'new'}}},
+    {'text': 'changed', 'count': 1},
+    {'text': 'original', 'count': True},
+    {'text': 'original', 'count': 1.0},
+])
+def test_completed_request_before_adoption_keeps_original_fifo_on_retry(monkeypatch, retry_payload):
     from persistence.aurora._admission_physical import admit
     from persistence.aurora._admissions import AuroraAdmissions
     from persistence.aurora import _runtime_physical
@@ -249,14 +255,17 @@ def test_completed_request_before_adoption_keeps_original_fifo_on_retry(monkeypa
     ctx = SimpleNamespace(transport=transport, coordination_owner=OWNER, relational_receipts=True,
         read_only=False, require_writable=Mock())
     original = dict(admission_id='admitted', session_id=ROOT, principal_id='owner', request_id='input',
-        status='terminal', outcome='completed', payload={'text': 'original'}, intent='queue', seq=1)
+        status='terminal', outcome='completed', payload={'text': 'original', 'count': 1}, intent='queue', seq=1)
     monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed)
     read = Mock(return_value=[original])
     monkeypatch.setattr(_runtime_physical, 'admissions', read)
     monkeypatch.setattr(_runtime_physical, 'observation', lambda ctx: {'epoch': 7})
     kwargs = dict(epoch=7, principal_id='owner', session_id=ROOT, request_id='input',
-        payload={'text': 'changed' if changed else 'original'}, intent='queue', gate=None,
+        payload=retry_payload, intent='queue', gate=None,
         replaces=None, supersedes=None, hosted=None, fold=None, api_target=None)
+    from persistence.authority.vocabulary import admission_fingerprint, retry_input
+    changed = admission_fingerprint(canonical_target=ROOT, payload=retry_input(retry_payload)) != admission_fingerprint(
+        canonical_target=ROOT, payload=original['payload'])
     if changed:
         with pytest.raises(AuthorityRefusal, match='admission_conflict'):
             admit(ctx, **kwargs)

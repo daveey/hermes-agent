@@ -64,11 +64,13 @@ def admit(ctx, *, epoch, principal_id, session_id, request_id, payload, intent,
         if prior is not None:
             from ._runtime_physical import observation
             from ._codec import admission_record
-            from ..authority.vocabulary import ADMITTED_REQUEST_CONFLICT, retry_input
+            from ..authority.vocabulary import ADMITTED_REQUEST_CONFLICT, admission_fingerprint, retry_input
             if observation(ctx)['epoch'] != epoch:
                 raise AuthorityRefusal('stale_epoch')
             record = admission_record(prior)
-            if retry_input(record.payload) != retry_input(payload) or record.intent != intent:
+            original = admission_fingerprint(canonical_target=record.target_session_id, payload=retry_input(record.payload))
+            retried = admission_fingerprint(canonical_target=record.target_session_id, payload=retry_input(payload))
+            if original != retried or record.intent != intent:
                 raise AuthorityRefusal('admission_conflict', **ADMITTED_REQUEST_CONFLICT)
             if record.status != 'terminal':
                 raise AuthorityRefusal('storage_unavailable')
