@@ -1864,9 +1864,13 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """Run :meth:`_watch_process` inside the owning profile's scope, start to finish. A watcher starts
         in an empty context (live-armed from a tool thread, or recovered at startup), and the output it
         prepares runs that profile's own ``transform_terminal_output`` hooks before any delivery."""
-        # A restart waits for these: the process's completion delivers a new turn (restart_when_idle).
+        # Keep every subscription observable, but only explicit agent-notify work reserves a
+        # future turn. Display-only/silent watchers must not pin a retiring backend forever.
         live = self.__dict__.setdefault("_live_process_watchers", set())
+        turn_work = self.__dict__.setdefault("_turn_process_watchers", set())
         live.add(watcher["session_id"])
+        if watcher.get("notify_on_complete", False):
+            turn_work.add(watcher["session_id"])
         try:
             scope = await completion_event_scope_or_refuse(self, watcher, "process watcher")
             if scope is None:
@@ -1875,6 +1879,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 await self._watch_process(watcher)
         finally:
             live.discard(watcher["session_id"])
+            turn_work.discard(watcher["session_id"])
 
     async def _watch_process(self, watcher: dict) -> None:
         """Poll a background process and push updates until it exits. Mode

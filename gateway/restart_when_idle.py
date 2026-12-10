@@ -46,11 +46,14 @@ def delegation_units(now: float) -> list[dict]:
 
 
 def process_units(runner, now: float) -> list[dict]:
-    """Background processes whose completion will start a new turn: a live notify watcher
-    (``_run_process_watcher``) is still waiting on each."""
+    """Explicit agent-notify process work, not passive display/silent subscriptions.
+
+    A subscription's lifetime is not an LLM turn. Only watchers requested to deliver a future
+    agent turn reserve work here; all watchers remain in ``_live_process_watchers`` for diagnostics.
+    """
     from terminal_backends.process_registry import process_registry
     units = []
-    for proc_id in sorted(getattr(runner, "_live_process_watchers", ()) or ()):
+    for proc_id in sorted(getattr(runner, "_turn_process_watchers", ()) or ()):
         session = process_registry.get(proc_id)
         unit = {"kind": "process", "process_id": proc_id}
         if session is not None:
