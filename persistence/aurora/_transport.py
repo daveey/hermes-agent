@@ -217,7 +217,30 @@ class AuroraTransport:
             return self._observations.read(self._request, path, body, kwargs, missing, identity)
         return self._request(method, path, body=body, missing=missing, **kwargs)
 
-    def _request(
+    def _request(self, method: str, path: str, **kwargs) -> Optional[dict[str, Any]]:
+        from hermes_cli.control_plane import ControlPlaneError
+        from persistence.core.errors import PersistenceError
+        from persistence.core.read_budget import remaining_timeout
+
+        remaining_timeout(15.0)
+        ticket = self._circuit.enter()
+        failed = True
+        try:
+            result = self._request_with_retries(method, path, **kwargs)
+            failed = False
+            return result
+        except PersistenceError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, ControlPlaneError):
+                failed = (cause.status in {408, 502, 503, 504}
+                          or (cause.status is None and self._is_retryable_get_error(cause)))
+            else:
+                failed = isinstance(exc, StoreUnavailable)
+            raise
+        finally:
+            self._circuit.finish(ticket, failed)
+
+    def _request_with_retries(
         self,
         method: str,
         path: str,
@@ -265,23 +288,12 @@ class AuroraTransport:
         return out
 
     def _attempt(self, client: Any, method: str, path: str, kwargs: dict) -> Any:
-        from hermes_cli.control_plane import ControlPlaneError
         from persistence.core.read_budget import remaining_timeout
 
         remaining_timeout(15.0)
-        ticket = self._circuit.enter()
-        failed = True
-        try:
-            result = client.request(method, path, **kwargs)
-            failed = False
-            remaining_timeout(15.0)
-            return result
-        except ControlPlaneError as exc:
-            failed = (exc.status in {408, 502, 503, 504}
-                      or (exc.status is None and self._is_retryable_get_error(exc)))
-            raise
-        finally:
-            self._circuit.finish(ticket, failed)
+        result = client.request(method, path, **kwargs)
+        remaining_timeout(15.0)
+        return result
 
     @staticmethod
     def _translate(exc: Any, status: Optional[int], entity: str, entity_id: str) -> Exception:

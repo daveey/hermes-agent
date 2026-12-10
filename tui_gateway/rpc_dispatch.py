@@ -7,13 +7,7 @@ import contextlib
 from .method_ctx import bind_module
 
 
-_INTERACTIVE_READ_METHODS = frozenset({
-    "session.list", "session.most_recent", "session.resume", "session.history",
-    "session.active_list", "session.status", "session.usage", "session.context_breakdown",
-    "session.events.since", "session.events.stats", "session.control.read",
-    "session.foreign.list", "session.foreign.preview", "subagent.list", "subagent.tail",
-    "spawn_tree.list", "delegation.status", "config.get", "model.options",
-})
+from persistence.core.read_budget import INTERACTIVE_READ_METHODS
 
 
 def _runtime_storage_error(rid, exc: BaseException, *, code: int = 5000) -> dict | None:
@@ -83,7 +77,7 @@ def _handle_admitted_request(req: dict) -> dict | None:
     try:
         # One deadline spans store/context creation and every read in the handler,
         # including resume's eager history path. Never change a shared transport timeout.
-        with read_budget() if method in _INTERACTIVE_READ_METHODS else contextlib.nullcontext():
+        with read_budget() if method in INTERACTIVE_READ_METHODS else contextlib.nullcontext():
             response = fn(rid, params)
     except PersistenceError as exc:
         if (response := _runtime_storage_error(rid, exc)) is None:

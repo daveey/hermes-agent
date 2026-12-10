@@ -111,14 +111,18 @@ async def test_response_body_timeout_is_retryable(monkeypatch):
 
 def test_client_applies_budget_without_mutating_timeout(monkeypatch):
     from hermes_cli.control_plane import ControlPlaneClient
+    from persistence.core import deadline_http
     import urllib.request
 
     client = ControlPlaneClient('http://127.0.0.1:1', timeout=15)
     opened = Mock()
+    bounded = Mock()
     monkeypatch.setattr(urllib.request, 'urlopen', opened)
+    monkeypatch.setattr(deadline_http, 'open_url', bounded)
     with budget.read_budget(0.1):
         client._open('POST', '/api/readiness', body={})
-    assert 0 < opened.call_args.kwargs['timeout'] <= 0.1
+    assert 0 < bounded.call_args.kwargs['timeout'] <= 0.1
+    opened.assert_not_called()
     assert client.timeout == 15
     client._open('POST', '/api/write', body={})
     assert opened.call_args.kwargs['timeout'] == 15

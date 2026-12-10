@@ -1,5 +1,6 @@
 """Authenticated WS projection of the gateway authority; no TUI execution fallback."""
 import asyncio
+import contextlib
 import logging
 import re
 from dataclasses import asdict
@@ -328,6 +329,24 @@ class AuthorityConnection:
         return handlers
 
     async def dispatch(self, request):
+        from persistence.core.read_budget import INTERACTIVE_READ_METHODS, read_budget
+
+        try:
+            # Bind before routing/adoption as well as the handler. asyncio.to_thread
+            # carries this context into synchronous persistence reads.
+            with read_budget() if request.get('method') in INTERACTIVE_READ_METHODS else contextlib.nullcontext():
+                return await self._dispatch(request)
+        except STORE_FAILURES as exc:
+            if getattr(exc, 'cause', None) != 'store_unavailable':
+                raise
+            data = {'reason': 'storage_unavailable', 'code': 'storage_unavailable',
+                    'cause': 'store_unavailable', 'transient': True}
+            if (retry_after_ms := getattr(exc, 'retry_after_ms', None)) is not None:
+                data['retry_after_ms'] = retry_after_ms
+            return {'jsonrpc': '2.0', 'id': request.get('id'), 'error': {
+                'code': 5001, 'message': 'storage_unavailable', 'data': data}}
+
+    async def _dispatch(self, request):
         from gateway.session_server_requests import is_response_frame
         if is_response_frame(request):
             # A viewer answering one of the owner's server→client requests (the sudo prompt): a
@@ -427,6 +446,8 @@ class AuthorityConnection:
                 'code': getattr(exc, 'wire_code', 4001), 'message': getattr(exc, 'wire_message', exc.reason),
                 'data': _refusal_data(exc)}}
         except STORE_FAILURES as exc:
+            if getattr(exc, 'cause', None) == 'store_unavailable':
+                raise
             _log_storage_failure(getattr(self.actor, 'profile_id', None), method,
                                  params.get('session_id'), exc)
             return {'jsonrpc': '2.0', 'id': rid, 'error': {

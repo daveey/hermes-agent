@@ -359,7 +359,10 @@ def _open_profile_session_db(profile_home):
     try:
         return open_persistence(scope, eager=True)
     except Exception as exc:
-        _raise_runtime_storage_error(exc)
+        from persistence.core.read_budget import budget_active
+
+        if budget_active():
+            _raise_runtime_storage_error(exc)
         raise RuntimeError(
             f"profile session store unavailable: {store_location(scope) or scope.profile_dir}: {exc}") from exc
 

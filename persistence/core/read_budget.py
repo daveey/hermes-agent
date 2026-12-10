@@ -11,6 +11,15 @@ from persistence.core.errors import StoreUnavailable
 
 _deadline: ContextVar[float | None] = ContextVar("browse_deadline", default=None)
 
+INTERACTIVE_READ_METHODS = frozenset({
+    "session.list", "session.most_recent", "session.resume", "session.history",
+    "session.active_list", "session.status", "session.usage", "session.context_breakdown",
+    "session.events.since", "session.events.stats", "session.control.read",
+    "session.foreign.list", "session.foreign.preview", "subagent.list", "subagent.tail",
+    "spawn_tree.list", "delegation.status", "config.get", "model.options",
+    "session.stats", "session.account_usage",
+})
+
 
 def budget_active() -> bool:
     return _deadline.get() is not None
