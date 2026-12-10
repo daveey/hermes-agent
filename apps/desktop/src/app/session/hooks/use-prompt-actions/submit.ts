@@ -884,7 +884,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       const resumeRoutedStoredSession = async (routedId: string): Promise<false | null | string> => {
         try {
           await resumeStoredSession(routedId)
-        } catch {
+        } catch (err) {
+          if (targetIsCurrentView()) {
+            notifyError(err, copy.promptFailed)
+          }
+
           return abortForSessionSwitch(null)
         }
 
@@ -999,7 +1003,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               })
             }
           }
-        } catch {
+        } catch (err) {
+          if (targetIsCurrentView()) {
+            notifyError(err, copy.promptFailed)
+          }
+
           // A target stored conversation is not a new-chat draft. If its
           // runtime cannot be rebound, stop here rather than silently replacing
           // it with a contextless session (#55578). For a background/queued
