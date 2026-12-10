@@ -175,9 +175,14 @@ class RelationalBindings(CPBindings):
         if raw is not None:
             return binding_record(json.loads(raw))
         projection = observe(self._ctx, session_id)
-        if projection is None or not projection.record.chat_id:
+        if projection is None:
+            from .._sessions import AuroraSessions
+            record = AuroraSessions(self._ctx).get(session_id)
+        else:
+            record = projection.record
+        if record is None or not record.chat_id:
             return None
-        root = projection.record.chat_id
+        root = record.chat_id
         if root == session_id:
             return None
         raw = adapter.read(root)

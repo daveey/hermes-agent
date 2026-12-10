@@ -127,7 +127,7 @@ def test_adopted_root_enqueues_claims_and_reads_only_the_physical_fifo(monkeypat
     from persistence.aurora._admission_physical import admit
     from persistence.aurora._admissions import AuroraAdmissions
     from persistence.aurora import _runtime_physical
-    value, cut, transport, _, _ = setup()
+    _, cut, transport, _, _ = setup()
     transport.request.side_effect = None
     transport.request.return_value = {}
     ctx = SimpleNamespace(transport=transport, coordination_owner=OWNER, relational_receipts=True,
@@ -147,13 +147,67 @@ def test_adopted_root_enqueues_claims_and_reads_only_the_physical_fifo(monkeypat
     assert read.call_args.kwargs['session_id'] == 'child'
 
 
-def test_child_owner_requires_receipt_membership_not_just_a_stamped_chat(monkeypatch):
+@pytest.mark.parametrize('exact_original', [False, True])
+def test_child_owner_requires_receipt_membership_not_just_a_stamped_chat(monkeypatch, exact_original):
     from persistence.aurora.coordination_cp import relational_bindings
+    from persistence.aurora._sessions import AuroraSessions
     _, cut, _, _, bindings = setup()
+    record = SimpleNamespace(chat_id=ROOT)
+    exact_get = Mock(return_value=record)
+    monkeypatch.setattr(AuroraSessions, 'get', exact_get)
     monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed if sid == ROOT else None)
     monkeypatch.setattr(relational_bindings, 'observe', lambda ctx, sid:
-        SimpleNamespace(record=SimpleNamespace(chat_id=ROOT)))
+        None if exact_original else SimpleNamespace(record=record))
     assert bindings.lineage_owner('child') == ROOT
     assert bindings.handoff_head('child') == (ROOT, 'child')
     assert bindings.conversation_ids('child') == [ROOT, 'child']
     assert bindings.handoff_head('unrelated-fork') == (None, 'unrelated-fork')
+    if exact_original:
+        assert [call.args for call in exact_get.call_args_list] == [('child',)] * 3 + [('unrelated-fork',)]
+    else:
+        exact_get.assert_not_called()
+
+
+@pytest.mark.parametrize('lineage', ['singleton', 'adopted'])
+@pytest.mark.parametrize('damage', ['open_completed', 'invalid_end', 'naive_end', 'invalid_start', 'reason_type'])
+def test_invalid_typed_lifecycle_cannot_restore_or_authorize_adoption(lineage, damage):
+    value = observation()
+    if lineage == 'singleton':
+        value['source']['sessions'] = value['source']['sessions'][:1]
+    else:
+        value['source']['receipt'] = AdoptionCut.decode(value, OWNER, ROOT).proposed
+        value['source']['adopted_lineage'] = [ROOT, 'child']
+    row = value['source']['sessions'][-1]
+    row['ended_at'] = None
+    row['metadata']['end_reason'] = None
+    if damage == 'open_completed':
+        row['metadata']['end_reason'] = 'completed'
+    if damage in ('invalid_end', 'naive_end'):
+        row['ended_at'] = 'invalid' if damage == 'invalid_end' else '2026-01-01T00:01:00'
+        row['metadata']['end_reason'] = 'completed'
+    if damage == 'invalid_start':
+        row['started_at'] = None
+    if damage == 'reason_type':
+        row['metadata']['end_reason'] = 42
+    transport = Mock()
+    transport.request.return_value = value
+    transaction = SimpleNamespace(_lock=threading.RLock(), ensure_open=Mock())
+    adapter = RelationalReceipts(transport, OWNER)
+    with pytest.raises(PermanentStoreError):
+        adopt(transaction, adapter, epoch=7, session_id=ROOT, expected=None)
+    assert transport.request.call_count == 1
+
+
+def test_qualified_closed_child_preserves_lifecycle_without_adoption():
+    value = observation()
+    value['source']['receipt'] = AdoptionCut.decode(value, OWNER, ROOT).proposed
+    value['source']['adopted_lineage'] = [ROOT, 'child']
+    row = value['source']['sessions'][-1]
+    row['ended_at'] = '2026-01-01T00:02:00+00:00'
+    row['metadata']['end_reason'] = 'completed'
+    cut = AdoptionCut.decode(value, OWNER, ROOT)
+    assert not cut.due
+    record = cut.current_record()
+    assert record.session_id == 'child'
+    assert record.ended_at is not None
+    assert record.end_reason == 'completed'
