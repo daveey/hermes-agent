@@ -28,6 +28,18 @@ def board_env(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
     ak.invalidate_kanban_cache()
+    current_cache_key = ak.board_snapshot_cache_key
+
+    def historical_cache_key(*, board=None):
+        # This frozen local-storage oracle predates unconditional retirement.
+        # Reproduce its ownership fence here, never in the production adapter.
+        if not kbc._paths_refer_to_same_db(
+            kb.kanban_db_path(board=board), kb.kanban_home() / "kanban.db",
+        ):
+            return None
+        return current_cache_key(board=board)
+
+    monkeypatch.setattr(ak, "board_snapshot_cache_key", historical_cache_key)
     path = Path(__file__).resolve().parents[2] / "tests/_fixtures/kanban_sqlite/plugin_api.py"
     spec = importlib.util.spec_from_file_location("kanban_board_loopback_test", path)
     assert spec is not None and spec.loader is not None
