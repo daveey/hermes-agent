@@ -43,6 +43,21 @@ def test_read_publication_cas_delete_and_page_use_exact_owner(setup):
     client.request.assert_called_with('GET', PREFIX, body=None, query={**OWNER.wire(), 'after': 'logical', 'limit': 1})
 
 
+def test_atomic_adoption_uses_typed_owner_cut_and_exact_receipt(setup):
+    client, _, receipts = setup
+    observation = {'source': {'receipt': 'old', 'adopted_lineage': None, 'sessions': []}, 'cut': 'a' * 64}
+    client.request.return_value = observation
+    assert receipts.adoption_read('logical', epoch=7) == observation
+    client.request.assert_called_with('POST', PREFIX + '/logical/adoption/read', query={},
+                                      body={**OWNER.wire(), 'epoch': 7})
+    ack = {'receipt': 'new', 'target_session_id': 'child', 'runtime_revision': 2}
+    client.request.return_value = ack
+    assert receipts.adopt('logical', epoch=7, receipt='new', expected_receipt='old',
+                          expected_cut=observation['cut']) == ack
+    client.request.assert_called_with('POST', PREFIX + '/logical/adoption', query={}, body={
+        **OWNER.wire(), 'epoch': 7, 'receipt': 'new', 'expected_receipt': 'old', 'expected_cut': 'a' * 64})
+
+
 def test_genuine_absence_is_not_transport_or_permission_failure(setup):
     client, _, receipts = setup
     client.request.side_effect = ControlPlaneError('missing', status=404)

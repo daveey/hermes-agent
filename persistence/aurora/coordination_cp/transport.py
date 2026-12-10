@@ -22,6 +22,18 @@ def _fenced_admission_write(method: str, path: str) -> bool:
     return False
 
 
+def _receipt_route(method: str, path: str) -> bool:
+    prefix = '/v1/state/session-receipts'
+    if path == prefix:
+        return method == 'GET'
+    if not path.startswith(prefix + '/'):
+        return False
+    parts = path[len(prefix) + 1:].split('/')
+    return bool(parts[0]) and (
+        len(parts) == 1 and method in ('GET', 'PUT', 'DELETE')
+        or method == 'POST' and parts[1:] in (['adoption'], ['adoption', 'read']))
+
+
 class PhysicalTransport:
     def __init__(self, transport, owner: Owner) -> None:
         self._transport = transport
@@ -46,11 +58,7 @@ class PhysicalTransport:
         if path.startswith('/v1/coordination/'):
             if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, body=body, query=query, **kwargs)
-        elif ((path == '/v1/state/session-receipts' and method == 'GET')
-                or path.startswith('/v1/state/session-receipts/')
-                and bool(path[len('/v1/state/session-receipts/'):])
-                and '/' not in path[len('/v1/state/session-receipts/'):]
-                and method in ('GET', 'PUT', 'DELETE')):
+        elif _receipt_route(method, path):
             fields = query if method == 'GET' else body
             if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, body=body, query=query, **kwargs)

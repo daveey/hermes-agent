@@ -27,6 +27,15 @@ class RelationalReceipts:
         result = self.transport.request('GET', PREFIX + '/' + quote(session_id), query=self.owner.wire())
         return None if result is None else self._raw(result)
 
+    def adoption_read(self, session_id: str, *, epoch: int):
+        return self.transport.request('POST', PREFIX + '/' + quote(session_id) + '/adoption/read',
+                                      body={**self.owner.wire(), 'epoch': epoch})
+
+    def adopt(self, session_id: str, *, epoch: int, receipt: str, expected_receipt: str, expected_cut: str):
+        return self.transport.request('POST', PREFIX + '/' + quote(session_id) + '/adoption', body={
+            **self.owner.wire(), 'epoch': epoch, 'receipt': receipt,
+            'expected_receipt': expected_receipt, 'expected_cut': expected_cut})
+
     def publish(self, session_id: str, receipt: str, *, expected_receipt: str | None = None) -> bool:
         body = {**self.owner.wire(), 'receipt': receipt, 'expected_receipt': expected_receipt}
         result = self.transport.request('PUT', PREFIX + '/' + quote(session_id), body=body)
