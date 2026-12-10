@@ -213,6 +213,18 @@ class AuroraStore:
                 else:
                     repository = _unsupported(name, protocol, ctx)
                 setattr(self, name, repository)
+            if _aurora_primary(scope):
+                # Reader rollback is independent of receipt and runtime authority.
+                # Keep labelled conversations above, but never assemble primary
+                # receipt/admission writers without their physical owner.
+                physical = backend.physical(scope)
+                self._owner = physical.owner
+                authority_ctx, repositories = physical.bind(scope, relational_receipts=True)
+                for name in ('bindings', 'coordination'):
+                    setattr(self, name, repositories[name])
+                for name in ('runtime', 'admissions'):
+                    setattr(self, name, _SERVED[name](authority_ctx))
+                self.health = AuroraStorageHealth(scope, backend.transport, context=authority_ctx)
             return
 
         physical = backend.physical(scope)
@@ -317,7 +329,7 @@ class AuroraBackend:
         without an install identity retain the legacy disposable-store contract;
         an existing but invalid/unreadable identity must never downgrade or mint.
         """
-        if _physical_owner_disabled(scope):
+        if _physical_owner_disabled(scope) and not _aurora_primary(scope):
             return None
         from hermes_constants import get_default_hermes_root
 

@@ -39,8 +39,10 @@ class ReceiptTransport(AuroraTransport):
 @pytest.mark.parametrize('primary_source', ['process', 'root_file', 'profile_file'])
 @pytest.mark.parametrize('profile', ['default', 'coder'])
 @pytest.mark.parametrize('present', [True, False])
+@pytest.mark.parametrize('physical_readers', [True, False])
 def test_primary_receipt_uses_aurora_without_local_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, primary_source: str, profile: str, present: bool,
+    physical_readers: bool,
 ):
     root = tmp_path / 'home'
     root.mkdir()
@@ -51,6 +53,8 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
     (home / 'state.db').touch()
     monkeypatch.setenv('HERMES_HOME', str(root))
     monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    if not physical_readers:
+        monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
     monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
     if primary_source == 'process':
         monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
@@ -67,6 +71,10 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
         assert backend.coordination_owner(scope) == store._owner
         assert store._owner is not None
         assert store.runtime._ctx.coordination_owner == store._owner
+        assert store.admissions._ctx.coordination_owner == store._owner
+        assert store.coordination._ctx.coordination_owner == store._owner
+        assert (store.sessions._ctx.coordination_owner is not None) == physical_readers
+        assert (store.messages._ctx.coordination_owner is not None) == physical_readers
         if present:
             saved = store.bindings.receipt('logical')
             assert saved.session_id == 'logical'
