@@ -65,7 +65,7 @@ class Debounce:
 async def test_ttl_and_zero_bypass():
     now = [0.0]
     session = Session()
-    watch = ResourceWatch(session, asyncio.Lock(), clock=lambda: now[0])
+    watch = ResourceWatch(session, clock=lambda: now[0])
     first = await watch.read("a")
     assert await watch.read("a") is first
     session.read_resource.assert_awaited_once()
@@ -82,7 +82,7 @@ async def test_ttl_and_zero_bypass():
 @pytest.mark.asyncio
 async def test_oversized_integer_ttl_is_readable_but_not_cached():
     session = Session(result(ttl=10**400))
-    watch = ResourceWatch(session, asyncio.Lock())
+    watch = ResourceWatch(session)
     assert (await watch.read("a")).contents[0].text == "value"
     await watch.read("a")
     assert session.read_resource.await_count == 2
@@ -92,7 +92,7 @@ async def test_oversized_integer_ttl_is_readable_but_not_cached():
 @pytest.mark.asyncio
 async def test_cache_lru_entry_bound():
     session = Session(result(ttl=60_000))
-    watch = ResourceWatch(session, asyncio.Lock())
+    watch = ResourceWatch(session)
     for i in range(256):
         await watch.read(str(i))
     await watch.read("0")  # keep the oldest entry hot
@@ -108,7 +108,7 @@ async def test_cache_lru_entry_bound():
 @pytest.mark.asyncio
 async def test_cache_byte_bound_counts_utf8_and_skips_oversized():
     session = Session(result("é" * (3 * 1024 * 1024), ttl=60_000))
-    watch = ResourceWatch(session, asyncio.Lock())
+    watch = ResourceWatch(session)
     for uri in ("a", "b", "c"):
         await watch.read(uri)
     assert watch._bytes <= 16 * 1024 * 1024
@@ -135,7 +135,7 @@ async def test_invalidation_fences_inflight_reads():
         return result("stale")
 
     session.read_resource.side_effect = delayed
-    watch = ResourceWatch(session, asyncio.Lock())
+    watch = ResourceWatch(session)
     task = asyncio.create_task(watch.read("a"))
     await started.wait()
     watch.invalidate()  # a tools/call completed while resources/read was in flight
@@ -151,7 +151,7 @@ async def test_invalidation_fences_inflight_reads():
 async def test_burst_debounce_and_eight_uri_lru_rotation(monkeypatch):
     debounce = Debounce(monkeypatch)
     session = Session(result(ttl=60_000))
-    watch = ResourceWatch(session, asyncio.Lock(), can_subscribe=True)
+    watch = ResourceWatch(session, can_subscribe=True)
     for i in range(20):
         await watch.read(str(i))
     assert session.calls == []
@@ -172,7 +172,7 @@ async def test_burst_debounce_and_eight_uri_lru_rotation(monkeypatch):
 async def test_failed_read_preserves_watch_admission(monkeypatch, slots):
     debounce = Debounce(monkeypatch)
     session = Session(result(ttl=60_000))
-    watch = ResourceWatch(session, asyncio.Lock(), can_subscribe=True)
+    watch = ResourceWatch(session, can_subscribe=True)
     error = MCPError(-32002, "Resource not found")
     try:
         for i in range(slots):
@@ -222,7 +222,7 @@ async def test_failed_read_preserves_watch_admission(monkeypatch, slots):
 async def test_unsubscribe_failure_never_reuses_slot(monkeypatch, failure):
     debounce = Debounce(monkeypatch)
     session = Session()
-    watch = ResourceWatch(session, asyncio.Lock(), can_subscribe=True, rpc_timeout=0.01)
+    watch = ResourceWatch(session, can_subscribe=True, rpc_timeout=0.01)
     for i in range(8):
         await watch.read(str(i))
     await debounce.fire(watch)
@@ -257,7 +257,7 @@ async def test_subscribe_unknown_outcome_halts_admission(monkeypatch):
         raise TimeoutError("server may have subscribed")
 
     session.subscribe_resource = ambiguous
-    watch = ResourceWatch(session, asyncio.Lock(), can_subscribe=True)
+    watch = ResourceWatch(session, can_subscribe=True)
     await watch.read("one")
     await debounce.fire(watch)
     await watch.read("two")
@@ -386,10 +386,118 @@ async def test_handlers_clear_after_tool_call_and_fence_older_read(monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", ["missing", None, 60_000])
+async def test_default_ttl_is_a_thirty_second_ceiling(ttl):
+    now = [0.0]
+    # Legacy SDKs have no ttl_ms field; modern SDKs default it to zero.
+    response = SimpleNamespace(contents=result().contents, model_dump_json=lambda **kw: '{}')
+    if ttl != "missing":
+        response.ttlMs = ttl
+    session = Session(response)
+    watch = ResourceWatch(session, clock=lambda: now[0])
+    try:
+        first = await watch.read("a")
+        now[0] = 29.999
+        assert await watch.read("a") is first
+        now[0] = 30.0
+        await watch.read("a")
+        assert session.read_resource.await_count == 2
+    finally:
+        await watch.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [result(ttl=0), object(),
+                                      result("x" * (16 * 1024 * 1024))])
+async def test_uncacheable_reads_do_not_consume_watch_slots(monkeypatch, response):
+    debounce = Debounce(monkeypatch)
+    session = Session(response)
+    watch = ResourceWatch(session, can_subscribe=True)
+    try:
+        await watch.read("uncacheable")
+        await debounce.fire(watch)
+        assert session.calls == []
+        assert not watch._cache
+    finally:
+        await watch.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "error", "timeout"])
+async def test_retirement_invalidates_cache_even_without_ack(monkeypatch, failure):
+    debounce = Debounce(monkeypatch)
+    session = Session(result(ttl=30_000))
+    watch = ResourceWatch(session, can_subscribe=True, rpc_timeout=0.01)
+    try:
+        for i in range(8):
+            await watch.read(str(i))
+        await debounce.fire(watch)
+        if failure == "error":
+            session.unsubscribe_error = RuntimeError("refused")
+        elif failure == "timeout":
+            session.unsubscribe_resource = AsyncMock(side_effect=TimeoutError("no acknowledgement"))
+        await watch.read("ninth")
+        await debounce.fire(watch)
+        session.read_resource.return_value = result("fresh")
+        assert (await watch.read("0")).contents[0].text == "fresh"
+        assert session.read_resource.await_count == 10
+    finally:
+        await watch.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["subscribe", "unsubscribe"])
+async def test_watch_rpc_does_not_block_foreground_handler(monkeypatch, operation):
+    from tools.mcp import client, discovery, handlers
+
+    debounce = Debounce(monkeypatch)
+    server = client.MCPServerTask("nonblocking-read-test")
+    server.session = Session(result(ttl=30_000))
+    server.initialize_result = SimpleNamespace(
+        capabilities=SimpleNamespace(resources=SimpleNamespace(subscribe=True)))
+    watch = resource_watch(server)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = getattr(server.session, f"{operation}_resource")
+
+    async def suspended(uri):
+        entered.set()
+        await release.wait()
+        await original(uri)
+
+    loop = asyncio.get_running_loop()
+
+    def dispatch(name, srv, op, call, timeout, *args, **kwargs):
+        return asyncio.run_coroutine_threadsafe(call(), loop).result(timeout=timeout)
+
+    monkeypatch.setattr(handlers, "_dispatch", dispatch)
+    monkeypatch.setattr(discovery, "_get_connected_server_for_call", lambda *a: server)
+    read_handler = handlers._make_read_resource_handler(server.name, 10)
+    rotation = None
+    try:
+        if operation == "unsubscribe":
+            for i in range(8):
+                await watch.read(str(i))
+            await debounce.fire(watch)
+        setattr(server.session, f"{operation}_resource", suspended)
+        await watch.read("hot")
+        rotation = asyncio.create_task(debounce.fire(watch))
+        await entered.wait()
+        # Both a cache hit and an uncached read must proceed while setup is suspended.
+        for uri in ("hot", "fresh"):
+            response = await asyncio.wait_for(asyncio.to_thread(read_handler, {"uri": uri}), 2)
+            assert json.loads(response)["result"] == "value"
+    finally:
+        release.set()
+        if rotation is not None:
+            await rotation
+        await watch.close()
+
+
+@pytest.mark.asyncio
 async def test_close_cancels_pending_rotation(monkeypatch):
     debounce = Debounce(monkeypatch)
     session = Session()
-    watch = ResourceWatch(session, asyncio.Lock(), can_subscribe=True)
+    watch = ResourceWatch(session, can_subscribe=True)
     await watch.read("a")
     await watch.close()
     await debounce.fire(watch)
