@@ -1438,7 +1438,7 @@ agent:
                                # "unlimited"/"inf"/"infinity"/"infinite"/0/-1 = no limit
   budget_warning_ratio: null   # Optional one-time checkpoint warning, e.g. 0.75
   api_max_retries: 3           # Retries per provider before fallback engages (default: 3)
-  calltrace: false             # Opt-in raw local request/response/prune trace outside the project
+  calltrace: null              # Auto for owned worker runs; true/false overrides; raw local trace outside project
   auto_recovery_cycles: 5      # Wait-and-retry cycles after retries + fallback are spent on an outage (0 = off)
 ```
 

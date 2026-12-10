@@ -2,8 +2,15 @@
 
 `agent.calltrace` is a pure-standard-library, local-only content-addressed store.
 It is not a model tool. Its files must never be included in prompts or tool descriptions.
-Enable with `hermes config set agent.calltrace true` (default: false), then start a
-new agent. The AIAgent request phase binds an observer scope after request middleware
+Enable with `hermes config set agent.calltrace true`, then start a new agent.
+The default `null` enables tracing for dispatcher-owned autonomous worker runs only;
+an explicit `true` or `false` overrides that automatic choice. `HERMES_CALLTRACE=0|1`
+overrides the setting for a standalone process (other values are ignored). A
+multiplexing gateway or a task scoped to a foreign profile ignores process-wide overrides
+and worker identity, using only
+the owning profile's explicit setting, so a launch profile cannot enable raw tracing
+for a routed sibling. Delegated and non-dispatcher contexts do not inherit worker
+auto-enablement. The AIAgent request phase binds an observer scope after request middleware
 and Codex preflight. Provider sends within that scope record each attempt, including
 429/5xx retries, stream reconnects and stream-to-nonstream fallbacks, and its success
 or failure. OpenAI/Anthropic/Bedrock SDK automatic retries are already disabled.

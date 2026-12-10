@@ -118,7 +118,7 @@ DEFAULT_CONFIG = {
         "build_wait_timeout": 600,
         # Hermes-level API attempts; request-local SDK retries are disabled. 1 = fast failover.
         "api_max_retries": 3,
-        "calltrace": False,  # Raw local request/response/prune trace; never model-visible.
+        "calltrace": None,  # Auto-enable for owned worker runs; never model-visible.
         "codex_request_compression": True,  # zstd to official Codex; a bare-400 frame resends as JSON
         # Once api_max_retries AND the fallback chain are spent on a transient outage (5xx,
         # overloaded/529, connect/read timeouts) with nothing delivered yet, wait and retry this many

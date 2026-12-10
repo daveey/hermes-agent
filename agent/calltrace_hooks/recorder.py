@@ -9,13 +9,16 @@ import base64
 from contextvars import ContextVar
 from dataclasses import asdict, is_dataclass
 import logging
+import os
 from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
 from typing import Any
 
 from agent.calltrace import Trace, trace_dir
+from agent.delegation_context import owned_kanban_task
 from agent.runtime_cwd import scope_terminal_cwd
+from agent.secret_scope import serves_routed_profile
 from hermes_constants import get_hermes_home
 from utils import is_truthy_value
 
@@ -113,7 +116,15 @@ def configure(agent: Any, config: dict) -> None:
     """Bind the profile and workspace now; do no trace I/O until a leased turn."""
     section = config.get("agent") or {}
     agent._calltrace = None
-    if is_truthy_value(section.get("calltrace", False)):
+    # Process-wide worker identity and overrides belong only to the launch
+    # profile, never a routed sibling in a multiplexing gateway.
+    routed = serves_routed_profile()
+    setting = section.get("calltrace")
+    enabled = bool(owned_kanban_task()) and not routed if setting is None else is_truthy_value(setting)
+    override = None if routed else os.environ.get("HERMES_CALLTRACE")  # health: allow HX002 -- explicit freehand-calltrace spec process opt-out/opt-in
+    if override in {"0", "1"}:
+        enabled = override == "1"
+    if enabled:
         try:
             agent._calltrace = AgentTrace(get_hermes_home().resolve(), Path(
                 getattr(agent, "session_cwd", None) or scope_terminal_cwd() or Path.cwd()).resolve())
