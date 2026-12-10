@@ -25,6 +25,15 @@ def kind(transaction):
 
 
 def read(transaction):
+    batch = getattr(transaction.client, 'graph_pages', None)
+    if batch is not None:
+        response = read_batches(transaction, batch)
+        if response is not None:
+            return response
+    return read_legacy(transaction)
+
+
+def read_legacy(transaction):
     result = {name: {} for name in transaction.domains}
     revisions = None
     deadline = time.monotonic() + 120
@@ -68,6 +77,64 @@ def read(transaction):
             raise bad()
         result['observation'] = response['observation']
     return dict(revisions=revisions, **result)
+
+
+def read_batches(transaction, batch):
+    result = {name: {} for name in transaction.domains}
+    pending = {}
+    for table in tables(transaction):
+        name = table.domain + '.' + table.label
+        pending[name] = None
+        result[table.domain][table.label] = []
+    revisions = None
+    deadline = time.monotonic() + 120
+    for _ in range(10000):
+        if time.monotonic() >= deadline:
+            raise StoreUnavailable('Aurora paginated graph read deadline exceeded')
+        try:
+            reply = batch(graph=kind(transaction), expected_revisions=revisions,
+                          tables=[dict(table=name, after=after, limit=256) for name, after in pending.items()])
+        except AuthorityRefusal as exc:
+            if revisions is not None:
+                exc.graph_page_conflict = True
+            raise
+        if reply is None and revisions is None:
+            return None
+        if time.monotonic() >= deadline:
+            raise StoreUnavailable('Aurora paginated graph read deadline exceeded')
+        if not isinstance(reply, dict) or reply.keys() != {'revisions', 'pages'}:
+            raise bad()
+        current = transaction._clocks(reply['revisions'])
+        if revisions is not None and current != revisions:
+            raise bad()
+        revisions = current
+        pages = reply['pages']
+        if not isinstance(pages, dict) or not pages or not pages.keys() <= pending.keys():
+            raise bad()
+        for name, page in pages.items():
+            if not isinstance(page, dict) or page.keys() != {'rows', 'next'}:
+                raise bad()
+            rows, cursor = page['rows'], page['next']
+            if not isinstance(rows, list) or len(rows) > 256:
+                raise bad()
+            after = pending[name]
+            if cursor is not None and (not rows or type(cursor) not in (int, str)
+                    or after is not None and (type(cursor) is not type(after) or cursor <= after)):
+                raise bad()
+            domain, label = name.split('.')
+            result[domain][label].extend(rows)
+            if cursor is None:
+                del pending[name]
+            else:
+                pending[name] = cursor
+        if not pending:
+            if transaction.path == 'worker-graph/session-observation':
+                response = transaction.client.call('worker-graph/session-facts', expected_revisions=revisions)
+                if response.keys() != {'revisions', 'observation'} or transaction._clocks(response['revisions']) != revisions:
+                    raise bad()
+                result['observation'] = response['observation']
+            return dict(revisions=revisions, **result)
+    raise StoreUnavailable('Aurora paginated graph page budget exceeded')
 
 
 def changes(transaction, before, after):

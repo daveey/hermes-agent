@@ -132,6 +132,16 @@ class CoordinationClient:
         self.owner = owner
         self.receipts = receipts
 
+    def graph_pages(self, **body: Any) -> dict[str, Any] | None:
+        """Expand-first rollout: only a definitive absent route permits legacy reads."""
+        try:
+            return self.call('worker-graph/pages', **body)
+        except StoreUnavailable as exc:
+            cause = exc.__cause__
+            if isinstance(cause, ControlPlaneError) and cause.status == 404:
+                return None
+            raise
+
     def call(self, path: str, **body: Any) -> dict[str, Any]:
         if self.receipts is not None:
             body = self.receipts.request(path, body)

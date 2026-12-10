@@ -60,6 +60,8 @@ class StartupState:
         return self.runtime_routes(method, path, body, state)
 
     def graph_routes(self, method, path, body, state):
+        if method == 'POST' and path == '/v1/coordination/worker-graph/pages':
+            return 404, {'detail': 'legacy startup fixture has no batch route'}
         if method == 'POST' and path == '/v1/coordination/worker-graph/page':
             domain, table = body['table'].split('.')
             domains = tuple(GRAPH_TABLES) if body['graph'] == 'profile' else tuple(GRAPH_TABLES)[:4]

@@ -178,6 +178,10 @@ def test_worker_registration_cannot_mint_or_promote_public_runtime_epoch(tmp_pat
 
         def request(self, method, path, **kwargs):
             self.calls.append((method, path, copy.deepcopy(kwargs)))
+            if path == '/v1/coordination/worker-graph/pages':
+                from hermes_cli.control_plane import ControlPlaneError
+                raise StoreUnavailable('legacy fixture has no batch route') from ControlPlaneError(
+                    'legacy fixture has no batch route', status=404)
             assert path == '/v1/coordination/worker-graph/page'
             domain, label = kwargs['body']['table'].split('.')
             return dict(revisions=copy.deepcopy(self.snapshot['revisions']),
@@ -192,7 +196,7 @@ def test_worker_registration_cannot_mint_or_promote_public_runtime_epoch(tmp_pat
             store.worker_executions.register(epoch=2, execution_id='root', session_id='canonical-session',
                 generation=1, kind='kanban', adoption_secret='fixture-adoption-secret')
         assert wire.snapshot == before
-        assert len(wire.calls) == len(helpers.TABLES)
+        assert len(wire.calls) == len(helpers.TABLES) + 1
     finally:
         backend.close()
 
