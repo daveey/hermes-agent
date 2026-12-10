@@ -92,6 +92,23 @@ def test_page_uses_one_combined_observation():
     assert args[1].exclude_children
 
 
+@pytest.mark.asyncio
+async def test_response_body_timeout_is_retryable(monkeypatch):
+    from hermes_cli.control_plane import ControlPlaneClient
+    from persistence.aurora._transport import AuroraTransport
+
+    client = ControlPlaneClient('http://127.0.0.1:1', timeout=15)
+    response = Mock()
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    response.read.side_effect = TimeoutError('slow response body')
+    monkeypatch.setattr(client, '_open', Mock(return_value=response))
+    transport = AuroraTransport(client)
+    with pytest.raises(HTTPException) as exc:
+        await asyncio.to_thread(sessions._browse_read, lambda: transport.request('POST', '/api/read'))
+    assert exc.value.status_code == 503
+
+
 def test_client_applies_budget_without_mutating_timeout(monkeypatch):
     from hermes_cli.control_plane import ControlPlaneClient
     import urllib.request

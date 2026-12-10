@@ -325,9 +325,12 @@ class _BaseAuroraClient:
         )
         if resp is None:
             return _NOT_MODIFIED
-        with resp:
-            raw = resp.read().decode("utf-8")
-            resp_headers = getattr(resp, "headers", None)
+        try:
+            with resp:
+                raw = resp.read().decode("utf-8")
+                resp_headers = getattr(resp, "headers", None)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise self._make_error(f"{method} {path} failed reading response: {exc}") from exc
         if not raw.strip():
             return {}
         try:
