@@ -218,7 +218,8 @@ class TestQuotaExhaustedIsNotAnAuthFailure:
         reply = result["final_response"]
         assert "/login" not in reply and "resets in ~33h" in reply and result["api_calls"] == 0
 
-    def test_turn_runner_resolution_failure_is_a_failed_turn_with_local_detail(self, monkeypatch):
+    @pytest.mark.parametrize("credential_failure", [False, True], ids=["untyped-host", "typed-auth"])
+    def test_turn_runner_resolution_failure_is_a_failed_turn_with_local_detail(self, monkeypatch, credential_failure):
         """A pre-agent resolution failure is a FAILED result (one-shot exits non-zero, the turn
         is closed in the transcript), and a LOCAL session sees the resolver's own diagnosis —
         ``hermes chat -q`` on a bare ``custom`` must print the no-credentials error and exit
@@ -230,9 +231,13 @@ class TestQuotaExhaustedIsNotAnAuthFailure:
         from gateway.session import SessionSource
         from gateway.turn_context import TurnContext
 
+        from hermes_cli.auth import AuthError
+
         detail = "provider 'custom' resolved without credentials (no endpoint or API key configured)."
 
         def _resolve(**_kwargs):
+            if credential_failure:
+                raise AuthError(detail)
             raise RuntimeError(detail)
 
         monkeypatch.setattr(gateway_run, "_current_max_iterations", lambda: 30)
@@ -244,11 +249,13 @@ class TestQuotaExhaustedIsNotAnAuthFailure:
                               session_key=f"{platform.value}:{chat_id}", user_config={}, message="Hi")
             result = TurnRunner(runner, ctx).run_sync()
             assert result["failed"] is True and result["completed"] is False and result["api_calls"] == 0
-            assert result["failure_reason"] and result["error"] == detail
+            assert result["failure_reason"] == ("auth_permanent" if credential_failure else "host_error")
+            assert result["error"] == detail
             if platform == Platform.LOCAL:
                 assert detail in result["final_response"] and "/login" not in result["final_response"]
             else:
-                assert detail not in result["final_response"] and "/login" in result["final_response"]
+                assert detail not in result["final_response"]
+                assert ("/login" in result["final_response"]) is credential_failure
 
 
 def test_turn_runner_host_side_resolution_failure_does_not_send_user_to_login(monkeypatch):
