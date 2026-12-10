@@ -397,3 +397,76 @@ def test_rollback_primary_binds_hosted_rooms_repositories(tmp_path, monkeypatch)
             store.state_meta.get("key")
     finally:
         backend.close()
+
+
+def test_rollback_primary_lifecycle_sends_physical_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    (tmp_path / "install_id").write_text("a" * 32 + "\n")
+    scope = ProfileScope(tmp_path, "default")
+    calls = []
+
+    class _LifecycleTransport(_StubTransport):
+        def request(self, method, path, *, body=None, params=None, **kwargs):
+            calls.append((method, path, body))
+            if method == "POST" and path == "/v1/coordination/runtime/latest":
+                return {"epoch": 7, "revision": 1, "instance_id": "gw-1"}
+            if method == "PATCH" and path.endswith("/lifecycle-state"):
+                return {"updated": True, "session": {"identity": {"id": "sess-1"}}}
+            return super().request(method, path, body=body, params=params, **kwargs)
+
+    backend = AuroraBackend(transport=_LifecycleTransport())
+    try:
+        store = backend.open(scope)
+        store.sessions.end("sess-1", reason="disconnect")
+        patch_calls = [c for c in calls if c[0] == "PATCH" and c[1] == "/v1/sessions/sess-1/lifecycle-state"]
+        assert len(patch_calls) == 1
+        assert patch_calls[0][2]["physical_owner"] == {
+            "install_id": "a" * 32,
+            "profile_home": str(tmp_path),
+            "epoch": 7,
+        }
+    finally:
+        backend.close()
+
+
+def test_rollback_primary_cwd_and_git_use_session_observations(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    (tmp_path / "install_id").write_text("a" * 32 + "\n")
+    scope = ProfileScope(tmp_path, "default")
+    obs_calls = []
+    http_calls = []
+
+    class _ObsTransport(_StubTransport):
+        def request(self, method, path, *, body=None, params=None, **kwargs):
+            http_calls.append((method, path, body))
+            if method == "POST" and path == "/v1/coordination/runtime/latest":
+                return {"epoch": 7, "revision": 1, "instance_id": "gw-1"}
+            return super().request(method, path, body=body, params=params, **kwargs)
+
+    from persistence.aurora.coordination_cp import session_observations
+
+    def _fake_cwd(ctx, session_id, cwd, git_branch, git_repo_root, replace_git_meta):
+        obs_calls.append(("cwd", ctx.coordination_owner, session_id, cwd))
+        return 3
+
+    def _fake_git(ctx, session_id, cwd, generation, git_branch, git_repo_root):
+        obs_calls.append(("git", ctx.coordination_owner, session_id, cwd, generation))
+        return True
+
+    monkeypatch.setattr(session_observations, "cwd", _fake_cwd)
+    monkeypatch.setattr(session_observations, "git", _fake_git)
+
+    backend = AuroraBackend(transport=_ObsTransport())
+    try:
+        store = backend.open(scope)
+        assert store.sessions.update_cwd("sess-1", "/tmp/work", git_branch="main") == 3
+        assert store.sessions.publish_git_metadata("sess-1", "/tmp/work", 3, git_branch="main") is True
+        assert [c[0] for c in obs_calls] == ["cwd", "git"]
+        assert all(c[1] is not None for c in obs_calls)
+        assert not [c for c in http_calls if c[0] == "PATCH" and c[1].endswith("/lifecycle-state")]
+    finally:
+        backend.close()

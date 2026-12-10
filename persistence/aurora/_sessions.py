@@ -1309,7 +1309,7 @@ class AuroraSessions(UnsupportedRepository):
 
     def end(self, session_id: SessionId, reason: str) -> None:
         self._ctx.require_writable()
-        lifecycle(self._ctx, session_id, {"operation": "end", "end_reason": reason})
+        lifecycle(self._creation_context, session_id, {"operation": "end", "end_reason": reason})
 
     def reopen(self, session_id: SessionId) -> None:
         ctx: Context = self._ctx
@@ -1611,9 +1611,9 @@ class AuroraSessions(UnsupportedRepository):
         self._ctx.require_writable()
         if not session_id or not cwd:
             return None
-        if self._ctx.coordination_owner is not None:
+        if self._creation_context.coordination_owner is not None:
             from .coordination_cp.session_observations import cwd as claim_cwd
-            return claim_cwd(self._ctx, session_id, cwd, git_branch, git_repo_root, replace_git_meta)
+            return claim_cwd(self._creation_context, session_id, cwd, git_branch, git_repo_root, replace_git_meta)
         body: dict[str, Any] = {"operation": "cwd", "cwd": cwd, "replace_git_meta": replace_git_meta}
         if git_branch is not None:
             body["git_branch"] = git_branch
@@ -1636,13 +1636,13 @@ class AuroraSessions(UnsupportedRepository):
         git_repo_root: Optional[str] = None,
     ) -> bool:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
+        if self._creation_context.coordination_owner is not None:
             from .coordination_cp.session_observations import git
             if not session_id or not cwd or type(generation) is not int or generation < 1:
                 return False
             if not ((git_branch or '').strip() or (git_repo_root or '').strip()):return False
             if generation>2**63-1:raise AuthorityRefusal('storage_unavailable')
-            return git(self._ctx, session_id, cwd, generation, git_branch, git_repo_root)
+            return git(self._creation_context, session_id, cwd, generation, git_branch, git_repo_root)
         if not session_id or not cwd or generation < 1:
             return False
         if not ((git_branch or "").strip() or (git_repo_root or "").strip()):
