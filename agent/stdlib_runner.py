@@ -38,6 +38,8 @@ class Config:
     base_url: str
     model: str
     api_key_env: str = "OPENAI_API_KEY"
+    api_mode: str = "chat_completions"
+    max_output_tokens: int = 4096
     max_turns: int = 50
     max_cost_usd: float = 10.0
     bash_timeout_seconds: float = 60.0
@@ -49,7 +51,7 @@ class Config:
     @classmethod
     def load(cls, path):
         config = cls(**json.loads(path.read_text(encoding="utf-8-sig")))
-        for name in ("max_turns", "tool_output_max_chars"):
+        for name in ("max_turns", "tool_output_max_chars", "max_output_tokens"):
             value = getattr(config, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
@@ -63,6 +65,10 @@ class Config:
                 raise ValueError(f"{name} must be a nonempty string")
         if not config.base_url.startswith(("https://", "http://")):
             raise ValueError("base_url must be an HTTP(S) API root")
+        if config.api_mode not in API_MODES:
+            raise ValueError("unsupported api_mode")
+        if config.max_output_tokens == 0:
+            raise ValueError("max_output_tokens must be positive")
         return config
 
 
@@ -73,7 +79,12 @@ BASH_TOOL = {
         "description": "Run a bash command in the session directory (no persistent shell).",
         "parameters": {
             "type": "object",
-            "properties": {"command": {"type": "string"}},
+            "properties": {
+                "command": {"type": "string"},
+                "timeout_s": {"type": "number", "exclusiveMinimum": 0,
+                              "description": "Timeout in seconds, capped by session configuration."},
+                "description": {"type": "string", "description": "Short purpose of the command."},
+            },
             "required": ["command"],
             "additionalProperties": False,
         },
@@ -117,7 +128,7 @@ def kill_group(pid):
         return
 
 
-def execute_bash(command, session, spill, config):
+def execute_bash(command, session, spill, config, timeout_s=None):
     timed_out = False
     started = time.monotonic()
     # Regular files avoid both unbounded communicate() buffers and inherited-pipe
@@ -129,7 +140,7 @@ def execute_bash(command, session, spill, config):
             stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
         )
         try:
-            process.wait(timeout=config.bash_timeout_seconds)
+            process.wait(timeout=timeout_s if timeout_s is not None else config.bash_timeout_seconds)
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:
@@ -151,20 +162,128 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def chat_payload(config, messages):
+    return {"model": config.model, "messages": messages, "tools": [BASH_TOOL],
+            "stream": False}
+
+
+def responses_payload(config, messages):
+    items = []
+    for message in messages[1:]:
+        if message["role"] == "assistant":
+            # Replay all output items, including reasoning/encrypted state and IDs.
+            items.extend(message["provider_output"])
+        elif message["role"] == "tool":
+            items.append({"type": "function_call_output", "call_id": message["tool_call_id"],
+                          "output": message["content"]})
+        else:
+            items.append(message)
+    return {"model": config.model, "instructions": messages[0]["content"],
+            "input": items, "tools": [{"type": "function", **BASH_TOOL["function"],
+                                       "strict": False}],
+            "max_output_tokens": config.max_output_tokens, "store": False, "stream": False,
+            "include": ["reasoning.encrypted_content"]}
+
+
+def anthropic_payload(config, messages):
+    history = []
+    for message in messages[1:]:
+        if message["role"] == "tool":
+            block = {"type": "tool_result", "tool_use_id": message["tool_call_id"],
+                     "content": message["content"]}
+            if history and history[-1]["role"] == "user":
+                history[-1]["content"].append(block)
+            else:
+                history.append({"role": "user", "content": [block]})
+        elif message["role"] == "assistant":
+            history.append({"role": "assistant", "content": message["provider_output"]})
+        else:
+            history.append(message)
+    tool = BASH_TOOL["function"]
+    return {"model": config.model, "system": messages[0]["content"], "messages": history,
+            "tools": [{"name": tool["name"], "description": tool["description"],
+                       "input_schema": tool["parameters"]}],
+            "max_tokens": config.max_output_tokens, "stream": False}
+
+
+def normalize_blocks(response, mode):
+    """Adapt native provider output to the small loop's common message shape."""
+    if not isinstance(response, dict):
+        raise ValueError("provider response must be an object")
+    if response.get("error"):
+        raise ValueError("provider reported an error")
+    if mode == "responses":
+        if response.get("status") != "completed":
+            raise ValueError("response did not complete")
+        blocks = response["output"]
+    else:
+        if response.get("stop_reason") not in ("end_turn", "tool_use", "stop_sequence"):
+            raise ValueError("message did not complete")
+        blocks = response["content"]
+    if not isinstance(blocks, list):
+        raise ValueError("provider output must be an array")
+    text, calls = [], []
+    for block in blocks:
+        if not isinstance(block, dict):
+            raise ValueError("provider output items must be objects")
+        kind = block["type"]
+        if kind == "message":
+            for part in block["content"]:
+                if part["type"] == "output_text":
+                    text.append(part["text"])
+                elif part["type"] == "refusal":
+                    text.append(part["refusal"])
+        elif kind == "text":
+            text.append(block["text"])
+        elif kind in ("function_call", "tool_use"):
+            identifier = block["call_id"] if kind == "function_call" else block["id"]
+            arguments = block["arguments"] if kind == "function_call" else json.dumps(block["input"])
+            calls.append({"id": identifier, "type": "function", "function": {
+                "name": block["name"], "arguments": arguments}})
+    usage = response.get("usage") or {}
+    if not isinstance(usage, dict):
+        raise ValueError("usage must be an object")
+    usage = dict(usage)
+    usage["prompt_tokens"] = usage.get("input_tokens", 0)
+    usage["completion_tokens"] = usage.get("output_tokens", 0)
+    if mode == "anthropic_messages":
+        # Anthropic reports cached input separately; use the configured input
+        # rate for all input tokens (conservative when cache-read rates are lower).
+        usage["prompt_tokens"] = sum(finite_nonnegative(usage.get(key, 0)) for key in (
+            "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    message = {"role": "assistant", "content": "".join(text), "tool_calls": calls,
+               "provider_output": blocks}
+    return {"choices": [{"message": message}], "usage": usage}
+
+
+API_MODES = {
+    "chat_completions": ("/chat/completions", chat_payload),
+    "responses": ("/responses", responses_payload),
+    "anthropic_messages": ("/messages", anthropic_payload),
+}
+
+
 def completion(config, messages):
-    payload = {"model": config.model, "messages": messages, "tools": [BASH_TOOL],
-               "stream": False}
+    endpoint, build_payload = API_MODES[config.api_mode]
+    payload = build_payload(config, messages)
     headers = {"Content-Type": "application/json"}
     key = os.environ.get(config.api_key_env)
-    if key:
+    if config.api_mode == "anthropic_messages":
+        headers["anthropic-version"] = "2023-06-01"
+        if key:
+            headers["x-api-key"] = key
+    elif key:
         headers["Authorization"] = "Bearer " + key
     request = urllib.request.Request(
-        config.base_url.rstrip("/") + "/chat/completions",
+        config.base_url.rstrip("/") + endpoint,
         data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST",
     )
     opener = urllib.request.build_opener(NoRedirect())
     with opener.open(request, timeout=config.request_timeout_seconds) as response:
-        return json.load(response)
+        body = json.load(response)
+    if config.api_mode == "chat_completions":
+        return body
+    return normalize_blocks(body, config.api_mode)
 
 
 def validate_response(response):
@@ -213,12 +332,19 @@ def tool_result(call, turn, index, session, log, config):
         if function["name"] != "bash":
             raise ValueError("only the bash tool is supported")
         arguments = json.loads(function["arguments"])
-        if not isinstance(arguments, dict) or set(arguments) != {"command"}:
-            raise ValueError("bash requires exactly one command argument")
+        if not isinstance(arguments, dict) or "command" not in arguments or set(arguments) - {
+                "command", "timeout_s", "description"}:
+            raise ValueError("bash requires command and optional timeout_s/description")
         if not isinstance(arguments["command"], str):
             raise ValueError("command must be a string")
+        if "description" in arguments and not isinstance(arguments["description"], str):
+            raise ValueError("description must be a string")
+        timeout_s = finite_nonnegative(arguments.get("timeout_s", config.bash_timeout_seconds))
+        if timeout_s == 0:
+            raise ValueError("timeout_s must be positive")
+        timeout_s = min(timeout_s, config.bash_timeout_seconds)
         spill = log / "outputs" / f"turn-{turn:04d}-tool-{index:04d}.txt"
-        result = execute_bash(arguments["command"], session, spill, config)
+        result = execute_bash(arguments["command"], session, spill, config, timeout_s)
     except (KeyError, TypeError, ValueError) as exc:
         result = {"error": str(exc)}
     append_event(log, {"event": "tool", "turn": turn, "tool_call_id": call["id"], **result})
@@ -266,6 +392,8 @@ def run(session):
                 assistant = {"role": "assistant", "content": message.get("content")}
                 if calls:
                     assistant["tool_calls"] = calls
+                if "provider_output" in message:
+                    assistant["provider_output"] = message["provider_output"]
                 messages.append(assistant)
                 append_event(log, {"event": "assistant", "turn": turns, "message": assistant,
                                    "usage": response.get("usage", {})})

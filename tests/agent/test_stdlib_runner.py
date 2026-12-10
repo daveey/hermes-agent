@@ -33,20 +33,20 @@ def reply(content=None, calls=None, cost=0.01):
     return {"choices": [{"message": message}], "usage": {"cost": cost}}
 
 
-def bash(command, identifier="bash-1"):
+def bash(command, identifier="bash-1", **options):
     return {"id": identifier, "type": "function", "function": {
-        "name": "bash", "arguments": json.dumps({"command": command})}}
+        "name": "bash", "arguments": json.dumps({"command": command, **options})}}
 
 
 @contextmanager
-def provider(responses, received_headers=None):
+def provider(responses, received_headers=None, endpoint="/v1/chat/completions"):
     requests = []
     errors = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             try:
-                assert self.path == "/v1/chat/completions"
+                assert self.path == endpoint
                 if received_headers is not None:
                     received_headers.append(dict(self.headers))
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -87,6 +87,152 @@ def provider(responses, received_headers=None):
         server.server_close()
         thread.join(timeout=5)
         assert not errors
+
+
+def native_reply(mode, content=None, calls=(), **usage):
+    """Wire fixtures intentionally use each API's native shape, not the adapter."""
+    if mode == "responses":
+        blocks = [{"type": "reasoning", "id": "rs_1", "summary": [],
+                   "encrypted_content": "opaque-state"}] if calls else []
+        blocks += [{"type": "function_call", "id": "fc_" + call["id"],
+                    "call_id": call["id"], **call["function"]} for call in calls]
+        if content is not None:
+            blocks.append({"type": "message", "id": "msg_1", "role": "assistant",
+                           "content": [{"type": "output_text", "text": content, "annotations": []}]})
+        return {"status": "completed", "output": blocks,
+                "usage": {"input_tokens": 100, "output_tokens": 10, **usage}}
+    blocks = [{"type": "thinking", "thinking": "Plan", "signature": "opaque-signature"}] if calls else []
+    blocks += [{"type": "tool_use", "id": call["id"], "name": call["function"]["name"],
+                "input": json.loads(call["function"]["arguments"])} for call in calls]
+    if content is not None:
+        blocks.append({"type": "text", "text": content})
+    return {"type": "message", "role": "assistant", "content": blocks,
+            "stop_reason": "tool_use" if calls else "end_turn",
+            "usage": {"input_tokens": 100, "output_tokens": 10, **usage}}
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("mode,endpoint", [("responses", "/v1/responses"),
+                                          ("anthropic_messages", "/v1/messages")])
+def test_native_provider_loop_replays_history_and_meters(tmp_path, monkeypatch, mode, endpoint):
+    monkeypatch.setenv("STDLIB_TEST_KEY", "synthetic-native-test-secret")
+    headers = []
+    output = "HEAD" + "x" * 1000 + "TAIL"
+    calls = [bash("printf '" + output + "'", "first", timeout_s=1, description="Print long output"),
+             bash("printf second > second.txt", "second")]
+    first = native_reply(mode, calls=calls)
+    with provider([first, native_reply(mode, "Native complete.")], headers, endpoint) as (url, requests):
+        process = run_session(tmp_path, url, api_mode=mode, api_key_env="STDLIB_TEST_KEY",
+                              input_cost_per_million=1, output_cost_per_million=2)
+    assert process.returncode == 0, process.stderr
+    assert len(requests) == 2
+    assert (tmp_path / "second.txt").read_text() == "second"
+    assert (tmp_path / "log/result.md").read_text() == "Native complete.\n"
+    initial, followup = requests
+    if mode == "responses":
+        assert initial["instructions"] == "Run in a disposable container."
+        assert initial["input"] == [{"role": "user", "content": "Exercise the bash tool."}]
+        assert initial["store"] is False
+        assert initial["include"] == ["reasoning.encrypted_content"]
+        assert initial["max_output_tokens"] == 4096
+        assert initial["tools"][0]["name"] == "bash"
+        assert initial["tools"][0]["strict"] is False
+        assert followup["input"][1:4] == first["output"]
+        results = followup["input"][-2:]
+        assert [item["call_id"] for item in results] == ["first", "second"]
+        assert all(item["type"] == "function_call_output" for item in results)
+        tools = [json.loads(item["output"]) for item in results]
+        assert headers[0]["Authorization"] == "Bearer synthetic-native-test-secret"
+    else:
+        assert initial["system"] == "Run in a disposable container."
+        assert initial["messages"] == [{"role": "user", "content": "Exercise the bash tool."}]
+        assert initial["max_tokens"] == 4096
+        assert initial["tools"][0]["name"] == "bash"
+        assert followup["messages"][1] == {"role": "assistant", "content": first["content"]}
+        assert [item["role"] for item in followup["messages"]] == ["user", "assistant", "user"]
+        results = followup["messages"][-1]["content"]
+        assert [item["tool_use_id"] for item in results] == ["first", "second"]
+        assert all(item["type"] == "tool_result" for item in results)
+        tools = [json.loads(item["content"]) for item in results]
+        assert headers[0]["X-Api-Key"] == "synthetic-native-test-secret"
+        assert headers[0]["Anthropic-Version"] == "2023-06-01"
+        assert "Authorization" not in headers[0]
+    assert tools[0]["truncated"] and len(tools[0]["output"]) == 120
+    assert tools[0]["output"].startswith("HEAD") and tools[0]["output"].endswith("TAIL")
+    assert (tmp_path / tools[0]["output_file"]).read_text() == output
+    assert tools[1]["exit_code"] == 0
+    meters = [event for event in journal(tmp_path) if event["event"] == "meter"]
+    assert [event["turn"] for event in meters] == [1, 2]
+    assert meters[-1]["cost_usd"] == pytest.approx(0.00024)
+    assert (tmp_path / "log/turns.md").read_text() == process.stdout
+    assert journal(tmp_path)[-1]["reason"] == "completed"
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("mode,endpoint", [("responses", "/v1/responses"),
+                                          ("anthropic_messages", "/v1/messages")])
+def test_native_budget_stops_before_bash(tmp_path, mode, endpoint):
+    response = native_reply(mode, calls=[bash("touch forbidden")], input_tokens=1000)
+    if mode == "anthropic_messages":
+        response["usage"].update(cache_creation_input_tokens=100, cache_read_input_tokens=200)
+    with provider([response], endpoint=endpoint) as (url, requests):
+        process = run_session(tmp_path, url, api_mode=mode, max_cost_usd=0.0005,
+                              input_cost_per_million=1)
+    assert process.returncode == 0, process.stderr
+    assert len(requests) == 1
+    assert not (tmp_path / "forbidden").exists()
+    assert journal(tmp_path)[-1]["reason"] == "max_cost_usd"
+    expected = 0.001 if mode == "responses" else 0.0013
+    assert journal(tmp_path)[-1]["cost_usd"] == pytest.approx(expected)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("mode,endpoint,response", [
+    ("responses", "/v1/responses", {"status": "incomplete", "output": []}),
+    ("responses", "/v1/responses", {"status": "failed", "error": {"message": "failure"}}),
+    ("responses", "/v1/responses", {"status": "completed", "output": [None]}),
+    ("responses", "/v1/responses", {"status": "completed", "output": "bad"}),
+    ("anthropic_messages", "/v1/messages", {"type": "error", "error": {"message": "failure"}}),
+    ("anthropic_messages", "/v1/messages", {"stop_reason": "max_tokens", "content": []}),
+    ("anthropic_messages", "/v1/messages", {"stop_reason": "end_turn", "content": [None]}),
+])
+def test_native_errors_do_not_report_success(tmp_path, mode, endpoint, response):
+    with provider([response], endpoint=endpoint) as (url, _requests):
+        process = run_session(tmp_path, url, api_mode=mode)
+    assert process.returncode == 1
+    assert "Traceback" not in process.stderr
+    assert journal(tmp_path)[-1]["reason"] == "error"
+    assert "Stopped: error" in (tmp_path / "log/result.md").read_text()
+    assert len(process.stdout.splitlines()) == 1
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("timeout_s", [0.1, 1000])
+def test_tool_timeout_override_is_honored_and_capped(tmp_path, timeout_s):
+    call = bash("sleep 60 & echo $! > child.pid; echo ready; wait",
+                timeout_s=timeout_s, description="Exercise timeout")
+    with provider([reply(calls=[call]), reply("Recovered.")]) as (url, requests):
+        process = run_session(tmp_path, url, bash_timeout_seconds=0.5)
+    assert process.returncode == 0, process.stderr
+    result = json.loads(requests[1]["messages"][-1]["content"])
+    assert result["timed_out"] and result["exit_code"] < 0
+    assert result["output"] == "ready\n"
+    assert result["elapsed_seconds"] < 5  # generous bound; never wait for the model's 1000s
+    assert (tmp_path / "log/result.md").read_text() == "Recovered.\n"
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("arguments", [{"timeout_s": 0}, {"timeout_s": -1},
+                                     {"timeout_s": True}, {"timeout_s": "1"},
+                                     {"timeout_s": float("inf")}, {"timeout_s": 10**400},
+                                     {"description": None}, {"unknown": 1}])
+def test_invalid_tool_options_recover_without_execution(tmp_path, arguments):
+    with provider([reply(calls=[bash("touch forbidden", **arguments)]), reply("Recovered.")]) as (url, requests):
+        process = run_session(tmp_path, url)
+    assert process.returncode == 0, process.stderr
+    assert not (tmp_path / "forbidden").exists()
+    assert "error" in json.loads(requests[1]["messages"][-1]["content"])
+    assert journal(tmp_path)[-1]["reason"] == "completed"
 
 
 def run_session(tmp_path, url, **options):
