@@ -171,6 +171,10 @@ class AuroraSessions(UnsupportedRepository):
     _name = "sessions"
     _protocol = SessionRepository
 
+    def __init__(self, ctx: Context, *, creation_context: Context | None = None) -> None:
+        super().__init__(ctx)
+        self._creation_context = creation_context or ctx
+
     # ── internal helpers ──
 
     def _fetch(
@@ -1240,10 +1244,10 @@ class AuroraSessions(UnsupportedRepository):
         ctx.require_writable()
         if spec.profile_name is not None and spec.profile_name != ctx.profile:
             raise AuthorityRefusal("permission_denied", detail="session profile differs from handle scope")
-        if ctx.coordination_owner is not None:
+        if self._creation_context.coordination_owner is not None:
             from .coordination_cp.materialization import create
 
-            return create(ctx, spec)
+            return create(self._creation_context, spec)
         existing = ctx.transport.request("GET", f"/v1/sessions/{quote(spec.session_id)}")
         row = (existing or {}).get("session")
         if isinstance(row, dict) and str(row.get("id")) == str(spec.session_id):

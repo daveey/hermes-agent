@@ -80,6 +80,45 @@ def opened(tmp_path, monkeypatch, physical_owner_enabled):
         backend.close()
 
 
+@pytest.mark.parametrize('profile', ['default', 'coder'])
+@pytest.mark.parametrize('failure', [None, 'stale_epoch', 'owner_mismatch'])
+def test_rollback_readers_create_with_physical_authority(tmp_path, monkeypatch, profile, failure):
+    root = tmp_path / 'home'
+    home = root if profile == 'default' else root / 'profiles' / profile
+    home.mkdir(parents=True)
+    (root / 'install_id').write_text('a' * 32 + '\n')
+    monkeypatch.setenv('HERMES_HOME', str(root))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    wire = Wire()
+    if failure == 'stale_epoch':
+        wire.epoch = None
+    if failure == 'owner_mismatch':
+        wire.error = AuthorityRefusal('owner_mismatch')
+    backend = AuroraBackend(transport=wire)
+    try:
+        store = backend.open(ProfileScope(home, profile))
+        sid = SessionId('canonical-session')
+        spec = NewSession(session_id=sid, source='desktop', profile_name=profile)
+        if failure:
+            with pytest.raises(AuthorityRefusal, match=failure):
+                store.sessions.create(spec)
+        else:
+            assert store.sessions.create(spec) == sid
+        assert store.sessions._ctx.coordination_owner is None
+        assert store.messages._ctx.coordination_owner is None
+        assert not store._physical_readers
+        assert [method for method, _, _, _ in wire.calls] == (
+            ['POST'] if failure == 'stale_epoch' else ['POST', 'PUT'])
+        if failure != 'stale_epoch':
+            body = wire.calls[-1][2]
+            assert body['physical_owner'] == {
+                'install_id': 'a' * 32, 'profile_home': str(home), 'epoch': 3}
+            assert body['profile_name'] == profile
+    finally:
+        backend.close()
+
+
 def test_public_create_uses_owned_put_without_unowned_get(opened):
     store, wire = opened
     sid = SessionId('canonical-session')

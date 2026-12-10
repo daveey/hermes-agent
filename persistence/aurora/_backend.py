@@ -26,6 +26,7 @@ from ..core.health import StorageProbe, StorageState
 from ._base import Context, PendingTurnLeases, UnsupportedRepository
 from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
+from ._sessions import AuroraSessions
 from ._transport import AuroraTransport
 from .home_cutover import physical_owner_enabled, physical_owner_override
 from .coordination_cp.transaction import Owner
@@ -195,6 +196,9 @@ class AuroraStore:
                 physical = backend.physical(scope)
                 self._owner = physical.owner
                 authority_ctx, repositories = physical.bind(scope, relational_receipts=bool(primary))
+                # New rows need the same owner as runtime mutations even while
+                # conversation readers remain on the rollback routes.
+                self.sessions = AuroraSessions(ctx, creation_context=authority_ctx)
                 for name in ('bindings', 'coordination', 'worker_executions', 'routing', 'profile_identity'):
                     setattr(self, name, repositories[name])
                 for name in ('runtime', 'admissions'):
