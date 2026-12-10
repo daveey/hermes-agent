@@ -242,18 +242,15 @@ def _board_page(payload: Mapping[str, Any], after: str | None) -> tuple[list[dic
 
 
 def board_snapshot_cache_key(*, board: str | None = None) -> tuple[str, str, int] | None:
-    """Recheck board ownership and scope derived display caches to write generation.
+    """Scope display caches to Aurora enablement, endpoint and write generation.
 
-    None means a local database owns this selection. No inventory is fetched or
-    copied; callers must run this fence even when their rendered cache is warm.
+    Named boards and legacy DB pins do not own storage after local retirement.
+    None means Aurora is disabled; recheck even when a rendered cache is warm.
     """
 
     from hermes_cli import kanban_db
-    from hermes_cli.kanban_db_connect import _paths_refer_to_same_db
 
-    if not is_enabled() or not _paths_refer_to_same_db(
-        kanban_db.kanban_db_path(board=board), kanban_db.kanban_home() / "kanban.db",
-    ):
+    if not is_enabled():
         return None
     return (str(kanban_db.kanban_home()), AuroraKanbanClient().base_url, _BOARD_SNAPSHOT_CACHE.generation)
 
@@ -295,14 +292,13 @@ def get_board_display_snapshot(
 
 
 def get_board_snapshot(*, board: str | None = None, cached: bool = False) -> list[dict[str, Any]] | None:
-    """Raw dashboard card inventory, or None for a locally owned database.
+    """Raw dashboard inventory, or None when Aurora is disabled.
 
-    Selection shares the SQLite ownership fence, including explicit DB pins
-    and hardlink/symlink aliases. No database is opened here. The inventory is
-    a bounded live keyset traversal, not a cross-request transactional snapshot.
+    Board selection and legacy DB pins never authorize local storage. The
+    inventory is a bounded live keyset traversal, not a cross-request snapshot.
     Remote refusal/unsupported cursors raise; they never authorize local fallback.
     ``cached=True`` opts display polling into a 2.5s fresh / 30s maximum-age
-    SWR inventory. Ownership is checked even on hits; other readers stay fresh.
+    SWR inventory. Enablement is checked even on hits; other readers stay fresh.
     """
     key = board_snapshot_cache_key(board=board)
     if key is None:
