@@ -146,6 +146,12 @@ def test_panel_link_404_cache_avoids_repeat_lookups(monkeypatch):
                 }
             raise ak.AuroraKanbanError(404, "not found")
 
+        def _request(self, method, path, *, query=None, body=None):
+            assert (method, path) == ("GET", "/v1/cards")
+            assert query["ids"] == "t_missing_link"
+            calls.append("t_missing_link")
+            return {"cards": [], "has_more": False}
+
     monkeypatch.setattr(ak, "_resolve_gateway_profile", lambda: ("gw-test", "default"))
     cli = _StubClient()
 

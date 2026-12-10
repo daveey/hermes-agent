@@ -1013,6 +1013,30 @@ def _panel_parent_ref(
     }
 
 
+def _panel_link_summaries(
+    cli: AuroraKanbanClient, ids: list[str],
+) -> dict[str, dict[str, Any]]:
+    ak = _ak()
+    scope = cli._cache_scope()
+    pending = [cid for cid in dict.fromkeys(ids)
+               if not (ak.poller_reads_active() and ak._PANEL_LINK_404_CACHE.get((scope, cid))[0])]
+    if not pending:
+        return {}
+    generation = ak._PANEL_LINK_404_CACHE.generation()
+    try:
+        cards = cli.get_cards_summary(pending)
+    except (ak.AuroraKanbanError, OSError, ValueError, TypeError):
+        _log.debug("aurora_kanban: linked card batch fetch failed", exc_info=True)
+        return {}
+    if ak.poller_reads_active():
+        for cid in pending:
+            if cid not in cards:
+                ak._PANEL_LINK_404_CACHE.put(
+                    (scope, cid), True, ttl_s=ak._PANEL_LINK_404_TTL_S, expected_gen=generation,
+                )
+    return cards
+
+
 def _hydrate_panel_upstream(
     rows: list[dict[str, Any]],
     raw_by_id: dict[str, Mapping[str, Any]],
@@ -1022,58 +1046,24 @@ def _hydrate_panel_upstream(
     prof: str,
 ) -> None:
     ak = _ak()
-    parent_cache: dict[str, Mapping[str, Any] | None] = {}
-
-    def _get_parent_card(pid: str) -> Mapping[str, Any] | None:
-        if pid in raw_by_id:
-            return raw_by_id[pid]
-        if pid in parent_cache:
-            return parent_cache[pid]
-        scope_fn = getattr(cli, "_cache_scope", None)
-        link_404_key = (scope_fn(), pid) if callable(scope_fn) else None
-        if link_404_key is not None and ak.poller_reads_active():
-            neg_hit, _ = ak._PANEL_LINK_404_CACHE.get(link_404_key)
-            if neg_hit:
-                parent_cache[pid] = None
-                return None
-        gen_link_404 = ak._PANEL_LINK_404_CACHE.generation()
-        try:
-            res = cli.get_card(pid)
-            pcard = res.get("card") if isinstance(res, Mapping) else None
-            parent_cache[pid] = pcard if isinstance(pcard, Mapping) and pcard.get("id") else None
-        except ak.AuroraKanbanError as exc:
-            if exc.status == 404 and link_404_key is not None and ak.poller_reads_active():
-                ak._PANEL_LINK_404_CACHE.put(
-                    link_404_key, True, ttl_s=ak._PANEL_LINK_404_TTL_S, expected_gen=gen_link_404
-                )
-            _log.debug("aurora_kanban: parent card %s fetch failed", pid, exc_info=True)
-            parent_cache[pid] = None
-        except (OSError, ValueError, TypeError):
-            _log.debug("aurora_kanban: parent card %s fetch failed", pid, exc_info=True)
-            parent_cache[pid] = None
-        return parent_cache[pid]
-
+    dependencies: dict[str, list[str]] = {}
     for row in rows:
         if row.get("status") in ak.TERMINAL_STATUSES or int(row.get("unmet_dependencies") or 0) <= 0:
             continue
         cid = str(row["id"])
         raw_card = raw_by_id.get(cid)
         unmet_ids = raw_card.get("unmet_dependency_ids") if isinstance(raw_card, Mapping) else None
-        if isinstance(unmet_ids, list):
-            deps: Any = unmet_ids
-        else:
-            try:
-                detail_raw = cli.get_card(cid)
-            except (ak.AuroraKanbanError, OSError, ValueError, TypeError):
-                _log.debug("aurora_kanban: card detail fetch failed for %s", cid, exc_info=True)
-                continue
-            deps = detail_raw.get("dependencies") if isinstance(detail_raw, Mapping) else None
+        # Older summaries without dependency IDs must not trigger per-row detail polling.
+        deps = unmet_ids
         if not isinstance(deps, list) or not deps:
             continue
-        for pid in deps:
-            if not isinstance(pid, str) or not pid or pid == cid:
-                continue
-            pcard = _get_parent_card(pid)
+        dependencies[cid] = [pid for pid in deps if isinstance(pid, str) and pid and pid != cid]
+
+    missing = list(dict.fromkeys(pid for deps in dependencies.values() for pid in deps if pid not in raw_by_id))
+    parents = _panel_link_summaries(cli, missing)
+    for row in rows:
+        for pid in dependencies.get(str(row["id"]), []):
+            pcard = raw_by_id.get(pid) or parents.get(pid)
             if pcard is not None and str(pcard.get("status") or "") in ak.TERMINAL_STATUSES:
                 continue
             ref = (
@@ -1198,30 +1188,13 @@ def session_card_detail_for_panel(
         link_ids.append(wake_cid)
 
     link_tasks: list[dict[str, Any]] = []
+    links = _panel_link_summaries(cli, link_ids[:8])
     for lid in link_ids[:8]:
-        scope_fn = getattr(cli, "_cache_scope", None)
-        link_404_key = (scope_fn(), lid) if callable(scope_fn) else None
-        if link_404_key is not None and ak.poller_reads_active():
-            neg_hit, _ = ak._PANEL_LINK_404_CACHE.get(link_404_key)
-            if neg_hit:
-                continue
-        gen_link_404 = ak._PANEL_LINK_404_CACHE.generation()
-        try:
-            lraw = cli.get_card(lid)
-        except ak.AuroraKanbanError as exc:
-            if exc.status == 404 and link_404_key is not None and ak.poller_reads_active():
-                ak._PANEL_LINK_404_CACHE.put(
-                    link_404_key, True, ttl_s=ak._PANEL_LINK_404_TTL_S, expected_gen=gen_link_404
-                )
-            _log.debug("aurora_kanban: linked card %s fetch failed", lid, exc_info=True)
+        lcard = links.get(lid)
+        if lcard is None:
             continue
-        except (OSError, ValueError, TypeError):
-            _log.debug("aurora_kanban: linked card %s fetch failed", lid, exc_info=True)
-            continue
-        lcard = lraw.get("card") if isinstance(lraw, Mapping) else None
-        if not isinstance(lcard, Mapping) or not lcard.get("id"):
-            continue
-        lt = ak.translate_card(ak.enrich_card_active_run(lcard, lraw.get("runs")))
+        # Summary carries the active lease timestamps; no run-history hydration.
+        lt = ak.translate_card(lcard)
         lt["board"] = str(lt.get("lane") or lane or "default")
         _enrich_panel_task(lcard, lt, gateway=gw, profile=prof)
         link_tasks.append(lt)

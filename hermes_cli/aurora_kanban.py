@@ -669,6 +669,30 @@ class AuroraKanbanClient(_BaseAuroraClient):
             choices[name] = values
         return choices
 
+    def get_cards_summary(self, card_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch explicit IDs in bounded batches, including terminal parents.
+
+        Summaries are not detail validators: do not seed the detail stamp cache.
+        Reject ignored filters (older CPs) rather than issuing N detail fallbacks.
+        """
+        ids = list(dict.fromkeys(card_ids))
+        cards: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(ids), 100):
+            batch = ids[start:start + 100]
+            payload = self._request("GET", "/v1/cards", query={
+                "ids": ",".join(batch), "view": "summary", "include_terminal": True, "limit": 100,
+            })
+            page = payload.get("cards")
+            if not isinstance(page, list) or payload.get("has_more") is not False or payload.get("next_cursor"):
+                raise AuroraKanbanError(503, "Aurora card ID batch is incomplete or malformed")
+            requested = set(batch)
+            for card in page:
+                if (not isinstance(card, dict) or not isinstance(card.get("id"), str)
+                        or card["id"] not in requested or card["id"] in cards):
+                    raise AuroraKanbanError(503, "Aurora card ID batch returned unexpected or duplicate IDs")
+                cards[card["id"]] = card
+        return cards
+
     def get_card(self, card_id: str) -> dict[str, Any]:
         cid = str(card_id)
         if not poller_reads_active():

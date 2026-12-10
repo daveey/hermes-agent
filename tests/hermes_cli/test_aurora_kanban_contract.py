@@ -81,7 +81,10 @@ class FakeAuroraClient(ak.AuroraKanbanClient):
             owning_sid = (q or {}).get("owning_session_id")
             include_terminal = bool((q or {}).get("include_terminal", False))
             out = []
+            ids = (q or {}).get("ids")
             for c in self._cards:
+                if ids and c["id"] not in ids.split(","):
+                    continue
                 if not include_terminal and str(c.get("status") or "") in ak.TERMINAL_STATUSES:
                     continue
                 if status and str(c.get("status") or "") != status:
@@ -90,8 +93,8 @@ class FakeAuroraClient(ak.AuroraKanbanClient):
                     continue
                 if owning_sid and c.get("owning_session_id") != owning_sid:
                     continue
-                out.append(dict(c))
-            return {"cards": out}
+                out.append({"unmet_dependency_ids": self._deps.get(c["id"], []), **c})
+            return {"cards": out, "has_more": False}
         if method == "GET" and path.startswith("/v1/cards/"):
             cid = path[len("/v1/cards/"):]
             card = self._cards_by_id.get(cid)

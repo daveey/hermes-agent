@@ -888,7 +888,10 @@ def test_session_panel_aurora_waits_deps_and_red_asks() -> None:
 
         def _request(self, method: str, path: str, *, query=None, body=None):  # type: ignore[override]
             if path == "/v1/cards":
-                return {"cards": [c for c in cards.values() if c.get("owning_session_id") == "sess-bb"]}
+                if query and query.get("ids"):
+                    return {"cards": [cards[i] for i in query["ids"].split(",") if i in cards], "has_more": False}
+                return {"cards": [dict(c, unmet_dependency_ids=deps_by_id.get(c["id"], []))
+                                  for c in cards.values() if c.get("owning_session_id") == "sess-bb"]}
             if path.startswith("/v1/cards/"):
                 cid = path.split("/")[-1]
                 if cid in cards:
