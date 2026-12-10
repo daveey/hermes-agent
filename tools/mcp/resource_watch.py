@@ -30,10 +30,9 @@ class _Entry:
 class ResourceWatch:
     """One server session's cache and hot URI set, not a process-global URI cache."""
 
-    def __init__(self, session, rpc_lock, *, can_subscribe: bool = False,
+    def __init__(self, session, *, can_subscribe: bool = False,
                  clock=time.monotonic, debounce: float = 0.250, rpc_timeout: float = 5.0):
         self.session = session
-        self._rpc_lock = rpc_lock
         self._can_subscribe = can_subscribe
         self._clock = clock
         self._debounce = debounce
@@ -74,39 +73,45 @@ class ResourceWatch:
                 return entry.result
         generation = self._generation
         result = await self.session.read_resource(uri)
-        self._touch(uri)
         if not self._closed and generation == self._generation:
-            self._store(uri, result)
+            if self._store(uri, result):
+                self._touch(uri)
         return result
 
-    def _store(self, uri: str, result) -> None:
+    def _store(self, uri: str, result) -> bool:
         ttl = mcp_field(result, "ttl_ms", "ttlMs", 30_000)
+        # Pydantic SDKs may default ttl_ms to zero even when the server omitted
+        # ttlMs. Only an explicitly supplied zero opts out of the default TTL.
+        supplied = getattr(result, "model_fields_set", None)
+        if supplied is not None and not {"ttl_ms", "ttlMs"}.intersection(supplied):
+            ttl = 30_000
         if ttl is None:
             ttl = 30_000
         # Malformed hints must not create infinite lifetimes or crash a successful read.
         if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
-            return
+            return False
         try:
             ttl_seconds = float(ttl) / 1000
         except OverflowError:
-            return
+            return False
         if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
-            return
+            return False
         try:
             payload = result.model_dump_json(by_alias=True).encode("utf-8")
         except (AttributeError, TypeError, ValueError):
-            return  # An opaque SDK result is readable, but cannot be safely byte-accounted.
+            return False  # An opaque SDK result is readable, but cannot be safely byte-accounted.
         size = len(uri.encode("utf-8")) + len(payload)
         previous = self._cache.pop(uri, None)
         if previous is not None:
             self._bytes -= previous.size
         if size > 16 * 1024 * 1024:
-            return
+            return False
         while self._cache and (len(self._cache) >= 256 or self._bytes + size > 16 * 1024 * 1024):
             _, evicted = self._cache.popitem(last=False)
             self._bytes -= evicted.size
-        self._cache[uri] = _Entry(result, self._clock() + ttl_seconds, size)
+        self._cache[uri] = _Entry(result, self._clock() + min(30.0, ttl_seconds), size)
         self._bytes += size
+        return True
 
     def _touch(self, uri: str) -> None:
         if self._closed or self._halted or not self._can_subscribe:
@@ -128,18 +133,20 @@ class ResourceWatch:
 
     async def _rotate(self) -> None:
         try:
-            async with self._rpc_lock:
-                # Retire first, never remove the local reservation before the ACK.
-                for uri in tuple(self._active):
-                    if uri not in self._hot:
-                        await asyncio.wait_for(self.session.unsubscribe_resource(uri), self._rpc_timeout)
-                        self._active.remove(uri)
-                for uri in tuple(self._hot):
-                    if uri not in self._active and uri in self._hot:
-                        if len(self._active) >= 8:
-                            break
-                        self._active.add(uri)  # reserve even if subscribe times out after dispatch
-                        await asyncio.wait_for(self.session.subscribe_resource(uri), self._rpc_timeout)
+            # Only one rotation task runs at a time. These SDK protocol RPCs must
+            # not hold the foreground tool/elicitation lock while awaiting setup.
+            # Retire first, never remove the local reservation before the ACK.
+            for uri in tuple(self._active):
+                if uri not in self._hot:
+                    self.invalidate(uri)
+                    await asyncio.wait_for(self.session.unsubscribe_resource(uri), self._rpc_timeout)
+                    self._active.remove(uri)
+            for uri in tuple(self._hot):
+                if uri not in self._active and uri in self._hot:
+                    if len(self._active) >= 8:
+                        break
+                    self._active.add(uri)  # reserve even if subscribe times out after dispatch
+                    await asyncio.wait_for(self.session.subscribe_resource(uri), self._rpc_timeout)
         except BaseException as exc:
             self._halted = True
             if isinstance(exc, asyncio.CancelledError):
@@ -173,7 +180,7 @@ def resource_watch(server) -> ResourceWatch:
     if watch is None or watch.session is not server.session:
         caps = getattr(getattr(server, "initialize_result", None), "capabilities", None)
         resources = getattr(caps, "resources", None)
-        watch = ResourceWatch(server.session, server._rpc_lock,
+        watch = ResourceWatch(server.session,
                               can_subscribe=getattr(resources, "subscribe", False) is True)
         server._resource_watch = watch
     return watch
