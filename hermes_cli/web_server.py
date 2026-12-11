@@ -950,7 +950,10 @@ def api_aurora_sessions(
     offset: int = Query(0, ge=0),
     archived: Literal["exclude", "include", "only"] = "exclude",
     order: Literal["last_activity", "created"] = "last_activity",
+    min_messages: int = Query(0, ge=0),
     source: Optional[str] = None,
+    sources: Optional[str] = None,
+    exclude_sources: Optional[str] = None,
     title: Optional[str] = None,
     include_children: bool = False,
     include_subagents: bool = False,
@@ -958,7 +961,8 @@ def api_aurora_sessions(
 ):
     return _aurora_session_read(request, "/v1/sessions", profile_name, {
         "limit": limit, "offset": offset, "archived": archived, "order": order,
-        "source": source, "title": title,
+        "min_messages": min_messages, "source": source,
+        "sources": sources, "exclude_sources": exclude_sources, "title": title,
         "include_children": str(include_children).lower(),
         "include_subagents": str(include_subagents).lower(),
         "include_hidden": str(include_hidden).lower(),

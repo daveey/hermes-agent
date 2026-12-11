@@ -71,8 +71,33 @@ def test_list_and_detail(client, upstream):
     assert calls[1] == ("GET", "/v1/sessions/chat", {"profile_name": "work"})
 
 
-@pytest.mark.parametrize("suffix", ["", "/chat/messages"])
-@pytest.mark.parametrize("query", ["limit=0", "limit=501", "offset=-1", "order=bad"])
+@pytest.mark.parametrize("min_messages", [0, 2])
+def test_list_filters_preserve_upstream_pages_and_totals(client, upstream, min_messages):
+    calls, payload = upstream
+    params = {
+        "profile_name": "other", "limit": 1, "min_messages": min_messages,
+        "sources": "desktop,cli", "exclude_sources": "cron,subagent",
+        "source": "desktop", "title": "retained", "archived": "include", "order": "created",
+        "include_children": "true", "include_subagents": "true", "include_hidden": "true",
+    }
+    payload.clear()
+    for offset, rows, has_more in ((0, [{"id": "first"}], True), (1, [{"id": "second"}], False), (2, [], False)):
+        payload.update({
+            "sessions": rows, "total": 2, "profile_totals": {"other": 2},
+            "offset": offset, "limit": 1, "has_more": has_more,
+        })
+        response = client.get("/api/aurora/sessions", params={**params, "offset": offset})
+        assert response.status_code == 200
+        assert response.json() == payload
+        assert response.headers["cache-control"] == "no-store"
+        assert calls[-1] == ("GET", "/v1/sessions", {**params, "offset": offset})
+
+
+@pytest.mark.parametrize("suffix,query", [
+    (suffix, query)
+    for suffix in ("", "/chat/messages")
+    for query in ("limit=0", "limit=501", "offset=-1", "order=bad")
+] + [("", "min_messages=-1"), ("", "min_messages=invalid")])
 def test_bounds_before_cp(client, upstream, suffix, query):
     assert client.get(f"/api/aurora/sessions{suffix}?{query}").status_code == 422
     assert not upstream[0]
@@ -154,6 +179,17 @@ def test_real_http_transport_without_gateway(client, monkeypatch):
         return connect(sock, address)
     monkeypatch.setattr("socket.socket.connect", guarded_connect)
     try:
+        filters = {"min_messages": "2", "sources": "desktop,cli", "exclude_sources": "cron,subagent"}
+        response = client.get("/api/aurora/sessions", params={**filters, "limit": 2, "offset": 4})
+        assert response.status_code == 200
+        path, auth = received.pop()
+        assert auth == "Bearer cp-only-token"
+        assert urlsplit(path).path == "/v1/sessions"
+        query = parse_qs(urlsplit(path).query)
+        assert {key: query.get(key) for key in filters} == {key: [value] for key, value in filters.items()}
+        assert query["limit"] == ["2"]
+        assert query["offset"] == ["4"]
+        assert query["profile_name"] == ["work"]
         response = client.get("/api/aurora/sessions/chat/messages?limit=2")
         assert response.status_code == 200
         path, auth = received.pop()
