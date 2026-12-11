@@ -268,12 +268,17 @@ def test_delivery_queue_idle_reads_use_single_read_only_exec(cron_bridge):
     assert _paths(cron_bridge) == ["/observe"]
 
 
-def test_delivery_claim_rechecks_positive_stale_hint_under_writer_lock(cron_bridge, monkeypatch):
+def test_delivery_claim_rechecks_positive_stale_hint_in_atomic_batch(cron_bridge, monkeypatch):
     monkeypatch.setattr(Connection, "pending_delivery_keys", lambda self: ("already-claimed",))
     cron_bridge.clear_calls()
     assert delivery_queue.claim_next() is None
-    assert _paths(cron_bridge) == ["/tx/begin", "/tx/mock-tx/exec", "/tx/mock-tx/exec", "/tx/mock-tx/commit"]
-    assert "status='pending'" in cron_bridge.calls[2][1]["sql"]
+    assert _paths(cron_bridge) == ["/exec"]
+    batch = cron_bridge.calls[0][1]
+    assert batch["read_only"] is False
+    assert len(batch["statements"]) == 2
+    assert batch["statements"][0] == {"sql": "BEGIN IMMEDIATE", "params": []}
+    assert "status='pending'" in batch["statements"][1]["sql"]
+    assert "RETURNING" in batch["statements"][1]["sql"]
 
 
 def test_delivery_claim_empty_hint_only_defers_then_fresh_claims(cron_bridge, monkeypatch):
