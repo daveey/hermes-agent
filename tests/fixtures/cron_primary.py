@@ -35,6 +35,7 @@ def remote_queue(tmp_path, monkeypatch):
         if scope not in databases:
             db = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
             cron_sqlite_oracle.delivery_queue_schema(db)
+            cron_sqlite_oracle.notepad_schema(db)
             databases[scope] = db
         db = databases[scope]
         if path == "/observe":

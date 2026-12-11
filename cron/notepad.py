@@ -61,26 +61,26 @@ def set_note(job_id: str, key: str, value: str) -> dict[str, Any]:
     _validate(job_id, key, value)
     now = _hermes_now().isoformat()
     with _transaction() as conn:
-        row = conn.execute(
-            """SELECT COALESCE(SUM(LENGTH(CAST(key AS BLOB))
-                 + LENGTH(CAST(value AS BLOB))), 0)
-               FROM cron_notepad WHERE job_id=? AND key<>?""",
-            (job_id, key),
-        ).fetchone()
-        other_bytes = int(row[0])
         entry_bytes = len(key.encode("utf-8")) + len(value.encode("utf-8"))
-        if other_bytes + entry_bytes > MAX_JOB_TOTAL_BYTES:
+        # The budget check and write share one server-owned transaction and the
+        # scope writer lock, including across processes. No HTTP tx handle survives.
+        row = _run_one(
+            conn,
+            """INSERT INTO cron_notepad (job_id, key, value, updated_at)
+               SELECT ?, ?, ?, ? WHERE
+                 (SELECT COALESCE(SUM(LENGTH(CAST(key AS BLOB))
+                   + LENGTH(CAST(value AS BLOB))), 0)
+                  FROM cron_notepad WHERE job_id=? AND key<>?) + ? <= ?
+               ON CONFLICT(job_id, key)
+               DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+               RETURNING job_id""",
+            (job_id, key, value, now, job_id, key, entry_bytes, MAX_JOB_TOTAL_BYTES),
+        ).fetchone()
+        if row is None:
             raise ValueError(
                 f"notepad full: job '{job_id}' would exceed "
                 f"{MAX_JOB_TOTAL_BYTES} bytes total; delete unused keys first"
             )
-        conn.execute(
-            """INSERT INTO cron_notepad (job_id, key, value, updated_at)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(job_id, key)
-               DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
-            (job_id, key, value, now),
-        )
     return {"job_id": job_id, "key": key, "value": value, "updated_at": now}
 
 
