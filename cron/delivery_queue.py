@@ -192,25 +192,23 @@ def claim_next() -> Optional[dict]:
     pid = os.getpid()
     started = _process_start_time(pid)
     with _transaction() as conn:
+        # Selection and CAS run under the existing per-scope writer lock in one
+        # request. No transaction token/connection survives between HTTP calls.
         # created_at carries a DST-varying offset: order by instant, not text.
-        row = conn.execute(
-            "SELECT execution_id FROM deliveries WHERE status='pending' "
-            "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1"
-        ).fetchone()
-        if row is None:
-            return None
-        cur = conn.execute(
+        claimed = _run_one(
+            conn,
             """UPDATE deliveries SET status='delivering', owner_process_id=?,
                owner_pid=?, owner_started_at=?
-               WHERE execution_id=? AND status='pending'""",
-            (_PROCESS_ID, pid, started, row["execution_id"]),
-        )
-        if cur.rowcount != 1:
-            return None
-        claimed = conn.execute(
-            "SELECT * FROM deliveries WHERE execution_id=?", (row["execution_id"],)
+               WHERE execution_id=(
+                   SELECT execution_id FROM deliveries WHERE status='pending'
+                   ORDER BY julianday(created_at), created_at, execution_id LIMIT 1
+               ) AND status='pending' RETURNING *""",
+            (_PROCESS_ID, pid, started),
         ).fetchone()
-        _ACTIVE_DELIVERIES.add(row["execution_id"])
+    if claimed is None:
+        return None
+    # Register only after commit acknowledgement; an uncertain claim never sends.
+    _ACTIVE_DELIVERIES.add(claimed["execution_id"])
     result = dict(claimed)
     result["job"] = json.loads(result.pop("job_json"))
     return result
