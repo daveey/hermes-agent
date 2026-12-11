@@ -291,6 +291,21 @@ def add_folder(conn: AuroraConnection, project_id: str, path: str, *, label: Opt
 def remove_folder(conn: AuroraConnection, project_id: str, path: str) -> bool:
     """Remove a folder from a project. Repoints primary if it was primary."""
     norm = _normalize_path(path)
+    if isinstance(conn, AuroraConnection):
+        results = conn.exec_batch([
+            ("UPDATE project_folders SET is_primary = 1 WHERE project_id = ? AND path = "
+             "(SELECT path FROM project_folders WHERE project_id = ? AND path != ? "
+             "ORDER BY added_at ASC LIMIT 1) AND EXISTS (SELECT 1 FROM project_folders "
+             "WHERE project_id = ? AND path = ? AND is_primary = 1)",
+             (project_id, project_id, norm, project_id, norm)),
+            ("UPDATE projects SET primary_path = (SELECT path FROM project_folders "
+             "WHERE project_id = ? AND path != ? ORDER BY added_at ASC LIMIT 1) "
+             "WHERE id = ? AND EXISTS (SELECT 1 FROM project_folders "
+             "WHERE project_id = ? AND path = ? AND is_primary = 1)",
+             (project_id, norm, project_id, project_id, norm)),
+            ("DELETE FROM project_folders WHERE project_id = ? AND path = ?", (project_id, norm)),
+        ])
+        return results[-1].rowcount > 0
     with write_txn(conn):
         was_primary = conn.execute(
             "SELECT is_primary FROM project_folders WHERE project_id = ? AND path = ?", (project_id, norm)
