@@ -10,8 +10,9 @@ from hermes_cli.aurora_read_cache import poller_reads
 
 
 class CappedClient(ak.AuroraKanbanClient):
-    def __init__(self):
+    def __init__(self, *, include_cursor: bool = False):
         super().__init__("http://127.0.0.1:9")
+        self.include_cursor = include_cursor
         self.rows = [{"id": f"t_{i:03}", "version": 1, "status": "blocked", "body": "retained"}
                      for i in range(125)]
         self.queries = []
@@ -26,8 +27,10 @@ class CappedClient(ak.AuroraKanbanClient):
         self.queries.append(dict(query))
         start = int(query.get("after", query.get("offset", 0)))
         end = min(start + min(50, query["limit"]), len(self.rows))
-        return {"cards": copy.deepcopy(self.rows[start:end]), "has_more": end < len(self.rows),
-                "next_cursor": str(end) if end < len(self.rows) else None}
+        payload = {"cards": copy.deepcopy(self.rows[start:end]), "has_more": end < len(self.rows)}
+        if self.include_cursor:
+            payload["next_cursor"] = str(end) if end < len(self.rows) else None
+        return payload
 
 
 @pytest.fixture(autouse=True)
@@ -43,6 +46,7 @@ def test_capped_pages_preserve_full_rows_and_all_list_stamps():
         rows = cli.list_cards(limit=200)
         assert rows == cli.rows
         assert [q["limit"] for q in cli.queries] == [200, 150, 100]
+        assert [q.get("offset") for q in cli.queries] == [None, 50, 100]
         for c in rows:
             cli.get_card(c["id"])
         ak._CARD_DETAIL_CACHE.invalidate()
@@ -55,8 +59,29 @@ def test_capped_pages_preserve_full_rows_and_all_list_stamps():
     assert cli.details == 126, "lifecycle readers bypass display caches"
 
 
-def test_offset_applies_only_to_first_page_and_requested_limit_is_retained():
-    cli = CappedClient()
+def test_default_order_offset_pagination_advances_from_initial_offset():
+    cli = CappedClient(include_cursor=False)
+    assert cli.list_cards(limit=60, offset=10) == cli.rows[10:70]
+    assert cli.queries == [
+        {"status": None, "lane": None, "owning_session_id": None, "include_terminal": False,
+         "limit": 60, "offset": 10},
+        {"status": None, "lane": None, "owning_session_id": None, "include_terminal": False,
+         "limit": 10, "offset": 60},
+    ]
+
+
+def test_default_order_offset_pagination_deduplicates_shifted_boundary_rows():
+    cli = CappedClient(include_cursor=False)
+    replies = iter([
+        {"cards": [{"id": "t_001"}, {"id": "t_002"}], "has_more": True},
+        {"cards": [{"id": "t_002"}, {"id": "t_003"}], "has_more": False},
+    ])
+    cli._request = lambda *a, **kw: next(replies)
+    assert [c["id"] for c in cli.list_cards(limit=10)] == ["t_001", "t_002", "t_003"]
+
+
+def test_cursor_mode_offset_applies_only_to_first_page_and_requested_limit_is_retained():
+    cli = CappedClient(include_cursor=True)
     assert cli.list_cards(limit=60, offset=10) == cli.rows[10:70]
     assert cli.queries == [
         {"status": None, "lane": None, "owning_session_id": None, "include_terminal": False,
@@ -67,12 +92,15 @@ def test_offset_applies_only_to_first_page_and_requested_limit_is_retained():
 
 
 @pytest.mark.parametrize("payloads", [
-    [{"cards": [{"id": "a"}], "has_more": True}],
+    [{"cards": [], "has_more": True}],
+    [{"cards": [{"id": "a"}], "has_more": True, "next_cursor": None}],
     [{"cards": [], "has_more": True, "next_cursor": "x"}],
     [{"cards": [{"id": "a"}], "has_more": True, "next_cursor": 7}],
     [{"cards": [{"id": "a"}], "has_more": True, "next_cursor": ""}],
     [{"cards": [{"id": "a"}], "has_more": True, "next_cursor": "x"},
      {"cards": [{"id": "b"}], "has_more": True, "next_cursor": "x"}],
+    [{"cards": [{"id": "a"}], "has_more": True, "next_cursor": "x"},
+     {"cards": [{"id": "b"}], "has_more": True}],
     [{"cards": [{"id": "a"}], "has_more": True, "next_cursor": "x"},
      {"cards": [{"id": "a"}], "has_more": False}],
     [{"cards": [{"id": "a"}, {"id": "a"}]}],
