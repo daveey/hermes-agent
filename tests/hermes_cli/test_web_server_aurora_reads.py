@@ -94,6 +94,33 @@ def test_fail_closed_on_old_or_invalid_cp(client, upstream, monkeypatch, payload
     assert client.get("/api/aurora/sessions/chat/messages").status_code == 502
 
 
+@pytest.mark.parametrize("suffix", ["", "/chat", "/chat/messages"])
+def test_native_ticket_profile_and_credentials(client, monkeypatch, tmp_path, suffix):
+    from hermes_cli.dashboard_auth import native_http
+    home = tmp_path / "profiles" / "work"
+    home.mkdir(parents=True)
+    (home / "aurora-cp.env").write_text("HERMES_CONTROL_PLANE_TOKEN=work-token\n")
+    monkeypatch.setenv("HERMES_CONTROL_PLANE_TOKEN", "launch-token")
+    async def admit(request):
+        request.state.native_http_principal = {"profile_id": str(home)}
+    monkeypatch.setattr(native_http, "authenticate_native_http", admit)
+    calls = []
+    class Client:
+        def __init__(self, *, timeout, env):
+            assert env == {"HERMES_CONTROL_PLANE_TOKEN": "work-token"}
+        def request(self, method, path, *, query):
+            calls.append(query)
+            return {"view": "display"}
+    monkeypatch.setattr(web, "ControlPlaneClient", Client)
+    path = "/api/aurora/sessions" + suffix
+    for query in ("profile_name=other", "profile_name=other&profile_name=work", "profile_name="):
+        assert client.get(path + "?" + query).status_code == 403
+    assert calls == []
+    assert client.get(path).status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["profile_name"] == "work"
+
+
 def test_real_http_transport_without_gateway(client, monkeypatch):
     from hermes_cli.control_plane import ControlPlaneClient
     from urllib.parse import parse_qs, urlsplit

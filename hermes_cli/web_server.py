@@ -917,12 +917,22 @@ from fastapi import Query
 from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError
 
 
-def _aurora_session_read(path: str, profile_name: Optional[str], query: dict):
+def _aurora_session_read(request: Request, path: str, profile_name: Optional[str], query: dict):
     from hermes_cli.profiles import get_active_profile_name
 
-    query = {"profile_name": profile_name or get_active_profile_name(), **query}
+    active = get_active_profile_name()
+    options = {}
+    if getattr(request.state, "native_http_principal", None):
+        # Native tickets are profile-scoped; profile_name is not checked by the legacy gate.
+        if any(value != active for value in request.query_params.getlist("profile_name")):
+            raise HTTPException(status_code=403, detail="profile_scope_mismatch")
+        from hermes_cli.aurora_env import read_env_file
+        from hermes_constants import get_hermes_home
+        home = get_hermes_home()
+        options["env"] = {**read_env_file(home / ".env"), **read_env_file(home / "aurora-cp.env")}
+    query = {"profile_name": profile_name or active, **query}
     try:
-        result = ControlPlaneClient(timeout=10.0).request("GET", path, query=query)
+        result = ControlPlaneClient(timeout=10.0, **options).request("GET", path, query=query)
     except ControlPlaneError as exc:
         # Do not expose CP URLs, credentials or upstream diagnostic bodies.
         status = exc.status if exc.status in (400, 403, 404, 409, 422, 429) else 503
@@ -934,6 +944,7 @@ def _aurora_session_read(path: str, profile_name: Optional[str], query: dict):
 
 @app.get("/api/aurora/sessions")
 def api_aurora_sessions(
+    request: Request,
     profile_name: Optional[str] = None,
     limit: int = Query(20, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -945,7 +956,7 @@ def api_aurora_sessions(
     include_subagents: bool = False,
     include_hidden: bool = False,
 ):
-    return _aurora_session_read("/v1/sessions", profile_name, {
+    return _aurora_session_read(request, "/v1/sessions", profile_name, {
         "limit": limit, "offset": offset, "archived": archived, "order": order,
         "source": source, "title": title,
         "include_children": str(include_children).lower(),
@@ -955,13 +966,14 @@ def api_aurora_sessions(
 
 
 @app.get("/api/aurora/sessions/{session_id}")
-def api_aurora_session(session_id: str, profile_name: Optional[str] = None):
+def api_aurora_session(request: Request, session_id: str, profile_name: Optional[str] = None):
     sid = urllib.parse.quote(session_id, safe="")
-    return _aurora_session_read(f"/v1/sessions/{sid}", profile_name, {})
+    return _aurora_session_read(request, f"/v1/sessions/{sid}", profile_name, {})
 
 
 @app.get("/api/aurora/sessions/{session_id}/messages")
 def api_aurora_session_messages(
+    request: Request,
     session_id: str,
     profile_name: Optional[str] = None,
     limit: int = Query(100, ge=1, le=500),
@@ -970,7 +982,7 @@ def api_aurora_session_messages(
     after_id: Optional[int] = None,
 ):
     sid = urllib.parse.quote(session_id, safe="")
-    response = _aurora_session_read(f"/v1/sessions/{sid}/messages", profile_name, {
+    response = _aurora_session_read(request, f"/v1/sessions/{sid}/messages", profile_name, {
         "view": "display", "channel": "all", "include_ancestors": "true",
         "limit": limit, "offset": offset, "order": order, "after_id": after_id,
     })
