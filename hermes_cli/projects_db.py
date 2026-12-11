@@ -255,9 +255,9 @@ def add_folder(conn: AuroraConnection, project_id: str, path: str, *, label: Opt
     if isinstance(conn, AuroraConnection):
         results = conn.exec_batch([
             ("SELECT 1 FROM projects WHERE id = ?", (project_id,)),
-            ("INSERT INTO project_folders (project_id, path, label, is_primary, added_at) "
-             "SELECT ?, ?, ?, 0, ? WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?) "
-             "ON CONFLICT(project_id, path) DO NOTHING", (project_id, norm, label, _now(), project_id)),
+            ("INSERT OR IGNORE INTO project_folders (project_id, path, label, is_primary, added_at) "
+             "SELECT ?, ?, ?, 0, ? WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?)",
+             (project_id, norm, label, _now(), project_id)),
             *([("UPDATE project_folders SET label = ? WHERE project_id = ? AND path = ?",
                 (label, project_id, norm))] if label is not None else []),
             ("UPDATE project_folders SET is_primary = CASE WHEN path = ? THEN 1 ELSE 0 END "
