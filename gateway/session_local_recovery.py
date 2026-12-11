@@ -652,7 +652,12 @@ def release_handed_off_receipts(store, *, epoch):
     restores from its route like any other platform session, and move the rest of its conversation
     there with it. Only receipts whose CURRENT target a messaging lane now holds: any other refused
     receipt stays as it is, logged when it is touched. *store* is the storage interface handle."""
-    for owner, (target, source) in store.bindings.release_handed_off_receipts(epoch=epoch, lanes=_messaging_lanes()).items():
+    from persistence.core.errors import CapabilityUnsupported
+    try:
+        handed_off = store.bindings.release_handed_off_receipts(epoch=epoch, lanes=_messaging_lanes())
+    except CapabilityUnsupported:
+        return
+    for owner, (target, source) in handed_off.items():
         logging.getLogger(__name__).info(
             'Local session %s was handed off to %s (row %s); released its local receipt', owner, source, target)
 
@@ -662,8 +667,12 @@ def local_receipt_ids(authority):
     or a stored close. An ended session keeps its receipt and stays resumable; ``authorize`` restores it
     on first touch, so the live registry no longer grows with every session ever opened (#143547 LC-36)."""
     from gateway.session_store_binding import selected_routing
+    from persistence.core.errors import CapabilityUnsupported
     selection = selected_routing(authority)
-    ids = list(authority_persistence(authority).bindings.boot_session_ids())
+    try:
+        ids = list(authority_persistence(authority).bindings.boot_session_ids())
+    except CapabilityUnsupported:
+        ids = []
     return list(dict.fromkeys([*ids, *(selection.selected if selection is not None else ())]))
 
 

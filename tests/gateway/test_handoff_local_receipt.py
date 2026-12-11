@@ -675,3 +675,36 @@ async def test_a_named_profiles_handed_off_bot_chat_opens_on_its_lane_after_a_re
     finally:
         for home in (root, bot):
             process_ownership.release(home)
+
+
+def test_release_handed_off_receipts_skips_when_bindings_capability_unsupported():
+    from types import SimpleNamespace
+    from gateway.session_local_recovery import release_handed_off_receipts
+    from persistence.core.errors import CapabilityUnsupported
+
+    class _UnsupportedBindings:
+        def release_handed_off_receipts(self, *, epoch, lanes):
+            raise CapabilityUnsupported("aurora:bindings.release_handed_off_receipts")
+
+    release_handed_off_receipts(SimpleNamespace(bindings=_UnsupportedBindings()), epoch=1)
+
+
+def test_non_primary_aurora_boot_helpers_skip_unsupported_bindings():
+    from types import SimpleNamespace
+    from gateway.session_bot import release_superseded_bot_chat_at_boot
+    from gateway.session_local_recovery import local_receipt_ids
+    from persistence.aurora._base import Context, UnsupportedRepository
+    from persistence.authority.bindings import SessionBindingRepository
+
+    UnsupportedBindings = type(
+        "Unsupported_bindings",
+        (UnsupportedRepository,),
+        {"_name": "bindings", "_protocol": SessionBindingRepository},
+    )
+    bindings = UnsupportedBindings(Context(transport=SimpleNamespace(), scope=SimpleNamespace(), read_only=False))
+    sessions = SimpleNamespace(get_by_title=lambda _t: (_ for _ in ()).throw(AssertionError("should not query CP Bot Chat")))
+    persistence = SimpleNamespace(bindings=bindings, sessions=sessions)
+
+    release_superseded_bot_chat_at_boot(persistence, SimpleNamespace())
+    authority = SimpleNamespace(persistence=persistence, selected_routing=None)
+    assert local_receipt_ids(authority) == []

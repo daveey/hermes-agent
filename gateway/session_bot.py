@@ -271,6 +271,9 @@ def release_superseded_bot_chat(persistence, store, route, session_id):
 
 
 def release_superseded_bot_chat_at_boot(persistence, store):
+    from persistence.aurora._base import UnsupportedRepository
+    if isinstance(persistence.bindings, UnsupportedRepository):
+        return
     if callable(getattr(type(persistence.bindings), 'relational_local_receipt', None)):
         # Primary local receipts do not authorize scanning/renaming legacy title
         # projections as exact originals. This optional old cleanup cannot gate
