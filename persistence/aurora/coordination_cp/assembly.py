@@ -11,7 +11,7 @@ from hermes_constants import get_default_hermes_root
 
 from .._base import Context
 from .bindings import CPBindings
-from .relational_bindings import RelationalBindings
+from .._bindings import AuroraBindings
 from .coordination import CPCoordination
 from .domain_transaction import DomainTransaction
 from .hosted_attachment_bytes import HostedAttachmentTransaction
@@ -95,7 +95,7 @@ class PhysicalRepositories:
                 gateway=self._gateway,
                 remote_ctx=remote_ctx,
             ),
-            'bindings': (RelationalBindings if relational_receipts else CPBindings)(
+            'bindings': (AuroraBindings if relational_receipts and remote_ctx is not None else CPBindings)(
                 self._graph,
                 ctx,
                 session_ctx=remote_ctx,

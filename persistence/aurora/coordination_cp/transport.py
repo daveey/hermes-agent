@@ -23,6 +23,12 @@ def _fenced_admission_write(method: str, path: str) -> bool:
 
 
 def _receipt_route(method: str, path: str) -> bool:
+    for kind in ('bindings', 'subagents', 'session-configs'):
+        prefix = '/v1/state/' + kind
+        if path == prefix:
+            return method == 'GET'
+        if path.startswith(prefix + '/') and len(path[len(prefix)+1:].split('/')) == 1:
+            return method in ('GET', 'PUT', 'DELETE')
     prefix = '/v1/state/session-receipts'
     if path == prefix:
         return method == 'GET'
@@ -59,7 +65,7 @@ class PhysicalTransport:
             if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, body=body, query=query, **kwargs)
         elif _receipt_route(method, path):
-            fields = query if method == 'GET' else body
+            fields = query if method == 'GET' or method == 'DELETE' and body is None else body
             if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, body=body, query=query, **kwargs)
         elif path == '/v1/usage/totals' and method == 'GET' and isinstance(query, dict):

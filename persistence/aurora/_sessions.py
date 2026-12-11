@@ -217,7 +217,7 @@ class AuroraSessions(UnsupportedRepository):
         return row, tuple(SessionId(str(i)) for i in (lineage or [row["id"]]))
 
     def _owner_query(self) -> dict[str, str]:
-        owner = self._creation_context.coordination_owner or self._ctx.rollback_owner
+        owner = self._creation_context.coordination_owner or self._ctx.runtime_scope
         if owner is None:
             return {}
         return {"install_id": owner.install_id, "profile_home": owner.profile_home}

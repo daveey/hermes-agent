@@ -18,8 +18,8 @@ from persistence.core.admin import AdminUnsupported
 
 
 @pytest.mark.parametrize("flag", ["HERMES_AURORA_PRIMARY", "HERMES_AURORA_SESSIONS"])
-def test_either_flag_selects_remote_without_local_state(physical_control_plane, monkeypatch, no_sqlite, flag):
-    cp = physical_control_plane
+def test_either_flag_selects_remote_without_local_state(control_plane, monkeypatch, no_sqlite, flag):
+    cp = control_plane
     monkeypatch.delenv("HERMES_AURORA_PRIMARY", raising=False)
     monkeypatch.delenv("HERMES_AURORA_SESSIONS", raising=False)
     monkeypatch.setenv(flag, "1")
@@ -223,8 +223,8 @@ def test_foreign_session_writes_refuse_without_mutation(store, control_plane):
 
 
 @pytest.mark.parametrize("operation", ["create", "append", "title", "model", "archive", "pin", "hide", "read"])
-def test_reader_refuses_writes_without_http(physical_control_plane, operation, no_sqlite):
-    cp = physical_control_plane
+def test_reader_refuses_writes_without_http(control_plane, operation, no_sqlite):
+    cp = control_plane
     with assembly.open_persistence_reader(cp.home) as reader:
         operations = {
             "create": lambda: reader.sessions.create(NewSession(session_id="new", source="cli")),
@@ -243,11 +243,10 @@ def test_reader_refuses_writes_without_http(physical_control_plane, operation, n
     assert not list(cp.home.glob('*.db'))
 
 
-def test_reader_reads_and_unsupported_capabilities_never_fall_back(physical_control_plane, no_sqlite):
-    cp = physical_control_plane
-    from tests.persistence.aurora.test_session_records_physical import row
-    owner = ('a' * 32, str(cp.home))
-    cp.physical.rows[(owner, 's')] = row('s', profile_name='default')
+def test_reader_reads_and_unsupported_capabilities_never_fall_back(control_plane, no_sqlite):
+    cp = control_plane
+    with assembly.open_persistence(assembly.profile_scope(home=cp.home)) as store:
+        store.sessions.create(NewSession(session_id='s', source='cli'))
     with assembly.open_persistence_reader(cp.home) as reader:
         assert reader.sessions.get("s").session_id == "s"
         before = len(cp.calls)
@@ -326,8 +325,8 @@ def test_message_reactions_wire_contract(store, control_plane):
     assert (unseen[0].row_id, unseen[0].role, unseen[0].emoji, unseen[0].text) == (42, "assistant", "👍", "hello")
 
 
-def test_message_reactions_refuse_on_read_only_handle(physical_control_plane, no_sqlite):
-    cp = physical_control_plane
+def test_message_reactions_refuse_on_read_only_handle(control_plane, no_sqlite):
+    cp = control_plane
     with assembly.open_persistence_reader(cp.home) as reader:
         before = len(cp.calls)
         with pytest.raises(PermanentStoreError, match="read-only"):

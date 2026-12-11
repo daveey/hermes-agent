@@ -299,7 +299,7 @@ class RelationalBindings(CPBindings):
             if sctx.coordination_owner is not None:
                 body['physical_owner'] = {**sctx.coordination_owner.wire(), 'epoch': epoch}
             else:
-                body.update(sctx.rollback_owner_fields())
+                body.update(sctx.runtime_fields())
             out = sctx.transport.request('PATCH', f'/v1/sessions/{quote(target_id)}/lifecycle-state',
                                          body=body, entity_id=str(target_id))
             if not isinstance(out, dict) or out.keys() != {'updated', 'session'} or type(out['updated']) is not bool:

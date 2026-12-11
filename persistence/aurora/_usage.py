@@ -46,7 +46,7 @@ class AuroraUsage(UnsupportedRepository):
 
     def __init__(self, ctx: Context, *, owner: Optional[Owner] = None) -> None:
         super().__init__(ctx)
-        self._owner = owner if owner is not None else ctx.rollback_owner
+        self._owner = owner if owner is not None else ctx.runtime_scope
 
     def _owner_fields(self) -> dict[str, str]:
         if self._ctx.coordination_owner is not None or self._owner is None:
@@ -400,7 +400,7 @@ class AuroraUsageAnalytics(UnsupportedRepository):
                     "include_subagents": "true",
                     "limit": _PAGE,
                     "offset": offset,
-                    **ctx.rollback_owner_fields(),
+                    **ctx.runtime_fields(),
                 },
             )
             batch = [r for r in ((page or {}).get("sessions") or ()) if isinstance(r, dict) and "id" in r]

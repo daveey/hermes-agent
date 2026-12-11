@@ -24,7 +24,7 @@ from tests._fixtures.persistence_sqlite.conversation._store.retirement import _m
 from persistence.gateway.route_fences import ROUTE_FENCE_PREFIX, route_fence_key
 from tests._fixtures.persistence_sqlite.gateway._routes import _reclaim_expired
 from persistence.aurora._codec import session_record
-from persistence.aurora.coordination_cp import routing_shadows
+from tests.persistence.aurora.legacy import routing_shadows
 from tests.persistence.aurora.legacy._local import LocalCoordination, ensure_routing_table, ensure_state_meta_table, table_exists
 
 __all__ = ["AuroraRouting", "ensure_routing_peers_table"]

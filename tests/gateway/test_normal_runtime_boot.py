@@ -266,9 +266,9 @@ def test_unconfigured_production_entrypoint_fails_closed(tmp_path, model_peer, g
             log.seek(0)
             output = log.read()
             assert process.returncode != 0, (observed, output)
-            # Unconfigured policy defaults OFF: startup must then refuse the
-            # unavailable remote sessions authority, not fail on an import.
-            assert 'Physical-owner policy unavailable; keeping cutover OFF' in output, output
+            # Startup refuses the unavailable relational sessions authority,
+            # without consulting the retired physical-owner policy.
+            assert 'Physical-owner policy unavailable' not in output, output
             assert 'StoreUnavailable: GET /v1/sessions failed:' in output, output
             assert not model_peer.requests, model_peer.requests
             with pytest.raises(OSError):

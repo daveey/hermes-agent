@@ -35,16 +35,16 @@ def test_explicit_physical_handle_preserves_default_rollback(install, monkeypatc
         selected = backend.open_physical(scope)
         assert default._owner is None
         assert default.sessions._ctx.coordination_owner is None
-        assert selected._owner is not None
+        assert selected._owner is None
         assert selected.scope == default.scope and selected.read_only is readonly
-        assert not selected.serves_same_store(default)
-        assert not default.serves_same_store(selected)
+        assert selected.serves_same_store(default)
+        assert default.serves_same_store(selected)
         assert selected.serves_same_store(backend.open_physical(scope))
         assert selected.runtime.current_epoch() == 605
-        assert [path for _, path, _ in wire.calls] == ['/v1/coordination/runtime/latest/conditional/read']
+        assert [path for _, path, _ in wire.calls] == ['/v1/runtime/epochs/latest']
         for name in ('sessions', 'runtime', 'admissions', 'messages'):
             assert getattr(selected, name)._ctx.coordination_owner == selected._owner
-        assert selected.bindings._ctx.coordination_owner == selected._owner
+        assert selected.runtime._ctx.runtime_scope.profile_home == str(install)
         assert backend.open(scope)._owner is None
         assert not list(install.rglob('*.db'))
     finally:
@@ -81,7 +81,7 @@ def test_selected_recovery_uses_original_owner_and_literal_ids(install, monkeypa
         assert wire.calls == [('POST', '/v1/runtime/recover', dict(
             query={},
             body=dict(epoch=605, profile_name='label-1717', session_ids=[' literal ', 'é'],
-                      physical_owner=dict(install_id='a'*32, profile_home=str(install)))))]
+                      install_id='a'*32, profile_home=str(install))))]
     finally:
         backend.close()
 
@@ -133,7 +133,7 @@ def test_selected_recovery_refusal_or_lost_ack_is_not_retried(install, error):
         backend.close()
 
 
-@pytest.mark.parametrize('physical,readonly', [(False, False), (True, True)])
+@pytest.mark.parametrize('physical,readonly', [(False, True), (True, True)])
 def test_selected_recovery_never_uses_rollback_or_readonly(install, monkeypatch, physical, readonly):
     monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
     backend, store, wire = selected(install, [], readonly=readonly, physical=physical)
@@ -162,7 +162,7 @@ def test_public_handles_share_lifetime_not_authority(install, monkeypatch, physi
     physical, rollback = handles if physical_first else list(reversed(handles))
     try:
         assert physical.runtime.current_epoch() == 605
-        assert not physical.serves_same_store(rollback)
+        assert physical.serves_same_store(rollback)
         physical.close()
         assert not backend._closed
         assert rollback.runtime.current_epoch() == 1717
@@ -172,7 +172,7 @@ def test_public_handles_share_lifetime_not_authority(install, monkeypatch, physi
             physical.runtime.current_epoch()
         assert builds == ['aurora']
         assert [call[1] for call in wire.calls] == [
-            '/v1/coordination/runtime/latest/conditional/read', '/v1/runtime/epochs/latest']
+            '/v1/runtime/epochs/latest', '/v1/runtime/epochs/latest']
     finally:
         for handle in handles:
             handle.close()

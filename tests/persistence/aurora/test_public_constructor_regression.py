@@ -74,38 +74,23 @@ def test_legacy_adapter_backend_keeps_supported_label_only_verbs(tmp_path, repos
 
 
 @pytest.mark.parametrize('repository,method,args,kwargs,expected', CASES, ids=[case[1] for case in CASES])
-def test_owned_failure_never_switches_to_label_api(tmp_path, monkeypatch, repository, method, args, kwargs, expected, physical_owner_enabled):
-    from persistence.aurora.coordination_cp import compression_counters, queue_retire, session_reopen
-
-    if repository == 'lineage':
-        module = compression_counters
-        operation = 'read' if method.startswith('compression_') else 'change'
-    else:
-        module = session_reopen if method == 'reopen_if_explicitly_closed' else queue_retire
-        operation = 'reopen' if method == 'reopen_if_explicitly_closed' else 'retire'
-    original = getattr(module, operation)
-    selected = []
-
-    def observe(*call_args, **call_kwargs):
-        selected.append((call_args, call_kwargs))
-        return original(*call_args, **call_kwargs)
-
-    monkeypatch.setattr(module, operation, observe)
+def test_typed_failure_never_falls_back_to_cells(tmp_path, repository, method, args, kwargs, expected):
     (tmp_path / 'install_id').write_text('a' * 32 + '\n')
-    error = StoreUnavailable('owned CP unavailable')
+    error = StoreUnavailable('typed CP unavailable')
     transport = SessionTransport(error=error)
     backend = AuroraBackend(transport=transport)
     try:
         store = backend.open(ProfileScope(tmp_path, 'default'))
         repo = getattr(store, repository)
-
-        with pytest.raises(StoreUnavailable) as caught:
-            getattr(repo, method)(SessionId('existing'), *args, **kwargs)
-        assert caught.value is error
-        assert len(selected) == 1
-        assert selected[0][0][0] is repo._ctx
-        assert len(transport.requests) == 1
-        assert transport.requests[0][1].startswith('/v1/coordination/')
+        if method == 'retire_undrained_queue_rows':
+            assert repo.retire_undrained_queue_rows(SessionId('existing')) == 0
+            assert transport.requests == []
+        else:
+            with pytest.raises(StoreUnavailable) as caught:
+                getattr(repo, method)(SessionId('existing'), *args, **kwargs)
+            assert caught.value is error
+            assert len(transport.requests) == 1
+            assert transport.requests[0][1].startswith('/v1/sessions/')
     finally:
         backend.close()
 

@@ -9,11 +9,11 @@ import socket
 import subprocess
 import sys
 import threading
+from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from tests.persistence.aurora.conditional_peer import missing_conditional
 
 from hermes_cli._launchers import runtime_command
 
@@ -68,17 +68,23 @@ def test_installed_style_physical_epoch_and_dead_cp(tmp_path, named):
         def log_message(self, *args):
             pass
 
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            body = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+            self.path = parsed.path
+            self.reply(body)
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-            if missing_conditional(self, body, self.server):
-                return
+            self.reply(body)
+
+        def reply(self, body):
             calls.append((self.path, body))
             assert body['install_id'] == 'c' * 32
             assert body['profile_home'] == str(home)
-            if self.path == '/v1/coordination/runtime/epochs':
-                assert body['expected_revision'] == state['revision']
+            if self.path == '/v1/runtime/epochs':
                 state.update(epoch=1, revision=1, instance_id=body['instance_id'])
-            elif self.path != '/v1/coordination/runtime/latest':
+            elif self.path != '/v1/runtime/epochs/latest':
                 self.send_error(403, 'remote_epoch_forbidden')
                 return
             payload = json.dumps(state).encode()
@@ -96,8 +102,7 @@ def test_installed_style_physical_epoch_and_dead_cp(tmp_path, named):
         assert result.returncode == 0, result.stdout + result.stderr
         assert 'physical-epoch-ok' in result.stdout
         assert [path for path, _ in calls] == [
-            '/v1/coordination/runtime/latest', '/v1/coordination/runtime/epochs',
-            '/v1/coordination/runtime/latest',
+            '/v1/runtime/epochs', '/v1/runtime/epochs/latest',
         ]
     finally:
         server.shutdown()

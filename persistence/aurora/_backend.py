@@ -30,7 +30,8 @@ from ._remote_registry import REMOTE_SERVED
 from ._sessions import AuroraSessions
 from ._transport import AuroraTransport
 from ._usage import AuroraUsage
-from .home_cutover import physical_owner_enabled
+from ._coordination import AuroraCoordination
+from ._routing import AuroraRouting
 from .coordination_cp.transaction import Owner
 
 __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"]
@@ -165,72 +166,55 @@ class AuroraStore:
     capabilities = CAPABILITIES
 
     def __init__(self, backend: AuroraBackend, scope: ProfileScope, *, read_only: bool,
-                 force_physical: bool = False) -> None:
+                 ) -> None:
         self._backend = backend
         self.scope = scope
         self.read_only = read_only
         self.executor = backend.executor
         self.aio = AwaitableStore(self)
-        self._physical_readers = force_physical or backend.physical_owner_enabled(scope)
-        if not self._physical_readers:
-            self._owner: Owner | None = None
-            primary = _aurora_primary(scope)
-            runtime_scope = backend.runtime_scope(scope)
-            ctx = Context(
-                backend.transport,
-                scope,
-                read_only,
-                turn_leases=backend.turn_leases(scope),
-                coordination_owner=None,
-                runtime_scope=runtime_scope,
-                rollback_owner=runtime_scope if primary else None,
-            )
-            self.health = AuroraStorageHealth(scope, backend.transport, context=None)
-            for name, protocol in typing.get_type_hints(PersistenceStore).items():
-                if name in _FACTS:
-                    continue
-                if name in _SERVED:
-                    repository = _SERVED[name](ctx)
-                else:
-                    repository = _unsupported(name, protocol, ctx)
-                setattr(self, name, repository)
-            if primary:
-                # Control-state repositories retain their existing authority;
-                # conversation and runtime repositories use only typed routes.
-                physical = backend.physical(scope)
-                _, repositories = physical.bind(scope, relational_receipts=True, remote_ctx=ctx)
-                self.usage = AuroraUsage(ctx, owner=runtime_scope)
-                for name in (
-                    'bindings',
-                    'coordination',
-                    'worker_executions',
-                    'routing',
-                    'profile_identity',
-                    'hosted_rooms',
-                    'hosted_room_peers',
-                    'hosted_room_replicas',
-                    'hosted_room_driver',
-                    'hosted_room_policy',
-                    'hosted_room_attachments',
-                ):
-                    setattr(self, name, repositories[name])
-            return
-
-        physical = backend.physical(scope)
-        self._owner = physical.owner
-        ctx, repositories = physical.bind(scope, relational_receipts=bool(_aurora_primary(scope)))
-        self.health = AuroraStorageHealth(scope, backend.transport, context=ctx)
-
+        self._physical_readers = False
+        self._owner: Owner | None = None
+        primary = _aurora_primary(scope)
+        runtime_scope = backend.runtime_scope(scope)
+        ctx = Context(
+            backend.transport,
+            scope,
+            read_only,
+            turn_leases=backend.turn_leases(scope),
+            coordination_owner=None,
+            runtime_scope=runtime_scope,
+            relational_receipts=bool(primary),
+        )
+        self.health = AuroraStorageHealth(scope, backend.transport, context=None)
         for name, protocol in typing.get_type_hints(PersistenceStore).items():
             if name in _FACTS:
                 continue
-            if name in repositories:
-                repository = repositories[name]
-            elif name in _SERVED and name not in {"usage", "usage_analytics", "search"}:
+            if name in _SERVED:
                 repository = _SERVED[name](ctx)
             else:
                 repository = _unsupported(name, protocol, ctx)
             setattr(self, name, repository)
+        if primary:
+            # Control state uses typed rows; ancillary repositories retain their API.
+            physical = backend.physical(scope)
+            _, repositories = physical.bind(scope, relational_receipts=True, remote_ctx=ctx)
+            self.usage = AuroraUsage(ctx, owner=runtime_scope)
+            repositories["coordination"] = AuroraCoordination(ctx, repositories["coordination"])
+            repositories["routing"] = AuroraRouting(ctx, repositories["routing"])
+            for name in (
+                'bindings',
+                'coordination',
+                'worker_executions',
+                'routing',
+                'profile_identity',
+                'hosted_rooms',
+                'hosted_room_peers',
+                'hosted_room_replicas',
+                'hosted_room_driver',
+                'hosted_room_policy',
+                'hosted_room_attachments',
+            ):
+                setattr(self, name, repositories[name])
 
     def ready(self) -> None:
         """Observe the physical owner without provisioning or allocating an epoch."""
@@ -277,18 +261,11 @@ class AuroraBackend:
         self._executor: Optional[ThreadPoolExecutor] = None
         self._closed = False
         self._physical: dict[str, PhysicalRepositories] = {}
-        self._cutover: dict[str, bool] = {}
         self._turn_leases: dict[str, PendingTurnLeases] = {}
 
     def physical_owner_enabled(self, scope: ProfileScope) -> bool:
-        """Pin selection for this backend lifetime; CP edits apply to a new backend."""
-        key = str(scope.profile_dir.resolve())
-        with self._lock:
-            if self._closed:
-                raise StoreUnavailable("aurora backend is closed")
-            if key not in self._cutover:
-                self._cutover[key] = physical_owner_enabled(self.transport, scope)
-            return self._cutover[key]
+        """Cell-backed readers are retired for every home."""
+        return False
 
     def turn_leases(self, scope: ProfileScope) -> PendingTurnLeases:
         """Per-profile tracker for pre-creation turn leases awaiting Control Plane sync."""
@@ -330,9 +307,7 @@ class AuroraBackend:
         without an install identity retain the legacy disposable-store contract;
         an existing but invalid/unreadable identity must never downgrade or mint.
         """
-        if not self.physical_owner_enabled(scope):
-            return None
-        return self.runtime_scope(scope)
+        return None
 
     def runtime_scope(self, scope: ProfileScope) -> Owner | None:
         """Read an existing install identity without selecting cell-backed readers."""
@@ -361,7 +336,9 @@ class AuroraBackend:
         """
         if self._closed:
             raise StoreUnavailable("aurora backend is closed")
-        return AuroraStore(self, scope, read_only=self._read_only, force_physical=True)
+        if self.runtime_scope(scope) is None:
+            raise StoreUnavailable('Aurora requires an existing install identity')
+        return AuroraStore(self, scope, read_only=self._read_only)
 
     def open_store_admin(self, target: ProfileScope | Path, *, read_only: bool = True) -> AdminUnsupported:
         return AdminUnsupported(PHYSICAL_ADMIN, "aurora")

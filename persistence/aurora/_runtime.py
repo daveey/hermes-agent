@@ -309,7 +309,7 @@ class _SessionRuntime(UnsupportedRepository):
         sctx: Context = self._session_ctx
         sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_deferred_pick": encoded}, **sctx.rollback_owner_fields()},
+            body={"metadata": {"_deferred_pick": encoded}, **sctx.runtime_fields()},
             entity="session", entity_id=session_id,
         )
         receipt: dict[str, Any] = {
@@ -335,7 +335,7 @@ class _SessionRuntime(UnsupportedRepository):
         sctx: Context = self._session_ctx
         sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_deferred_pick": None}, **sctx.rollback_owner_fields()},
+            body={"metadata": {"_deferred_pick": None}, **sctx.runtime_fields()},
             entity="session", entity_id=session_id,
         )
 
@@ -348,7 +348,7 @@ class _SessionRuntime(UnsupportedRepository):
         sctx: Context = self._session_ctx
         sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_deferred_pick": canonical_json(updated)}, **sctx.rollback_owner_fields()},
+            body={"metadata": {"_deferred_pick": canonical_json(updated)}, **sctx.runtime_fields()},
             entity="session", entity_id=session_id,
         )
 
@@ -363,7 +363,7 @@ class _SessionRuntime(UnsupportedRepository):
             sctx: Context = self._session_ctx
             sctx.transport.request(
                 "PATCH", f"/v1/sessions/{quote(session_id)}",
-                body={"metadata": {"_deferred_pick": encoded}, **sctx.rollback_owner_fields()},
+                body={"metadata": {"_deferred_pick": encoded}, **sctx.runtime_fields()},
                 entity="session", entity_id=session_id,
             )
         return encoded
@@ -470,7 +470,7 @@ class _SessionRuntime(UnsupportedRepository):
         sctx.transport.request(
             "PATCH",
             f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_frozen_policy": dict(new)}, **sctx.rollback_owner_fields()},
+            body={"metadata": {"_frozen_policy": dict(new)}, **sctx.runtime_fields()},
             entity="session",
             entity_id=session_id,
         )
@@ -493,7 +493,7 @@ class _SessionRuntime(UnsupportedRepository):
         sctx: Context = self._session_ctx
         sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_viewer_close": record}, **sctx.rollback_owner_fields()},
+            body={"metadata": {"_viewer_close": record}, **sctx.runtime_fields()},
             entity="session", entity_id=session_id,
         )
 
@@ -506,7 +506,7 @@ class _SessionRuntime(UnsupportedRepository):
         sctx: Context = self._session_ctx
         sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_viewer_close": None}, **sctx.rollback_owner_fields()},
+            body={"metadata": {"_viewer_close": None}, **sctx.runtime_fields()},
             entity="session", entity_id=session_id,
         )
         return True
@@ -555,7 +555,7 @@ class _SessionRuntime(UnsupportedRepository):
             query={
                 "profile_name": sctx.profile, "archived": "include", "include_hidden": "true",
                 "include_children": "true", "include_subagents": "true", "limit": 500,
-                **sctx.rollback_owner_fields(),
+                **sctx.runtime_fields(),
             },
         )
         closes: list[tuple[str, str]] = []
@@ -674,7 +674,7 @@ class _SessionRuntime(UnsupportedRepository):
                     "profile_name": sctx.profile, "parent_session_id": str(tid),
                     "archived": "include", "include_hidden": "true",
                     "include_children": "true", "include_subagents": "true", "limit": 500,
-                    **sctx.rollback_owner_fields(),
+                    **sctx.runtime_fields(),
                 },
             )
             for crow in (page or {}).get("sessions") or ():

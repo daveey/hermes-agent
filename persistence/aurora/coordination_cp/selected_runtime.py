@@ -6,7 +6,7 @@ from ...core.errors import PermanentStoreError
 
 def recover(ctx, *, epoch: int, session_ids: list[str]) -> int:
     ctx.require_writable()
-    if ctx.coordination_owner is None:
+    if ctx.coordination_owner is None and ctx.runtime_scope is None:
         raise PermanentStoreError('Selected recovery requires a physical owner')
     if type(epoch) is not int or not 0 < epoch < 2**63:
         raise PermanentStoreError('Invalid selected recovery epoch')

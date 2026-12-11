@@ -48,6 +48,8 @@ class StartupState:
             self.owners.setdefault(key, dict(epoch=None, revision=0, instance_id=None,
                 graph=empty_graph(), clocks={name: 0 for name in (*GRAPH_TABLES, 'hosted')}))
             return 200, {**body, 'ready': True}
+        if path.startswith(('/v1/runtime/', '/v1/state/')) or path == '/v1/sessions':
+            return self.typed_routes(method, path, body)
         identity = body.get('physical_owner', body)
         owner = (identity.get('install_id'), identity.get('profile_home'))
         state = self.owners.get(owner)
@@ -59,6 +61,31 @@ class StartupState:
         if graph_reply is not None:
             return graph_reply
         return self.runtime_routes(method, path, body, state)
+
+    def typed_routes(self, method, path, body):
+        if method == 'GET' and path == '/v1/sessions':
+            return 200, {'sessions': [], 'total': 0}
+        owner = (body.get('install_id'), body.get('profile_home'))
+        state = self.owners.get(owner)
+        if state is None:
+            return 409, {'detail': {'reason': 'ownership_conflict'}}
+        if method == 'POST' and path == '/v1/runtime/epochs':
+            state.update(epoch=(state['epoch'] or 0) + 1, instance_id=body['instance_id'])
+            return 200, {'epoch': state['epoch']}
+        if method == 'GET' and path == '/v1/runtime/epochs/latest':
+            return 200, {'epoch': state['epoch']}
+        if method == 'POST' and path == '/v1/runtime/recover':
+            assert body['epoch'] == state['epoch']
+            return 200, {'recovered': 0, 'recovered_workers': 0}
+        if method == 'GET' and path == '/v1/runtime/admissions':
+            return 200, {'admissions': [], 'has_more': False, 'next_after_seq': None}
+        if method == 'GET' and path == '/v1/sessions':
+            return 200, {'sessions': [], 'total': 0}
+        if method == 'GET' and path in ('/v1/state/bindings', '/v1/state/subagents',
+                                        '/v1/state/session-configs', '/v1/state/session-receipts'):
+            return 200, {'items': [], 'next_cursor': None}
+        self.unhandled.append((method, path, body))
+        return 404, {'detail': 'Unsupported typed startup route: ' + path}
 
     def graph_routes(self, method, path, body, state):
         if method == 'POST' and path == '/v1/coordination/worker-graph/pages':
@@ -163,6 +190,17 @@ def startup_cp(home: Path):
                 self.send_error(401)
                 return
             target = urlsplit(self.path)
+            if target.path.startswith(('/v1/runtime/', '/v1/state/')) or target.path == '/v1/sessions':
+                body = {key: values[0] for key, values in parse_qs(target.query).items()}
+                with state.lock:
+                    status, result = state.dispatch('GET', target.path, body)
+                data = json.dumps(result).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if (target.path != f'/v1/hosts/{quote(gethostname(), safe="")}/home-cutover-policy'
                     or parse_qs(target.query) != {'profile_home': [str(home.resolve())]}):
                 self.send_error(404)
@@ -194,7 +232,7 @@ def startup_cp(home: Path):
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     state.env = dict(HERMES_CONTROL_PLANE_URL=f'http://127.0.0.1:{server.server_port}',
-                     HERMES_CONTROL_PLANE_TOKEN='packaged-startup-test')
+                     HERMES_CONTROL_PLANE_TOKEN='packaged-startup-test', HERMES_AURORA_PRIMARY='1')
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     home.mkdir(parents=True, exist_ok=True)

@@ -354,28 +354,10 @@ class CPBindings(BindingSessions):
             or any(r['parent_session_id'] == session_id for r in s.authority['targets']), write=False)
 
     def retained_origin(self, session_id: SessionId, *, epoch: int, source=None):
-        """Positively select a reconciled closure; never reinterpret an original-read failure.
-
-        Selection is not authorization: the *** complete cut revalidates the
-        marker, raw bytes, owner, epoch and idle/queued runtime facts afterwards.
-        """
-        from .origin_reconciliation import PREFIX
-        from .origin_restore import read
-
-        selected = self._transaction.run(lambda state: raw_has(state, PREFIX + session_id), write=False)
-        if not selected:
-            return None
-        if self._ctx is None:
-            raise AuthorityRefusal('storage_unavailable')
-        return read(self._ctx, session_id, epoch=epoch, source=source)
+        """Retained-origin reconciliation was retired with cell-backed custody."""
 
     def retained_origin_view(self, session_id: SessionId, *, epoch: int, source=None):
-        """Fresh identity-only read for an already mounted retained origin; never a cold fallback."""
-        from .origin_restore import read_view
-        self._transaction.ensure_open()
-        if self._ctx is None:
-            raise AuthorityRefusal('storage_unavailable')
-        return read_view(self._ctx, session_id, epoch=epoch, source=source)
+        raise AuthorityRefusal('storage_unavailable')
 
     def receipt(self, session_id: SessionId) -> SessionBinding:
         if self._ctx is not None:

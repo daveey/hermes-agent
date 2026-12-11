@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import socket
 from pathlib import Path
 
 import pytest
@@ -74,18 +73,17 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
     try:
         store = backend.open(scope)
         assert backend.coordination_owner(scope) == store._owner
-        assert (store._owner is not None) == physical_readers
+        assert store._owner is None
         assert store.runtime._ctx.coordination_owner == store._owner
         assert store.admissions._ctx.coordination_owner == store._owner
-        control_owner = store.coordination._ctx.coordination_owner
+        control_owner = store.runtime._ctx.runtime_scope
         assert control_owner is not None
         assert control_owner.install_id == 'a' * 32
         assert control_owner.profile_home == str(home.resolve())
-        if not physical_readers:
-            assert store.runtime._ctx.runtime_scope == control_owner
-            assert store.admissions._ctx.runtime_scope == control_owner
-        assert (store.sessions._ctx.coordination_owner is not None) == physical_readers
-        assert (store.messages._ctx.coordination_owner is not None) == physical_readers
+        assert store.runtime._ctx.runtime_scope == control_owner
+        assert store.admissions._ctx.runtime_scope == control_owner
+        assert store.sessions._ctx.coordination_owner is None
+        assert store.messages._ctx.coordination_owner is None
         if present:
             saved = store.bindings.receipt('logical')
             assert saved.session_id == 'logical'
@@ -94,8 +92,6 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
             with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
                 store.bindings.receipt('logical')
         assert transport.calls == [
-            ('GET', f'/v1/hosts/{socket.gethostname()}/home-cutover-policy',
-             {'profile_home': str(home.resolve())}),
             ('GET', '/v1/state/session-receipts/logical', {
             'install_id': 'a' * 32, 'profile_home': str(home.resolve()),
         })]
@@ -160,9 +156,8 @@ def test_primary_cp_refusal_never_retries_or_selects_local(tmp_path, monkeypatch
         with pytest.raises(AuthorityRefusal) as raised:
             store.bindings.receipt('logical')
         assert raised.value is failure
-        assert len(transport.calls) == 2
-        assert transport.calls[0][1].endswith('/home-cutover-policy')
-        assert transport.calls[1][1] == '/v1/state/session-receipts/logical'
+        assert len(transport.calls) == 1
+        assert transport.calls[0][1] == '/v1/state/session-receipts/logical'
         assert (tmp_path / 'state.db').stat().st_size == 0
     finally:
         backend.close()

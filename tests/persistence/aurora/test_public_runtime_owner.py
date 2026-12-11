@@ -36,19 +36,18 @@ def install(tmp_path, monkeypatch, physical_owner_enabled):
 def test_public_open_binds_physical_owner_and_never_emits_legacy_epochs(install, named):
     home = install / 'profiles' / 'work' if named else install
     home.mkdir(parents=True, exist_ok=True)
-    wire = Wire([latest(), {'epoch': 2, 'revision': 5, 'instance_id': 'new'}, latest(2, 5)])
+    wire = Wire([{'epoch': 2}, {'epoch': 2}])
     backend = AuroraBackend(transport=AuroraTransport(wire))
     try:
         store = backend.open(ProfileScope(home, 'same-label'))
-        assert store.runtime._ctx.coordination_owner == Owner('a' * 32, str(home))
+        assert store.runtime._ctx.runtime_scope == Owner('a' * 32, str(home))
         assert store.runtime.begin_epoch(instance_id='new') == 2
         assert store.runtime.current_epoch() == 2
         assert [path for _, path, _ in wire.calls] == [
-            '/v1/coordination/runtime/latest/conditional/read', '/v1/coordination/runtime/epochs',
-            '/v1/coordination/runtime/latest/conditional/read',
+            '/v1/runtime/epochs', '/v1/runtime/epochs/latest',
         ]
-        assert all(call[2]['body']['profile_home'] == str(home) for call in wire.calls)
-        assert all(call[2]['body']['install_id'] == 'a' * 32 for call in wire.calls)
+        assert all((call[2].get('body') or call[2].get('query'))['profile_home'] == str(home) for call in wire.calls)
+        assert all((call[2].get('body') or call[2].get('query'))['install_id'] == 'a' * 32 for call in wire.calls)
     finally:
         backend.close()
 
@@ -56,7 +55,7 @@ def test_public_open_binds_physical_owner_and_never_emits_legacy_epochs(install,
 def test_home_selection_assembled_without_sqlite(install, monkeypatch):
     import persistence.aurora._backend as backend_module
 
-    wire = Wire([latest(), {'epoch': 2, 'revision': 5, 'instance_id': 'new'}])
+    wire = Wire([{'epoch': 2}])
     monkeypatch.setattr(backend_module, 'AuroraTransport', lambda: AuroraTransport(wire))
     with assembly.open_persistence(ProfileScope(install, 'default')) as store:
         assert store.runtime.begin_epoch(instance_id='new') == 2
@@ -75,7 +74,7 @@ def test_canonical_scope_not_launch_home_selects_identity(install, tmp_path):
     backend = AuroraBackend(transport=AuroraTransport(Wire([])))
     try:
         store = backend.open(ProfileScope(alias, 'default'))
-        assert store.runtime._ctx.coordination_owner == Owner('b' * 32, str(other))
+        assert store.runtime._ctx.runtime_scope == Owner('b' * 32, str(other))
     finally:
         backend.close()
 
@@ -113,7 +112,7 @@ def test_owned_cp_failure_never_downgrades(install):
         store = backend.open(ProfileScope(install, 'default'))
         with pytest.raises(StoreUnavailable):
             store.runtime.begin_epoch(instance_id='new')
-        assert [path for _, path, _ in wire.calls] == ['/v1/coordination/runtime/latest/conditional/read']
+        assert [path for _, path, _ in wire.calls] == ['/v1/runtime/epochs']
         assert not list(install.rglob('*.db'))
     finally:
         backend.close()
@@ -155,19 +154,19 @@ def test_public_owned_reader_observes_but_never_allocates(install):
         assert store.runtime.current_epoch() == 1
         with pytest.raises(PermanentStoreError, match='read-only'):
             store.runtime.begin_epoch(instance_id='forbidden')
-        assert [path for _, path, _ in wire.calls] == ['/v1/coordination/runtime/latest/conditional/read']
+        assert [path for _, path, _ in wire.calls] == ['/v1/runtime/epochs/latest']
     finally:
         backend.close()
 
 
-def test_disposable_home_requires_explicit_existing_physical_identity(tmp_path, physical_owner_enabled):
-    wire = Wire([])
+def test_disposable_home_uses_typed_routes_without_minting_identity(tmp_path):
+    wire = Wire([{'epoch': 1}])
     backend = AuroraBackend(transport=AuroraTransport(wire))
     try:
-        with pytest.raises(StoreUnavailable):
-            backend.open(ProfileScope(tmp_path, 'default'))
-        assert wire.calls == []
+        store = backend.open(ProfileScope(tmp_path, 'default'))
+        assert store.runtime._ctx.runtime_scope is None
+        assert store.runtime.current_epoch() == 1
+        assert wire.calls[0][1] == '/v1/runtime/epochs/latest'
         assert not (tmp_path / 'install_id').exists()
-        assert not list(tmp_path.rglob('*.db'))
     finally:
         backend.close()

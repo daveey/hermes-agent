@@ -110,7 +110,7 @@ def test_page_schema_and_cursor_never_authorize_incomplete_inventory(setup, repl
 
 
 @pytest.mark.parametrize('method,path', [
-    ('POST', PREFIX + '/logical'), ('PUT', PREFIX), ('GET', '/v1/state/session-configs'),
+    ('POST', PREFIX + '/logical'), ('PUT', PREFIX), ('POST', '/v1/state/session-configs'),
     ('GET', PREFIX + '/logical/extra'), ('GET', PREFIX + '/'),
 ])
 def test_allowlist_does_not_open_other_state_routes(setup, method, path):

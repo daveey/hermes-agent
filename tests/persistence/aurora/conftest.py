@@ -204,6 +204,9 @@ def control_plane(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_AURORA_SESSIONS", raising=False)
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     state.home = tmp_path / "remote-only-profile"
+    state.home.mkdir()
+    (state.home / 'install_id').write_text('a' * 32)
+    (state.home / 'config.yaml').write_text('persistence:\n  provider: aurora\n')
     state.scope = ProfileScope(profile_dir=state.home, name="work")
     try:
         yield state

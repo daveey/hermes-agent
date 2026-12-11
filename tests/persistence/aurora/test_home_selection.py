@@ -26,8 +26,8 @@ def clear_flags(monkeypatch):
         monkeypatch.delenv(flag, raising=False)
 
 
-def test_home_config_selects_remote_without_switching_sibling(physical_control_plane, monkeypatch, no_sqlite):
-    cp = physical_control_plane
+def test_home_config_selects_remote_without_switching_sibling(control_plane, monkeypatch, no_sqlite):
+    cp = control_plane
     clear_flags(monkeypatch)
     scope = configured_home(cp)
     sibling = cp.home.parent / "sibling"
@@ -51,25 +51,25 @@ def test_home_config_selects_remote_without_switching_sibling(physical_control_p
     assert not (sibling / "state.db").exists()
 
 
-def test_home_selected_cp_failure_never_opens_local_state(physical_control_plane, monkeypatch, no_sqlite):
-    cp = physical_control_plane
+def test_home_selected_cp_failure_never_opens_local_state(control_plane, monkeypatch, no_sqlite):
+    cp = control_plane
     clear_flags(monkeypatch)
     scope = configured_home(cp)
     cp.errors[("GET", "/v1/sessions")] = (503, {"detail": "unavailable"})
     assert assembly.storage_health(scope).probe().status == "degraded"
-    cp.errors[("POST", "/v1/coordination/runtime/latest")] = (503, {"detail": "unavailable"})
+    cp.errors[("GET", "/v1/runtime/epochs/latest")] = (503, {"detail": "unavailable"})
     with pytest.raises(TransientStoreError):
         assembly.open_persistence(scope, eager=True)
     cp.errors.clear()
     with assembly.open_persistence(scope) as store:
-        cp.errors[("POST", "/v1/coordination/runtime/sessions/original-cells/records/hydrated/read")] = (503, {"detail": "unavailable"})
+        cp.errors[("GET", "/v1/sessions/missing")] = (503, {"detail": "unavailable"})
         with pytest.raises(TransientStoreError):
             store.sessions.get("missing")
     assert not (cp.home / "state.db").exists()
 
 
-def test_explicit_copied_file_stays_local_under_home_selection(physical_control_plane, monkeypatch):
-    cp = physical_control_plane
+def test_explicit_copied_file_stays_local_under_home_selection(control_plane, monkeypatch):
+    cp = control_plane
     clear_flags(monkeypatch)
     configured_home(cp)
     # Prepare only a disposable fixture. Explicit file doors are not a runtime fallback.
@@ -88,8 +88,8 @@ def test_explicit_copied_file_stays_local_under_home_selection(physical_control_
         assert conn.execute("SELECT count(*) FROM sessions").fetchone()[0] == 0
 
 
-def test_existing_env_contract_still_wins_over_home_config(physical_control_plane, monkeypatch, no_sqlite):
-    cp = physical_control_plane
+def test_existing_env_contract_still_wins_over_home_config(control_plane, monkeypatch, no_sqlite):
+    cp = control_plane
     configured_home(cp)
     (cp.home / "config.yaml").write_text("persistence:\n  provider: sqlite\n", encoding="utf-8")
     clear_flags(monkeypatch)
@@ -99,11 +99,11 @@ def test_existing_env_contract_still_wins_over_home_config(physical_control_plan
     assert assembly.store_location(cp.scope) is None
 
 
-def test_current_home_uses_persisted_owner_not_runtime_snapshot(physical_control_plane, monkeypatch, no_sqlite):
+def test_current_home_uses_persisted_owner_not_runtime_snapshot(control_plane, monkeypatch, no_sqlite):
     import hermes_cli.config
     import hermes_constants
 
-    cp = physical_control_plane
+    cp = control_plane
     clear_flags(monkeypatch)
     configured_home(cp)
     monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: cp.home)
@@ -125,8 +125,8 @@ def test_current_home_uses_persisted_owner_not_runtime_snapshot(physical_control
     assert not isolated.exists()
 
 
-def test_home_selected_unreachable_cp_refuses_without_sqlite(physical_control_plane, monkeypatch, no_sqlite):
-    cp = physical_control_plane
+def test_home_selected_unreachable_cp_refuses_without_sqlite(control_plane, monkeypatch, no_sqlite):
+    cp = control_plane
     clear_flags(monkeypatch)
     configured_home(cp)
     # Reserve the port without listening: a real refused connection, no foreign server race.
@@ -141,8 +141,8 @@ def test_home_selected_unreachable_cp_refuses_without_sqlite(physical_control_pl
 
 
 @pytest.mark.parametrize("text", ["[aurora]\n", "persistence: [aurora]\n"])
-def test_malformed_owner_config_refuses_instead_of_selecting_sqlite(physical_control_plane, monkeypatch, no_sqlite, text):
-    cp = physical_control_plane
+def test_malformed_owner_config_refuses_instead_of_selecting_sqlite(control_plane, monkeypatch, no_sqlite, text):
+    cp = control_plane
     clear_flags(monkeypatch)
     configured_home(cp)
     (cp.home / "config.yaml").write_text(text, encoding="utf-8")
@@ -153,10 +153,10 @@ def test_malformed_owner_config_refuses_instead_of_selecting_sqlite(physical_con
     assert not (cp.home / "state.db").exists()
 
 
-def test_unreadable_owner_config_refuses_instead_of_selecting_sqlite(physical_control_plane, monkeypatch, no_sqlite):
+def test_unreadable_owner_config_refuses_instead_of_selecting_sqlite(control_plane, monkeypatch, no_sqlite):
     import utils
 
-    cp = physical_control_plane
+    cp = control_plane
     clear_flags(monkeypatch)
     configured_home(cp)
 

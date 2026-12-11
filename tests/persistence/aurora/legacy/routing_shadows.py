@@ -3,8 +3,8 @@
 A byte-equal save may preserve a frozen row without attempting SQL DML on it.
 The original source guards remain authoritative for old and new identities.
 """
-from . import origin_source
-from .transaction import Owner
+from persistence.aurora.coordination_cp import origin_source
+from persistence.aurora.coordination_cp.transaction import Owner
 
 
 def verified(conn, home):

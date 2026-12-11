@@ -24,7 +24,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from tests.hermes_cli.live_gateway import REPO_ROOT, free_port, home_env, write_config
+from tests.hermes_cli.live_gateway import REPO_ROOT, fixture_module, free_port, home_env, write_config
 from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms("linux")  # a scratch POSIX account with a systemd user unit dir
@@ -94,14 +94,14 @@ def scratch(tmp_path, request):
         units.mkdir(parents=True)
         (units / "hermes-dashboard.service").write_text(_UNIT, encoding="utf-8")
     env = home_env(home, user)
-    # Exercise the retained physical-reader backend explicitly. Otherwise the
-    # default-OFF policy lookup retries an unavailable CP and appends warnings
-    # during the read-only snapshot, unrelated to migration writes.
-    env["HERMES_AURORA_PHYSICAL_OWNER"] = "1"
     env["XDG_CONFIG_HOME"] = str(user / ".config")
     port = free_port()
     log_path = tmp_path / "serve.log"
-    with log_path.open("w") as log:
+    # Serve the home policy over the real CP boundary. The retired environment
+    # flag no longer selects physical readers; an unavailable policy endpoint
+    # lets the running backend append warnings during the read-only snapshot.
+    with fixture_module().startup_cp(home) as cp, log_path.open("w") as log:
+        env.update(cp.env)
         old = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "serve", "--host", "127.0.0.1",
                                 "--port", str(port)], cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL,
                                stdout=log, stderr=subprocess.STDOUT)

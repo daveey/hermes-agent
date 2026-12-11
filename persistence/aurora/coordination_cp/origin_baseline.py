@@ -5,10 +5,11 @@ It never freezes, repairs, republishes or grants execution authority.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 
 from ...migrations.retained_coordination import RetainedCoordinationSource
-from . import origin_reconciliation, origin_source
+from . import origin_source
 
 
 # Note delivery may refresh display counters, not reset/resume/security state.
@@ -30,7 +31,8 @@ def authenticate(frozen, owner, sid, marker):
     if (not isinstance(frozen, origin_source.FrozenClosure) or frozen.owner != owner
             or frozen.session_id != sid or type(frozen.epoch) is not int
             or frozen.epoch != marker['source_epoch']
-            or origin_source._encode(marker) != origin_source._encode(json.loads(origin_reconciliation._marker(frozen)))):
+            or origin_source._encode(marker) != origin_source._encode(dict(version=1, representation='retained_auxiliary_closure_not_source_original',
+                sha256=hashlib.sha256(frozen.payload.encode()).hexdigest(), source_epoch=frozen.epoch, **frozen.owner.wire()))):
         origin_source.refuse()
 
 

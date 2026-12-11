@@ -68,8 +68,8 @@ class BindingSessions:
             payload = {k: v for k, v in body.items() if v is not None}
             response = put_session(sctx, session_id, payload)
             require_ack = True
-        elif sctx.rollback_owner is not None:
-            body.update(sctx.rollback_owner_fields())
+        elif sctx.runtime_scope is not None:
+            body.update(sctx.runtime_fields())
             payload = {k: v for k, v in body.items() if v is not None}
             response = put_session(sctx, session_id, payload, ensure=True)
             require_ack = True
@@ -103,7 +103,7 @@ class BindingSessions:
         if self._ctx.coordination_owner is not None and (type(epoch) is not int or not 1 <= epoch < 2**63):
             raise AuthorityRefusal('invalid_params', field='epoch')
         existed = self._check_aurora_session_ownership(session_id)
-        if existed and (sctx.coordination_owner is not None or sctx.rollback_owner is None):
+        if existed and (sctx.coordination_owner is not None or sctx.runtime_scope is None):
             return False
         try:
             started_at = datetime.fromisoformat(str(entry["created_at"])).timestamp()

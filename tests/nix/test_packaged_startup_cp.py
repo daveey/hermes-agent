@@ -62,7 +62,8 @@ def test_real_gateway_reaches_ready_without_sqlite_or_pytest_child(tmp_path):
                     return False
                 wait_until(ready, timeout=60, what='real Aurora-only gateway startup')
                 assert not cp.unhandled, cp.unhandled
-                assert any(path == '/v1/coordination/runtime/epochs' for _, path, _ in cp.calls)
+                assert any(path == '/v1/runtime/epochs' for _, path, _ in cp.calls)
+                assert not any('/authority/receipt' in path for _, path, _ in cp.calls)
                 assert not list(home.rglob('*.db'))
                 assert 'falling back to JSONL' not in log_path.read_text()
             finally:

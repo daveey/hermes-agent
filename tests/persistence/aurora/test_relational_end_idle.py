@@ -42,7 +42,7 @@ class Transport:
 def idle():
     transport = Transport()
     scope = ProfileScope(profile_dir=Path('/fixture'), name='work')
-    session_ctx = Context(transport, scope, False, runtime_scope=OWNER, rollback_owner=OWNER)
+    session_ctx = Context(transport, scope, False, runtime_scope=OWNER)
     ctx = Context(transport, scope, False, coordination_owner=OWNER)
     state = SimpleNamespace(workers={'executions': []})
     transaction = SimpleNamespace(_lock=threading.RLock(), client=SimpleNamespace(owner=OWNER), ensure_open=Mock())

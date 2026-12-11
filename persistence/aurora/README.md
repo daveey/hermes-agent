@@ -19,30 +19,18 @@ complete deletion** (historical `original_*_cells` bytes archived immutably to
 Never backfill `original_compression_cells`, never re-enable `HERMES_AURORA_PHYSICAL_OWNER=1`,
 and see `persistence/aurora/AGENTS.md` for the delete-only freeze rules.
 
-Required invariant: ordinary physical-owner assembly defaults OFF. With no explicit
-rollout override, Hermes reads `GET /v1/hosts/{host}/home-cutover-policy` with the
-canonical absolute `profile_home` query. Host names are the OS hostname, exact and
-case-sensitive (not gateway aliases). Different profiles and `.hermes` versus
-`.bb-hermes` remain distinct keys. Only a configured, strictly boolean ON policy
-with a positive integer revision and matching host/home enables cutover. Missing
-policy/route, malformed replies and CP errors stay OFF; bootstrap readiness and
-`HERMES_AURORA_PRIMARY` alone do not enable it.
+Cell-backed reader selection is permanently disabled, including explicit legacy
+openers and former environment overrides. Backend construction does not request a
+home-cutover policy or inspect archived cells. Runtime ownership continues to use
+the exact `(install_id, profile_home)` identity.
 
-Selection is pinned per backend/home for its lifetime, so coordination-owner and
-store assembly cannot disagree if CP changes between calls. Restart/recreate the
-backend to apply policy edits. Existing explicit `HERMES_AURORA_PHYSICAL_OWNER`
-process overrides (then profile/root `aurora-cp.env`) are retained for staged
-rollout and emergency rollback: only `1/true/yes/on` enables; other nonempty values
-stay OFF. OFF selects the remote label adapter, never local SQLite. Explicit
-`open_physical` remains caller-selected and independent of ordinary selection.
-
-
-The canonical exact-key receipt reader is
-`/v1/coordination/runtime/bindings/receipt/read`; a missing or refused canonical
-receipt does not authorize a SQLite fallback or policy reconstruction from a
-session row. This selector alone does not reconcile pre-existing local receipts,
-qualify typed-legacy delivery, or authorize deployment. Those remain end-to-end
-acceptance requirements, not evidence supplied by the backend selection tests.
+Local creation receipts are read and published through
+`/v1/state/session-receipts`; frozen configuration strings live in
+`/v1/state/session-configs` with content integrity checks. API bindings use
+`/v1/state/bindings`. Subagent lifecycle writes use `/v1/state/subagents` with
+`create_only` or the entire observed metadata plus status as server predicates.
+Only a definitive conflict permits recomputation; unknown outcomes propagate.
+Legacy-origin publication and restore adapters have been removed.
 
 Existing CP repository reducers are assembled by coordination_cp/assembly.py.
 Graph writes preserve the allocated epoch instead of promoting authority from
