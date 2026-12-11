@@ -20,6 +20,26 @@ def test_claim_is_one_atomic_write_batch(remote_queue):
     assert queue.claim_next() is None
 
 
+def test_idle_claim_never_opens_a_writer(remote_queue):
+    _, requests = remote_queue
+    assert queue.claim_next() is None
+    assert [path for _, path, _ in requests] == ['/observe']
+
+
+def test_claim_preserves_instant_order_across_dst(remote_queue, monkeypatch):
+    from datetime import datetime
+
+    _, requests = remote_queue
+    monkeypatch.setattr(queue, '_hermes_now', lambda: datetime.fromisoformat('2026-11-01T01:50:00-04:00'))
+    queue.enqueue('z-earlier', {'id': 'first'}, 'first')
+    monkeypatch.setattr(queue, '_hermes_now', lambda: datetime.fromisoformat('2026-11-01T01:10:00-05:00'))
+    queue.enqueue('a-later', {'id': 'second'}, 'second')
+    requests.clear()
+    assert queue.claim_next()['execution_id'] == 'z-earlier'
+    assert queue.claim_next()['execution_id'] == 'a-later'
+    assert not any('/tx/' in path for _, path, _ in requests)
+
+
 def test_two_remote_claimers_never_own_the_same_send(remote_queue):
     _, requests = remote_queue
     for index in range(2):
