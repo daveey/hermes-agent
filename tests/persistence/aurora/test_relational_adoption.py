@@ -42,6 +42,23 @@ def setup(value=None):
     return value, cut, transport, transaction, RelationalBindings(transaction, ctx)
 
 
+def test_compression_prepass_without_receipt_refuses_before_adoption_read():
+    _, _, transport, _, bindings = setup()
+    transport.request.side_effect = [None]
+    with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+        bindings.relational_compression_due(ROOT, epoch=7)
+    assert transport.request.call_count == 1
+    assert transport.request.call_args.args == ('GET', PREFIX + '/' + ROOT)
+
+
+def test_compression_prepass_with_receipt_still_qualifies_atomic_cut():
+    value, cut, transport, _, bindings = setup()
+    transport.request.side_effect = [{'receipt': cut.raw}, value]
+    assert bindings.relational_compression_due(ROOT, epoch=7) == cut.binding
+    assert [call.args for call in transport.request.call_args_list] == [
+        ('GET', PREFIX + '/' + ROOT), ('POST', PREFIX + '/' + ROOT + '/adoption/read')]
+
+
 def test_selected_binding_uses_one_atomic_typed_command_and_exact_saved_bytes():
     value, cut, transport, transaction, bindings = setup()
     bindings.adopt_untracked_compression(epoch=7, session_id=ROOT, expected=cut.binding)

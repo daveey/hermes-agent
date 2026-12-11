@@ -242,6 +242,10 @@ class RelationalBindings(CPBindings):
         raise AuthorityRefusal('storage_unavailable')
 
     def relational_compression_due(self, session_id, *, epoch):
+        # A UI session need not have a local receipt. Refuse it on the read path
+        # before invoking the owner/epoch-fenced adoption endpoint (HTTP 409).
+        # The following atomic cut remains authoritative for actual adoption.
+        self.raw_receipt(session_id)
         cut = relational_adoption.observe(
             self._receipts(), session_id, epoch=epoch, typed_epoch=self._typed_epoch_enabled(),
         )
