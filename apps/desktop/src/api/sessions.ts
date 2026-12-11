@@ -29,6 +29,8 @@ import {
   sessionReadOwnerPin
 } from './client'
 
+import { auroraSessionRead } from './aurora-session-reads'
+
 const SESSION_LIST_REQUEST_TIMEOUT_MS = 60_000
 
 function sessionScoped(scope?: ProfileScope): { connectionId?: string; profile?: string } {
@@ -123,9 +125,9 @@ export async function listSessions(
   archived: 'exclude' | 'include' | 'only' = 'exclude',
   order: 'created' | 'recent' = 'recent'
 ): Promise<PaginatedSessions> {
-  const owner = captureListOwner()
+  const owner = getApiRequestConnection()
 
-  const result = await hermesApi<PaginatedSessions>({
+  const result = await auroraSessionRead<PaginatedSessions>({
     ...profileScoped(),
     path:
       `/api/sessions?limit=${limit}&offset=0&min_messages=${Math.max(0, minMessages)}` +
@@ -163,7 +165,7 @@ export async function listAllProfileSessions(
   filter: SessionSourceFilter = {},
   offset = 0
 ): Promise<PaginatedSessions> {
-  const owner = captureListOwner()
+  const owner = getApiRequestConnection()
   const sourceParam = filter.source ? `&source=${encodeURIComponent(filter.source)}` : ''
 
   const sourcesParam = filter.sources?.length
@@ -174,7 +176,7 @@ export async function listAllProfileSessions(
     ? `&exclude_sources=${encodeURIComponent(filter.excludeSources.join(','))}`
     : ''
 
-  const result = await hermesApi<PaginatedSessions>({
+  const result = await auroraSessionRead<PaginatedSessions>({
     ...listProfileScoped(profile),
     path:
       `/api/profiles/sessions?limit=${limit}&offset=${Math.max(0, offset)}&min_messages=${Math.max(0, minMessages)}` +
@@ -336,7 +338,12 @@ export function scanSessionPullRequests(
   })
 }
 
-export async function listSidebarSessions(req: SidebarSessionsRequest): Promise<SidebarSessionsResponse> {
+export async function listSidebarSessions(
+  req: SidebarSessionsRequest,
+  directAurora = false
+): Promise<SidebarSessionsResponse> {
+  if (directAurora) return listSidebarSessionsLegacy(req)
+
   const capabilityKey = getApiRequestConnection() ?? ''
 
   if (sidebarBatchEndpointMissing.has(capabilityKey)) {
@@ -535,7 +542,7 @@ export function getSession(id: string, profile?: ProfileScope): Promise<SessionI
   const scope = { ...sessionScoped(profile), ...sessionReadOwnerPin(id, profile) }
   const suffix = scope.profile ? `?profile=${encodeURIComponent(scope.profile)}` : ''
 
-  return hermesApi<SessionInfo>({
+  return auroraSessionRead<SessionInfo>({
     ...scope,
     path: `/api/sessions/${encodeURIComponent(id)}${suffix}`
   })
@@ -578,7 +585,7 @@ export function getSessionMessages(
 
   const suffix = query.size ? `?${query.toString()}` : ''
 
-  return hermesApi<SessionMessagesResponse>({
+  return auroraSessionRead<SessionMessagesResponse>({
     ...sessionScope,
     path: `/api/sessions/${encodeURIComponent(id)}/messages${suffix}`,
     ...(options.passive ? { passive: true } : {})

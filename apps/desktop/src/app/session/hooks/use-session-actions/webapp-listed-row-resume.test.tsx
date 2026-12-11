@@ -57,8 +57,8 @@ function stubGateway() {
           ? { profiles: [{ name: 'default' }, { name: 'work' }] }
           : path.endsWith('/api/profiles/sessions')
             ? { sessions: [workRow], total: 1 }
-            : path.endsWith('/api/sessions/work-chat')
-              ? workRow
+            : path.endsWith('/api/aurora/sessions/work-chat')
+              ? { session: { ...workRow, profile_name: 'work' } }
               : {}
 
       return new Response(JSON.stringify(body), { status: 200 })

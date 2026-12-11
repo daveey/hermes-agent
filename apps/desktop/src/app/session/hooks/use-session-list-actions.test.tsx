@@ -917,7 +917,7 @@ describe('refreshSessions batches slices into one request', () => {
         recentsProfile: 'work',
         recentsExclude: expect.arrayContaining(['cron']),
         messagingExclude: expect.arrayContaining(['cron'])
-      })
+      }), true
     )
   })
 
@@ -976,7 +976,7 @@ describe('refreshSessions batches slices into one request', () => {
       await workRefresh()
     })
 
-    expect(listSidebarSessions).toHaveBeenCalledWith(expect.objectContaining({ recentsProfile: 'work' }))
+    expect(listSidebarSessions).toHaveBeenCalledWith(expect.objectContaining({ recentsProfile: 'work' }), true)
   })
 
   it('ignores an in-flight sidebar response after the active profile changes', async () => {
@@ -1431,7 +1431,7 @@ describe('foreign-gateway sidebar deduplication', () => {
       expect.objectContaining({
         recentsProfile: 'all',
         excludeRegistryConnections: ['hermes-hub']
-      })
+      }), true
     )
 
     // Switching back to flat list mode immediately re-fetches without skipping foreign gateways.
@@ -1488,7 +1488,7 @@ describe('foreign-gateway sidebar deduplication', () => {
     expect(listSidebarSessions).toHaveBeenCalledWith(
       expect.objectContaining({
         excludeRegistryConnections: ['hermes-hub']
-      })
+      }), true
     )
 
     // Active sidebar search lifts exclusion and triggers re-hydration.

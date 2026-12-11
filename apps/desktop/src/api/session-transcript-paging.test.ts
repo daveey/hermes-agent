@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+// Exercise session orchestration independently of the CP wire adapter.
+vi.mock('./aurora-session-reads', async () => ({
+  auroraSessionRead: (await import('./client')).hermesApi
+}))
+
 import {
   backfillOlderTranscriptPage,
   mergeOlderTranscriptPage,

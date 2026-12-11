@@ -1,4 +1,5 @@
 /**
+
  * A Bot Mode list read names the selected bot's profile in its selector
  * (`recents_profile` / `profile`). The request's own profile must name the
  * same one: Electron adds the ambient `?profile=` beside the selector, and
@@ -7,6 +8,11 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+// Exercise session orchestration independently of the CP wire adapter.
+vi.mock('./aurora-session-reads', async () => ({
+  auroraSessionRead: (await import('./client')).hermesApi
+}))
 
 import {
   listAllProfileSessions,

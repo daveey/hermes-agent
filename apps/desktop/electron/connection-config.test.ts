@@ -620,6 +620,28 @@ test('pathWithProfileScope keeps an explicit profile query and no-ops on empty p
   assert.equal(pathWithProfileScope('/api/cron/jobs', null), '/api/cron/jobs')
 })
 
+test('Aurora reads preserve shared scope and translate both self-profile query keys', () => {
+  for (const suffix of ['', '/s', '/s/messages']) {
+    const path = `/api/aurora/sessions${suffix}`
+    assert.deepEqual(resolveProfileApiRequest('work', path, { primaryProfile: 'work' }), {
+      backendProfile: null,
+      requestPath: `${path}?profile=work`
+    })
+    assert.equal(
+      pathForRegistryBackendRequest(`${path}?profile=alias&profile_name=alias`, 'alias', {
+        remoteProfile: 'work'
+      }),
+      `${path}?profile=work&profile_name=work`
+    )
+    assert.equal(
+      pathForRegistryBackendRequest(`${path}?profile_name=other`, 'alias', {
+        remoteProfile: 'work'
+      }),
+      `${path}?profile_name=other`
+    )
+  }
+})
+
 test('pathForRegistryBackendRequest uses the resolved registry backend scope', () => {
   assert.equal(
     pathForRegistryBackendRequest('/api/fs/read-data-url?path=%2Fsrv%2Fimage.png', 'research', {

@@ -479,15 +479,18 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
           const excludeRegistryConnections = hydratedForeignConnectionsForSidebar(sessionProfile, requestConnection)
           skippedForeignConnectionsRef.current = excludeRegistryConnections.length > 0
 
-          return listSidebarSessions({
-            recentsProfile: sessionProfile,
-            recentsLimit: limit,
-            recentsExclude: SIDEBAR_EXCLUDED_SOURCES,
-            cronLimit: CRON_SECTION_LIMIT,
-            messagingLimit: MESSAGING_SECTION_LIMIT,
-            messagingExclude: MESSAGING_EXCLUDED_SOURCES,
-            ...(excludeRegistryConnections.length ? { excludeRegistryConnections } : {})
-          })
+          return listSidebarSessions(
+            {
+              recentsProfile: sessionProfile,
+              recentsLimit: limit,
+              recentsExclude: SIDEBAR_EXCLUDED_SOURCES,
+              cronLimit: CRON_SECTION_LIMIT,
+              messagingLimit: MESSAGING_SECTION_LIMIT,
+              messagingExclude: MESSAGING_EXCLUDED_SOURCES,
+              ...(excludeRegistryConnections.length ? { excludeRegistryConnections } : {})
+            },
+            true
+          )
         }
 
         let activationEpoch = gatewayActivationEpoch()
