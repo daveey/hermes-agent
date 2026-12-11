@@ -319,14 +319,6 @@ def delete_project(conn: AuroraConnection, project_id: str) -> bool:
 
 # --- Active-project pointer + discovery policy (project_meta KV) --------------
 
-def _upsert_meta_locked(conn: AuroraConnection, key: str, value: str) -> None:
-    """Upsert a project_meta row (caller already holds a write txn)."""
-    conn.execute(
-        "INSERT INTO project_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (key, value),
-    )
-
-
 def _get_meta(conn: AuroraConnection, key: str) -> Optional[str]:
     row = conn.execute("SELECT value FROM project_meta WHERE key = ?", (key,)).fetchone()
     return row["value"] if row else None
@@ -352,14 +344,6 @@ def get_discovery_policy_key(conn: AuroraConnection) -> Optional[str]:
     return _get_meta(conn, _DISCOVERY_POLICY_META_KEY)
 
 
-def _clear_repos_locked(conn: AuroraConnection, clear: bool, policy_key: Optional[str]) -> None:
-    """Optionally wipe the scan cache, then record the policy key when given (caller holds a write txn)."""
-    if clear:
-        conn.execute("DELETE FROM discovered_repos")
-    if policy_key is not None:
-        _upsert_meta_locked(conn, _DISCOVERY_POLICY_META_KEY, policy_key)
-
-
 def reconcile_discovered_repos_policy(conn: AuroraConnection, policy_key: str, *, preserve_unversioned: bool = False) -> bool:
     """Clear cached scan rows when their discovery policy changes; pre-policy rows are retained only
     for the backward-compatible default policy. Returns whether rows were cleared."""
@@ -367,14 +351,30 @@ def reconcile_discovered_repos_policy(conn: AuroraConnection, policy_key: str, *
     if current == policy_key:
         return False
     cleared = current is not None or not preserve_unversioned
-    with write_txn(conn):
-        _clear_repos_locked(conn, cleared, policy_key)
+    statements = [("DELETE FROM discovered_repos", ())] if cleared else []
+    _repo_cache_batch(conn, statements + _repo_policy_statement(policy_key))
     return cleared
 
 
+def _repo_cache_batch(conn: AuroraConnection, statements) -> None:
+    """Publish an already-planned cache update in one atomic request."""
+    if isinstance(conn, AuroraConnection):
+        conn.exec_batch(statements)
+    else:
+        with write_txn(conn):
+            for sql, params in statements:
+                conn.execute(sql, params)
+
+
+def _repo_policy_statement(policy_key: Optional[str]) -> list:
+    return [] if policy_key is None else [(
+        "INSERT INTO project_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (_DISCOVERY_POLICY_META_KEY, policy_key),
+    )]
+
+
 def clear_discovered_repos(conn: AuroraConnection, *, policy_key: Optional[str] = None) -> None:
-    with write_txn(conn):
-        _clear_repos_locked(conn, True, policy_key)
+    _repo_cache_batch(conn, [("DELETE FROM discovered_repos", ())] + _repo_policy_statement(policy_key))
 
 
 def record_discovered_repos(
@@ -389,16 +389,15 @@ def record_discovered_repos(
         (norm, label or os.path.basename(norm) or norm, now)
         for norm, label in ((_normalize_path(root), label) for root, label in repos) if norm
     ]
-    with write_txn(conn):
-        if replace:
-            conn.execute("DELETE FROM discovered_repos")
-        if rows:
-            conn.executemany(
-                "INSERT INTO discovered_repos (root, label, last_seen) VALUES (?, ?, ?) "
-                "ON CONFLICT(root) DO UPDATE SET label = excluded.label, last_seen = excluded.last_seen",
-                rows,
-            )
-        _clear_repos_locked(conn, False, policy_key)
+    statements: list[tuple[str, tuple]] = [("DELETE FROM discovered_repos", ())] if replace else []
+    statements.extend((
+        "INSERT INTO discovered_repos (root, label, last_seen) VALUES (?, ?, ?) "
+        "ON CONFLICT(root) DO UPDATE SET label = excluded.label, last_seen = excluded.last_seen",
+        row,
+    ) for row in rows)
+    statements.extend(_repo_policy_statement(policy_key))
+    if statements:
+        _repo_cache_batch(conn, statements)
     return len(rows)
 
 
