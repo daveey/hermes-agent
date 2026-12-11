@@ -261,6 +261,57 @@ describe('resolvePreviewFileWatchTarget and matchesPreviewWatchFilename', () => 
     }
   })
 
+  test('a real sibling edit in a symlinked checkout emits its logical watch id without editing plugin.js', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-sibling-watch-'))
+    let watcher: fs.FSWatcher | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    try {
+      const realDir = path.join(tmpRoot, 'checkout')
+      const logicalDir = path.join(tmpRoot, 'plugin-link')
+      fs.mkdirSync(realDir)
+      const entry = path.join(realDir, 'plugin.js')
+      fs.writeFileSync(entry, "import './series.js'\n")
+      fs.writeFileSync(path.join(realDir, 'series.js'), 'export const value = 1\n')
+      fs.symlinkSync(realDir, logicalDir, process.platform === 'win32' ? 'junction' : 'dir')
+      const before = fs.statSync(entry)
+      const logicalFile = path.join(logicalDir, 'series.js')
+
+      const target = resolvePreviewFileWatchTarget(
+        await resolveReadableFileForIpc(logicalFile, { purpose: 'Preview file' })
+      )
+
+      const owner = makeOwner()
+
+      const changed = new Promise<void>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('sibling watch did not fire')), 5000)
+        watcher = fs.watch(target.watchDir, (_event, filename) => {
+          if (!matchesPreviewWatchFilename(filename, target.targetNames)) {
+            return
+          }
+
+          sendPreviewFileChangedToOwner(owner, {
+            id: 'series-watch',
+            path: target.logicalPath,
+            url: pathToFileURL(target.logicalPath).toString()
+          })
+          resolve()
+        })
+      })
+
+      fs.writeFileSync(path.join(realDir, 'series.js'), 'export const value = 2\n')
+      await changed
+      assert.equal(owner.sends[0].payload.id, 'series-watch')
+      assert.equal(owner.sends[0].payload.path, logicalFile)
+      assert.equal(fs.readFileSync(entry, 'utf8'), "import './series.js'\n")
+      assert.equal(fs.statSync(entry).mtimeMs, before.mtimeMs)
+    } finally {
+      clearTimeout(timer)
+      watcher?.close()
+      fs.rmSync(tmpRoot, { force: true, recursive: true })
+    }
+  })
+
   test('resolves a symlinked file target on disk to its real directory and both basenames', async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-preview-file-link-'))
 

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $pluginRecords } from './plugins-store'
-import { loadRuntimePlugin, unloadRuntimePlugin } from './runtime-loader'
+import { discoverRuntimePlugins, loadRuntimePlugin, unloadRuntimePlugin, watchRuntimePlugins } from './runtime-loader'
 import { routeBlobImportsToDataUrls } from './runtime-loader.test-helpers'
 import { createPluginModuleGraph, resolvePluginModule } from './runtime-module-graph'
 
@@ -32,6 +32,140 @@ afterEach(() => {
 })
 
 describe('disk sibling module graphs', () => {
+  it('hot-reloads a sibling edit without touching plugin.js, refreshes graph watches and revokes old URLs', async () => {
+    const proof: unknown[] = []
+
+    ;(globalThis as Record<string, unknown>).__moduleProof = proof
+
+    const source = `import { value } from './series.js';
+      export default { id: 'modules', register(ctx) { globalThis.__moduleProof.push(value);
+        ctx.onDispose(() => globalThis.__moduleProof.push('disposed')) } }`
+
+    const files: Record<string, string> = {
+      'series.js': "export { value } from './lib/value.mjs'",
+      'lib/value.mjs': 'export const value = 1'
+    }
+
+    let changed: (event: { id: string }) => void = () => {}
+    let present = true
+    const watches = new Map<string, string>()
+
+    const watchPreviewFile = vi.fn(async (file: string) => {
+      const id = `file-${watches.size}`
+      watches.set(id, file)
+
+      return { id }
+    })
+
+    const stop = vi.fn(async () => true)
+    const readSource = vi.fn(async () => ({ text: source }))
+    Object.assign(window.hermesDesktop!, {
+      desktopPluginsRoot: async () => '/local/desktop-plugins',
+      readDir: async (dir: string) => ({
+        entries:
+          dir === '/local/desktop-plugins'
+            ? present
+              ? [{ name: 'modules', path: root, isDirectory: true }]
+              : []
+            : [{ name: 'plugin.js', path: `${root}/plugin.js`, isDirectory: false }]
+      }),
+      readPluginSource: readSource,
+      watchPreviewFile,
+      stopPreviewFileWatch: stop,
+      watchDirectory: async () => ({ id: 'root-watch' }),
+      onPreviewFileChanged: (listener: typeof changed) => {
+        changed = listener
+      }
+    })
+    read.mockImplementation(async (file: string) => ({ text: files[file.slice(root.length + 1)] }))
+
+    try {
+      watchRuntimePlugins()
+      await vi.waitFor(() => expect(proof).toEqual([1]))
+      await vi.waitFor(() => expect(watchPreviewFile).toHaveBeenCalledWith(`${root}/series.js`))
+      expect(watchPreviewFile).toHaveBeenCalledWith(`${root}/lib/value.mjs`)
+
+      const oldUrls = vi
+        .mocked(URL.createObjectURL)
+        .mock.results.slice(-3)
+        .map(result => result.value)
+
+      const seriesWatch = [...watches].find(([, file]) => file === `${root}/series.js`)![0]
+      files['series.js'] = 'export const value = 2'
+      changed({ id: seriesWatch })
+      changed({ id: seriesWatch })
+      await vi.waitFor(() => expect(proof).toEqual([1, 'disposed', 2]))
+      expect(readSource).toHaveBeenCalledTimes(2)
+
+      for (const url of oldUrls) {
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith(url)
+      }
+
+      await vi.waitFor(() =>
+        expect(stop).toHaveBeenCalledWith([...watches].find(([, file]) => file === `${root}/lib/value.mjs`)![0])
+      )
+
+      // Unchanged watches survive reload: stopping one would cancel a native
+      // debounce already queued for an edit made during evaluation.
+      expect(stop).not.toHaveBeenCalledWith(seriesWatch)
+      files['series.js'] = 'this is invalid javascript'
+      changed({ id: seriesWatch })
+      await vi.waitFor(() => expect(proof).toEqual([1, 'disposed', 2, 'disposed']))
+      files['series.js'] = 'export const value = 3'
+      changed({ id: seriesWatch })
+      await vi.waitFor(() => expect(proof).toEqual([1, 'disposed', 2, 'disposed', 3]))
+
+      // Retirement while a sibling read is in flight cannot resurrect either
+      // the registration or its watches after that read settles.
+      let release!: (value: { text: string }) => void
+
+      const held = new Promise<{ text: string }>(resolve => {
+        release = resolve
+      })
+
+      read.mockImplementationOnce(() => held)
+      const readsBefore = read.mock.calls.length
+      changed({ id: seriesWatch })
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(readsBefore + 1))
+      present = false
+      await discoverRuntimePlugins()
+      const revokedBefore = vi.mocked(URL.revokeObjectURL).mock.calls.length
+      release({ text: 'export const value = 4' })
+      await vi.waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledTimes(revokedBefore + 2))
+      expect(proof).toEqual([1, 'disposed', 2, 'disposed', 3, 'disposed'])
+      expect($pluginRecords.get().modules).toBeUndefined()
+    } finally {
+      present = false
+      await discoverRuntimePlugins()
+    }
+
+    for (const id of watches.keys()) {
+      expect(stop).toHaveBeenCalledWith(id)
+    }
+  })
+
+  it.each([false, true])('a retired disk load cannot publish after a sibling read (failed=%s)', async failed => {
+    let current = true
+    const before = $pluginRecords.get().modules
+    read.mockImplementation(async () => {
+      current = false
+
+      if (failed) {
+        throw new Error('retired read failed')
+      }
+
+      return { text: 'export const value = 1' }
+    })
+    const source = `import './series.js'; export default { id: 'modules', register() { throw new Error('must not register') } }`
+    expect(
+      await loadRuntimePlugin(source, 'modules', {
+        file: `${root}/plugin.js`,
+        isCurrent: () => current
+      })
+    ).toBeNull()
+    expect($pluginRecords.get().modules).toBe(before)
+  })
+
   it('refuses sibling reads on older shells instead of falling back to an unconfined reader', async () => {
     vi.stubGlobal('window', { ...window, hermesDesktop: { readPluginSource: read } })
     const source = "import './value.js'; export default { id: 'modules', register() {} }"
