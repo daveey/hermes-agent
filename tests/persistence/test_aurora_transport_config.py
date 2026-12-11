@@ -12,7 +12,8 @@ from persistence.aurora._transport import AuroraTransport
 
 
 @pytest.mark.parametrize("override", [False, True])
-def test_profile_file_transport_reaches_authenticated_peer(tmp_path, monkeypatch, override):
+@pytest.mark.parametrize("timeout", [None, 0, 2])
+def test_profile_file_transport_reaches_authenticated_peer(tmp_path, monkeypatch, override, timeout):
     from hermes_cli import aurora_env
 
     home = tmp_path / "profile"
@@ -46,9 +47,10 @@ def test_profile_file_transport_reaches_authenticated_peer(tmp_path, monkeypatch
             monkeypatch.setenv("HERMES_CP_API_TOKEN", "environment-token")
         thread = threading.Thread(target=peer.serve_forever, daemon=True)
         thread.start()
-        transport = AuroraTransport(timeout=2)
+        transport = AuroraTransport(timeout=timeout)
         try:
             assert transport.request("GET", "/v1/sessions") == {"source": "profile-peer"}
+            assert transport._get_client().timeout == (timeout or 15.0)
             expected = "environment-token" if override else "file-token"
             assert seen == [("/v1/sessions", f"Bearer {expected}")]
             assert transport.base_url == url

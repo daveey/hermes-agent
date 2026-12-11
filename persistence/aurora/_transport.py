@@ -194,7 +194,11 @@ class AuroraTransport:
                 # Supervised gateways may have no exported CP variables; resolve both
                 # endpoint and credentials from the same profile's aurora-cp.env.
                 url = self._base_url or configured_url(read_file=True) or DEFAULT_CONTROL_PLANE_URL
-                self._client = ControlPlaneClient(url, token=configured_token(read_file=True), timeout=self._timeout)
+                token = configured_token(read_file=True)
+                self._client = (
+                    ControlPlaneClient(url, token=token, timeout=self._timeout)
+                    if self._timeout else ControlPlaneClient(url, token=token)
+                )
             return self._client
 
     @staticmethod
