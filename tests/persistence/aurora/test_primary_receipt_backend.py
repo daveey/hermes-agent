@@ -161,3 +161,60 @@ def test_primary_cp_refusal_never_retries_or_selects_local(tmp_path, monkeypatch
         assert (tmp_path / 'state.db').stat().st_size == 0
     finally:
         backend.close()
+
+
+def test_admissions_attach_relational_receipt_with_runtime_scope_only(tmp_path):
+    """When coordination_owner is None and relational_receipts=True (post-#5836), admit and claim must attach relational_receipt."""
+    import json as _json
+    from persistence.aurora._admissions import AuroraAdmissions
+    from persistence.aurora._base import Context
+    from persistence.aurora.coordination_cp.transport import Owner
+
+    profile_dir = tmp_path / "profile"
+    profile_dir.mkdir()
+    scope = ProfileScope(profile_dir=profile_dir, name="default")
+    owner = Owner(install_id="a" * 32, profile_home=str(profile_dir))
+    receipt_json = _json.dumps({
+        "session_id": "s1",
+        "profile_id": str(profile_dir),
+        "principal_id": "p1",
+        "request_id": "req0",
+        "route": {"kind": "cli"},
+        "policy": {"kind": "default"},
+        "lineage": ["s1"],
+        "entry": {"session_id": "s1", "profile": "default"},
+    })
+    calls = []
+
+    class _FakeTransport:
+        def request(self, method, path, **kwargs):
+            calls.append((method, path, kwargs.get("body")))
+            if method == "GET" and path.startswith("/v1/state/session-receipts/"):
+                return {"receipt": receipt_json}
+            if method == "POST" and path.endswith("/admissions"):
+                return {"admission": {
+                    "admission_id": "adm1", "session_id": "s1", "target_session_id": "s1",
+                    "request_id": "req1", "principal_id": "p1", "status": "queued",
+                    "intent": "queue", "payload": {"text": "hi"}, "owner_epoch": 1,
+                    "revision": 1, "generation": 1, "created_at": "2026-12-11T00:00:00Z",
+                }, "replayed": False}
+            if method == "POST" and path.endswith("/admissions/claim"):
+                return {"admission": {
+                    "admission_id": "adm1", "session_id": "s1", "target_session_id": "s1",
+                    "request_id": "req1", "principal_id": "p1", "status": "started",
+                    "intent": "queue", "payload": {"text": "hi"}, "owner_epoch": 1,
+                    "revision": 1, "generation": 1, "created_at": "2026-12-11T00:00:00Z",
+                }}
+            raise AssertionError(f"unexpected {method} {path}")
+
+    ctx = Context(_FakeTransport(), scope, read_only=False, coordination_owner=None, runtime_scope=owner, relational_receipts=True)
+    adm = AuroraAdmissions(ctx)
+    rec, created = adm.admit(epoch=1, principal_id="p1", session_id="s1", request_id="req1", payload={"text": "hi"})
+    assert created is True and rec.admission_id == "adm1"
+    admit_bodies = [b for m, p, b in calls if m == "POST" and p.endswith("/admissions")]
+    assert admit_bodies and admit_bodies[0].get("relational_receipt") == receipt_json
+
+    claimed = adm.claim(epoch=1, session_id="s1", head="adm1")
+    assert claimed is not None and claimed.admission_id == "adm1"
+    claim_bodies = [b for m, p, b in calls if m == "POST" and p.endswith("/admissions/claim")]
+    assert claim_bodies and claim_bodies[0].get("relational_receipt") == receipt_json

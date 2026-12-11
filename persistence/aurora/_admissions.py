@@ -257,17 +257,23 @@ class AuroraAdmissions(UnsupportedRepository):
                         raise AuthorityRefusal("stale_generation", field="fold")
                     self.cancel(epoch=epoch, admission_id=fold.admission_id)
 
+        admit_body: dict[str, Any] = {
+            "epoch": epoch,
+            "profile_name": ctx.profile, **ctx.runtime_fields(),
+            "principal_id": principal_id,
+            "request_id": request_id,
+            "intent": intent,
+            "payload": clean_payload,
+        }
+        if ctx.relational_receipts and ctx.runtime_scope is not None:
+            from ._admission_physical import receipt_target
+            session_id, raw_receipt = receipt_target(ctx, session_id)
+            if raw_receipt is not None:
+                admit_body["relational_receipt"] = raw_receipt
         out = ctx.transport.request(
             "POST",
             f"/v1/sessions/{quote(session_id)}/admissions",
-            body={
-                "epoch": epoch,
-                "profile_name": ctx.profile, **ctx.runtime_fields(),
-                "principal_id": principal_id,
-                "request_id": request_id,
-                "intent": intent,
-                "payload": clean_payload,
-            },
+            body=admit_body,
             entity="session",
             entity_id=session_id,
             missing=lambda: _not_found("session", session_id),
@@ -292,7 +298,7 @@ class AuroraAdmissions(UnsupportedRepository):
         _require_text(session_id, "session_id")
         if ctx.coordination_owner is None:
             raise_gate(gate)
-        elif ctx.relational_receipts:
+        if ctx.relational_receipts and (ctx.coordination_owner is not None or ctx.runtime_scope is not None):
             from ._admission_physical import receipt_target
             session_id, relational_receipt = receipt_target(ctx, session_id, relational_receipt)
 

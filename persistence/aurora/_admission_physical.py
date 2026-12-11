@@ -25,14 +25,15 @@ def receipt_target(ctx, session_id, raw=None):
     Durable admissions retain the physical identity. Never rewrite returned rows
     into a logical alias FIFO or send old-root claims after adoption.
     """
-    if not ctx.relational_receipts:
+    owner = ctx.coordination_owner or ctx.runtime_scope
+    if not ctx.relational_receipts or owner is None:
         return session_id, raw
     if raw is None:
-        raw = RelationalReceipts(ctx.transport, ctx.coordination_owner).read(session_id)
+        raw = RelationalReceipts(ctx.transport, owner).read(session_id)
     if raw is None:
         return session_id, None
     saved = binding_record(json.loads(raw))
-    if saved.profile_id != ctx.coordination_owner.profile_home or session_id not in (saved.session_id, saved.current_target):
+    if saved.profile_id != owner.profile_home or session_id not in (saved.session_id, saved.current_target):
         raise AuthorityRefusal('owner_mismatch')
     return saved.current_target, raw
 
