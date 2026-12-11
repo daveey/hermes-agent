@@ -30,6 +30,10 @@ def _linked(tmp_path: Path, *, detached: bool, remote: bool) -> tuple[Path, Path
     outside = tmp_path / "outside"
     outside.mkdir()
     _git(outside, "init", "-q", "-b", "main")
+    # A detached maintenance child can remove maintenance.lock during _snapshot.
+    # Keep the fixture quiescent without ignoring any source-tree mutations.
+    _git(outside, "config", "maintenance.auto", "false")
+    _git(outside, "config", "gc.auto", "0")
     (outside / "tracked").write_text("remote base\n")
     _git(outside, "add", "tracked")
     _git(outside, "commit", "-qm", "base")
