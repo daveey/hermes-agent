@@ -218,3 +218,151 @@ def test_admissions_attach_relational_receipt_with_runtime_scope_only(tmp_path):
     assert claimed is not None and claimed.admission_id == "adm1"
     claim_bodies = [b for m, p, b in calls if m == "POST" and p.endswith("/admissions/claim")]
     assert claim_bodies and claim_bodies[0].get("relational_receipt") == receipt_json
+
+
+def test_unset_primary_binds_control_state_repositories(tmp_path, monkeypatch):
+    """Ephemeral worker workspaces scrub HERMES_AURORA_PRIMARY; unset must still bind control state."""
+    (tmp_path / 'install_id').write_text('a' * 32 + '\n')
+    (tmp_path / 'aurora-cp.env').write_text('HERMES_AURORA_CP_URL=http://127.0.0.1:8780\n')
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    transport = ReceiptTransport(json.dumps(receipt()))
+    backend = AuroraBackend(transport=transport)
+    try:
+        store = backend.open(ProfileScope(profile_dir=tmp_path, name='default'))
+        for name in ('bindings', 'coordination', 'routing', 'worker_executions'):
+            assert not type(getattr(store, name)).__name__.startswith('Unsupported_'), name
+        assert callable(getattr(store.bindings, 'reserve', None))
+        saved = store.bindings.receipt('logical')
+        assert saved.session_id == 'logical'
+        assert transport.calls == [
+            ('GET', '/v1/state/session-receipts/logical', {
+                'install_id': 'a' * 32, 'profile_home': str(tmp_path.resolve()),
+            }),
+        ]
+    finally:
+        backend.close()
+
+
+def test_unset_primary_disposable_home_without_install_id_opens_cleanly(tmp_path, monkeypatch):
+    """Disposable homes (no install_id) with unset HERMES_AURORA_PRIMARY must not crash on open."""
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    transport = ReceiptTransport(None)
+    backend = AuroraBackend(transport=transport)
+    try:
+        store = backend.open(ProfileScope(profile_dir=tmp_path, name='default'))
+        assert store.runtime._ctx.runtime_scope is None
+        with pytest.raises(CapabilityUnsupported):
+            store.bindings.receipt('logical')
+        assert transport.calls == []
+    finally:
+        backend.close()
+
+
+def test_typed_admissions_admit_and_claim_forward_relational_receipt(tmp_path, monkeypatch):
+    """Typed-mode admit/claim (coordination_owner=None, runtime_scope!=None) must send stored v2 relational_receipt."""
+    import hashlib
+
+    config_text = '{"model":"class:standard"}'
+    config_obj = {'config_json': config_text}
+    config_hash = hashlib.sha256(
+        json.dumps(config_obj, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
+    base_receipt = {**receipt(), 'profile_id': str(tmp_path.resolve())}
+    stored_v2_receipt = json.dumps({
+        **base_receipt,
+        'policy': {**base_receipt['policy'], 'config_json': {'v': 2, 'config_hash': config_hash}},
+    }, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    decoded_receipt = json.dumps({
+        **base_receipt,
+        'policy': {**base_receipt['policy'], 'config_json': config_text},
+    }, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+    class AdmissionReceiptTransport(AuroraTransport):
+        def __init__(self):
+            self.calls = []
+            self._closed = False
+            self._client = None
+
+        @property
+        def base_url(self):
+            return 'http://127.0.0.1:8780'
+
+        def request(self, method, path, *, body=None, **kwargs):
+            self.calls.append((method, path, body, kwargs.get('query')))
+            if method == 'GET' and path == '/v1/state/session-receipts/logical':
+                return {'receipt': stored_v2_receipt}
+            if method == 'GET' and path == f'/v1/state/session-configs/{config_hash}':
+                return {'config_hash': config_hash, 'config': config_obj}
+            if method == 'POST' and path == '/v1/sessions/logical/admissions':
+                assert body['relational_receipt'] == stored_v2_receipt
+                return {
+                    'admission': {
+                        'admission_id': 'adm-1',
+                        'profile_name': 'default',
+                        'session_id': 'logical',
+                        'request_id': body['request_id'],
+                        'principal_id': body['principal_id'],
+                        'status': 'queued',
+                        'intent': body['intent'],
+                        'payload_json': body['payload'],
+                        'owner_epoch': body['epoch'],
+                        'seq': 1,
+                    },
+                    'replayed': False,
+                }
+            if method == 'POST' and path == '/v1/sessions/logical/admissions/claim':
+                assert body['relational_receipt'] == stored_v2_receipt
+                return {
+                    'admission': {
+                        'admission_id': 'adm-1',
+                        'profile_name': 'default',
+                        'session_id': 'logical',
+                        'request_id': 'req-1',
+                        'principal_id': 'user-1',
+                        'status': 'started',
+                        'intent': 'queue',
+                        'payload_json': {'text': 'hi'},
+                        'owner_epoch': body['epoch'],
+                        'seq': 1,
+                    },
+                }
+            raise AssertionError(f'Unexpected request: {method} {path}')
+
+        def close(self):
+            self._closed = True
+
+    (tmp_path / 'install_id').write_text('a' * 32 + '\n')
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    transport = AdmissionReceiptTransport()
+    backend = AuroraBackend(transport=transport)
+    try:
+        store = backend.open(ProfileScope(profile_dir=tmp_path, name='default'))
+        rec, created = store.admissions.admit(
+            epoch=1,
+            principal_id='user-1',
+            session_id='logical',
+            request_id='req-1',
+            payload={'text': 'hi'},
+            intent='queue',
+        )
+        assert created is True
+        assert rec.admission_id == 'adm-1'
+        claimed = store.admissions.claim(epoch=1, session_id='logical')
+        assert claimed is not None and claimed is not False
+        claimed_with_decoded = store.admissions.claim(
+            epoch=1, session_id='logical', relational_receipt=decoded_receipt,
+        )
+        assert claimed_with_decoded is not None and claimed_with_decoded is not False
+        admit_call = next(c for c in transport.calls if c[0] == 'POST' and c[1].endswith('/admissions'))
+        claim_calls = [c for c in transport.calls if c[0] == 'POST' and c[1].endswith('/admissions/claim')]
+        assert admit_call[2]['relational_receipt'] == stored_v2_receipt
+        assert len(claim_calls) == 2
+        assert all(c[2]['relational_receipt'] == stored_v2_receipt for c in claim_calls)
+    finally:
+        backend.close()

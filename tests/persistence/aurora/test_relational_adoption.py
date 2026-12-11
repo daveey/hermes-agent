@@ -87,7 +87,7 @@ def test_match_logical_root_keeps_physical_target_and_other_selectors(monkeypatc
     from persistence.aurora import _runtime_physical
     _, cut, transport, _, _ = setup()
     ctx = SimpleNamespace(transport=transport, coordination_owner=OWNER, relational_receipts=True)
-    monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed if sid == ROOT else None)
+    monkeypatch.setattr(RelationalReceipts, 'read_raw', lambda self, sid: cut.proposed if sid == ROOT else None)
     row = dict(admission_id='admitted', session_id='child', principal_id='owner', request_id='input',
         status='queued', payload={}, intent='queue', seq=1)
     monkeypatch.setattr(_runtime_physical, 'admissions', lambda ctx, **kw: [row])
@@ -174,7 +174,7 @@ def test_adopted_root_enqueues_claims_and_reads_only_the_physical_fifo(monkeypat
     transport.request.return_value = {}
     ctx = SimpleNamespace(transport=transport, coordination_owner=OWNER, relational_receipts=True,
         read_only=False, require_writable=Mock(), profile='default', runtime_fields=lambda: {'physical_owner': OWNER.wire()})
-    monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed if sid == ROOT else None)
+    monkeypatch.setattr(RelationalReceipts, 'read_raw', lambda self, sid: cut.proposed if sid == ROOT else None)
     monkeypatch.setattr(_runtime_physical, 'admissions', lambda ctx, **kwargs: [])
     admit(ctx, epoch=7, principal_id='owner', session_id=ROOT, request_id='input', payload={},
           intent='queue', gate=None, replaces=None, supersedes=None, hosted=None, fold=None, api_target=None)
@@ -198,7 +198,7 @@ def test_child_owner_requires_receipt_membership_not_just_a_stamped_chat(monkeyp
     record = SimpleNamespace(chat_id=ROOT)
     exact_get = Mock(return_value=record)
     monkeypatch.setattr(AuroraSessions, 'get', exact_get)
-    monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed if sid == ROOT else None)
+    monkeypatch.setattr(RelationalReceipts, 'read_raw', lambda self, sid: cut.proposed if sid == ROOT else None)
     monkeypatch.setattr(relational_bindings, 'observe', lambda ctx, sid:
         None if exact_original else SimpleNamespace(record=record))
     assert bindings.lineage_owner('child') == ROOT
@@ -273,7 +273,7 @@ def test_completed_request_before_adoption_keeps_original_fifo_on_retry(monkeypa
         read_only=False, require_writable=Mock())
     original = dict(admission_id='admitted', session_id=ROOT, principal_id='owner', request_id='input',
         status='terminal', outcome='completed', payload={'text': 'original', 'count': 1}, intent='queue', seq=1)
-    monkeypatch.setattr(RelationalReceipts, 'read', lambda self, sid: cut.proposed)
+    monkeypatch.setattr(RelationalReceipts, 'read_raw', lambda self, sid: cut.proposed)
     read = Mock(return_value=[original])
     monkeypatch.setattr(_runtime_physical, 'admissions', read)
     monkeypatch.setattr(_runtime_physical, 'observation', lambda ctx: {'epoch': 7})

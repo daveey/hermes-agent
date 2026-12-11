@@ -27,9 +27,13 @@ class RelationalReceipts:
             raise PermanentStoreError('Invalid relational receipt observation')
         return result['receipt']
 
-    def read(self, session_id: str) -> str | None:
+    def read_raw(self, session_id: str) -> str | None:
         result = self.transport.request('GET', PREFIX + '/' + quote(session_id), query=self.owner.wire())
-        return None if result is None else self.configs.decode_receipt(self._raw(result))
+        return None if result is None else self._raw(result)
+
+    def read(self, session_id: str) -> str | None:
+        raw = self.read_raw(session_id)
+        return None if raw is None else self.configs.decode_receipt(raw)
 
     def adoption_read(self, session_id: str, *, epoch: int, typed_epoch: bool = False):
         body: dict[str, object] = {**self.owner.wire(), 'epoch': epoch}
