@@ -91,8 +91,6 @@ def perform_api_call(
     _use_streaming = _should_stream(agent)
 
     def _perform_api_call(next_api_kwargs):
-        from agent.class_routing.gateway import verify_agent_request
-        verify_agent_request(agent, next_api_kwargs)
         if agent.api_mode == "codex_responses":
             from agent.codex_responses_adapter import drops_replay_item_ids
 

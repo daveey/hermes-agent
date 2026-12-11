@@ -1998,12 +1998,7 @@ def check_compression_model_feasibility(agent: Any) -> None:
             _aux_cfg_provider, _, _, _, _ = _resolve_task_provider_model("compression")
         except Exception:
             _aux_cfg_provider = ""
-        from agent.class_routing.policy import ModelRoutingError
-        try:
-            client, aux_model = get_text_auxiliary_client("compression", main_runtime=agent._current_main_runtime())
-        except ModelRoutingError as exc:
-            logger.debug("Class compression helper unavailable at startup (non-fatal): %s", exc)
-            return
+        client, aux_model = get_text_auxiliary_client("compression", main_runtime=agent._current_main_runtime())
         if client is None or not aux_model:
             fb_client, fb_model, fb_label = _try_configured_fallback_for_unavailable_client(
                 "compression", _aux_cfg_provider
@@ -2037,8 +2032,8 @@ def check_compression_model_feasibility(agent: Any) -> None:
         _aux_provider = (
             _aux_cfg_provider if _aux_cfg_provider and _aux_cfg_provider != "auto" else getattr(agent, "provider", "")
         )
-        from agent.class_routing.auxiliary import resolve_compression_aux_context
-        aux_context = resolve_compression_aux_context(agent, aux_model, aux_base_url, aux_api_key, _aux_provider)
+        from agent.pool_llm_route import resolve_compression_aux_context_window
+        aux_context = resolve_compression_aux_context_window(agent, aux_model, aux_base_url, aux_api_key, _aux_provider)
         # Aux model must meet MINIMUM_CONTEXT_LENGTH like the main model, else it cannot summarise a full window.
         if aux_context and aux_context < MINIMUM_CONTEXT_LENGTH:
             raise ValueError(
@@ -2061,8 +2056,6 @@ def check_compression_model_feasibility(agent: Any) -> None:
             # replayed (``replay_compression_warning``) for a session that is no longer clamped (#114707).
             agent._last_feasibility_notice = None
             agent._compression_warning = None
-    except ModelRoutingError as exc:
-        logger.debug("Compression class routing feasibility check failed (non-fatal): %s", exc)
     except ValueError:
         # Hard rejections (aux below minimum context) must propagate so the session refuses to start.
         raise

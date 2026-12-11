@@ -1247,10 +1247,18 @@ class _Switch:
         return self.target_provider != self.current_provider
 
     def resolve_runtime(self, **kwargs) -> None:
-        """Fill api_key / base_url / api_mode / validation_headers from ``resolve_runtime_provider``
-        for ``new_model``; headers keep their current value when the resolver returns none."""
+        """Fill api_key / base_url / api_mode / validation_headers from ``resolve_runtime_provider``."""
+        from agent.pool_llm_route import POOL_LLM_PROVIDERS, resolve_switch_runtime_kwargs
         from hermes_cli.runtime_provider import resolve_runtime_provider
-        rt = resolve_runtime_provider(target_model=self.new_model, **kwargs)
+        rt = resolve_runtime_provider(
+            target_model=self.new_model,
+            **resolve_switch_runtime_kwargs(self.current_provider, self.current_base_url, kwargs),
+        )
+        if str(rt.get("provider") or "").strip().lower() in POOL_LLM_PROVIDERS:
+            self.target_provider = "pool-llm"
+            self.provider_label = _switch_provider_label(self)
+            if rt.get("api_key") == "no-key-required" and self.current_provider.strip().lower() in POOL_LLM_PROVIDERS and self.current_api_key:
+                rt = {**rt, "api_key": self.current_api_key}
         self.api_key, self.base_url = rt.get("api_key", ""), rt.get("base_url", "")
         self.api_mode = rt.get("api_mode", "")
         self.validation_headers = rt.get("extra_headers") or self.validation_headers
@@ -1392,8 +1400,12 @@ def _route_from_model_input(st: _Switch) -> Optional[ModelSwitchResult]:
     """PATH B (no ``--provider``): MoA preset / alias on the current provider (a) -> alias
     fallback (b) or ``vendor:model`` conversion (c) -> aggregator catalog search (d) ->
     configured-provider match (d.5) -> detect_provider_for_model() as last resort (e)."""
+    from agent.pool_llm_route import is_class_selector, should_keep_pool_llm_on_model_switch
     from hermes_cli.models import detect_provider_for_model
     raw_input, current_provider = st.raw_input, st.current_provider
+    if is_class_selector(raw_input) and should_keep_pool_llm_on_model_switch(current_provider, raw_input, st.current_base_url):
+        st.target_provider, st.new_model, st.resolved_alias = "pool-llm", raw_input.strip(), ""
+        return None
     try:
         from hermes_cli.config import load_config
         from hermes_cli.moa_config import exact_moa_preset_name, normalize_moa_config
@@ -1442,6 +1454,9 @@ def _route_from_model_input(st: _Switch) -> Optional[ModelSwitchResult]:
     config_routed = _route_configured_provider(st)  # d.5 — deliberately NOT gated on ``not is_custom``
     if isinstance(config_routed, ModelSwitchResult):
         return config_routed
+    if not config_routed and should_keep_pool_llm_on_model_switch(current_provider, st.new_model, st.current_base_url):
+        st.target_provider = "pool-llm"
+        return None
     is_custom = (
         current_provider in {"custom", "local"} or current_provider.startswith("custom:")
         or base_url_hostname(st.current_base_url or "") in ("localhost", "127.0.0.1"))
@@ -1464,11 +1479,7 @@ def _switch_provider_label(st: _Switch) -> str:
 
 
 def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
-    """Credentials when the provider changed or ``--provider`` was given.
-
-    ``providers.<name>`` blocks carry their own base_url + transport + key reference;
-    resolve_runtime_provider() resolves by provider NAME and would re-resolve a block named
-    "openai" from scratch (or hop to an aggregator), so use the pdef's endpoint directly."""
+    """Credentials when the provider changed or ``--provider`` was given."""
     user_pdef = None
     explicit_norm = st.explicit_provider.strip().lower()
     if st.explicit_provider and st.user_providers:
@@ -1562,11 +1573,7 @@ def _creds_for_current_provider(st: _Switch) -> None:
             st.resolve_runtime(requested=st.current_provider)
         except Exception:
             pass
-        # Bare ``custom``/``local`` sessions whose base_url is session-only (not a trusted config
-        # ``model.base_url``) re-resolve to the OpenRouter DEFAULT — a host the user never picked
-        # (#74143). Keep the session endpoint + key then (also when the resolver came back empty,
-        # whatever host the session is on); a config-backed custom URL still wins so key/endpoint
-        # rotation is not pinned to a stale session.
+        # Bare ``custom``/``local`` sessions keep a session-only endpoint instead of hopping to OpenRouter (#74143).
         if (
             st.current_provider in {"custom", "local"} and st.current_base_url
             and (not st.base_url or _fell_back_to_openrouter_default(st))
@@ -1707,14 +1714,6 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
 
 
 def _opencode_api_mode(provider: str, model: str, api_key: str) -> str:
-    # Re-derive api_mode from the effective model rather than the persisted api_mode: the opencode providers
-    # serve both anthropic_messages and chat_completions models, so the previous session's mode must not
-    # leak across /model switches. Refs #16878.
-    # opencode-zen/go must always re-derive api_mode from the target model (not the stale persisted
-    # api_mode), because the same provider serves both anthropic_messages (e.g. minimax-m2.7) and
-    # chat_completions (e.g. deepseek-v4-flash) and switching models via /model would otherwise carry the
-    # previous mode forward, stripping /v1 from base_url for chat_completions models and 404'ing. Refs
-    # #16878.
     from hermes_cli.models import opencode_model_api_mode
     return opencode_model_api_mode(provider, model)
 
@@ -1740,8 +1739,11 @@ def model_derived_api_mode(provider: str, model: str, api_key: str = "") -> Opti
     declaring ``api_mode_for_model``); None when the provider's wire is fixed by its endpoint. A persisted
     api_mode from an earlier model of such a provider is never authoritative — resume paths must call this
     instead of honoring the row (#96066)."""
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, pool_llm_api_mode
     from hermes_cli.models import opencode_provider_family
     key = str(provider or "").strip().lower()
+    if key in POOL_LLM_PROVIDERS:
+        return pool_llm_api_mode(model)
     override = _PROVIDER_API_MODE_OVERRIDES.get(opencode_provider_family(key) or key)
     if override is None and key:
         from providers import get_provider_profile
@@ -1765,8 +1767,11 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
     # OpenCode base URLs end with /v1 for OpenAI-compatible models but the Anthropic SDK prepends
     # its own /v1/messages: strip for anthropic_messages, re-append for
     # chat_completions/codex_responses (mirrors resolve_runtime_provider).
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, normalize_pool_llm_base_url
     from hermes_cli.models import normalize_opencode_base_url, opencode_provider_family
-    if opencode_provider_family(st.target_provider) is not None and isinstance(st.base_url, str):
+    if st.target_provider.strip().lower() in POOL_LLM_PROVIDERS and isinstance(st.base_url, str) and st.base_url:
+        st.base_url = normalize_pool_llm_base_url(st.base_url, st.api_mode)
+    elif opencode_provider_family(st.target_provider) is not None and isinstance(st.base_url, str):
         st.base_url = normalize_opencode_base_url(st.target_provider, st.api_mode, st.base_url)
 
     capabilities = get_model_capabilities(st.target_provider, st.new_model, allow_network=True)

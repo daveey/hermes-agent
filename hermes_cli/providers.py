@@ -90,6 +90,8 @@ HERMES_OVERLAYS: dict[str, HermesOverlay] = {
     # would treat a Vertex MoA slot as an unknown custom endpoint, losing the identity
     # _refresh_provider_credentials() needs to re-mint an expired token on 401.
     "vertex": HermesOverlay(auth_type="vertex"),
+    "pool-llm": HermesOverlay(extra_env_vars=("HERMES_LLM_TOKEN", "POOL_LLM_API_KEY", "HERMES_POOL_LLM_TOKEN"),
+                              base_url_override="http://127.0.0.1:8765", base_url_env_var="HERMES_LLM_URL"),
 }
 
 
@@ -132,6 +134,7 @@ _ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "actual": ("actual-computer", "actualcomputer", "aci"),
     "nebius-token-factory": ("nebius", "nebius-tokenfactory", "nebius-tf", "token-factory", "tokenfactory"),
     "lmstudio": ("lmstudio", "lm-studio", "lm_studio"),
+    "pool-llm": ("pool_llm", "poolllm", "hermes-llm", "hermes_llm"),
     # Local OpenAI-compatible servers route through the generic "custom" provider,
     # matching hermes_cli.auth and hermes_cli.models so every layer agrees. Issue #62213.
     "custom": ("ollama", "local", "vllm", "llamacpp", "llama.cpp", "llama-cpp"),
@@ -151,6 +154,7 @@ _LABEL_OVERRIDES: dict[str, str] = {
     "nebius-token-factory": "Nebius Token Factory", "tencent-tokenplan": "Tencent TokenPlan", "lmstudio": "LM Studio",
     "custom": "Custom endpoint", "bedrock": "AWS Bedrock", "vertex": "Google Vertex AI", "ollama-cloud": "Ollama Cloud",
     "xai-oauth": "xAI Grok OAuth (SuperGrok / Premium+)",
+    "pool-llm": "Hermes Pool LLM Router",
 }
 
 
@@ -482,7 +486,7 @@ def determine_api_mode(provider: str, base_url: str = "", model: str = "") -> st
         return mandated
     if (provider or "").strip().lower() in {"nous", "nous-portal", "nousresearch"}:
         return nous_api_mode(model)
-    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS, pool_llm_api_mode
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, pool_llm_api_mode
     if (provider or "").strip().lower() in POOL_LLM_PROVIDERS:
         return pool_llm_api_mode(model)
     pdef = get_provider(provider)

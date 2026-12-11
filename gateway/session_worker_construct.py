@@ -157,14 +157,12 @@ def route_runtime(policy, frozen, model, key, *, fallback=True, defer_classes=Tr
     credential, walking its own fallback chain on an AuthError unless ``fallback=False`` (a session
     control asking which route the session itself runs). The one resolver an in-process turn
     (``_resolve_policy_agent_runtime``) and a managed worker (``worker_route``) share."""
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, resolve_pool_llm_runtime, should_route_via_pool_llm
     from hermes_cli.runtime_provider import (
         frozen_runtime_config, resolve_runtime_provider, resolve_runtime_with_fallback,
     )
     from hermes_cli.runtime_provider_custom import _resolve_named_custom_runtime
     provider = (frozen.get('model') or {}).get('provider')
-    from agent.class_routing.gateway import deferred
-    if defer_classes and (pending := deferred(model, provider, frozen)) is not None:
-        return pending, None
     launch_url = json.loads(policy.request_json).get('base_url')
     if launch_url:
         # The creation request is immutable identity, not the current selection: once a canonical
@@ -172,6 +170,13 @@ def route_runtime(policy, frozen, model, key, *, fallback=True, defer_classes=Tr
         from hermes_cli.route_identity import normalize_route_base_url
         if normalize_route_base_url(launch_url) != normalize_route_base_url((frozen.get('model') or {}).get('base_url')):
             launch_url = None
+    model_cfg = frozen.get('model') if isinstance(frozen.get('model'), dict) else {}
+    if should_route_via_pool_llm(provider, model, explicit_base_url=launch_url, config=frozen, model_cfg=model_cfg):
+        pool_key = key if str(provider or '').strip().lower() in POOL_LLM_PROVIDERS else None
+        rt = resolve_pool_llm_runtime(pool_key, launch_url, model, frozen, model_cfg)
+        if rt['api_key'] == 'no-key-required' and isinstance(key, str) and key.strip():
+            rt['api_key'] = key.strip()
+        return rt, None
     # Every rung reads the session's FROZEN config, never live config.yaml: a later
     # ``model.base_url`` edit must not carry this route's frozen credential to the new host
     # (R2-M2). The auth-store pool is not config, so refresh/rotation still applies.

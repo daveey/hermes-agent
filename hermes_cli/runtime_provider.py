@@ -1284,6 +1284,21 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     target_model overrides model_cfg["default"] when computing provider-specific api_mode (e.g.
     OpenCode Zen/Go where different models route through different API surfaces)."""
     requested_provider = resolve_requested_provider(requested)
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, resolve_pool_llm_runtime, should_route_via_pool_llm
+    full_cfg = load_config()
+    model_cfg = _get_model_config()
+    if should_route_via_pool_llm(
+        requested_provider,
+        target_model,
+        explicit_base_url=explicit_base_url,
+        config=full_cfg,
+        model_cfg=model_cfg,
+    ):
+        pool_key = explicit_api_key if requested_provider in POOL_LLM_PROVIDERS else None
+        rt = resolve_pool_llm_runtime(pool_key, explicit_base_url, target_model, full_cfg, model_cfg)
+        if rt["api_key"] == "no-key-required" and explicit_api_key and explicit_api_key.strip():
+            rt["api_key"] = explicit_api_key.strip()
+        return rt
     from hermes_cli.left_core_migration import recover_for_provider
     recover_for_provider(requested_provider)  # a provider whose plugin left core: install it before resolving
     _raise_if_provider_disabled(requested_provider)
@@ -1335,7 +1350,7 @@ def _raise_for_credentialless_bare_custom(requested_provider: str, runtime: dict
 def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model):
     """Ladder rungs 2-8, yielded lazily so each is evaluated only when the previous one returned
     nothing; the last rung (OpenRouter / bare-custom fallback) always yields a runtime."""
-    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS, resolve_pool_llm_runtime
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, resolve_pool_llm_runtime
     if requested_provider in POOL_LLM_PROVIDERS:  # pool-llm v2 router: a configured local base URL, no key ladder
         yield resolve_pool_llm_runtime(explicit_api_key, explicit_base_url, target_model, load_config(),
                                        _get_model_config())

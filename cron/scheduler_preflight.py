@@ -117,8 +117,8 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
     model = job.get("model") or cron_default_model or main_default or cron_env_setting("HERMES_MODEL") or ""
 
     with contextlib.suppress(Exception):
-        from agent.class_routing.gateway import deferred as _deferred_class_route
-        if _deferred_class_route(model, requested, cfg if isinstance(cfg, dict) else {}) is not None:
+        from agent.pool_llm_route import is_class_selector
+        if is_class_selector(model):
             return None
 
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error

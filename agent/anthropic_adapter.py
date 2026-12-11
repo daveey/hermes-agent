@@ -503,7 +503,7 @@ def _new_sdk_client(
     merged.update(_custom_provider_extra_headers(route or kwargs.get("base_url")))
     if caller_headers:
         merged.update(caller_headers)
-    from hermes_cli.pool_llm_route import merge_pool_llm_default_headers
+    from agent.pool_llm_route import merge_pool_llm_default_headers
     with_pool = merge_pool_llm_default_headers(merged, provider, session_id=session_id)
     if with_pool is not None:
         merged = with_pool

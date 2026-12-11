@@ -276,7 +276,7 @@ _EXPLICIT_API_MODES = {
 
 def _resolve_api_mode(agent, api_mode, provider_name, base_url):
     """Set ``agent.api_mode`` (and provider rewrites) — ordered ladder, first match wins."""
-    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS, pool_llm_api_mode
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, pool_llm_api_mode
     from hermes_cli.providers import is_actual_route
     from agent.transports import registered_api_modes
     host, url = agent._base_url_hostname, agent._base_url_lower
@@ -676,7 +676,7 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
     # trip OAuth code paths — doing so injects Claude-Code identity headers and system prompts that
     # cause 401/403 on their endpoints. See #1739.
     from agent.anthropic_credentials import anthropic_route_is_oauth
-    from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
+    from agent.pool_llm_route import pool_llm_anthropic_kwargs
     agent._is_anthropic_oauth = anthropic_route_is_oauth(base_url, effective_key, provider=agent.provider)
     agent._anthropic_client = build_anthropic_client(
         effective_key, base_url, timeout=_provider_timeout, provider=agent.provider,
@@ -2077,28 +2077,21 @@ def init_agent(
     agent.skip_background_review = bool(skip_background_review)
     agent.log_prefix = f"{log_prefix} " if log_prefix else ""
     # Effective base URL for feature detection (prompt caching, reasoning, etc.)
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, init_agent_pool_llm_inputs, normalize_pool_llm_base_url
     from hermes_cli.providers import is_actual_route
+    provider, provider_name, base_url, api_key, api_mode, credential_pool, acp_command, command, acp_args, args = (
+        init_agent_pool_llm_inputs(provider, model, base_url, api_key, api_mode, credential_pool, acp_command, command, acp_args, args))
     if is_actual_route(provider, base_url):
         from hermes_cli.auth import normalize_actual_base_url
         base_url = normalize_actual_base_url(base_url)
-    agent.base_url = base_url or ""
-    provider_name = provider.strip().lower() if isinstance(provider, str) and provider.strip() else None
-    agent.provider = provider_name or ""
-    agent.requested_provider = (
-        requested_provider.strip().lower()
-        if isinstance(requested_provider, str) and requested_provider.strip()
-        else agent.provider
-    )
-    agent.capabilities = {
-        key: value for key, value in (capabilities or {}).items()
-        if isinstance(key, str) and isinstance(value, bool)
-    }
+    agent.base_url, agent.provider = base_url or "", provider_name or ""
+    agent.requested_provider = requested_provider.strip().lower() if isinstance(requested_provider, str) and requested_provider.strip() else agent.provider
+    agent.capabilities = {key: value for key, value in (capabilities or {}).items() if isinstance(key, str) and isinstance(value, bool)}
     agent._credential_pool = credential_pool
     agent.acp_command = acp_command or command
     agent.acp_args = list(acp_args or args or [])
     _resolve_api_mode(agent, api_mode, provider_name, base_url)
     _finalize_routing(agent, api_mode, credential_pool)
-    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS, normalize_pool_llm_base_url
     if agent.provider in POOL_LLM_PROVIDERS and (base_url or agent.base_url):
         base_url = agent.base_url = normalize_pool_llm_base_url(base_url or agent.base_url, agent.api_mode)
 

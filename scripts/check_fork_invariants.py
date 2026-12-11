@@ -67,8 +67,8 @@ REQUIRED_FILES: tuple[str, ...] = (
     "tui_gateway/startup_resume.py",
     "tests/tui_gateway/test_startup_resume.py",
     "tests/tui_gateway/test_exit_keeps_turn_marker.py",
-    "agent/class_routing/auxiliary.py",
-    "tests/agent/test_auxiliary_class_routing.py",
+    "agent/pool_llm_route.py",
+    "tests/agent/test_pool_llm_route.py",
     "tests/scripts/test_check_fork_invariants.py",
 )
 
@@ -208,8 +208,8 @@ CONTENT_INVARIANTS: tuple[FileInvariant, ...] = (
     ),
     FileInvariant(
         rel_path="agent/auxiliary_client.py",
-        feature="class:* auxiliary routing wired in auxiliary_client",
-        required=("from agent.class_routing.auxiliary import",),
+        feature="pool-llm / class:* auxiliary routing wired in auxiliary_client",
+        required=("from agent.pool_llm_route import",),
     ),
     FileInvariant(
         rel_path="persistence/aurora/coordination_cp/bindings.py",

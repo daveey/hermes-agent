@@ -696,7 +696,7 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
 def _build_anthropic_client_from_runtime(agent, rt: dict[str, Any]) -> None:
     """Rebuild the native Anthropic client from a ``_primary_runtime`` snapshot."""
     from agent.anthropic_adapter import build_anthropic_client
-    from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
+    from agent.pool_llm_route import pool_llm_anthropic_kwargs
     agent._anthropic_api_key, agent._anthropic_base_url = rt["anthropic_api_key"], rt["anthropic_base_url"]
     agent._anthropic_client = build_anthropic_client(
         rt["anthropic_api_key"], rt["anthropic_base_url"],
@@ -1454,7 +1454,7 @@ def _ensure_route_client_headers(client_kwargs: dict, provider: str, *, session_
     """Defense-in-depth: recovery/restore rebuild from a snapshot without re-running header
     wiring; add missing route and pool-llm headers without overriding existing keys."""
     from agent.provider_route_hooks import route_answer
-    from hermes_cli.pool_llm_route import merge_pool_llm_default_headers
+    from agent.pool_llm_route import merge_pool_llm_default_headers
     required = route_answer("client_headers", provider=provider, base_url=str(client_kwargs.get("base_url", "")),
                             api_key=str(client_kwargs.get("api_key", "") or ""))
     merged = merge_pool_llm_default_headers(client_kwargs.get("default_headers"), provider,
@@ -1644,7 +1644,7 @@ def _resolve_switch_destination(agent, new_model, new_provider, base_url, api_mo
         base_url = "https://api.openai.com/v1"
     # Same-provider switches may omit base_url (e.g. credential refresh); dual-wire pool-llm
     # switches also normalize /v1 <-> root across wire modes.
-    from hermes_cli.pool_llm_route import normalize_pool_llm_switch_urls
+    from agent.pool_llm_route import normalize_pool_llm_switch_urls
     base_url, effective_base_url = normalize_pool_llm_switch_urls(
         new_norm, old_norm, base_url, getattr(agent, "base_url", ""), getattr(agent, "_anthropic_base_url", ""), api_mode,
     )
@@ -1708,7 +1708,7 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
                     "MiniMax OAuth: failed to install per-request token provider "
                     "on switch (%s); using static bearer.", _mm_exc,
                 )
-        from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs, pool_llm_client_base_url
+        from agent.pool_llm_route import pool_llm_anthropic_kwargs, pool_llm_client_base_url
         agent.api_key = agent._anthropic_api_key = effective_key
         agent._anthropic_base_url = pool_llm_client_base_url(
             new_provider, api_mode, base_url, getattr(agent, "_anthropic_base_url", None),
@@ -1723,7 +1723,7 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
         agent.client = None
         agent._client_kwargs = {}
         return
-    from hermes_cli.pool_llm_route import pool_llm_client_base_url
+    from agent.pool_llm_route import pool_llm_client_base_url
     effective_base = pool_llm_client_base_url(new_provider, api_mode, base_url, agent.base_url)
     agent._client_kwargs = {"api_key": api_key or agent.api_key, "base_url": effective_base}
     try:
@@ -1914,12 +1914,12 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
     the change persists across turns. A failed swap/rebuild rolls back to the pre-switch
     snapshot and re-raises (callers catch)."""
     old_model, old_provider = agent.model, agent.provider
-    # ── Reload credential pool for the new provider (issue #52727) ── Without this,
-    # ``recover_with_credential_pool`` sees a ``pool.provider != agent.provider`` mismatch and
-    # short-circuits, leaving the new provider with no rotation/recovery on 401/429 and burning the original
-    # pool's entries. Only reload when the provider actually changed (or the pool was missing) —
-    # re-selecting the same provider must not churn the pool reference. A reload failure is logged +
-    # swallowed: the switch itself must still complete.
+    from agent.pool_llm_route import switch_model_pool_llm_inputs
+    new_provider, api_key, base_url, api_mode = switch_model_pool_llm_inputs(
+        new_model, new_provider, api_key, base_url, api_mode
+    )
+    # Reload credential pool on provider change (#52727) so recover_with_credential_pool matches
+    # agent.provider; same-provider re-select keeps its pool reference (see _swap_switch_runtime).
     old_norm = (old_provider or "").strip().lower()
     new_norm = (new_provider or "").strip().lower()
     api_mode, base_url, destination_capabilities = _resolve_switch_destination(

@@ -1,7 +1,7 @@
 """Stdlib-only Aurora control-plane env-file reader and URL/token resolver.
 
 Shared by ``hermes_cli.aurora_kanban``, ``hermes_cli.control_plane``,
-``hermes_cli.aurora_sessions``, and ``agent.class_routing.state`` so
+and ``hermes_cli.aurora_sessions`` so
 ``aurora-cp.env`` parsing, mtime caching, pytest isolation guards, and
 URL/token alias lookup have one canonical implementation.
 """
@@ -23,7 +23,7 @@ TRUTHY = frozenset({"1", "true", "yes", "on"})
 FALSY = frozenset({"0", "false", "no", "off"})
 
 # Shared mtime_ns-keyed env-file cache. Re-exported as ``_ENV_FILE_CACHE`` on
-# ``aurora_kanban`` and ``agent.class_routing.state`` so test ``.clear()`` calls
+# ``aurora_kanban`` so test ``.clear()`` calls
 # invalidate the single backing store.
 _ENV_FILE_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
 

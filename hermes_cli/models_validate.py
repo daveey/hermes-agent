@@ -427,10 +427,13 @@ def static_model_provider_conflict(model_name: str, provider: Optional[str], *, 
     names no vendor lists (hidden or preview slugs) stay permissive. A conflict is a name outside
     the provider's family that another native vendor's catalog lists — or any foreign-family name
     on the OAuth catalogs with a strict family gate (``_STATIC_FAMILY_PREFIXES``) (#96817)."""
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, is_class_selector
     from hermes_cli import models as _m
 
     requested = (model_name or "").strip()
     normalized = _m.normalize_provider(provider)
+    if normalized in POOL_LLM_PROVIDERS or is_class_selector(requested):
+        return None
     catalog = list(_m.static_catalog(normalized))
     if not requested or not catalog or normalized == "moa" or normalized in _m._AGGREGATOR_PROVIDERS:
         return None
@@ -744,6 +747,45 @@ def _validate_catalog_fallback(req: _Request) -> dict[str, Any]:
 
 # ── Orchestrator ─────────────────────────────────────────────────────────
 
+def _is_pool_llm(req: _Request) -> bool:
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS, is_class_selector, should_route_via_pool_llm
+    return (
+        req.normalized in POOL_LLM_PROVIDERS
+        or (req.provider or "").strip().lower() in POOL_LLM_PROVIDERS
+        or (
+            is_class_selector(req.requested)
+            and should_route_via_pool_llm(req.provider, req.requested, explicit_base_url=req.base_url)
+        )
+    )
+
+
+def _validate_pool_llm(req: _Request) -> dict[str, Any]:
+    """Validate a model against ``pool-llm`` / ``hermes-llm``: accept ``class:*`` / ``auto`` and
+    soft-accept unlisted or offline models across all three wire modes."""
+    from agent.pool_llm_route import is_class_selector
+    from hermes_cli import models as _m
+
+    if is_class_selector(req.requested):
+        return _accept()
+    if req.base_url:
+        probe_kwargs = {"api_mode": req.api_mode} if req.api_mode == "anthropic_messages" else {}
+        probe = _m.probe_api_models(req.api_key, req.base_url, request_headers=req.headers, **probe_kwargs)
+        api_models = probe.get("models")
+        if api_models is not None:
+            match = _match_in_catalog(req.lookup, api_models, case_insensitive=True, suggest_query=req.requested)
+            if match.exact:
+                return _accept()
+            return _soft_accept(
+                f"Note: `{req.requested}` was not found in the hermes-llm model listing "
+                f"({probe.get('probed_url')}). It may still work if the router serves hidden or aliased models."
+                f"{match.suggestion_text}"
+            )
+    return _soft_accept(
+        f"Note: could not reach the hermes-llm model listing to verify `{req.requested}`. "
+        "The model name has been accepted without verification."
+    )
+
+
 def _is_custom(req: _Request) -> bool:
     return req.normalized == "custom" or req.normalized.startswith("custom:")
 
@@ -766,6 +808,7 @@ def _for(*providers: str) -> Callable[[_Request], bool]:
 _LADDER: tuple[tuple[Callable[[_Request], bool], Callable[[_Request], Optional[dict[str, Any]]]], ...] = (
     (_for("moa"), _validate_moa),
     (lambda req: True, _reject_whitespace),
+    (_is_pool_llm, _validate_pool_llm),
     (_is_openrouter_host, _parse_openrouter_preset),
     (_for("lmstudio"), _validate_lmstudio),
     (lambda req: True, _validate_ollama_native),

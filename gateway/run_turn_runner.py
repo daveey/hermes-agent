@@ -184,8 +184,6 @@ def _cause_chain(exc: BaseException):
 
 def _resolution_failure_reply(exc: Exception, platform: Platform) -> tuple[str, str, bool]:
     """``(chat text, failure_reason, retryable)`` for a model/credential resolution failure before the turn."""
-    from agent.class_routing.policy import ModelRoutingError
-    from agent.class_routing.state import RoutingStoreError
     from agent.error_classifier import FailoverReason
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error
     from hermes_cli.runtime_provider_custom import LocalRuntimeUnavailableError
@@ -213,8 +211,6 @@ def _resolution_failure_reply(exc: Exception, platform: Platform) -> tuple[str, 
         # /login — the profile's own credentials were never in play.
         return (f"⚠️ This session's launch credentials are no longer available ({exc.reason}), so this "
                 "message wasn't processed. Start a new session from the CLI to bind them again.", auth_permanent, False)
-    if any(isinstance(link, (RoutingStoreError, ModelRoutingError)) for link in links):
-        return local_text, "model_routing", False
     if any(isinstance(link, StoreUnavailable) for link in links):
         return local_text, "store_unavailable", False
     if any(isinstance(link, AuthError) and is_rate_limited_auth_error(link) for link in links):
@@ -1433,10 +1429,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # The classic CLI's `/model --once` / `/moa`: this admission only, nothing persisted.
             from gateway.session_cli_turn import one_turn_route
             model, runtime_kwargs = one_turn_route(self, policy, model, runtime_kwargs)
-            from agent.class_routing.gateway import resolve_gateway_route
+            from agent.pool_llm_route import ensure_pool_llm_turn_runtime
             from gateway.session_authorities import active_authority
             route_config = policy.config(active_authority(runner)) if policy else ctx.user_config
-            model, runtime_kwargs = resolve_gateway_route(model, runtime_kwargs, route_config, ctx.session_id)
+            model, runtime_kwargs = ensure_pool_llm_turn_runtime(model, runtime_kwargs, route_config)
             # Another route runs (an API caller's or a one-turn override): its refusals are its own.
             pending_primary_auth = failure_for_route(pending_primary_auth, resolved_route, runtime_kwargs)
             logger.debug(
@@ -1479,8 +1475,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )
-        from agent.class_routing.gateway import bind_agent
-        bind_agent(agent, turn_route.get("class_route"))
         if pending_fallback_notice:
             # Reuse the in-agent one-shot notice so the pre-agent provider switch is user-visible too.
             agent._pending_fallback_notice = pending_fallback_notice

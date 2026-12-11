@@ -4326,7 +4326,10 @@ def _main_route_target(runtime: dict[str, Any], task: Optional[str]) -> tuple[st
     # Latency-critical tasks (titling only) opt in to the provider's fast model. Opt-in only:
     # every settings surface defines "auto" as the main model.
     if _task_prefers_fast_model(task) and main_provider and main_provider not in {"auto", ""}:
-        fast_model = _get_aux_model_for_provider(fast_catalog_provider(runtime, main_provider), prefer_fast=True)
+        if main_provider.strip().lower() in POOL_LLM_PROVIDERS:
+            fast_model = "class:fast"
+        else:
+            fast_model = _get_aux_model_for_provider(fast_catalog_provider(runtime, main_provider), prefer_fast=True)
         if fast_model and fast_model != main_model:
             logger.debug("Auxiliary task %s: preferring fast model %s over main model %s",
                          task, fast_model, main_model)
@@ -5162,6 +5165,15 @@ def _resolve_registry_branch(req: _ResolveRequest) -> _ResolveResult:
     return None, None
 
 
+from agent.pool_llm_route import (
+    POOL_LLM_PROVIDERS, aux_pool_llm_session_cache_key, aux_should_route_via_pool_llm, resolve_aux_pool_llm_client,
+)
+
+
+def _resolve_pool_llm_branch(req: _ResolveRequest) -> _ResolveResult:
+    return resolve_aux_pool_llm_client(req)
+
+
 # Explicit providers with a dedicated branch; anything else falls through to named custom
 # providers → azure-foundry → PROVIDER_REGISTRY (order preserved from the original if-chain).
 _EXPLICIT_PROVIDER_BRANCHES: dict[str, Callable[[_ResolveRequest], _ResolveResult]] = {
@@ -5171,6 +5183,7 @@ _EXPLICIT_PROVIDER_BRANCHES: dict[str, Callable[[_ResolveRequest], _ResolveResul
     "openai-codex": _resolve_openai_codex_branch,
     "xai-oauth": _resolve_xai_oauth_branch,
     "custom": _resolve_custom_branch,
+    **dict.fromkeys(POOL_LLM_PROVIDERS, _resolve_pool_llm_branch),
 }
 
 
@@ -5217,35 +5230,16 @@ def resolve_provider_client(
     # lists drift) → configured main model (MoA → aggregator), keeping OAuth aux tasks off the Step-2 fallback.
     # Excluded: ``auto`` (a stale main slug could pair with any picked provider) and Nous + vision (the
     # Portal's tier-aware vision recommendation must win over a text-only model).
-    if not model and provider != "auto" and not (provider == "nous" and is_vision):
-        # ``auto`` is intentionally excluded: `_resolve_auto_route(main_runtime=...)` returns the model paired
-        # with the provider it actually selected. Pre-filling an auto call from `_read_main_model()` can
-        # leak a stale process-global runtime into a different provider (for example Claude model slug on
-        # Codex OAuth) and override that correctly resolved model. 1. ``model`` argument (caller knew what
-        # they wanted) 2. Provider's catalog default — cheap/fast model the provider registered via
-        # ``ProviderProfile.default_aux_model`` or the legacy ``_API_KEY_PROVIDER_AUX_MODELS_FALLBACK``
-        # dict. 3. User's main model from ``model.model`` in config.yaml. This is the load-bearing step for
-        # OAuth providers: an xai-oauth user with grok-4.3 configured gets grok-4.3 for title generation
-        # instead of silently dropping to whatever Step-2 fallback (#31845). When the main provider is MoA,
-        # ``_read_main_model_for_aux()`` substitutes the preset's aggregator model — the preset NAME is
-        # never a valid wire model id, so unset aux models default to the preset's acting model instead.
-        # Each provider branch below sees a non-empty ``model`` whenever the user has *anything* configured
-        # — no provider-specific empty-model guards needed. When the user has NOTHING configured (fresh
-        # install, main_model also empty), the branches still hit their own missing-credentials returns and
-        # ``_resolve_auto_route`` falls through to the Step-2 chain as before. Do NOT pre-fill a blank ``auto``
-        # request from the config/main default here. Claude model sent to Codex after the main lane fell
-        # back to gpt-5.5). Let _resolve_auto_route() return the actual current runtime model when the caller did
-        # not explicitly request one. (# compression-current-model) Nous + vision is the one carve-out: the
-        # branch below resolves its model from the Portal's tier-aware vision recommendation
-        # (``_try_nous(vision= True)``), and ``final_model = model or default`` means anything pre-filled
-        # here wins over that. The main chat model is routinely text-only (e.g. a ``:free`` chat SKU), so
-        # pre-filling it sends the image to a model that cannot accept one and the Portal 404s. Leave
-        # ``model`` unset and let the Portal slot through; only an explicit caller model may override it.
+    if not model and provider != "auto" and provider not in POOL_LLM_PROVIDERS and not (provider == "nous" and is_vision):
+        # Do NOT pre-fill a blank ``auto`` request from config/main default (#31845, compression-current-model);
+        # Nous + vision resolves from the Portal's tier-aware vision recommendation instead of a text-only main SKU.
         model = _get_aux_model_for_provider(provider) or _read_main_model_for_aux() or model
     req = _ResolveRequest(
         provider, original_provider, model, async_mode, raw_codex,
         explicit_base_url, explicit_api_key, api_mode, main_runtime, is_vision, task, pool_choice,
     )
+    if provider in POOL_LLM_PROVIDERS or aux_should_route_via_pool_llm(provider, model, explicit_base_url=explicit_base_url):
+        return _resolve_pool_llm_branch(req)
     branch = _EXPLICIT_PROVIDER_BRANCHES.get(provider)
     alias_identity = original_provider.removeprefix("custom:")
     # A configured provider whose name collides with a local-server alias is still a named
@@ -5267,11 +5261,7 @@ def resolve_provider_client(
 
 # ── Public API ──────────────────────────────────────────────────────────────
 
-from agent.class_routing.auxiliary import (
-    class_readiness, class_routed_async, class_routed_sync, class_vision_readiness,
-)
 
-@class_readiness
 def get_text_auxiliary_client(task: str = "", *, main_runtime: Optional[dict[str, Any]] = None) -> tuple[Optional[OpenAI], Optional[str]]:
     """Return (client, default_model_slug) for text-only aux tasks; ``task`` selects auxiliary.<task> overrides."""
     provider, model, base_url, api_key, api_mode = _resolve_task_provider_model(task or None)
@@ -5445,7 +5435,6 @@ def _vision_auto_route(
 _ZAI_OPENAI_VISION_URLS = ("https://open.bigmodel.cn/api/paas/v4", "https://api.z.ai/api/paas/v4")
 
 
-@class_vision_readiness
 def resolve_vision_provider_client(
     provider: Optional[str] = None, model: Optional[str] = None, *, base_url: Optional[str] = None,
     api_key: Optional[str] = None, async_mode: bool = False,
@@ -5462,6 +5451,11 @@ def resolve_vision_provider_client(
     )
     # The raw name keeps a llama.cpp alias distinguishable from bare ``custom`` for the last resolve.
     raw_requested, requested = requested, _normalize_vision_provider(requested)
+    if requested in POOL_LLM_PROVIDERS or aux_should_route_via_pool_llm(requested, resolved_model, explicit_base_url=resolved_base_url):
+        client, final_model = _get_cached_client(
+            "pool-llm", resolved_model or "class:fast", async_mode, base_url=resolved_base_url,
+            api_key=resolved_api_key, api_mode=resolved_api_mode, main_runtime=runtime, is_vision=True)
+        return "pool-llm", client, (final_model if client is not None else None)
     if resolved_base_url:
         provider_for_base_override = requested if requested and requested not in {"", "auto"} else "custom"
         client, final_model = resolve_provider_client(
@@ -5558,11 +5552,12 @@ def _client_cache_key(
     # Model MUST be in the key: concurrent calls to the same endpoint with different models would
     # share an entry, and the second builder's _store_cached_client would close the first's client.
     model_key = model or runtime.get("model", "")
+    session_key = aux_pool_llm_session_cache_key(provider, model_key, base_url, runtime)
     api_key_key = _runtime_cache_discriminator("api_key", api_key or "")
     # Profile home leads the key: callers that omit api_key (pool / Nous auth.json paths) would
     # otherwise share one client across multiplex profiles holding different credentials.
     return (hermes_home_key(), provider, async_mode, base_url or "", api_key_key, api_mode or "", runtime_key, is_vision, task_key, pool_hint, model_key,
-            _borrowed_main_credential_key(provider, base_url, api_key, runtime))
+            session_key, _borrowed_main_credential_key(provider, base_url, api_key, runtime))
 
 
 def _borrowed_main_credential_key(provider: str, base_url: Optional[str], api_key: Any, runtime: dict[str, Any]) -> tuple:
@@ -5874,6 +5869,8 @@ def _preserve_provider_with_base_url(prov: Optional[str]) -> bool:
     normalized = str(prov or "").strip().lower()
     if normalized in {"", "auto", "custom"} or normalized.startswith("custom:"):
         return False
+    if normalized in POOL_LLM_PROVIDERS:
+        return True
     if normalized in _LOCAL_SERVER_ALIASES:
         return True  # the custom branch applies the /v1 tail only when it still sees the alias
     # #76602 — two independent lookups, each guarded by its own try/except so a partial
@@ -7911,7 +7908,6 @@ def _start_recovery_ladder(
         main_runtime=retry_kwargs["main_runtime"], route_info=route_info)
 
 
-@class_routed_sync
 def _call_llm_impl(
     task: str | None = None, *, provider: str | None = None, model: str | None = None, base_url: str | None = None,
     api_key: str | None = None, main_runtime: Optional[dict[str, Any]] = None, messages: list,
@@ -8090,7 +8086,6 @@ async def async_call_llm(
             semaphore.release()
 
 
-@class_routed_async
 async def _async_call_llm_impl(
     task: str | None = None, *, provider: str | None = None, model: str | None = None, base_url: str | None = None,
     api_key: str | None = None, main_runtime: Optional[dict[str, Any]] = None, messages: list,

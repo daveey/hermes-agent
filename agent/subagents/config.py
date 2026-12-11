@@ -6,9 +6,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
-from agent.class_routing.gateway import managed, resolve_gateway_route
-from agent.class_routing.policy import is_class_selector
-from hermes_cli.config_effective import load_user_config_effective
+from agent.pool_llm_route import POOL_LLM_PROVIDERS, resolve_child_pool_llm_route
 from utils import base_url_hostname, is_truthy_value
 from hermes_cli.fallback_config import scoped_fallback_chain
 
@@ -582,29 +580,6 @@ def _child_reasoning(parent_agent, delegation_cfg: dict, route_effort: Any) -> A
     return child_reasoning
 
 
-def _resolve_child_class_runtime(
-    runtime: dict[str, Any], *, override_provider: Optional[str], session_id: str,
-    parent_session_id: Optional[str],
-) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
-    """Resolve under the child's profile before construction; never borrow an inherited provider pin."""
-    config = load_user_config_effective()
-    model = runtime["model"]
-    if not (is_class_selector(model) or managed(config)):
-        return runtime, None
-    requested = override_provider or ("auto" if is_class_selector(model) else runtime["requested_provider"])
-    model, selected = resolve_gateway_route(
-        model, {"requested_provider": requested}, config, session_id, parent_session_id=parent_session_id,
-    )
-    route = selected.pop("_class_route")
-    # Only the resolved credential bundle crosses into AIAgent. Inherited ACP, capability and
-    # paid recovery settings describe the parent, not this selected subscription transport.
-    runtime.update({key: selected.get(key) for key in (
-        "provider", "requested_provider", "base_url", "api_key", "api_mode", "credential_pool",
-    )})
-    runtime.update(model=model, acp_command=None, acp_args=[], capabilities=None, fallback_model=None)
-    return runtime, route
-
-
 def _resolve_child_runtime(
     parent_agent, delegation_cfg: dict, parent_api_key: Any, *, model: Optional[str], override_provider: Optional[str],
     override_base_url: Optional[str], override_api_key: Optional[str], override_api_mode: Optional[str],
@@ -641,9 +616,41 @@ def _resolve_child_runtime(
     # would pin a child Hermes/Qwen subagent onto the parent's Claude Messages wire (or the reverse).
     # agent_init honors an explicit api_mode above its nous branch, so re-derive here before construction.
     _parent_provider = getattr(parent_agent, "provider", None) or ""
-    if override_api_mode is not None:
+    _owner_cfg = delegation_cfg if routing_cfg is None else routing_cfg
+    _configured_api_mode = (
+        str(_owner_cfg.get("api_mode") or "").strip().lower() or None
+        if isinstance(_owner_cfg, dict)
+        else None
+    )
+    (
+        effective_provider,
+        _eff_prov_norm,
+        effective_base_url,
+        parent_api_key,
+        override_api_key,
+        _pool_api_mode,
+        override_acp_command,
+        override_acp_args,
+        _is_pool_route,
+    ) = resolve_child_pool_llm_route(
+        parent_agent,
+        effective_provider,
+        effective_model,
+        effective_base_url,
+        parent_api_key,
+        override_api_key,
+        override_base_url,
+        override_api_mode,
+        override_acp_command,
+        override_acp_args,
+        override_provider=override_provider,
+        configured_api_mode=_configured_api_mode,
+    )
+    if _is_pool_route:
+        effective_api_mode = _pool_api_mode
+    elif override_api_mode is not None:
         effective_api_mode = override_api_mode
-    elif (effective_provider or "").strip().lower() in _NOUS_PROVIDERS:
+    elif _eff_prov_norm in _NOUS_PROVIDERS:
         from hermes_cli.providers import nous_api_mode
         effective_api_mode = nous_api_mode(effective_model)
     elif effective_provider != _parent_provider:
@@ -662,15 +669,15 @@ def _resolve_child_runtime(
     )
     # A pinned provider must use direct API calls; inheriting the parent's ACP transport would build the
     # ACP client and bypass the override credentials entirely (issue #16816).
-    if override_provider and not override_acp_command:
+    if (override_provider or _eff_prov_norm in POOL_LLM_PROVIDERS) and not override_acp_command:
         effective_acp_command, effective_acp_args = None, []
-    # A pinned command arrives only with the runtime of the provider that resolved it, so the selected
-    # provider (and its api_mode) is kept as is.
 
     # A named provider identity is endpoint-scoped. Preserve it only when the
     # child inherits the exact parent route; an override owns its final identity.
     effective_requested_provider = effective_provider
-    if not override_provider and not override_base_url and not override_acp_command:
+    if _eff_prov_norm in POOL_LLM_PROVIDERS and _parent_provider.strip().lower() not in POOL_LLM_PROVIDERS:
+        effective_requested_provider = "pool-llm"
+    elif not override_provider and not override_base_url and not override_acp_command:
         effective_requested_provider = (
             getattr(parent_agent, "requested_provider", None) or effective_provider
         )

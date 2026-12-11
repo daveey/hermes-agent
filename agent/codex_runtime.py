@@ -1241,8 +1241,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     from openai import APIConnectionError as _APIConnectionError
     from agent import relay_llm
     transport_errors = (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ReadError, _httpx.ConnectError, ConnectionError)
-    from agent.class_routing.wire import fence_sdk_client
-    active_client = fence_sdk_client(agent, client or agent._ensure_primary_openai_client(reason="codex_stream_direct"))
+    active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
     max_stream_retries, model = 1, api_kwargs.get("model")
     # Accumulate streamed text so callers / compat shims can read it.
     agent._codex_streamed_text_parts: list = []

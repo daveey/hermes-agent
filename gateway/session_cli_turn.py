@@ -116,9 +116,29 @@ def one_turn_runtime(override, model, runtime_kwargs, config):
     written: the session's route, policy and cached agent are untouched, so the next turn runs its own
     route again (main's ``/model --once`` restore). Raises ``RuntimeError`` with the switch's own
     sentence when the target cannot be resolved; the caller fails the turn with it."""
-    from agent.class_routing.gateway import deferred
-    if (pending := deferred(override['model'], override.get('provider') or 'auto', config or {})) is not None:
-        return override['model'], pending
+    from agent.pool_llm_route import (
+        POOL_LLM_PROVIDERS, configured_pool_llm_url, is_class_selector,
+        normalize_pool_llm_base_url, resolve_pool_llm_runtime, should_route_via_pool_llm,
+    )
+    cfg = config or {}
+    m_cfg = cfg.get('model') if isinstance(cfg.get('model'), dict) else {}
+    req_prov = str(override.get('provider') or '').strip().lower()
+    cur_prov = str(runtime_kwargs.get('provider') or '').strip()
+    if req_prov in POOL_LLM_PROVIDERS or (
+        is_class_selector(override.get('model'))
+        and should_route_via_pool_llm(req_prov or cur_prov, override.get('model'), config=cfg, model_cfg=m_cfg)
+    ):
+        session_url = (
+            runtime_kwargs.get('base_url')
+            if cur_prov.lower() in POOL_LLM_PROVIDERS and not configured_pool_llm_url(cfg)
+            else None
+        )
+        runtime = dict(runtime_kwargs)
+        runtime.update(
+            resolve_pool_llm_runtime(None, session_url, override['model'], cfg, m_cfg),
+            credential_pool=None, command=None, args=[],
+        )
+        return override['model'], runtime
     from hermes_cli.config import get_compatible_custom_providers
     from hermes_cli.model_switch import switch_model
     result = switch_model(
@@ -147,7 +167,9 @@ def one_turn_runtime(override, model, runtime_kwargs, config):
             runtime['api_mode'] = result.api_mode
         api_mode = runtime.get('api_mode') or None
         runtime['api_mode'] = api_mode
-        if runtime.get('base_url') and opencode_provider_family(result.target_provider):
+        if runtime.get('base_url') and (result.target_provider or '').strip().lower() in POOL_LLM_PROVIDERS:
+            runtime['base_url'] = normalize_pool_llm_base_url(runtime['base_url'], api_mode or 'anthropic_messages')
+        elif runtime.get('base_url') and opencode_provider_family(result.target_provider):
             runtime['base_url'] = normalize_opencode_base_url(result.target_provider, api_mode, runtime['base_url'])
     else:
         # A different provider, or an alias that names its own endpoint and key (``model_aliases``), does

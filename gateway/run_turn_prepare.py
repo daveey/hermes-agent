@@ -336,7 +336,6 @@ class GatewayTurnPrepareMixin:
         route = {
             "model": model,
             "runtime": runtime,
-            "class_route": runtime_kwargs.get("_class_route"),
             "signature": (
                 model, runtime["provider"], runtime["requested_provider"], runtime["base_url"],
                 runtime["api_mode"], runtime["command"], tuple(runtime["args"]),

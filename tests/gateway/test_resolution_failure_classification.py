@@ -3,8 +3,6 @@ import json
 
 import pytest
 
-from agent.class_routing.policy import ModelRoutingError
-from agent.class_routing.state import RoutingStoreError
 from gateway.config import Platform
 from gateway.run_turn_runner import _resolution_failure_reply
 from hermes_cli.auth import AuthError
@@ -29,9 +27,6 @@ def _wrapped(exc, mode):
 @pytest.mark.parametrize("platform", [Platform.LOCAL, Platform.TELEGRAM])
 @pytest.mark.parametrize("mode", ["direct", "cause", "context"])
 @pytest.mark.parametrize("factory,reason,exit_kind", [
-    (lambda: RoutingStoreError(0, "Model routing requires Aurora; local routing storage is retired"),
-     "model_routing", "task_error"),
-    (lambda: ModelRoutingError("No eligible routes"), "model_routing", "task_error"),
     (lambda: StoreUnavailable("store offline"), "store_unavailable", "task_error"),
     (lambda: OSError("CA bundle missing"), "host_error", "task_error"),
     (lambda: RuntimeError("unexpected resolver failure"), "host_error", "task_error"),

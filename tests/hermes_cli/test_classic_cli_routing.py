@@ -59,12 +59,3 @@ def test_cli_main_does_not_hand_off_to_thin_client():
 
     import cli
     assert "launch_from_kwargs" not in inspect.getsource(cli.main)
-
-
-from tests._fixtures import routing_state as routing_oracle
-
-@pytest.fixture(autouse=True)
-def _local_routing_oracle(monkeypatch):
-    from agent.class_routing import selection, state
-    monkeypatch.setattr(selection, "RoutingState", routing_oracle.RoutingState)
-    monkeypatch.setattr(state, "RoutingState", routing_oracle.RoutingState)

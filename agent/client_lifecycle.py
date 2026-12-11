@@ -98,7 +98,7 @@ def _swap_fallback_clients(agent, fb_client, fb_provider: str, fb_model: str, fb
         is_anthropic = fb_provider == "anthropic"
         effective_key = credential or (native_anthropic_fallback_token(fb_base_url, model=getattr(agent, "model", None))
                                        if is_anthropic else None) or ""
-        from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
+        from agent.pool_llm_route import pool_llm_anthropic_kwargs
         agent.api_key = agent._anthropic_api_key = effective_key
         agent._anthropic_base_url = fb_base_url
         agent._anthropic_client = build_anthropic_client(
@@ -465,9 +465,6 @@ class ClientLifecycleMixin:
     def _create_request_openai_client(self, *, reason: str, api_kwargs: Optional[dict] = None) -> Any:
         from unittest.mock import Mock
         primary_client = self._ensure_primary_openai_client(reason=reason)
-        from agent.class_routing.gateway import verify_agent_request
-        from agent.class_routing.wire import fence_sdk_client
-        verify_agent_request(self, api_kwargs or {})
         if self.provider == "moa" or isinstance(primary_client, Mock):
             return primary_client
         with self._openai_client_lock():
@@ -475,7 +472,7 @@ class ClientLifecycleMixin:
         # No SDK retry loop: the outer loop owns retries/rotation/fallback, and SDK retries stretch a hung
         # request ~3x past our stale detector.
         request_kwargs["max_retries"] = 0
-        from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS
+        from agent.pool_llm_route import POOL_LLM_PROVIDERS
         if (self.provider or "").strip().lower() in POOL_LLM_PROVIDERS:
             from agent.agent_runtime_helpers import _ensure_route_client_headers
             _ensure_route_client_headers(
@@ -493,10 +490,10 @@ class ClientLifecycleMixin:
                 request_kwargs["default_headers"] = {**(request_kwargs.get("default_headers") or {}), **image_headers}
         cached, stale = self._checkout_request_slot(_OPENAI_SLOT, request_kwargs)
         if cached is not None:
-            return fence_sdk_client(self, cached)
+            return cached
         if stale is not None:
             self._close_openai_client(stale, reason=f"reuse_evict:{reason}", shared=False)
-        client = fence_sdk_client(self, self._create_openai_client(request_kwargs, reason=reason, shared=False))
+        client = self._create_openai_client(request_kwargs, reason=reason, shared=False)
         # Snapshot nested dicts (default_headers) so an aliased inner object can't mutate the cache key.
         snapshot = {k: dict(v) if isinstance(v, dict) else v for k, v in request_kwargs.items()}
         self._store_request_slot(_OPENAI_SLOT, client, snapshot)
@@ -526,7 +523,7 @@ class ClientLifecycleMixin:
         if getattr(self, "provider", None) == "bedrock":
             return ("bedrock", getattr(self, "_bedrock_region", "us-east-1") or "us-east-1",
                     get_provider_request_timeout(self.provider, self.model))
-        from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS
+        from agent.pool_llm_route import POOL_LLM_PROVIDERS
         provider = getattr(self, "provider", None)
         base_key = (
             "direct", self._anthropic_api_key, getattr(self, "_anthropic_base_url", None),
@@ -540,7 +537,7 @@ class ClientLifecycleMixin:
     def _build_direct_anthropic_client(self, token: str, base_url: Any) -> Any:
         """Native Anthropic client for ``token``/``base_url`` with the provider/model request timeout."""
         from agent.anthropic_adapter import build_anthropic_client
-        from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
+        from agent.pool_llm_route import pool_llm_anthropic_kwargs
         return build_anthropic_client(token, base_url, timeout=get_provider_request_timeout(self.provider, self.model),
                                       provider=self.provider,
                                       **pool_llm_anthropic_kwargs(self.provider, getattr(self, "session_id", "")))
@@ -552,7 +549,7 @@ class ClientLifecycleMixin:
 
     def _build_anthropic_client_for_key(self, key: tuple) -> Any:
         from agent.anthropic_adapter import build_anthropic_bedrock_client, build_anthropic_client
-        from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
+        from agent.pool_llm_route import pool_llm_anthropic_kwargs
         if key[0] == "bedrock":
             return build_anthropic_bedrock_client(key[1], timeout=key[2])
         provider = key[5] if len(key) > 5 else getattr(self, "provider", None)
@@ -570,16 +567,13 @@ class ClientLifecycleMixin:
         """
         if self.api_mode == "anthropic_messages":
             self._try_refresh_anthropic_client_credentials()
-        from agent.class_routing.gateway import verify_agent_request
-        from agent.class_routing.wire import fence_sdk_client
-        verify_agent_request(self, {})
         key = self._request_anthropic_client_key()
         cached, stale = self._checkout_request_slot(_ANTHROPIC_SLOT, key)
         if cached is not None:
-            return fence_sdk_client(self, cached)
+            return cached
         if stale is not None:
             self._close_request_anthropic_client(stale, reason=f"reuse_evict:{reason}")
-        client = fence_sdk_client(self, self._build_anthropic_client_for_key(key))
+        client = self._build_anthropic_client_for_key(key)
         logger.debug("Anthropic request client created (%s, shared=False) %s", reason, self._anthropic_log_context())
         self._store_request_slot(_ANTHROPIC_SLOT, client, key)
         return client
@@ -903,9 +897,6 @@ class ClientLifecycleMixin:
         return self._replace_primary_openai_client(reason=f"{profile.name}_credential_{reason}")
 
     def _try_refresh_anthropic_client_credentials(self) -> bool:
-        from agent.class_routing.gateway import refresh_anthropic
-        if getattr(self, "_subscription_class_route", None):
-            return refresh_anthropic(self)
         # Only native Anthropic rotates OAuth tokens; other anthropic_messages providers (MiniMax, Alibaba, ...)
         # and Azure use static keys — a refresh would pick up the ~/.claude OAuth token and break auth.
         anthropic_base_url = getattr(self, "_anthropic_base_url", "") or ""

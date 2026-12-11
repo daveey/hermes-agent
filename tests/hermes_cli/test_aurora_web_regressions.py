@@ -379,12 +379,10 @@ def test_hermes_home_for_pid_respects_custom_argv_reader_and_resolve_owner_catch
 
 
 def test_aurora_env_shared_cache_and_sessions_token_resolution(monkeypatch, tmp_path) -> None:
-    """Shared ``aurora_env`` cache backs ``aurora_kanban``, ``class_routing.state``, and ``aurora_sessions``."""
-    from agent.class_routing import state as routing_state
+    """Shared ``aurora_env`` cache backs ``aurora_kanban`` and ``aurora_sessions``."""
     from hermes_cli import aurora_env, aurora_kanban, aurora_sessions
 
     assert aurora_kanban._ENV_FILE_CACHE is aurora_env._ENV_FILE_CACHE
-    assert routing_state._ENV_FILE_CACHE is aurora_env._ENV_FILE_CACHE
 
     for key in ("HERMES_AURORA_CP_URL", "HERMES_AURORA_CP_TOKEN", "HERMES_CP_API_TOKEN"):
         monkeypatch.delenv(key, raising=False)

@@ -81,15 +81,6 @@ def handle_api_error(
     if agent.thinking_callback:
         agent.thinking_callback("")
 
-    from agent.class_routing.failure import refusal
-    policy_refusal = refusal(api_error)
-    if policy_refusal is not None:
-        return _verdict("return", {
-            "final_response": policy_refusal, "messages": messages, "api_calls": api_call_count,
-            "completed": False, "failed": True, "error": policy_refusal,
-            "failure_reason": "model_routing", "failure_retryable": False,
-        })
-
     from agent.context_pruning.runtime import runtime
     _prune = runtime(agent)
     if _prune is not None and _prune.rollback(agent, messages, api_error):

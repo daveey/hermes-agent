@@ -2136,18 +2136,15 @@ def _config_override_context_length(model: str, base_url: str, provider: str, cu
             mo_ctx = _override_context_window(provider, model)
             if mo_ctx is not None and mo_ctx > 0:
                 return mo_ctx
-    # 0c. custom_providers per-model override — check before any probe. This closes the gap where /model
-    # switch and display paths used to fall back to 128K despite the user having a per-model context_length
-    # set. See #15779.
-    # Not gated on custom_providers: callers that never load the route list pass None and the
-    # helper self-resolves it from config (#69807).
+    # 0c. custom_providers per-model override — check before any probe (#15779, #69807).
     if base_url and model:
         with contextlib.suppress(Exception):  # fall through to probing
             from hermes_cli.config import get_custom_provider_context_length
             cp_ctx = get_custom_provider_context_length(model=model, base_url=base_url, custom_providers=custom_providers)
             if cp_ctx:
                 return cp_ctx
-    return None
+    from agent.pool_llm_route import pool_llm_context_length
+    return pool_llm_context_length(model, provider)
 
 
 def _resolve_provider_aware_context_length(model: str, base_url: str, api_key: str, provider: str, effective_provider: str) -> Optional[int]:

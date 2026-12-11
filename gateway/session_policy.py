@@ -535,11 +535,11 @@ def _profile_workspace_cwd(home):
 
 
 def _without_auto_pick(params):
-    """Auto keeps the profile route, except an explicit class pick owns its allocator route."""
-    from agent.class_routing.policy import is_class_selector
+    """Auto keeps the profile route, except an explicit class pick routes via pool-llm."""
+    from agent.pool_llm_route import is_class_selector
     auto = isinstance(params.get('provider'), str) and params['provider'].strip().lower() == 'auto'
     if is_class_selector(params.get('model')) and ('provider' not in params or auto):
-        return {**params, 'provider': 'auto'}
+        return {**params, 'provider': 'pool-llm'}
     if auto:
         return {k: v for k, v in params.items() if k != 'provider'}
     return params
