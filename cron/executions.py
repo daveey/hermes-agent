@@ -618,11 +618,13 @@ def terminalize_dead_owner(execution_id: str, *, reason: str) -> bool:
     """
     now = _hermes_now().isoformat()
     with _transaction() as conn:
-        row = conn.execute(
+        row = _run_one(
+            conn,
             """SELECT id, status, process_id, pid, process_started_at,
-                      handoff_pending, handoff_started_at
+                      handoff_pending, handoff_started_at, claimed_at, progress_at
                FROM executions WHERE id=?""",
             (execution_id,),
+            read_only=True,
         ).fetchone()
         if row is None or row["status"] not in ("claimed", "running"):
             return False
@@ -637,17 +639,19 @@ def terminalize_dead_owner(execution_id: str, *, reason: str) -> bool:
             and time.time() - float(handoff_started_at) < HANDOFF_ADOPTION_GRACE_SECONDS
         ):
             return False
-        cur = conn.execute(
-            """UPDATE executions
-               SET status='unknown', finished_at=?, error=?,
-                   handoff_pending=0, handoff_started_at=NULL
-               WHERE id=? AND status=? AND process_id=? AND pid=?""",
-            (now, reason, row["id"], row["status"], row["process_id"], row["pid"]),
+        # Liveness was checked outside a DB transaction. Reject any intervening
+        # adoption/progress change using the same snapshot CAS as the owner sweep.
+        cur, rec_cur, _ = _run_batch(
+            conn,
+            [_recover_update_statement(dict(row), now, reason),
+             ("SELECT * FROM executions WHERE id=?", (execution_id,)),
+             _prune_statement()],
+            read_only=False,
         )
         if cur.rowcount != 1:
             return False
-        record = _fetch(conn, execution_id)
-        _prune_unlocked(conn)
+        updated = rec_cur.fetchone()
+        record = dict(updated) if updated is not None else None
     _emit_execution_state(record)
     return True
 
