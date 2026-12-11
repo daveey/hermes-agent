@@ -405,22 +405,40 @@ def recover_receipted_execution(execution_id, job_id, *, success, error=None, de
         row = _recoverable_row(conn, execution_id, job_id)
         if row is None or _row_owner_live(row):
             return None
-        conn.execute(
-            """UPDATE executions SET status=?, finished_at=?, error=?, handoff_pending=0,
-               handoff_started_at=NULL, delivery_outcome=? WHERE id=?""",
-            ('completed' if success else 'failed', now, detail, delivery_outcome, execution_id))
-        _prune_unlocked(conn)
-        record = _fetch(conn, execution_id)
+        # The liveness probe runs outside the server transaction. Fence the write
+        # against the entire ownership/progress snapshot, including an unknown row.
+        clauses, snapshot_params = [], []
+        for column in ("id", "job_id", "status", "process_id", "pid", "process_started_at",
+                       "handoff_pending", "handoff_started_at", "claimed_at", "progress_at"):
+            if row[column] is None:
+                clauses.append(f"{column} IS NULL")
+            else:
+                clauses.append(f"{column}=?")
+                snapshot_params.append(row[column])
+        cur, rec_cur, _ = _run_batch(
+            conn,
+            [(
+                """UPDATE executions SET status=?, finished_at=?, error=?, handoff_pending=0,
+                   handoff_started_at=NULL, delivery_outcome=? WHERE """ + " AND ".join(clauses),
+                ['completed' if success else 'failed', now, detail, delivery_outcome, *snapshot_params],
+            ), ("SELECT * FROM executions WHERE id=?", (str(execution_id),)), _prune_statement()],
+            read_only=False,
+        )
+        if cur.rowcount != 1:
+            return None
+        updated = rec_cur.fetchone()
+        record = dict(updated) if updated is not None else None
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
     record_cron_finish(record, delivery_outcome)
     return record
 
 
 def _recoverable_row(conn, execution_id, job_id):
-    return conn.execute(
-        """SELECT status, process_id, pid, process_started_at FROM executions
+    return _run_one(
+        conn,
+        """SELECT * FROM executions
            WHERE id=? AND job_id=? AND status IN ('claimed','running','unknown')""",
-        (str(execution_id), str(job_id))).fetchone()
+        (str(execution_id), str(job_id)), read_only=True).fetchone()
 
 
 def _row_owner_live(row) -> bool:
