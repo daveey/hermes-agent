@@ -58,12 +58,6 @@ def _terminal_prune_statements():
     ]
 
 
-def _prune_terminal_unlocked(conn: Connection) -> None:
-    """Redact terminal payloads and retain only bounded outcome metadata."""
-    for sql, params in _terminal_prune_statements():
-        conn.execute(sql, params)
-
-
 def queue_path(home: Optional[Path] = None) -> Path:
     """The queue file of ``home`` (the active home when None); a test override wins."""
     if DELIVERY_DB is not None:

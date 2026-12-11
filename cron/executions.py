@@ -68,11 +68,6 @@ def _run_one(conn: Connection, sql: str, parameters=(), *, read_only: bool = Fal
     return _run_batch(conn, [(sql, parameters)], read_only=read_only)[0]
 
 
-def _fetch(conn: Connection, execution_id: str) -> Optional[dict[str, Any]]:
-    row = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
-    return dict(row) if row is not None else None
-
-
 def _emit_execution_state(
     record: Optional[dict[str, Any]], *, delivery_outcome: Optional[str] = None
 ) -> None:
@@ -172,11 +167,6 @@ def _prune_statement() -> tuple[str, tuple[int]]:
            )""",
         (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
     )
-
-
-def _prune_unlocked(conn: Connection) -> None:
-    sql, params = _prune_statement()
-    conn.execute(sql, params)
 
 
 def create_execution(
