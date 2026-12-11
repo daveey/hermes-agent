@@ -12,6 +12,21 @@ SDK transport wire fence have been retired in favor of thin routing helpers in
 
 ## Resolution Rules (`agent/pool_llm_route.py`)
 
+For homes with `model_routing.enforce_subscription_only: true`, the managed
+policy takes precedence over every rule below: routing must be enabled, the
+model must be `auto` or `class:fast|standard|deep`, and execution must use the
+configured central router (or its default local endpoint). Concrete pins, paid
+classes, bypass and custom endpoint overrides are refused before credential
+resolution. Init, model switches, auxiliary work and delegated children share
+that guard. Final request assembly fences middleware/fallback changes too.
+Unmanaged clients retain the explicit-provider/custom endpoint behavior below.
+
+The serving `hermes-llm` must implement subscription-only automatic classes
+(native provider, OAuth auth and subscription billing at candidate selection,
+including retries/exhaustion). Agent-side routing alone does not establish the
+router's account policy. Deploy that central policy before enabling this path;
+do not treat source recognition in a fleet audit as live billing proof.
+
 1. **Class Selectors (`is_class_selector`)**:
    - `auto` and `class:*` (`class:fast`, `class:standard`, `class:deep`) pass straight
      through to `AIAgent(model=..., provider="pool-llm")` (and auxiliary/compression
@@ -34,4 +49,4 @@ SDK transport wire fence have been retired in favor of thin routing helpers in
 
 ## Tests
 
-    pytest tests/agent/test_pool_llm_route.py tests/hermes_cli/test_pool_llm_v2_route.py
+    scripts/run_tests.sh tests/agent/test_pool_llm_route.py tests/hermes_cli/test_pool_llm_v2_route.py

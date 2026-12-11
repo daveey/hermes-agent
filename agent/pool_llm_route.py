@@ -149,6 +149,32 @@ def is_non_pool_explicit_base_url(
     return True
 
 
+def enforce_subscription_pool_route(
+    model: Any,
+    explicit_base_url: Optional[str],
+    config: Optional[Mapping[str, Any]],
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Fence managed agents before any explicit-provider, endpoint or bypass shortcut.
+
+    Automatic classes are subscription-only in the central router. Concrete models
+    and paid classes must remain available to unmanaged clients, not managed agents.
+    """
+    policy = (config or {}).get("model_routing")
+    if not isinstance(policy, Mapping) or not policy.get("enforce_subscription_only"):
+        return False
+    if not policy.get("enabled"):
+        raise ValueError("Managed subscription routing is disabled")
+    if pool_llm_bypass_enabled(env):
+        raise ValueError("Managed subscription routing cannot be bypassed")
+    if str(model or "auto").strip().lower() not in {"auto", "class:fast", "class:standard", "class:deep"}:
+        raise ValueError("Managed subscription routing requires an automatic model class")
+    root = _strip_router_root(str(explicit_base_url or ""))
+    if root and root != pool_llm_base_url(config, env):
+        raise ValueError("Managed subscription routing rejects custom endpoints")
+    return True
+
+
 def should_route_via_pool_llm(
     requested_provider: Optional[str],
     target_model: Optional[str] = None,
@@ -170,11 +196,13 @@ def should_route_via_pool_llm(
     """
     src_env = os.environ if env is None else env
     prov = (requested_provider or "").strip().lower()
+    effective_model = str(target_model or (model_cfg or {}).get("default") or "").strip()
+    if enforce_subscription_pool_route(effective_model, explicit_base_url, config, src_env):
+        return True
     if prov in POOL_LLM_PROVIDERS:
         return True
     if pool_llm_bypass_enabled(src_env):
         return False
-    effective_model = str(target_model or (model_cfg or {}).get("default") or "").strip()
     if prov == "moa" and not is_class_selector(effective_model):
         return False
     if is_non_pool_explicit_base_url(explicit_base_url, config, src_env):
@@ -417,6 +445,7 @@ def resolve_pool_llm_runtime(
     src_env = os.environ if env is None else env
     cfg = config or {}
     m_cfg = model_cfg or {}
+    enforce_subscription_pool_route(target_model or m_cfg.get("default"), explicit_base_url, cfg, src_env)
     section = _merged_pool_section(cfg)
     root = (
         _strip_router_root(explicit_base_url or "")
@@ -447,6 +476,7 @@ def ensure_pool_llm_turn_runtime(
     """Keep *runtime_kwargs* wire mode/URL aligned with *model* on ``pool-llm`` or ``class:*`` turns."""
     rt = dict(runtime_kwargs)
     cfg = config or {}
+    enforce_subscription_pool_route(model, str(rt.get("base_url") or ""), cfg, env)
     prov = str(rt.get("provider") or "").strip().lower()
     if prov in POOL_LLM_PROVIDERS:
         section = _merged_pool_section(cfg)
@@ -477,6 +507,16 @@ def _safe_load_readonly_config() -> dict[str, Any]:
         return loaded if isinstance(loaded, dict) else {}
     except (ImportError, OSError, ValueError, TypeError, RuntimeError):
         return {}
+
+
+def verify_subscription_pool_request(agent: Any, request: Mapping[str, Any]) -> None:
+    """Prevent fallback or request middleware from escaping managed class routing."""
+    from hermes_cli.config import load_config_readonly
+    cfg = load_config_readonly()
+    if not enforce_subscription_pool_route(request.get("model", agent.model), agent.base_url, cfg):
+        return
+    if agent.provider not in POOL_LLM_PROVIDERS or request.get("model", agent.model) != agent.model:
+        raise ValueError("Managed subscription request changed its selected route")
 
 
 def _safe_load_effective_config() -> dict[str, Any]:
@@ -525,9 +565,10 @@ def switch_model_pool_llm_inputs(
 ) -> tuple[Any, Any, Any, Any]:
     """Rewrite ``AIAgent.switch_model`` target to ``pool-llm`` when transparent ``HERMES_LLM_URL`` / ``class:*`` applies."""
     new_norm = (new_provider or "").strip().lower() if isinstance(new_provider, str) else ""
+    cfg = _safe_load_readonly_config()
+    enforce_subscription_pool_route(new_model, base_url, cfg)
     if new_norm in POOL_LLM_PROVIDERS:
         return new_provider, api_key, base_url, api_mode
-    cfg = _safe_load_readonly_config()
     model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
     explicit_url = None if _is_known_vendor_base_url(base_url, new_provider) else (str(base_url).strip() or None if base_url else None)
     if not should_route_via_pool_llm(
@@ -733,6 +774,7 @@ def resolve_child_pool_llm_route(
     """Normalize child subagent routing fields when ``pool-llm``, ``HERMES_LLM_URL``, or ``class:*`` applies."""
     cfg = _safe_load_effective_config()
     mcfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    enforce_subscription_pool_route(effective_model, override_base_url, cfg)
     override_norm = (override_provider or "").strip().lower()
     if (
         override_base_url

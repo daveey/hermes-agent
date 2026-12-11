@@ -198,8 +198,6 @@ def build_api_request(
         tools_for_api=tools_for_api, system_message=system_message, api_call_count=api_call_count,
         api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
     )
-    # The request about to go out keeps its own prefix warm while its reply generates.
-    start_in_flight_prompt_cache_warming(agent, built.api_kwargs)
     api_kwargs, api_messages, _moa_prepared_request = built.api_kwargs, built.api_messages, built._moa_prepared_request
     _fire_pre_api_request_hook(
         agent, api_kwargs, api_messages, built._llm_middleware_trace, messages=messages,
@@ -208,6 +206,10 @@ def build_api_request(
         api_request_id=api_request_id, api_start_time=api_start_time,
         effective_task_id=effective_task_id, turn_id=turn_id,
     )
+    from agent.pool_llm_route import verify_subscription_pool_request
+    verify_subscription_pool_request(agent, api_kwargs)
+    # Warm only after the final policy fence: warming itself can perform inference.
+    start_in_flight_prompt_cache_warming(agent, built.api_kwargs)
 
     if env_var_enabled("HERMES_DUMP_REQUESTS"):
         agent._dump_api_request_debug(api_kwargs, reason="preflight")

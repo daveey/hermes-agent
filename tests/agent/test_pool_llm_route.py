@@ -208,6 +208,93 @@ def test_legacy_class_routing_package_is_retired():
     assert importlib.util.find_spec("agent.class_routing") is None
 
 
+@pytest.mark.parametrize("provider,model,url,env", [
+    ("openrouter", "z-ai/glm-5.2", None, {}),
+    ("auto", "class:standard", None, {"HERMES_LLM_BYPASS": "1"}),
+    ("pool-llm", "class:standard", "http://example.com/v1", {}),
+    ("pool-llm", "class:carbon", None, {}),
+])
+def test_managed_subscription_policy_rejects_escape(provider, model, url, env):
+    cfg = {"model_routing": {"enabled": True, "enforce_subscription_only": True}}
+    with pytest.raises(ValueError, match="subscription"):
+        should_route_via_pool_llm(provider, model, explicit_base_url=url, config=cfg, env=env)
+    with pytest.raises(ValueError, match="subscription"):
+        ensure_pool_llm_turn_runtime(model, {"provider": provider, "base_url": url}, cfg, env)
+
+
+def test_managed_subscription_policy_routes_without_env_and_rejects_disabled():
+    cfg = {"model_routing": {"enabled": True, "enforce_subscription_only": True}}
+    assert should_route_via_pool_llm("anthropic", "auto", config=cfg, env={})
+    cfg["model_routing"]["enabled"] = False
+    with pytest.raises(ValueError, match="subscription"):
+        should_route_via_pool_llm("pool-llm", "class:standard", config=cfg, env={})
+
+
+def test_managed_aux_and_child_overrides_cannot_skip_guard(monkeypatch):
+    from agent.pool_llm_route import aux_should_route_via_pool_llm, resolve_child_pool_llm_route
+    cfg = {"model_routing": {"enabled": True, "enforce_subscription_only": True}}
+    monkeypatch.setattr("agent.pool_llm_route._safe_load_effective_config", lambda: cfg)
+    with pytest.raises(ValueError, match="subscription"):
+        aux_should_route_via_pool_llm("openrouter", "z-ai/glm-5.2")
+    with pytest.raises(ValueError, match="subscription"):
+        resolve_child_pool_llm_route(
+            SimpleNamespace(provider="pool-llm"), "custom", "class:standard", "http://example.com",
+            None, None, "http://example.com", None, None, None,
+        )
+
+
+def test_managed_request_fence_covers_init_switch_and_final_request(monkeypatch, mock_hermes_llm):
+    from agent.pool_llm_route import switch_model_pool_llm_inputs
+    from agent.turn_api_request import build_api_request
+    from agent.turn_context import _PER_TURN_RESET_STATE
+    from run_agent import AIAgent
+
+    base, seen = mock_hermes_llm
+    cfg = {"model_routing": {"enabled": True, "enforce_subscription_only": True},
+           "hermes_llm": {"base_url": base}}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    with patch("tools.schemas.get_tool_definitions", return_value=[]), \
+         patch("tools.schemas.check_toolset_requirements", return_value={}):
+        agent = AIAgent(model="class:standard", provider="auto", quiet_mode=True,
+                        skip_memory=True, skip_context_files=True)
+        with pytest.raises(ValueError, match="subscription"):
+            AIAgent(model="z-ai/glm-5.2", provider="openrouter", quiet_mode=True)
+    assert agent.provider == "pool-llm"
+    for model, provider, url in (("class:carbon", "pool-llm", base),
+                                 ("class:standard", "pool-llm", "http://example.com")):
+        with pytest.raises(ValueError, match="subscription"):
+            switch_model_pool_llm_inputs(model, provider, "key", url, "anthropic_messages")
+    for name, value in _PER_TURN_RESET_STATE:
+        setattr(agent, name, value)
+    messages = [{"role": "user", "content": "hello"}]
+    warmed = []
+    monkeypatch.setattr("agent.turn_api_request.start_in_flight_prompt_cache_warming",
+                        lambda *_args: warmed.append(True))
+
+    def build():
+        return build_api_request(
+            agent, api_messages=messages, _moa_prepared_request=None, tools_for_api=[],
+            system_message="", messages=messages, original_user_message="hello", approx_tokens=0,
+            total_chars=0, retry_count=0, api_call_count=1, api_request_id="request-test",
+            api_start_time=0.0, effective_task_id="test", turn_id="turn-test",
+        )
+
+    assert build().api_kwargs["model"] == "class:standard"
+    assert warmed == [True]
+    # Exercise the real assembly boundary after middleware/hooks, not only the helper.
+    def mutate(_agent, request, *_args, **_kwargs):
+        request["model"] = "gemini-4-carbon"
+    monkeypatch.setattr("agent.turn_api_request._fire_pre_api_request_hook", mutate)
+    with pytest.raises(ValueError, match="subscription"):
+        build()
+    monkeypatch.setattr("agent.turn_api_request._fire_pre_api_request_hook", lambda *_a, **_k: None)
+    agent.provider = "openrouter"
+    with pytest.raises(ValueError, match="subscription"):
+        build()
+    assert seen == []
+    assert warmed == [True]
+
+
 def test_is_class_selector():
     for selector in ("auto", "AUTO", " auto ", "class:fast", "class:standard", "class:deep", " CLASS:FAST "):
         assert is_class_selector(selector) is True, selector
