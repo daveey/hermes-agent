@@ -56,6 +56,7 @@ class Context:
     read_only: bool
     turn_leases: PendingTurnLeases = field(default_factory=PendingTurnLeases, compare=False, repr=False)
     coordination_owner: Owner | None = None
+    runtime_scope: Owner | None = None
     relational_receipts: bool = False
     usage_order: UsageOrder | None = field(default=None, compare=False, repr=False)
 
@@ -75,11 +76,18 @@ class Context:
         return self.usage_order.flush(5.)
 
     def __post_init__(self) -> None:
+        if self.runtime_scope is not None:
+            if self.runtime_scope.profile_home != str(self.scope.profile_dir):
+                raise PermanentStoreError('Runtime scope does not match the bound profile home')
+            if self.coordination_owner is not None:
+                raise PermanentStoreError('Typed runtime scope and physical owner are mutually exclusive')
         if self.coordination_owner is not None and self.coordination_owner.profile_home != str(self.scope.profile_dir):
             raise PermanentStoreError('Physical runtime owner does not match the bound profile home')
 
     def runtime_fields(self) -> dict[str, Any]:
-        return {} if self.coordination_owner is None else {'physical_owner': self.coordination_owner.wire()}
+        if self.coordination_owner is not None:
+            return {'physical_owner': self.coordination_owner.wire()}
+        return self.runtime_scope.wire() if self.runtime_scope is not None else {}
 
     @property
     def profile(self) -> str:

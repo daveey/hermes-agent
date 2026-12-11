@@ -117,7 +117,7 @@ class AuroraAdmissions(UnsupportedRepository):
             return rows[0] if rows else None
         out = ctx.transport.request(
             "GET", f"/v1/admissions/{quote(admission_id)}",
-            query={"profile_name": ctx.profile, **({"label_only": "true"} if label_only else {})},
+            query={"profile_name": ctx.profile, **ctx.runtime_fields(), **({"label_only": "true"} if label_only else {})},
             entity="admission", entity_id=str(admission_id),
         )
         if not out:
@@ -152,7 +152,7 @@ class AuroraAdmissions(UnsupportedRepository):
         seen: set[str] = set()
         after_seq: Optional[int] = None
         while True:
-            query: dict[str, Any] = {"profile_name": ctx.profile, "limit": _PAGE_LIMIT}
+            query: dict[str, Any] = {"profile_name": ctx.profile, **ctx.runtime_fields(), "limit": _PAGE_LIMIT}
             if request_id is not None:
                 query["request_id"] = request_id
             if principal_id is not None:
@@ -191,7 +191,7 @@ class AuroraAdmissions(UnsupportedRepository):
                 raise AuthorityRefusal("stale_epoch", field="epoch")
             return
         out = self._ctx.transport.request(
-            "GET", "/v1/runtime/epochs/latest", query={"profile_name": self._ctx.profile}, entity="runtime_epoch",
+            "GET", "/v1/runtime/epochs/latest", query={"profile_name": self._ctx.profile, **self._ctx.runtime_fields()}, entity="runtime_epoch",
         )
         current = (out or {}).get("epoch")
         if current is None or int(current) != int(epoch):
@@ -848,6 +848,7 @@ class AuroraAdmissions(UnsupportedRepository):
         while True:
             query: dict[str, Any] = {
                 "profile_name": ctx.profile,
+                **ctx.runtime_fields(),
                 "pending_only": "true" if pending_only else "false",
                 "limit": _PAGE_LIMIT,
             }

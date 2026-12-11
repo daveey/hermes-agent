@@ -29,7 +29,7 @@ from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
 from ._sessions import AuroraSessions
 from ._transport import AuroraTransport
-from .home_cutover import physical_owner_enabled, physical_owner_override
+from .home_cutover import physical_owner_enabled
 from .coordination_cp.transaction import Owner
 
 __all__ = ["CAPABILITIES", "AuroraBackend", "AuroraStorageHealth", "AuroraStore"]
@@ -179,6 +179,7 @@ class AuroraStore:
                 read_only,
                 turn_leases=backend.turn_leases(scope),
                 coordination_owner=None,
+                runtime_scope=backend.runtime_scope(scope),
             )
             self.health = AuroraStorageHealth(scope, backend.transport, context=None)
             for name, protocol in typing.get_type_hints(PersistenceStore).items():
@@ -190,16 +191,11 @@ class AuroraStore:
                     repository = _unsupported(name, protocol, ctx)
                 setattr(self, name, repository)
             primary = _aurora_primary(scope)
-            if primary or backend.coordination_owner(scope) is not None:
-                # Reader rollback is independent of receipt and runtime authority.
-                # Keep labelled conversations above, but never assemble primary
-                # receipt/admission writers without their physical owner.
+            if primary:
+                # Control-state repositories retain their existing authority;
+                # conversation and runtime repositories use only typed routes.
                 physical = backend.physical(scope)
-                self._owner = physical.owner
-                authority_ctx, repositories = physical.bind(scope, relational_receipts=bool(primary))
-                # New rows need the same owner as runtime mutations even while
-                # conversation readers remain on the rollback routes.
-                self.sessions = AuroraSessions(ctx, creation_context=authority_ctx)
+                _, repositories = physical.bind(scope, relational_receipts=True)
                 for name in (
                     'bindings',
                     'coordination',
@@ -214,9 +210,9 @@ class AuroraStore:
                     'hosted_room_attachments',
                 ):
                     setattr(self, name, repositories[name])
-                self.runtime = _SERVED['runtime'](authority_ctx)
-                self.admissions = AuroraAdmissions(authority_ctx, read_context=ctx)
-                self.health = AuroraStorageHealth(scope, backend.transport, context=authority_ctx)
+                # Epoch fencing is independent of the retired cell-backed owner.
+                self.runtime = _SERVED['runtime'](ctx)
+                self.admissions = AuroraAdmissions(ctx)
             return
 
         physical = backend.physical(scope)
@@ -334,9 +330,11 @@ class AuroraBackend:
         an existing but invalid/unreadable identity must never downgrade or mint.
         """
         if not self.physical_owner_enabled(scope):
-            primary = _aurora_primary(scope)
-            if primary is False or (primary is None and physical_owner_override(scope) is False):
-                return None
+            return None
+        return self.runtime_scope(scope)
+
+    def runtime_scope(self, scope: ProfileScope) -> Owner | None:
+        """Read an existing install identity without selecting cell-backed readers."""
         from hermes_constants import get_default_hermes_root
 
         root = get_default_hermes_root(home=scope.profile_dir).resolve()

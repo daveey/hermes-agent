@@ -93,7 +93,7 @@ class _SessionRuntime(UnsupportedRepository):
 
             return allocate(self._ctx, instance_id)
         out = self._ctx.transport.request("POST", "/v1/runtime/epochs", body={
-            "profile_name": self._ctx.profile, "instance_id": instance_id,
+            "profile_name": self._ctx.profile, "instance_id": instance_id, **self._ctx.runtime_fields(),
         })
         value = (out or {}).get("epoch")
         if type(value) is not int or value < 1:
@@ -106,7 +106,7 @@ class _SessionRuntime(UnsupportedRepository):
 
             return observation(self._ctx)["epoch"]
         out = self._ctx.transport.request("GET", "/v1/runtime/epochs/latest",
-                                          query={"profile_name": self._ctx.profile})
+                                          query={"profile_name": self._ctx.profile, **self._ctx.runtime_fields()})
         value = (out or {}).get("epoch")
         if value is None:
             return None
