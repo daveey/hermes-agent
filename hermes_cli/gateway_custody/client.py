@@ -57,8 +57,8 @@ class WorkerCustody:
 
 
 def worker_custody(env: Mapping[str, str]) -> WorkerCustody | None:
-    """Absence is legacy only when neither contract keys nor worker run markers are present."""
-    if not any(key in env for key in (*CUSTODY_ENV, *WORKER_MARKERS)):
+    """Absence is ordinary subprocess execution when no custody contract keys are present."""
+    if not any(key in env for key in CUSTODY_ENV):
         return None
     values = [env.get(key) for key in CUSTODY_ENV]
     if not all(isinstance(value, str) and value for value in values):

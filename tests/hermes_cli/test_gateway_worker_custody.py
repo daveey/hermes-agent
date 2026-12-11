@@ -189,12 +189,17 @@ def test_partial_env_cannot_downgrade_to_legacy(tmp_path, launch_calls, missing)
     assert launch_calls == []
 
 
-@pytest.mark.parametrize("key", (*CUSTODY_ENV, *WORKER_MARKERS))
+@pytest.mark.parametrize("key", CUSTODY_ENV)
 @pytest.mark.parametrize("value", ["", "worker"])
 def test_any_contract_or_worker_marker_without_full_contract_refuses(tmp_path, launch_calls, key, value):
     with pytest.raises(CustodyRefusal):
         launch(tmp_path, {key: value})
     assert launch_calls == []
+
+
+@pytest.mark.parametrize("key", WORKER_MARKERS)
+def test_worker_markers_without_custody_env_returns_none(key):
+    assert worker_custody({key: "run"}) is None
 
 
 @pytest.mark.parametrize("path", ["relative/socket", "", "/bad\0socket"])

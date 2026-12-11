@@ -35,7 +35,7 @@ def case_env(env, kind, missing, marker):
     }.get(kind, env)
 
 
-@pytest.mark.parametrize("kind", ["fsync", "bind", "partial", "marker", "aurora", "no_job"])
+@pytest.mark.parametrize("kind", ["fsync", "bind", "partial", "no_job"])
 def test_initial_start_never_falls_back_after_custody_refusal(tmp_path, monkeypatch, custody_env, kind):
     from hermes_cli import gateway_runtime_start as start
     from hermes_cli import gateway
@@ -61,7 +61,7 @@ def test_initial_start_never_falls_back_after_custody_refusal(tmp_path, monkeypa
     assert refused.value.reason == "worker_custody_refused"
 
 
-@pytest.mark.parametrize("kind", ["fsync", "bind", "partial", "marker", "aurora", "no_job", "no_stdio"])
+@pytest.mark.parametrize("kind", ["fsync", "bind", "partial", "no_job", "no_stdio"])
 def test_executed_restart_watcher_never_falls_back(tmp_path, monkeypatch, custody_env, kind):
     from hermes_cli import gateway_restart_watcher as watcher
     from hermes_cli import gateway_launchd_runtime as launchd
