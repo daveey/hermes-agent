@@ -696,14 +696,14 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
 def _build_anthropic_client_from_runtime(agent, rt: dict[str, Any]) -> None:
     """Rebuild the native Anthropic client from a ``_primary_runtime`` snapshot."""
     from agent.anthropic_adapter import build_anthropic_client
-    agent._anthropic_api_key = rt["anthropic_api_key"]
-    agent._anthropic_base_url = rt["anthropic_base_url"]
+    from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
+    agent._anthropic_api_key, agent._anthropic_base_url = rt["anthropic_api_key"], rt["anthropic_base_url"]
     agent._anthropic_client = build_anthropic_client(
         rt["anthropic_api_key"], rt["anthropic_base_url"],
         timeout=get_provider_request_timeout(agent.provider, agent.model), provider=agent.provider,
+        **pool_llm_anthropic_kwargs(agent.provider, getattr(agent, "session_id", "")),
     )
-    agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
-    agent.client = None
+    agent._is_anthropic_oauth, agent.client = rt["is_anthropic_oauth"], None
 
 
 def _rebuild_primary_client(agent, rt: dict[str, Any], *, reason: str) -> None:
@@ -1450,21 +1450,17 @@ def _profile_for_base_url(base_url: str) -> Any | None:
     return None
 
 
-def _ensure_route_client_headers(client_kwargs: dict, provider: str) -> None:
+def _ensure_route_client_headers(client_kwargs: dict, provider: str, *, session_id: str = "") -> None:
     """Defense-in-depth: recovery/restore rebuild from a snapshot without re-running header
-    wiring, and a route whose provider requires its client headers (integration ids) 400s
-    without them. Only ADD missing keys, never override."""
+    wiring; add missing route and pool-llm headers without overriding existing keys."""
     from agent.provider_route_hooks import route_answer
+    from hermes_cli.pool_llm_route import merge_pool_llm_default_headers
     required = route_answer("client_headers", provider=provider, base_url=str(client_kwargs.get("base_url", "")),
                             api_key=str(client_kwargs.get("api_key", "") or ""))
-    if not required:
-        return
-    existing = dict(client_kwargs.get("default_headers") or {})
-    existing_lower = {k.lower() for k in existing}
-    for hk, hv in required.items():
-        if hk.lower() not in existing_lower:
-            existing[hk] = hv
-    client_kwargs["default_headers"] = existing
+    merged = merge_pool_llm_default_headers(client_kwargs.get("default_headers"), provider,
+                                            session_id=session_id, required=required)
+    if merged is not None:
+        client_kwargs["default_headers"] = merged
 
 
 def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: bool) -> Any:
@@ -1563,7 +1559,8 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     # (init, switch_model, recovery, restore, request-scoped); auxiliary_client builds its own clients and
     # keeps SDK retries because it is NOT wrapped by the conversation loop.
     client_kwargs.setdefault("max_retries", 0)
-    _ensure_route_client_headers(client_kwargs, str(getattr(agent, "provider", "") or ""))
+    _ensure_route_client_headers(client_kwargs, str(getattr(agent, "provider", "") or ""),
+                                 session_id=str(getattr(agent, "session_id", "") or ""))
     # All primary construction and recovery paths must identify Hermes to the official Codex
     # endpoint, including snapshots with custom header overrides.
     from agent.codex_headers import apply_required_codex_headers
@@ -1645,11 +1642,12 @@ def _resolve_switch_destination(agent, new_model, new_provider, base_url, api_mo
     if not base_url and new_norm == "openai":
         # An omitted URL means the provider's canonical direct endpoint.
         base_url = "https://api.openai.com/v1"
-    # Same-provider switches may omit base_url (e.g. credential refresh); resolve capabilities from
-    # the endpoint the normalization below retains.
-    effective_base_url = base_url
-    if not effective_base_url and old_norm == new_norm:
-        effective_base_url = getattr(agent, "base_url", "")
+    # Same-provider switches may omit base_url (e.g. credential refresh); dual-wire pool-llm
+    # switches also normalize /v1 <-> root across wire modes.
+    from hermes_cli.pool_llm_route import normalize_pool_llm_switch_urls
+    base_url, effective_base_url = normalize_pool_llm_switch_urls(
+        new_norm, old_norm, base_url, getattr(agent, "base_url", ""), getattr(agent, "_anthropic_base_url", ""), api_mode,
+    )
     if is_actual_route(new_provider, effective_base_url):
         api_mode = "chat_completions"
         if effective_base_url:
@@ -1710,28 +1708,30 @@ def _build_switched_client(agent, new_provider, api_key, base_url, api_mode, new
                     "MiniMax OAuth: failed to install per-request token provider "
                     "on switch (%s); using static bearer.", _mm_exc,
                 )
+        from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs, pool_llm_client_base_url
         agent.api_key = agent._anthropic_api_key = effective_key
-        agent._anthropic_base_url = base_url or getattr(agent, "_anthropic_base_url", None)
+        agent._anthropic_base_url = pool_llm_client_base_url(
+            new_provider, api_mode, base_url, getattr(agent, "_anthropic_base_url", None),
+            pool_fallback=getattr(agent, "base_url", None),
+        )
         agent._anthropic_client = build_anthropic_client(
             effective_key, agent._anthropic_base_url,
             timeout=get_provider_request_timeout(agent.provider, agent.model), provider=new_provider,
+            **pool_llm_anthropic_kwargs(new_provider, getattr(agent, "session_id", "")),
         )
         agent._is_anthropic_oauth = anthropic_route_is_oauth(agent._anthropic_base_url, effective_key, provider=new_provider)
         agent.client = None
         agent._client_kwargs = {}
         return
-    effective_base = base_url or agent.base_url
+    from hermes_cli.pool_llm_route import pool_llm_client_base_url
+    effective_base = pool_llm_client_base_url(new_provider, api_mode, base_url, agent.base_url)
     agent._client_kwargs = {"api_key": api_key or agent.api_key, "base_url": effective_base}
     try:
         from hermes_cli.config import (
             apply_custom_provider_tls_to_client_kwargs, get_compatible_custom_providers,
             load_config_readonly,
         )
-        # Read live config, not agent._custom_providers, so mid-session ssl_ca_cert / ssl_verify
-        # edits are honored.
-        # Read custom_providers from live config (not the init-time snapshot on ``agent._custom_providers``)
-        # so ssl_ca_cert / ssl_verify edits are honored when switching mid-session, matching the
-        # context-length reload below (#15779).
+        # Read live config (not agent._custom_providers) so mid-session ssl_ca_cert/ssl_verify edits apply (#15779).
         apply_custom_provider_tls_to_client_kwargs(
             agent._client_kwargs, str(effective_base or ""),
             get_compatible_custom_providers(load_config_readonly()),

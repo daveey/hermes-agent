@@ -98,9 +98,13 @@ def _swap_fallback_clients(agent, fb_client, fb_provider: str, fb_model: str, fb
         is_anthropic = fb_provider == "anthropic"
         effective_key = credential or (native_anthropic_fallback_token(fb_base_url, model=getattr(agent, "model", None))
                                        if is_anthropic else None) or ""
+        from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
         agent.api_key = agent._anthropic_api_key = effective_key
         agent._anthropic_base_url = fb_base_url
-        agent._anthropic_client = build_anthropic_client(effective_key, fb_base_url, timeout=timeout, provider=fb_provider)
+        agent._anthropic_client = build_anthropic_client(
+            effective_key, fb_base_url, timeout=timeout, provider=fb_provider,
+            **pool_llm_anthropic_kwargs(fb_provider, getattr(agent, "session_id", "")),
+        )
         agent._is_anthropic_oauth = anthropic_route_is_oauth(fb_base_url, effective_key, provider=fb_provider)
         agent.client, agent._client_kwargs = None, {}
         return
@@ -471,6 +475,14 @@ class ClientLifecycleMixin:
         # No SDK retry loop: the outer loop owns retries/rotation/fallback, and SDK retries stretch a hung
         # request ~3x past our stale detector.
         request_kwargs["max_retries"] = 0
+        from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS
+        if (self.provider or "").strip().lower() in POOL_LLM_PROVIDERS:
+            from agent.agent_runtime_helpers import _ensure_route_client_headers
+            _ensure_route_client_headers(
+                request_kwargs,
+                str(self.provider or ""),
+                session_id=str(getattr(self, "session_id", "") or ""),
+            )
         if self._api_kwargs_have_image_parts(api_kwargs or {}):
             # Image requests get the route's image client headers on a request-scoped client (cache-keyed apart).
             from agent.provider_route_hooks import route_answer
@@ -514,17 +526,24 @@ class ClientLifecycleMixin:
         if getattr(self, "provider", None) == "bedrock":
             return ("bedrock", getattr(self, "_bedrock_region", "us-east-1") or "us-east-1",
                     get_provider_request_timeout(self.provider, self.model))
-        return (
+        from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS
+        provider = getattr(self, "provider", None)
+        base_key = (
             "direct", self._anthropic_api_key, getattr(self, "_anthropic_base_url", None),
             get_provider_request_timeout(self.provider, self.model), bool(getattr(self, "_oauth_1m_beta_disabled", False)),
-            getattr(self, "provider", None),
+            provider,
         )
+        if (provider or "").strip().lower() in POOL_LLM_PROVIDERS:
+            return (*base_key, str(getattr(self, "session_id", "") or ""))
+        return base_key
 
     def _build_direct_anthropic_client(self, token: str, base_url: Any) -> Any:
         """Native Anthropic client for ``token``/``base_url`` with the provider/model request timeout."""
         from agent.anthropic_adapter import build_anthropic_client
+        from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
         return build_anthropic_client(token, base_url, timeout=get_provider_request_timeout(self.provider, self.model),
-                                      provider=self.provider)
+                                      provider=self.provider,
+                                      **pool_llm_anthropic_kwargs(self.provider, getattr(self, "session_id", "")))
 
     def _anthropic_oauth_flag(self, token: str) -> bool:
         """OAuth flag only on native Anthropic routes; third-party Anthropic-protocol endpoints must not trip OAuth paths."""
@@ -533,10 +552,15 @@ class ClientLifecycleMixin:
 
     def _build_anthropic_client_for_key(self, key: tuple) -> Any:
         from agent.anthropic_adapter import build_anthropic_bedrock_client, build_anthropic_client
+        from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
         if key[0] == "bedrock":
             return build_anthropic_bedrock_client(key[1], timeout=key[2])
         provider = key[5] if len(key) > 5 else getattr(self, "provider", None)
-        return build_anthropic_client(key[1], key[2], timeout=key[3], drop_context_1m_beta=key[4], provider=provider)
+        sid = key[6] if len(key) > 6 else getattr(self, "session_id", "")
+        return build_anthropic_client(
+            key[1], key[2], timeout=key[3], drop_context_1m_beta=key[4], provider=provider,
+            **pool_llm_anthropic_kwargs(provider, sid),
+        )
 
     def _create_request_anthropic_client(self, *, reason: str) -> Any:
         """Build (or reuse) a request-local Anthropic client for one in-flight call.

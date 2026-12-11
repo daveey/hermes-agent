@@ -482,6 +482,9 @@ def determine_api_mode(provider: str, base_url: str = "", model: str = "") -> st
         return mandated
     if (provider or "").strip().lower() in {"nous", "nous-portal", "nousresearch"}:
         return nous_api_mode(model)
+    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS, pool_llm_api_mode
+    if (provider or "").strip().lower() in POOL_LLM_PROVIDERS:
+        return pool_llm_api_mode(model)
     pdef = get_provider(provider)
     if pdef is not None:
         if pdef.transport in TRANSPORT_TO_API_MODE:

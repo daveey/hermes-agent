@@ -276,6 +276,7 @@ _EXPLICIT_API_MODES = {
 
 def _resolve_api_mode(agent, api_mode, provider_name, base_url):
     """Set ``agent.api_mode`` (and provider rewrites) — ordered ladder, first match wins."""
+    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS, pool_llm_api_mode
     from hermes_cli.providers import is_actual_route
     from agent.transports import registered_api_modes
     host, url = agent._base_url_hostname, agent._base_url_lower
@@ -285,6 +286,8 @@ def _resolve_api_mode(agent, api_mode, provider_name, base_url):
         # A provider plugin's own dialect (``register_transport(api_mode, cls)``) is as explicit
         # as the in-tree modes; rewriting it to chat_completions silently dropped its transport.
         agent.api_mode = api_mode
+    elif agent.provider in POOL_LLM_PROVIDERS:
+        agent.api_mode = pool_llm_api_mode(agent.model)
     elif agent.provider in {"openai-codex", "xai", "xai-oauth"}:
         agent.api_mode = "codex_responses"
     elif provider_name is None and host == "chatgpt.com" and "/backend-api/codex" in url:
@@ -310,14 +313,8 @@ def _resolve_api_mode(agent, api_mode, provider_name, base_url):
         agent.api_mode = nous_api_mode(agent.model)
     else:
         # Host-mandated wire check — LAST, so the provider-slug rewrites above always win.
-        # Covers api.meta.ai → codex_responses (prompt caching: 0% on chat vs 93-99%).
-        # URL-driven, not provider-name-driven: `providers.meta` may point anywhere.
+        # Covers api.meta.ai → codex_responses; URL-driven so `providers.meta` custom URLs keep chat_completions (#63425).
         try:
-            # Note: provider="meta" without an api.meta.ai base_url (or with a non-api.meta.ai base_url)
-            # intentionally falls through to chat_completions here. The wire protocol for Meta is URL-driven
-            # BY DESIGN, not provider-name-driven, because user config `providers.meta` may point at any
-            # OpenAI-compatible endpoint, and forcing `codex_responses` on the provider name alone would
-            # break custom endpoints named "meta" that do not host the Responses API. See #63425.
             from hermes_cli.providers import host_mandated_api_mode as _host_mandated_api_mode
             _mandated = _host_mandated_api_mode(base_url or "")
         except Exception:
@@ -679,8 +676,12 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
     # trip OAuth code paths — doing so injects Claude-Code identity headers and system prompts that
     # cause 401/403 on their endpoints. See #1739.
     from agent.anthropic_credentials import anthropic_route_is_oauth
+    from hermes_cli.pool_llm_route import pool_llm_anthropic_kwargs
     agent._is_anthropic_oauth = anthropic_route_is_oauth(base_url, effective_key, provider=agent.provider)
-    agent._anthropic_client = build_anthropic_client(effective_key, base_url, timeout=_provider_timeout, provider=agent.provider)
+    agent._anthropic_client = build_anthropic_client(
+        effective_key, base_url, timeout=_provider_timeout, provider=agent.provider,
+        **pool_llm_anthropic_kwargs(agent.provider, getattr(agent, "session_id", "")),
+    )
     if not agent.quiet_mode:
         print(f"🤖 AI Agent initialized with model: {agent.model} (Anthropic native)")
         _print_key_banner(effective_key, "token")
@@ -689,15 +690,7 @@ def _init_anthropic_client(agent, api_key, base_url, _provider_timeout):
 def _init_moa_client(agent, api_key):
     """provider == "moa": virtual Mixture-of-Agents facade, no real HTTP client."""
     from agent.moa_loop import bind_moa_runtime
-    # build_moa_facade relays "moa.*" events through tool_progress_callback so every surface
-    # shows each reference's answer before the aggregator acts. Display-only; shared with
-    # fallback-restore so a restored facade keeps emitting.
-    # build_moa_facade wires the reference relay that routes reference-model outputs to the agent's
-    # tool_progress_callback so every surface that already consumes it (CLI spinner/scrollback, TUI,
-    # desktop, gateway) can show each reference's answer as a labelled block before the aggregator acts. The
-    # facade emits "moa.reference", "moa.progress", "moa.phase", and "moa.aggregating" events, forwarded
-    # through the same callback the tool lifecycle uses. Best-effort and cache-safe — display-only events,
-    # they never touch the message history. See #53802.
+    # build_moa_facade relays display-only "moa.*" events through tool_progress_callback (#53802).
     bind_moa_runtime(agent, agent.model, api_key)
     if not agent.quiet_mode:
         print(f"🤖 AI Agent initialized with MoA preset: {agent.model}")
@@ -1047,8 +1040,8 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets, config=None):
 
 def _init_session_state(agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
     checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb, persistence=None):
-    agent.session_start = datetime.now()
-    agent.session_id = session_id or new_session_id(agent.session_start)
+    agent.session_start = getattr(agent, "session_start", None) or datetime.now()
+    agent.session_id = getattr(agent, "session_id", None) or session_id or new_session_id(agent.session_start)
     _publish_session_id(agent.session_id)
 
     # ~/.hermes/sessions/ — kept unconditionally for request_dump_*.json debug breadcrumbs.
@@ -2105,6 +2098,9 @@ def init_agent(
     agent.acp_args = list(acp_args or args or [])
     _resolve_api_mode(agent, api_mode, provider_name, base_url)
     _finalize_routing(agent, api_mode, credential_pool)
+    from hermes_cli.pool_llm_route import POOL_LLM_PROVIDERS, normalize_pool_llm_base_url
+    if agent.provider in POOL_LLM_PROVIDERS and (base_url or agent.base_url):
+        base_url = agent.base_url = normalize_pool_llm_base_url(base_url or agent.base_url, agent.api_mode)
 
     # Platform callbacks are stored under their parameter names verbatim.
     for _cb in _CALLBACK_PARAMS:
@@ -2131,6 +2127,8 @@ def init_agent(
     _init_prompt_cache_config(agent)
     _init_turn_state(agent, run_budget_seconds)
     _set_defaults(agent, _STREAM_STATE)
+    agent.session_start = datetime.now()
+    agent.session_id = session_id or new_session_id(agent.session_start)
     _build_client(agent, api_key, base_url, fallback_model)
     _init_fallback_chain(agent, fallback_model)
     persistence = persistence if persistence is not None else stand_in_interface(session_db)
