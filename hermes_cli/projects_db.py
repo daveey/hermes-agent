@@ -240,6 +240,8 @@ def update_project(
 
 def _execute_rowcount(conn: AuroraConnection, sql: str, params) -> int:
     """Run one write statement in its own txn and return the affected row count."""
+    if isinstance(conn, AuroraConnection):
+        return conn.exec_one(sql, params).rowcount
     with write_txn(conn):
         cur = conn.execute(sql, params)
     return cur.rowcount
@@ -332,11 +334,14 @@ def _get_meta(conn: AuroraConnection, key: str) -> Optional[str]:
 
 def set_active(conn: AuroraConnection, project_id: Optional[str]) -> None:
     """Set (or clear, when ``None``) the active project pointer."""
-    with write_txn(conn):
-        if project_id is None:
-            conn.execute("DELETE FROM project_meta WHERE key = ?", (_ACTIVE_META_KEY,))
-        else:
-            _upsert_meta_locked(conn, _ACTIVE_META_KEY, project_id)
+    if project_id is None:
+        _execute_rowcount(conn, "DELETE FROM project_meta WHERE key = ?", (_ACTIVE_META_KEY,))
+    else:
+        _execute_rowcount(
+            conn,
+            "INSERT INTO project_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (_ACTIVE_META_KEY, project_id),
+        )
 
 
 def get_active_id(conn: AuroraConnection) -> Optional[str]:
