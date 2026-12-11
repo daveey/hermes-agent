@@ -910,6 +910,76 @@ def _get_dashboard_plugins(force_rescan: bool = False) -> list:
     return _dashboard_plugins_cache
 
 
+# Direct, read-only Aurora routes deliberately never acquire a gateway connection.
+import json
+from typing import Literal
+from fastapi import Query
+from hermes_cli.control_plane import ControlPlaneClient, ControlPlaneError
+
+
+def _aurora_session_read(path: str, profile_name: Optional[str], query: dict):
+    from hermes_cli.profiles import get_active_profile_name
+
+    query = {"profile_name": profile_name or get_active_profile_name(), **query}
+    try:
+        result = ControlPlaneClient(timeout=10.0).request("GET", path, query=query)
+    except ControlPlaneError as exc:
+        # Do not expose CP URLs, credentials or upstream diagnostic bodies.
+        status = exc.status if exc.status in (400, 403, 404, 409, 422, 429) else 503
+        raise HTTPException(status_code=status, detail="Aurora session read unavailable") from exc
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=502, detail="Invalid Aurora session response")
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/aurora/sessions")
+def api_aurora_sessions(
+    profile_name: Optional[str] = None,
+    limit: int = Query(20, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    archived: Literal["exclude", "include", "only"] = "exclude",
+    order: Literal["last_activity", "created"] = "last_activity",
+    source: Optional[str] = None,
+    title: Optional[str] = None,
+    include_children: bool = False,
+    include_subagents: bool = False,
+    include_hidden: bool = False,
+):
+    return _aurora_session_read("/v1/sessions", profile_name, {
+        "limit": limit, "offset": offset, "archived": archived, "order": order,
+        "source": source, "title": title,
+        "include_children": str(include_children).lower(),
+        "include_subagents": str(include_subagents).lower(),
+        "include_hidden": str(include_hidden).lower(),
+    })
+
+
+@app.get("/api/aurora/sessions/{session_id}")
+def api_aurora_session(session_id: str, profile_name: Optional[str] = None):
+    sid = urllib.parse.quote(session_id, safe="")
+    return _aurora_session_read(f"/v1/sessions/{sid}", profile_name, {})
+
+
+@app.get("/api/aurora/sessions/{session_id}/messages")
+def api_aurora_session_messages(
+    session_id: str,
+    profile_name: Optional[str] = None,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    order: Literal["latest", "oldest"] = "latest",
+    after_id: Optional[int] = None,
+):
+    sid = urllib.parse.quote(session_id, safe="")
+    response = _aurora_session_read(f"/v1/sessions/{sid}/messages", profile_name, {
+        "view": "display", "channel": "all", "include_ancestors": "true",
+        "limit": limit, "offset": offset, "order": order, "after_id": after_id,
+    })
+    # An older CP must not silently substitute a raw physical-row page.
+    if json.loads(bytes(response.body)).get("view") != "display":
+        raise HTTPException(status_code=502, detail="Aurora DISPLAY projection unavailable")
+    return response
+
+
 # Router mounting. ORDER IS ROUTE-MATCHING ORDER: literal paths must land before
 # templated siblings (e.g. /api/sessions/bulk-delete before /api/sessions/{id}).
 from hermes_cli.web_routers import (
