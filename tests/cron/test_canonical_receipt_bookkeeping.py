@@ -143,6 +143,79 @@ def test_recovered_receipt_books_the_same_failure_verdicts_as_the_firer(tmp_path
         assert executions.get_execution(execution['id'])['status'] == 'failed'
 
 
+@pytest.mark.parametrize('kind', ['authority', 'rpc', 'unexpected'])
+def test_recovery_observation_backoff_preserves_identity_and_eventually_settles(
+        tmp_path, monkeypatch, caplog, kind):
+    from persistence.core.errors import AuthorityRefusal
+    clock = [10000.0]
+    monkeypatch.setattr(scheduler_authority.time, 'time', lambda: clock[0])
+    errors = {'authority': AuthorityRefusal('storage_unavailable'),
+              'rpc': gateway_client.GatewayRPCError('storage_unavailable'),
+              'unexpected': RuntimeError('unexpected defect')}
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        paused = jobs.pause_job(job['id'], reason='unverified fire')
+        params = {'job_id': job['id'], 'request_id': 'lost-fire', 'extra_prompt': None}
+        journal = scheduler_authority.journal_path(job['id'], 'lost-fire')
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        original = {'params': params, 'receipt': {'session_id': 'same-session'},
+                    'pause_recorded': scheduler_authority._pause_identity(paused)}
+        journal.write_text(json.dumps(original))
+        calls = []
+        def refuse(method, params):
+            assert method == 'cron.recover'  # observation must never submit again
+            calls.append(params)
+            raise errors[kind]
+        peer(monkeypatch, refuse)
+        for delay in (60, 120, 240, 480, 960, 1920, 3600, 3600):
+            scheduler_authority.reconcile_pending()
+            saved = json.loads(journal.read_text())
+            assert {k: saved[k] for k in original} == original
+            assert saved['recovery_retry'] == {'delay_seconds': delay, 'after': clock[0] + delay}
+            before = len(calls)
+            clock[0] += delay - 1
+            scheduler_authority.reconcile_pending()
+            assert len(calls) == before  # durable journal alone fences subsequent ticks
+            clock[0] += 1
+        logs = [r for r in caplog.records if r.name == scheduler_authority.__name__]
+        assert len(logs) == 8
+        assert all(bool(r.exc_info) == (kind == 'unexpected') for r in logs)
+        assert jobs.get_job(job['id'])['state'] == 'paused'
+        # A successful nonterminal observation clears prior failures before the next retry.
+        peer(monkeypatch, lambda method, params: {'status': 'queued'})
+        scheduler_authority.reconcile_pending()
+        assert 'recovery_retry' not in json.loads(journal.read_text())
+        peer(monkeypatch, lambda method, params: {'status': 'terminal', 'job': job,
+                                                 'result': [True, 'document', 'answer', None]})
+        scheduler_authority.reconcile_pending()
+        assert not journal.exists()
+        assert jobs.get_job(job['id'])['paused_reason'] is None
+        completed = jobs.get_job(job['id'])['repeat']['completed']
+        scheduler_authority.reconcile_pending()
+        assert jobs.get_job(job['id'])['repeat']['completed'] == completed
+
+
+def test_refused_journal_does_not_starve_other_recovery(tmp_path, monkeypatch):
+    from persistence.core.errors import AuthorityRefusal
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        journals = []
+        for fire in ('refused', 'healthy'):
+            journal = scheduler_authority.journal_path('deleted-job', fire)
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_text(json.dumps({'params': {'job_id': 'deleted-job',
+                                'request_id': fire, 'extra_prompt': None}, 'receipt': None}))
+            journals.append(journal)
+        def recover(method, params):
+            assert method == 'cron.recover'
+            if params['request_id'] == 'refused':
+                raise AuthorityRefusal('storage_unavailable')
+            return {'status': 'missing'}
+        peer(monkeypatch, recover)
+        scheduler_authority.reconcile_pending()
+        assert journals[0].exists()
+        assert not journals[1].exists()
+
+
 def test_recovered_receipt_installs_fire_secret_scope_under_multiplex(tmp_path, monkeypatch):
     """Under a multiplexed gateway, ``reconcile_pending`` runs on the ticker thread without an
     inherited secret scope; resolving ``deliver='origin'`` fallback targets calls ``get_secret`` and

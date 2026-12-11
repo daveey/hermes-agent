@@ -165,16 +165,25 @@ CRON_SESSION_READ_ONLY_SURFACE = {'layer': 'gateway', 'code': 'cron_session_read
 RUN_JOB_FLAGS = ('_model_unreachable', '_session_storage_busy', '_quota_hold_seconds')
 
 
+def _cron_binding(store, authority, sid):
+    """Read configuration, never mount/adopt executable state just to observe a fire."""
+    binding = store.bindings.receipt(sid)
+    if (binding.session_id != sid or binding.profile_id != authority.profile_id
+            or binding.principal_id != CRON_PRINCIPAL_ID):
+        raise AuthorityRefusal('permission_denied')
+    return binding
+
+
 def _recover_job_for_admission(authority, sid, row, params, status):
-    marks = authority_persistence(authority).bindings.binding_marks(sid)
+    store = authority_persistence(authority)
+    marks = store.bindings.binding_marks(sid)
     if marks.policy or marks.legacy:
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, sid)
-        from gateway.config import Platform
-        from gateway.session_local_recovery import local_adapter_map
-        policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
-        frozen = json.loads(policy.request_json)
-        if frozen['extra_prompt'] != params['extra_prompt']:
+        binding = _cron_binding(store, authority, sid)
+        frozen = json.loads(binding.policy['request_json'])
+        if (binding.request_id != row.request_id
+                or frozen['request_id'] != row.request_id
+                or frozen['cron_job']['id'] != params['job_id']
+                or frozen['extra_prompt'] != params['extra_prompt']):
             raise AuthorityRefusal('admission_conflict')
         return frozen['cron_job']
     payload = row.payload if isinstance(row.payload, dict) else {}
@@ -192,19 +201,26 @@ def _recover_job_for_admission(authority, sid, row, params, status):
 
 
 async def _authorize_cron_admission(authority, store, actor, ref, name):
-    from gateway.session_history_mount import is_history_mount
-    live = authority.sessions.get(ref.session_id)
-    if name == 'status' and (live is None or is_history_mount(live)):
-        def _is_unreceipted_cron():
+    if name == 'status':
+        # Observation is authorized by the addressed receipt/admission, not by a
+        # successful executable mount. Large or conflicted adoption cuts must not
+        # prevent us from learning a fire's durable outcome.
+        if 'session:submit' not in actor.capabilities:
+            raise AuthorityRefusal('permission_denied')
+        from gateway.session_store_binding import is_selected, require_unselected
+        if is_selected(authority, ref.session_id):
+            require_unselected(authority, ref.session_id)
+        def _is_cron():
             marks = store.bindings.binding_marks(ref.session_id)
             if marks.policy or marks.legacy:
-                return False
+                _cron_binding(store, authority, ref.session_id)
+                return True
             stored_session = store.sessions.get(ref.session_id)
             if stored_session is None:
                 raise AuthorityRefusal('not_found')
             return stored_session.source == 'cron'
 
-        if await asyncio.to_thread(_is_unreceipted_cron):
+        if await asyncio.to_thread(_is_cron):
             return
     authority.authorize(actor, ref, 'session:submit')
 
@@ -230,7 +246,8 @@ async def operation(authority, name, params, actor=None):
         if row is None:
             return {'status': 'missing', 'result': None}
         state = await operation(authority, 'status', {'session_id': sid, 'admission_id': row.admission_id}, actor)
-        state['job'] = _recover_job_for_admission(authority, sid, row, params, state['status'])
+        state['job'] = await asyncio.to_thread(
+            _recover_job_for_admission, authority, sid, row, params, state['status'])
         # The receipt a firer whose submit answer was lost polls, exactly as if it had arrived.
         state.update(session_id=sid, admission_id=row.admission_id)
         return state
