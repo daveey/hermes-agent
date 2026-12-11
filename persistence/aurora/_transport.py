@@ -189,10 +189,12 @@ class AuroraTransport:
         with self._lock:
             if self._client is None:
                 # Imported here: the contracts never import the application layer; only a live transport does.
-                from hermes_cli.control_plane import ControlPlaneClient, configured_url
+                from hermes_cli.control_plane import ControlPlaneClient, configured_token, configured_url
 
-                url = self._base_url or configured_url() or DEFAULT_CONTROL_PLANE_URL
-                self._client = ControlPlaneClient(url, timeout=self._timeout) if self._timeout else ControlPlaneClient(url)
+                # Supervised gateways may have no exported CP variables; resolve both
+                # endpoint and credentials from the same profile's aurora-cp.env.
+                url = self._base_url or configured_url(read_file=True) or DEFAULT_CONTROL_PLANE_URL
+                self._client = ControlPlaneClient(url, token=configured_token(read_file=True), timeout=self._timeout)
             return self._client
 
     @staticmethod
