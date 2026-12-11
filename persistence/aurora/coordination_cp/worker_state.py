@@ -55,9 +55,13 @@ class Receipt:
         return cls(assignment, sequence, operation, decoded, digest)
 
 
-def epoch(state: GraphSnapshot, value: int, *, write: bool) -> None:
+def _require_positive_epoch(value: int) -> None:
     if type(value) is not int or value < 1:
         raise FenceStale(StaleFenceKind.STALE_EPOCH, 'runtime_epoch', 'singleton')
+
+
+def epoch(state: GraphSnapshot, value: int, *, write: bool) -> None:
+    _require_positive_epoch(value)
     rows = state.authority['epochs']
     current = rows[0] if rows else None
     if current is not None and value < current['epoch']:
@@ -95,8 +99,18 @@ def secret_digest(secret: str) -> str:
     return hashlib.sha256(secret.encode('utf-8')).hexdigest()
 
 
-def register(state: GraphSnapshot, assignment: Assignment, kind: WorkerKind, digest: str) -> WorkerExecutionRecord:
-    epoch(state, assignment.epoch, write=True)
+def register(
+    state: GraphSnapshot,
+    assignment: Assignment,
+    kind: WorkerKind,
+    digest: str,
+    *,
+    check_authority_epoch: bool = True,
+) -> WorkerExecutionRecord:
+    if check_authority_epoch:
+        epoch(state, assignment.epoch, write=True)
+    else:
+        _require_positive_epoch(assignment.epoch)
     if type(assignment.generation) is not int or assignment.generation < 0:
         raise AuthorityRefusal('stale_generation')
     eid, sid = str(assignment.execution_id), str(assignment.session_id)
@@ -115,8 +129,17 @@ def register(state: GraphSnapshot, assignment: Assignment, kind: WorkerKind, dig
     return record(row)
 
 
-def adopt(state: GraphSnapshot, assignment: Assignment, digest: str) -> WorkerExecutionRecord:
-    epoch(state, assignment.epoch, write=True)
+def adopt(
+    state: GraphSnapshot,
+    assignment: Assignment,
+    digest: str,
+    *,
+    check_authority_epoch: bool = True,
+) -> WorkerExecutionRecord:
+    if check_authority_epoch:
+        epoch(state, assignment.epoch, write=True)
+    else:
+        _require_positive_epoch(assignment.epoch)
     row = assignment_row(state, assignment)
     if row['status'] == 'terminal':
         raise AuthorityRefusal('stale_generation')
@@ -159,9 +182,14 @@ def retire_descendants(state: GraphSnapshot, execution_id: str) -> None:
 def apply_receipt(
     state: GraphSnapshot, receipt: Receipt,
     handler: Callable[[GraphSnapshot, str, Any], dict[str, Any]],
+    *,
+    check_authority_epoch: bool = True,
 ) -> dict[str, Any]:
     target = receipt.assignment
-    epoch(state, target.epoch, write=True)
+    if check_authority_epoch:
+        epoch(state, target.epoch, write=True)
+    else:
+        _require_positive_epoch(target.epoch)
     row = assignment_row(state, target)
     if row['owner_epoch'] != target.epoch:
         raise AuthorityRefusal('stale_epoch')

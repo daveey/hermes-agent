@@ -96,21 +96,23 @@ class AdoptionCut:
         return session_record(self.sessions[-1])
 
 
-def observe(adapter, session_id, *, epoch):
-    return AdoptionCut.decode(adapter.adoption_read(session_id, epoch=epoch), adapter.owner, session_id)
+def observe(adapter, session_id, *, epoch, typed_epoch: bool = False):
+    extra = {'typed_epoch': True} if typed_epoch else {}
+    return AdoptionCut.decode(adapter.adoption_read(session_id, epoch=epoch, **extra), adapter.owner, session_id)
 
 
-def adopt(transaction, adapter, *, epoch, session_id, expected):
+def adopt(transaction, adapter, *, epoch, session_id, expected, typed_epoch: bool = False):
+    extra = {'typed_epoch': True} if typed_epoch else {}
     with transaction._lock:
         transaction.ensure_open(write=True)
         for attempt in range(4):
-            cut = observe(adapter, session_id, epoch=epoch)
+            cut = observe(adapter, session_id, epoch=epoch, typed_epoch=typed_epoch)
             transaction.ensure_open(write=True)
             if cut.binding != expected or not cut.due:
                 return
             try:
                 ack = adapter.adopt(session_id, epoch=epoch, receipt=cut.proposed,
-                                    expected_receipt=cut.raw, expected_cut=cut.cut)
+                                    expected_receipt=cut.raw, expected_cut=cut.cut, **extra)
             except AuthorityRefusal as exc:
                 if attempt == 3 or not proven_conflict(exc):
                     raise

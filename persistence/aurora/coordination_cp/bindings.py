@@ -85,11 +85,20 @@ def _catalog_rows(state: GraphSnapshot, *, like: bool) -> list[dict[str, Any]]:
 
 
 class CPBindings(BindingSessions):
-    def __init__(self, transaction: GraphTransaction, ctx: Context | None = None) -> None:
+    def __init__(
+        self,
+        transaction: GraphTransaction,
+        ctx: Context | None = None,
+        *,
+        session_ctx: Context | None = None,
+    ) -> None:
         if (ctx is not None and ctx.coordination_owner is not None
                 and ctx.coordination_owner != transaction.client.owner):
             raise PermanentStoreError('Binding graph and session adapter have different physical owners')
+        if session_ctx is not None and session_ctx.coordination_owner is not None:
+            raise ValueError('session_ctx must use unowned AuroraTransport')
         self._transaction, self._ctx = transaction, ctx
+        self._session_ctx = session_ctx
 
     def reserve(self, *, epoch: int, binding: NewSessionBinding,
                 client_request: Mapping[str, JsonValue] | None = None, owner: OwnerRule | None) -> ReservedBinding:

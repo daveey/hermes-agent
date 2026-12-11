@@ -1094,3 +1094,415 @@ def test_rollback_primary_runtime_uses_session_context_for_reads_and_patches(
         assert sessions_db["sess-rt"]["metadata"]["end_reason"] == "idle"
     finally:
         backend.close()
+
+
+def test_rollback_primary_sessions_create_and_bindings_reserve_use_typed_owner_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    from persistence.authority.bindings import NewSessionBinding, local_session_id
+    from persistence.conversation.sessions import NewSession
+    from persistence.core.errors import AuthorityRefusal
+    from persistence.core.identity import SessionId
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    install_id = "f" * 32
+    expected_home = str(tmp_path.resolve())
+    (tmp_path / "install_id").write_text(install_id + "\n", encoding="utf-8")
+
+    sessions_db: dict[str, dict] = {
+        "foreign-prof": {
+            "id": "foreign-prof",
+            "source": "cli",
+            "profile_name": "coder",
+            "state_version": 1,
+            "coordination_install_id": install_id,
+            "coordination_profile_home": expected_home,
+            "metadata": {},
+        }
+    }
+    receipts_db: dict[str, str] = {}
+    calls: list[tuple[str, str, dict | None, dict | None]] = []
+
+    class _TypedCreateTransport(_StubTransport):
+        def _upsert(self, sid: str, body: dict, *, keep_creation: bool) -> dict:
+            assert "physical_owner" not in body, f"Unexpected physical_owner on PUT {sid}: {body}"
+            assert body.get("install_id") == install_id
+            assert body.get("profile_home") == expected_home
+            existing = sessions_db.get(sid)
+            meta = copy.deepcopy(existing["metadata"]) if existing else {}
+            incoming_meta = copy.deepcopy(body.get("metadata") or {})
+            if keep_creation and "model_config" in meta and "model_config" in incoming_meta:
+                incoming_meta.pop("model_config")
+            meta.update(incoming_meta)
+            row = {
+                "id": sid,
+                "source": body.get("source") or (existing or {}).get("source", "desktop"),
+                "profile_name": body.get("profile_name") or (existing or {}).get("profile_name", "default"),
+                "model": body.get("model"),
+                "cwd": body.get("cwd"),
+                "started_at": body.get("started_at", 1700000000.0),
+                "ended_at": None,
+                "state_version": ((existing or {}).get("state_version", 0) + 1),
+                "coordination_install_id": install_id,
+                "coordination_profile_home": expected_home,
+                "metadata": meta,
+            }
+            sessions_db[sid] = row
+            return {"session": copy.deepcopy(row)}
+
+        def _handle_receipts(self, method: str, sid: str, body: dict | None, query: dict | None):
+            owner_payload = query if method == "GET" else body
+            assert (owner_payload or {}).get("install_id") == install_id
+            assert (owner_payload or {}).get("profile_home") == expected_home
+            if method == "GET":
+                raw = receipts_db.get(sid)
+                return {"receipt": raw} if raw is not None else None
+            if method == "PUT":
+                raw = (body or {})["receipt"]
+                created = sid not in receipts_db
+                receipts_db[sid] = raw
+                return {"receipt": raw, "created": created}
+            raise AssertionError(f"Unexpected receipt request: {method} {sid}")
+
+        def request(self, method: str, path: str, *, query=None, body=None, **kwargs):
+            q_copy = dict(query) if query else None
+            b_copy = copy.deepcopy(body) if isinstance(body, dict) else body
+            calls.append((method, path, q_copy, b_copy))
+            assert "original-cells" not in path, f"Condemned original-cells call: {method} {path}"
+            assert not path.startswith("/v1/coordination/"), f"Unexpected coordination call: {method} {path}"
+            if path.startswith("/v1/state/session-receipts/"):
+                sid = path[len("/v1/state/session-receipts/"):]
+                return self._handle_receipts(method, sid, b_copy, q_copy)
+            if path.startswith("/v1/sessions/"):
+                parts = path[len("/v1/sessions/"):].split("/")
+                sid, tail = parts[0], parts[1:]
+                if not tail and method == "GET":
+                    row = sessions_db.get(sid)
+                    return {"session": copy.deepcopy(row), "lineage_ids": [sid]} if row else None
+                if not tail and method == "PUT":
+                    return self._upsert(sid, b_copy or {}, keep_creation=False)
+                if tail == ["ensure"] and method == "PUT":
+                    return self._upsert(sid, b_copy or {}, keep_creation=True)
+            raise AssertionError(f"Unexpected CP request: {method} {path}")
+
+    backend = AuroraBackend(transport=_TypedCreateTransport())
+    try:
+        store = backend.open(ProfileScope(tmp_path, "default"))
+
+        # 1. store.sessions.create uses typed GET + PUT /v1/sessions/{id} with (install_id, profile_home).
+        created = store.sessions.create(
+            NewSession(session_id=SessionId("sess-new-typed"), source="desktop", cwd="/srv/repo")
+        )
+        assert created == SessionId("sess-new-typed")
+        assert sessions_db["sess-new-typed"]["cwd"] == "/srv/repo"
+
+        with pytest.raises(AuthorityRefusal) as exc_info:
+            store.sessions.create(NewSession(session_id=SessionId("foreign-prof"), source="cli"))
+        assert exc_info.value.reason == "permission_denied"
+
+        # 2. store.bindings.reserve + relational_local_receipt (+ New Chat RPC path) uses typed /ensure + GET.
+        local_sid = local_session_id(expected_home, "local-operator", "req-new-chat")
+        route = f"agent:main:local:dm:{local_sid}"
+        binding = NewSessionBinding(
+            profile_id=expected_home,
+            principal_id="local-operator",
+            request_id="req-new-chat",
+            session_id=local_sid,
+            route=route,
+            created_source="gui",
+            entry={
+                "session_id": str(local_sid),
+                "session_key": route,
+                "created_at": "2026-12-11T00:00:00+00:00",
+                "updated_at": "2026-12-11T00:00:00+00:00",
+                "origin": {"platform": "local", "chat_id": str(local_sid), "user_id": "local-operator"},
+            },
+            policy={"source": "local", "cwd": "/srv/repo", "model": "claude-sonnet-4-6", "request_json": "{}"},
+        )
+        reserved = store.bindings.reserve(epoch=5, binding=binding, client_request={}, owner=None)
+        assert reserved.created is True
+        assert reserved.binding.session_id == local_sid
+
+        saved_binding, rec, raw_receipt, is_typed = store.bindings.relational_local_receipt(local_sid, epoch=5)
+        assert saved_binding.session_id == local_sid
+        assert rec.session_id == local_sid
+        assert rec.created_source == "gui"
+        assert is_typed is False
+        assert raw_receipt == receipts_db[str(local_sid)]
+        assert store.bindings.handoff_head(local_sid) == (local_sid, local_sid)
+
+        assert any(m == "PUT" and p == "/v1/sessions/sess-new-typed" for m, p, _, _ in calls)
+        assert any(m == "PUT" and p == f"/v1/sessions/{local_sid}/ensure" for m, p, _, _ in calls)
+    finally:
+        backend.close()
+
+
+def test_physical_owner_enabled_sessions_create_retains_physical_materialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persistence.conversation.sessions import NewSession
+    from persistence.core.identity import SessionId
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "1")
+    install_id = "9" * 32
+    expected_home = str(tmp_path.resolve())
+    (tmp_path / "install_id").write_text(install_id + "\n", encoding="utf-8")
+    put_bodies: list[dict] = []
+
+    class _PhysicalCreateTransport(_StubTransport):
+        def request(self, method: str, path: str, *, query=None, body=None, **kwargs):
+            if method == "POST" and path == "/v1/coordination/runtime/latest":
+                return {"epoch": 7, "revision": 1, "instance_id": "gw-phys"}
+            if method == "PUT" and path == "/v1/sessions/sess-phys":
+                put_bodies.append(dict(body or {}))
+                return {"session": {"id": "sess-phys", "state_version": 1}}
+            raise AssertionError(f"Unexpected CP request: {method} {path}")
+
+    backend = AuroraBackend(transport=_PhysicalCreateTransport())
+    try:
+        store = backend.open(ProfileScope(tmp_path, "default"))
+        assert store._physical_readers is True
+        assert store.sessions.create(NewSession(session_id=SessionId("sess-phys"), source="cli")) == SessionId("sess-phys")
+        assert len(put_bodies) == 1
+        assert put_bodies[0]["physical_owner"] == {
+            "install_id": install_id,
+            "profile_home": expected_home,
+            "epoch": 7,
+        }
+    finally:
+        backend.close()
+
+
+def test_rollback_primary_worker_executions_fence_on_typed_runtime_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    from persistence.aurora._worker_graph_rows import DOMAINS, TABLES
+    from persistence.core.errors import FenceStale
+    from persistence.core.identity import SessionId
+    from persistence.workers.executions import WorkerExecutionId, WorkerTurnLease
+    from tests.persistence.aurora import worker_graph_helpers as helpers
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    install_id = "1" * 32
+    expected_home = str(tmp_path.resolve())
+    (tmp_path / "install_id").write_text(install_id + "\n", encoding="utf-8")
+
+    graph_state = helpers.empty()
+    graph_state["authority"]["epochs"] = [{"singleton": 1, "epoch": 733, "instance_id": "old-physical"}]
+    graph_revisions = dict.fromkeys(DOMAINS, 1)
+
+    class _WorkerEpochTransport(_StubTransport):
+        def _apply_patch(self, changes):
+            for change in changes or ():
+                domain, label = change["table"].split(".")
+                table = next(t for t in TABLES if (t.domain, t.label) == (domain, label))
+                key_fn = lambda r, ks=table.keys: tuple(r[k] for k in ks)
+                deleted = {key_fn(r) for r in change["deletes"]}
+                rows = [r for r in graph_state[domain][label] if key_fn(r) not in deleted]
+                for put_row in change["puts"]:
+                    idx = next((i for i, old in enumerate(rows) if key_fn(old) == key_fn(put_row)), len(rows))
+                    if idx == len(rows):
+                        rows.append(copy.deepcopy(put_row))
+                    else:
+                        rows[idx] = copy.deepcopy(put_row)
+                graph_state[domain][label] = rows
+
+        def _handle_coord(self, path: str, body: dict, missing):
+            if path == "/v1/coordination/worker-graph/pages":
+                from hermes_cli.control_plane import ControlPlaneError
+
+                assert missing is not None
+                raise missing() from ControlPlaneError("not found", status=404)
+            if path == "/v1/coordination/worker-graph/page":
+                domain, label = body["table"].split(".")
+                start = body["after"] or 0
+                rows = graph_state[domain][label][start : start + body["limit"]]
+                end = start + len(rows)
+                return {
+                    "revisions": dict(graph_revisions),
+                    "rows": copy.deepcopy(rows),
+                    "next": end if end < len(graph_state[domain][label]) else None,
+                }
+            if path == "/v1/coordination/worker-graph/patch":
+                self._apply_patch(body.get("changes"))
+                for dom in DOMAINS:
+                    graph_revisions[dom] += 1
+                return {"revisions": dict(graph_revisions)}
+            raise AssertionError(f"Unexpected coordination request: {path}")
+
+        def request(self, method: str, path: str, *, query=None, body=None, missing=None, **kwargs):
+            if method == "GET" and path == "/v1/runtime/epochs/latest":
+                assert (query or {}).get("install_id") == install_id
+                assert (query or {}).get("profile_home") == expected_home
+                return {"epoch": 2891, "instance_id": "gw-typed"}
+            if method == "POST" and path.startswith("/v1/coordination/"):
+                return self._handle_coord(path, body or {}, missing)
+            raise AssertionError(f"Unexpected CP request: {method} {path}")
+
+    backend = AuroraBackend(transport=_WorkerEpochTransport())
+    try:
+        store = backend.open(ProfileScope(tmp_path, "default"))
+        eid = WorkerExecutionId("exec-1")
+        sid = SessionId("sess-1")
+        secret = "s" * 24
+
+        with pytest.raises(FenceStale):
+            store.worker_executions.register(
+                epoch=2890, execution_id=eid, session_id=sid, generation=0, kind="compute", adoption_secret=secret,
+            )
+
+        reg = store.worker_executions.register(
+            epoch=2891, execution_id=eid, session_id=sid, generation=0, kind="compute", adoption_secret=secret,
+        )
+        assert int(reg.owner_epoch) == 2891
+
+        adopted = store.worker_executions.adopt(
+            epoch=2891, execution_id=eid, session_id=sid, generation=0, adoption_secret=secret,
+        )
+        assert int(adopted.owner_epoch) == 2891
+
+        assert store.worker_executions.acquire_turn_lease(
+            epoch=2891,
+            execution_id=eid,
+            session_id=sid,
+            generation=0,
+            sequence=1,
+            lease=WorkerTurnLease(holder="worker-1", ttl_seconds=60.0),
+        ) is True
+
+        store.worker_executions.finish(
+            epoch=2891, execution_id=eid, session_id=sid, generation=0, sequence=2,
+        )
+
+        assert graph_state["authority"]["epochs"] == [
+            {"singleton": 1, "epoch": 733, "instance_id": "old-physical"}
+        ]
+        assert graph_state["workers"]["executions"][0]["owner_epoch"] == 2891
+        assert graph_state["workers"]["executions"][0]["status"] == "terminal"
+    finally:
+        backend.close()
+
+
+def test_rollback_primary_relational_adoption_sends_typed_epoch_while_physical_omits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    import json
+    from persistence.aurora.coordination_cp.relational_adoption import AdoptionCut
+    from persistence.aurora.coordination_cp.transaction import Owner
+    from persistence.authority.bindings import local_session_id
+
+    install_id = "2" * 32
+    expected_home = str(tmp_path.resolve())
+    (tmp_path / "install_id").write_text(install_id + "\n", encoding="utf-8")
+    owner = Owner(install_id, expected_home)
+    root_sid = local_session_id(expected_home, "owner", "req-adopt")
+    route = f"agent:main:local:dm:{root_sid}"
+
+    base_receipt = {
+        "profile_id": expected_home,
+        "principal_id": "owner",
+        "request_id": "req-adopt",
+        "session_id": str(root_sid),
+        "route": route,
+        "policy": {"source": "cli", "request_json": "{}"},
+        "entry": {
+            "session_id": str(root_sid),
+            "session_key": route,
+            "created_at": "2026-12-11T00:00:00+00:00",
+            "updated_at": "2026-12-11T00:00:00+00:00",
+            "origin": {"platform": "local", "chat_id": str(root_sid), "user_id": "owner"},
+        },
+    }
+    rows = [
+        {
+            "id": sid,
+            "parent_session_id": parent,
+            "source": "cli",
+            "coordination_install_id": install_id,
+            "coordination_profile_home": expected_home,
+            "runtime_revision": 3,
+            "started_at": "2026-12-11T00:00:00+00:00",
+            "ended_at": "2026-12-11T00:01:00+00:00" if parent is None else None,
+            "metadata": {
+                "session_key": route,
+                "chat_id": str(root_sid),
+                "user_id": "owner",
+                "end_reason": "compression" if parent is None else None,
+            },
+        }
+        for sid, parent in ((str(root_sid), None), ("child-tip", str(root_sid)))
+    ]
+
+    def _run_mode(physical_flag: str, epoch_val: int) -> list[dict]:
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+        monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", physical_flag)
+        state = {"receipt": json.dumps(base_receipt), "adopted": None}
+        adoption_bodies: list[dict] = []
+
+        class _AdoptTransport(_StubTransport):
+            def request(self, method: str, path: str, *, query=None, body=None, **kwargs):
+                if method == "GET" and path == "/v1/runtime/epochs/latest":
+                    return {"epoch": epoch_val, "instance_id": "gw-typed"}
+                if method == "GET" and path == f"/v1/state/session-receipts/{root_sid}":
+                    return {"receipt": state["receipt"]}
+                if method == "POST" and path.endswith("/adoption/read"):
+                    adoption_bodies.append(copy.deepcopy(body or {}))
+                    return {
+                        "source": {
+                            "receipt": state["receipt"],
+                            "adopted_lineage": state["adopted"],
+                            "sessions": copy.deepcopy(rows),
+                        },
+                        "cut": "b" * 64,
+                    }
+                if method == "POST" and path.endswith("/adoption"):
+                    adoption_bodies.append(copy.deepcopy(body or {}))
+                    cut = AdoptionCut.decode(
+                        {
+                            "source": {
+                                "receipt": state["receipt"],
+                                "adopted_lineage": state["adopted"],
+                                "sessions": copy.deepcopy(rows),
+                            },
+                            "cut": "b" * 64,
+                        },
+                        owner,
+                        str(root_sid),
+                    )
+                    state["receipt"] = cut.proposed
+                    state["adopted"] = [str(root_sid), "child-tip"]
+                    return {"receipt": cut.proposed, "target_session_id": "child-tip", "runtime_revision": 4}
+                raise AssertionError(f"Unexpected CP request: {method} {path}")
+
+        backend = AuroraBackend(transport=_AdoptTransport())
+        try:
+            store = backend.open(ProfileScope(tmp_path, "default"))
+            due = store.bindings.relational_compression_due(root_sid, epoch=epoch_val)
+            assert due is not None
+            store.bindings.adopt_untracked_compression(epoch=epoch_val, session_id=root_sid, expected=due)
+            if physical_flag == "0":
+                saved, rec, _, is_typed = store.bindings.relational_local_receipt(root_sid)
+                assert saved.current_target == "child-tip"
+                assert str(rec.session_id) == "child-tip"
+                assert is_typed is True
+        finally:
+            backend.close()
+        return adoption_bodies
+
+    rollback_bodies = _run_mode("0", 2891)
+    assert len(rollback_bodies) == 4  # due read, adopt read, adopt write, local_receipt(epoch=None) read
+    assert all(b.get("typed_epoch") is True and b.get("epoch") == 2891 for b in rollback_bodies)
+
+    physical_bodies = _run_mode("1", 733)
+    assert len(physical_bodies) == 3
+    assert all("typed_epoch" not in b and b.get("epoch") == 733 for b in physical_bodies)

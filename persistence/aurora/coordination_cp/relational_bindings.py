@@ -22,6 +22,10 @@ from . import relational_adoption
 
 
 class RelationalBindings(CPBindings):
+    def _typed_epoch_enabled(self) -> bool:
+        sctx = getattr(self, '_session_ctx', None)
+        return sctx is not None and sctx.coordination_owner is None
+
     def _receipts(self, *, write=False):
         self._transaction.ensure_open(write=write)
         if self._ctx is None or self._ctx.coordination_owner is None:
@@ -54,20 +58,33 @@ class RelationalBindings(CPBindings):
                 saved.profile_id, saved.principal_id, saved.request_id):
             raise AuthorityRefusal('storage_unavailable')
         if saved.lineage != (session_id,) or saved.current_target != session_id:
+            typed_epoch = self._typed_epoch_enabled()
             if epoch is None:
-                from .._runtime_physical import observation
-                epoch = observation(self._ctx)['epoch']
-            cut = relational_adoption.observe(self._receipts(), session_id, epoch=epoch)
+                if typed_epoch:
+                    from .._runtime import AuroraRuntime
+                    epoch = AuroraRuntime(self._effective_session_ctx()).current_epoch()
+                    if epoch is None:
+                        raise AuthorityRefusal('stale_epoch')
+                else:
+                    from .._runtime_physical import observation
+                    epoch = observation(self._ctx)['epoch']
+            cut = relational_adoption.observe(self._receipts(), session_id, epoch=epoch, typed_epoch=typed_epoch)
             if cut.raw != raw:
                 raise AuthorityRefusal('revision_conflict')
             return saved, cut.current_record(), raw, True
-        projection = observe(self._ctx, session_id)
-        if projection is None:
+        sctx = self._effective_session_ctx()
+        if sctx.coordination_owner is None:
             from .._sessions import AuroraSessions
-            record = AuroraSessions(self._ctx).get(session_id)
+            record = AuroraSessions(sctx).get(session_id)
             typed = False
         else:
-            record, typed = projection.record, True
+            projection = observe(self._ctx, session_id)
+            if projection is None:
+                from .._sessions import AuroraSessions
+                record = AuroraSessions(self._ctx).get(session_id)
+                typed = False
+            else:
+                record, typed = projection.record, True
         if record is None or record.end_reason in ('compression', 'session_reset'):
             raise AuthorityRefusal('storage_unavailable')
         return saved, record, raw, typed
@@ -115,7 +132,7 @@ class RelationalBindings(CPBindings):
         if adapter.read(session_id) is not None:
             return
         from .._sessions import AuroraSessions
-        record = AuroraSessions(self._ctx).get(session_id)
+        record = AuroraSessions(self._effective_session_ctx()).get(session_id)
         if record is None:
             return
         raw = record.model_config.get('_primary_creation_receipt_v1')
@@ -174,12 +191,17 @@ class RelationalBindings(CPBindings):
         raw = adapter.read(session_id)
         if raw is not None:
             return binding_record(json.loads(raw))
-        projection = observe(self._ctx, session_id)
-        if projection is None:
+        sctx = self._effective_session_ctx()
+        if sctx.coordination_owner is None:
             from .._sessions import AuroraSessions
-            record = AuroraSessions(self._ctx).get(session_id)
+            record = AuroraSessions(sctx).get(session_id)
         else:
-            record = projection.record
+            projection = observe(self._ctx, session_id)
+            if projection is None:
+                from .._sessions import AuroraSessions
+                record = AuroraSessions(self._ctx).get(session_id)
+            else:
+                record = projection.record
         if record is None or not record.chat_id:
             return None
         root = record.chat_id
@@ -219,12 +241,20 @@ class RelationalBindings(CPBindings):
         raise AuthorityRefusal('storage_unavailable')
 
     def relational_compression_due(self, session_id, *, epoch):
-        cut = relational_adoption.observe(self._receipts(), session_id, epoch=epoch)
+        cut = relational_adoption.observe(
+            self._receipts(), session_id, epoch=epoch, typed_epoch=self._typed_epoch_enabled(),
+        )
         return cut.binding if cut.due else None
 
     def adopt_untracked_compression(self, *, epoch, session_id, expected):
-        relational_adoption.adopt(self._transaction, self._receipts(write=True),
-                                 epoch=epoch, session_id=session_id, expected=expected)
+        relational_adoption.adopt(
+            self._transaction,
+            self._receipts(write=True),
+            epoch=epoch,
+            session_id=session_id,
+            expected=expected,
+            typed_epoch=self._typed_epoch_enabled(),
+        )
 
     def quarantine_receipt(self, **kwargs):
         # Do not silently delete explicit configuration after a transient refusal.

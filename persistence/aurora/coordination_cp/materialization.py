@@ -11,16 +11,16 @@ from .._runtime_physical import observation
 from .._transport import quote
 
 
-def put_session(ctx, session_id, body):
+def put_session(ctx, session_id, body, *, ensure: bool = False):
     """One bounded lost-ACK retry, with the exact canonical ID, owner, epoch and payload.
 
-    CP's physical materializer is CREATE/KEEP, not UPDATE: a committed first
+    CP's physical materializer (and typed /ensure) is CREATE/KEEP, not UPDATE: a committed first
     request returns the existing original session without resetting it. Do not
     retry graph reservation, admissions, prompts, explicit refusals or bad ACKs.
     """
     from hermes_cli.control_plane import ControlPlaneError
 
-    path = f'/v1/sessions/{quote(session_id)}'
+    path = f'/v1/sessions/{quote(session_id)}' + ('/ensure' if ensure else '')
     try:
         return ctx.transport.request('PUT', path, body=body, entity_id=str(session_id))
     except StoreUnavailable as exc:

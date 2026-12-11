@@ -94,7 +94,12 @@ class PhysicalRepositories:
                 gateway=self._gateway,
                 remote_ctx=remote_ctx,
             ),
-            'bindings': (RelationalBindings if relational_receipts else CPBindings)(self._graph, ctx),
+            'bindings': (RelationalBindings if relational_receipts else CPBindings)(
+                self._graph,
+                ctx,
+                session_ctx=remote_ctx,
+            ),
+            'worker_executions': CPWorkerExecutions(self._graph, remote_ctx=remote_ctx),
         }
         return ctx, repositories
 
