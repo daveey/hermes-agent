@@ -470,3 +470,41 @@ def test_rollback_primary_cwd_and_git_use_session_observations(tmp_path, monkeyp
         assert not [c for c in http_calls if c[0] == "PATCH" and c[1].endswith("/lifecycle-state")]
     finally:
         backend.close()
+
+
+def test_rollback_primary_session_listing_and_cwds_filter_by_physical_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    install_id = "b" * 32
+    (tmp_path / "install_id").write_text(install_id + "\n", encoding="utf-8")
+
+    class _ListingTransport(_StubTransport):
+        def request(self, method: str, path: str, *, query=None, body=None, **kwargs):
+            self.calls.append((method, path, dict(query) if query else None))
+            if method == "GET" and path == "/v1/sessions":
+                return {"sessions": []}
+            if method == "GET" and path == "/v1/sessions/cwds":
+                return {"cwds": []}
+            raise AssertionError(f"Unexpected CP request: {method} {path}")
+
+    transport = _ListingTransport()
+    backend = AuroraBackend(transport=transport)
+    try:
+        store = backend.open(ProfileScope(tmp_path, "default"))
+        assert store.sessions.list_sessions(
+            SessionQuery(order=SessionOrder.LAST_ACTIVE),
+            SessionWindow(limit=5, offset=0),
+        ) == ()
+        assert store.sessions.distinct_session_cwds() == ()
+        sessions_call = next(q for m, p, q in transport.calls if m == "GET" and p == "/v1/sessions")
+        cwds_call = next(q for m, p, q in transport.calls if m == "GET" and p == "/v1/sessions/cwds")
+        expected_home = str(tmp_path.resolve())
+        assert sessions_call["install_id"] == install_id
+        assert sessions_call["profile_home"] == expected_home
+        assert cwds_call["install_id"] == install_id
+        assert cwds_call["profile_home"] == expected_home
+    finally:
+        backend.close()

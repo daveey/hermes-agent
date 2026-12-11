@@ -216,8 +216,15 @@ class AuroraSessions(UnsupportedRepository):
         lineage = out.get("lineage_ids") if isinstance(out.get("lineage_ids"), list) else None
         return row, tuple(SessionId(str(i)) for i in (lineage or [row["id"]]))
 
+    def _owner_query(self) -> dict[str, str]:
+        owner = self._creation_context.coordination_owner
+        if owner is None:
+            return {}
+        return {"install_id": owner.install_id, "profile_home": owner.profile_home}
+
     def _page(self, params: dict[str, Any]) -> dict[str, Any]:
-        out = self._ctx.transport.request("GET", "/v1/sessions", query=params)
+        query = {**params, **self._owner_query()}
+        out = self._ctx.transport.request("GET", "/v1/sessions", query=query)
         if isinstance(out, dict):
             for raw in out.get("sessions") or ():
                 if isinstance(raw, dict) and raw.get("id"):
@@ -884,6 +891,7 @@ class AuroraSessions(UnsupportedRepository):
             query={
                 "profile_name": self._ctx.profile,
                 "include_archived": _flag(include_archived),
+                **self._owner_query(),
             },
         )
         return tuple(
