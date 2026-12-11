@@ -1044,6 +1044,14 @@ def test_rollback_primary_runtime_uses_session_context_for_reads_and_patches(
     try:
         store = backend.open(ProfileScope(tmp_path, "default"))
 
+        assert store.runtime.has_mutation_receipt("user", "sess-rt", "req-arch") is False
+        assert store.runtime.retired_session("sess-rt") is False
+        assert store.runtime.expiring_retirements(["sess-rt"]) == set()
+        assert store.runtime.policy_picks("sess-rt") == set()
+        assert store.runtime.deferred_pick("sess-rt") is None
+        assert store.runtime.viewer_close("sess-rt") is None
+        assert store.runtime.viewer_closes() == []
+
         snap = store.runtime.prepare_mutation(
             11,
             principal_id="user",

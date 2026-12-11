@@ -42,14 +42,18 @@ def _payload(value: Any) -> str:
 
 
 class RuntimeState:
-    """Automatic physical-owner branch of AuroraRuntime; label-only API stays legacy."""
+    """Automatic physical-owner branch of AuroraRuntime; label-only and rollback-reader APIs stay legacy."""
+
+    def _physical_state_enabled(self) -> bool:
+        session_ctx = getattr(self, '_session_ctx', self._ctx)
+        return self._ctx.coordination_owner is not None and session_ctx.coordination_owner is not None
 
     def _state_transaction(self) -> GraphTransaction:
         ctx = self._ctx
         return GraphTransaction(CoordinationClient(ctx.transport, ctx.coordination_owner), read_only=ctx.read_only, paginated=True)
 
     def first_generation(self, chain, *, pinned=None, start=0):
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().first_generation(chain, pinned=pinned, start=start)
         from .._runtime import _derive
         from .generations import first
@@ -57,27 +61,27 @@ class RuntimeState:
         return first(CoordinationClient(self._ctx.transport, self._ctx.coordination_owner), _derive(chain), pinned, start)
 
     def pending_ledger_status(self, session_key: str) -> str | None:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().pending_ledger_status(session_key)
         from .._runtime_physical import pending_ledger_status
 
         return pending_ledger_status(self._ctx, session_key)
 
     def policy_picks(self, session_id: str) -> set[str]:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().policy_picks(session_id)
         from .policy_picks import picks_on
 
         return self._state_transaction().run(lambda state: picks_on(state, session_id), write=False)
 
     def deferred_pick(self, session_id: str) -> StoredDeferredPick | None:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().deferred_pick(session_id)
         stored = self._state_transaction().run(lambda s: raw_get(s, DEFERRED_PICK_PREFIX+session_id), write=False)
         return None if stored is None else StoredDeferredPick(pick=json.loads(stored), stored=stored)
 
     def forget_deferred_pick(self, session_id: str, *, stored: str) -> None:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().forget_deferred_pick(session_id, stored=stored)
         key = DEFERRED_PICK_PREFIX+session_id
         def reduce(state):
@@ -86,7 +90,7 @@ class RuntimeState:
         self._state_transaction().run(reduce, write=True)
 
     def replace_deferred_pick(self, session_id: str, *, stored: str, pick: Mapping[str, Any]) -> str:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().replace_deferred_pick(session_id, stored=stored, pick=pick)
         encoded = _payload(dict(pick))
         key = DEFERRED_PICK_PREFIX+session_id
@@ -97,7 +101,7 @@ class RuntimeState:
         return encoded
 
     def mark_deferred_pick_asked(self, session_id: str, *, stored: str, confirm: str) -> None:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().mark_deferred_pick_asked(session_id, stored=stored, confirm=confirm)
         try:
             pick = json.loads(stored)
@@ -108,7 +112,7 @@ class RuntimeState:
         self.replace_deferred_pick(session_id, stored=stored, pick={**pick, 'awaiting_confirm': confirm})
 
     def store_viewer_close(self, epoch: int, *, session_id: str, record: str) -> None:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().store_viewer_close(epoch, session_id=session_id, record=record)
         def reduce(state):
             _epoch(state, epoch)
@@ -116,7 +120,7 @@ class RuntimeState:
         self._state_transaction().run(reduce, write=True)
 
     def forget_viewer_close(self, epoch: int, *, session_id: str, record: str) -> bool:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().forget_viewer_close(epoch, session_id=session_id, record=record)
         key = VIEWER_CLOSE_PREFIX+session_id
         def reduce(state):
@@ -128,7 +132,7 @@ class RuntimeState:
         return self._state_transaction().run(reduce, write=True)
 
     def forget_finished_viewer_closes(self, epoch: int) -> int:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().forget_finished_viewer_closes(epoch)
         from .finished_closes import forget_finished
 
@@ -137,19 +141,19 @@ class RuntimeState:
         return forget_finished(CoordinationClient(ctx.transport, ctx.coordination_owner), epoch)
 
     def viewer_close(self, session_id: str) -> str | None:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().viewer_close(session_id)
         return self._state_transaction().run(lambda s: raw_get(s, VIEWER_CLOSE_PREFIX+session_id), write=False)
 
     def viewer_closes(self) -> list[tuple[str, str]]:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().viewer_closes()
         return self._state_transaction().run(lambda s: sorted(
             (r['key'][len(VIEWER_CLOSE_PREFIX):], r['value']) for r in raw_rows(s)
             if _CLOSE_PATTERN.match(r['key'])), write=False)
 
     def has_mutation_receipt(self, principal_id: str, session_id: str, request_id: str) -> bool:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().has_mutation_receipt(principal_id, session_id, request_id)
         for value in (principal_id, session_id, request_id):
             if not isinstance(value, str) or not value or len(value) > 1024:
@@ -158,12 +162,12 @@ class RuntimeState:
         return self._state_transaction().run(lambda s: raw_has(s, key), write=False)
 
     def retired_session(self, session_id: str) -> bool:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().retired_session(session_id)
         return self._state_transaction().run(lambda s: raw_has(s, RETIRED_PREFIX+session_id), write=False)
 
     def expiring_retirements(self, session_ids: Sequence[str]) -> set[str]:
-        if self._ctx.coordination_owner is None:
+        if not self._physical_state_enabled():
             return super().expiring_retirements(session_ids)
         keys = {RETIRED_PREFIX+sid for sid in session_ids}
         def read(state):
