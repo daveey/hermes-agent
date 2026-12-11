@@ -37,42 +37,31 @@ MAX_TERMINAL_DELIVERIES = 1000
 DEFAULT_DELIVERY_WAIT_TIMEOUT_SECONDS = 300.0
 
 
+def _terminal_prune_statements():
+    """Static SQL keeps retention in the same request as a terminal transition."""
+    keep = max(0, int(MAX_TERMINAL_DELIVERIES))
+    excess = """LIMIT (SELECT CASE WHEN COUNT(*) > ? THEN COUNT(*) - ? ELSE 0 END FROM deliveries
+        WHERE status IN ('delivered','failed','unknown','suppressed'))"""
+    oldest = """FROM deliveries
+        WHERE status IN ('delivered','failed','unknown','suppressed')
+        ORDER BY julianday(finished_at), finished_at,
+                 julianday(created_at), created_at, execution_id """ + excess
+    return [
+        ("""UPDATE deliveries SET job_json='{}', content=''
+            WHERE status IN ('delivered','failed','unknown','suppressed')
+              AND (job_json != '{}' OR content != '')""", ()),
+        ("""INSERT OR IGNORE INTO delivery_tombstones
+            (execution_id, terminal_status, finished_at)
+            SELECT execution_id, status, finished_at """ + oldest, (keep, keep)),
+        ("DELETE FROM deliveries WHERE execution_id IN (SELECT execution_id "
+         + oldest + ")", (keep, keep)),
+    ]
+
+
 def _prune_terminal_unlocked(conn: Connection) -> None:
     """Redact terminal payloads and retain only bounded outcome metadata."""
-    conn.execute(
-        """UPDATE deliveries SET job_json='{}', content=''
-           WHERE status IN ('delivered','failed','unknown','suppressed')
-             AND (job_json != '{}' OR content != '')"""
-    )
-    keep = max(0, int(MAX_TERMINAL_DELIVERIES))
-    terminal_count = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM deliveries "
-            "WHERE status IN ('delivered','failed','unknown','suppressed')"
-        ).fetchone()[0]
-    )
-    excess = terminal_count - keep
-    if excess > 0:
-        conn.execute(
-            """INSERT OR IGNORE INTO delivery_tombstones
-               (execution_id, terminal_status, finished_at)
-               SELECT execution_id, status, finished_at FROM deliveries
-               WHERE status IN ('delivered','failed','unknown','suppressed')
-               ORDER BY julianday(finished_at), finished_at,
-                        julianday(created_at), created_at, execution_id
-               LIMIT ?""",
-            (excess,),
-        )
-        conn.execute(
-            """DELETE FROM deliveries WHERE execution_id IN (
-                 SELECT execution_id FROM deliveries
-                 WHERE status IN ('delivered','failed','unknown','suppressed')
-                 ORDER BY julianday(finished_at), finished_at,
-                          julianday(created_at), created_at, execution_id
-                 LIMIT ?
-               )""",
-            (excess,),
-        )
+    for sql, params in _terminal_prune_statements():
+        conn.execute(sql, params)
 
 
 def queue_path(home: Optional[Path] = None) -> Path:
@@ -218,20 +207,15 @@ def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False
         else None
     )
     with _transaction() as conn:
-        cur = conn.execute(
+        # Completion and payload retention commit together; no remote handle
+        # remains open while Python inspects an intermediate result.
+        cur = _run_batch(conn, [(
             """UPDATE deliveries SET status=?, finished_at=?, error=?
                WHERE execution_id=? AND status='delivering'
                  AND owner_process_id=? AND owner_pid=?""",
-            (
-                status,
-                _hermes_now().isoformat(),
-                safe_error,
-                execution_id,
-                _PROCESS_ID,
-                os.getpid(),
-            ),
-        )
-        _prune_terminal_unlocked(conn)
+            (status, _hermes_now().isoformat(), safe_error, execution_id,
+             _PROCESS_ID, os.getpid()),
+        ), *_terminal_prune_statements()])[0]
     return cur.rowcount == 1
 
 

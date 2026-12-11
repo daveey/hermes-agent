@@ -41,6 +41,34 @@ def test_enqueue_tombstone_never_recreates_delivery(remote_queue):
                        ('retired',), read_only=True).fetchone() is None
 
 
+def test_finish_and_retention_are_one_atomic_batch(remote_queue, monkeypatch):
+    _, requests = remote_queue
+    monkeypatch.setattr(queue, 'MAX_TERMINAL_DELIVERIES', 0)
+    queue.enqueue('finish-once', {'id': 'private-job'}, 'private content')
+    assert queue.claim_next()['execution_id'] == 'finish-once'
+    requests.clear()
+    assert queue._finish('finish-once', error=None)
+    assert [path for _, path, _ in requests] == ['/exec']
+    assert queue.get_status('finish-once')['status'] == 'delivered'
+    assert queue.enqueue('finish-once', {'id': 'replacement'}, 'never send')['status'] == 'delivered'
+    assert queue.claim_next() is None
+
+
+def test_failed_retention_rolls_back_completion(remote_queue, monkeypatch):
+    queue.enqueue('finish-rollback', {'id': 'job'}, 'content')
+    assert queue.claim_next()['execution_id'] == 'finish-rollback'
+    monkeypatch.setattr(queue, '_terminal_prune_statements',
+                        lambda: [('DELETE FROM missing_retention_table', ())])
+    import sqlite3
+
+    with pytest.raises(sqlite3.OperationalError, match='missing_retention_table'):
+        queue._finish('finish-rollback', error=None)
+    row = queue.get_status('finish-rollback')
+    assert row['status'] == 'delivering'
+    assert row['content'] == 'content'
+    assert row['finished_at'] is None
+
+
 def test_claim_is_one_atomic_write_batch(remote_queue):
     _, requests = remote_queue
     queue.enqueue('claim-a', {'id': 'a'}, 'hello')
