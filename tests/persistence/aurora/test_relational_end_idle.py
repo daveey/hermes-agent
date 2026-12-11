@@ -1,6 +1,7 @@
 """Rollback relational bindings end idle physical targets through typed lifecycle HTTP."""
 import copy
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -134,3 +135,62 @@ def test_last_viewer_disconnect_reaches_relational_end_idle(idle, monkeypatch, s
     assert end_idle_viewer_session(authority, 'root', reason)
     assert transport.row['end_reason'] == expected
     assert not end_idle_viewer_session(authority, 'root', reason)
+
+
+@pytest.mark.parametrize('reply', [
+    {'updated': True, 'session': None},
+    {'updated': True, 'session': {'identity': {'id': 'other'}}},
+    {'updated': False, 'session': {}},
+])
+def test_mismatched_acknowledgement_is_refused_without_replay(idle, reply):
+    bindings, transport, _ = idle
+    transport.reply = reply
+    with pytest.raises(PermanentStoreError):
+        end(bindings)
+    assert sum(method == 'PATCH' for method, _, _ in transport.calls) == 1
+
+
+def test_concurrent_already_ended_acknowledgement_is_noop(idle):
+    bindings, transport, _ = idle
+    transport.reply = {'updated': False, 'session': {'identity': {'id': 'target'}}}
+    assert end(bindings) == 0
+
+
+def test_read_only_session_handle_refuses_before_http(idle):
+    bindings, transport, _ = idle
+    bindings._session_ctx = replace(bindings._session_ctx, read_only=True)
+    with pytest.raises(PermanentStoreError, match='read-only'):
+        end(bindings)
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize('epoch', [0, True, None])
+def test_invalid_caller_epoch_refuses_before_http(idle, epoch):
+    bindings, transport, _ = idle
+    with pytest.raises(FenceStale):
+        bindings.end_idle(epoch=epoch, session_id='root', target_id='target', reason='cli_close')
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize('current', [7, 8, None])
+def test_primary_uses_caller_epoch_without_upgrading_it(idle, monkeypatch, current):
+    from persistence.core.errors import AuthorityRefusal
+
+    bindings, transport, _ = idle
+    bindings._session_ctx = bindings._ctx
+    observe = Mock(return_value={'epoch': current})
+    monkeypatch.setattr('persistence.aurora._runtime_physical.observation', observe)
+    get = Mock(return_value=SimpleNamespace(ended_at=None))
+    monkeypatch.setattr('persistence.aurora._sessions.AuroraSessions.get', get)
+    if current == 7:
+        assert end(bindings) == 1
+        assert transport.calls[0][2]['body'] == {
+            'operation': 'end', 'end_reason': 'cli_close',
+            'physical_owner': {**OWNER.wire(), 'epoch': 7},
+        }
+    else:
+        with pytest.raises(AuthorityRefusal, match='stale_epoch'):
+            end(bindings)
+        get.assert_not_called()
+        assert transport.calls == []
+    observe.assert_called_once_with(bindings._ctx)
