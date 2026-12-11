@@ -297,6 +297,20 @@ def _set_primary_locked(conn: AuroraConnection, project_id: str, path: str) -> N
 
 def set_primary(conn: AuroraConnection, project_id: str, path: str) -> bool:
     norm = _normalize_path(path)
+    if isinstance(conn, AuroraConnection):
+        # Keep the existence test inside the same locked batch as every write.
+        # A missing target must not clear the current primary folder.
+        results = conn.exec_batch([
+            ("UPDATE project_folders SET is_primary = 0 WHERE project_id = ? AND EXISTS "
+             "(SELECT 1 FROM project_folders WHERE project_id = ? AND path = ?)",
+             (project_id, project_id, norm)),
+            ("UPDATE project_folders SET is_primary = 1 WHERE project_id = ? AND path = ?",
+             (project_id, norm)),
+            ("UPDATE projects SET primary_path = ? WHERE id = ? AND EXISTS "
+             "(SELECT 1 FROM project_folders WHERE project_id = ? AND path = ?)",
+             (norm, project_id, project_id, norm)),
+        ])
+        return results[-1].rowcount > 0
     with write_txn(conn):
         if conn.execute("SELECT 1 FROM project_folders WHERE project_id = ? AND path = ?", (project_id, norm)).fetchone() is None:
             return False
