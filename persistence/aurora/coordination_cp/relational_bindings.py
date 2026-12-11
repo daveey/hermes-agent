@@ -7,11 +7,12 @@ until logical-to-physical FIFO routing is qualified. API bindings stay unchanged
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from session_rules.local_create import same_create_retry
 
 from ...authority.bindings import BindingMarks, LegacyAdoptionScan, LocalLineage, ReservedBinding, local_session_id
-from ...core.errors import AuthorityRefusal
+from ...core.errors import AuthorityRefusal, PermanentStoreError
 from ...core.identity import SessionId
 from ...authority.receipt_codec import binding_record, _new_receipt
 from .._coordination_payloads import _encode_json
@@ -260,5 +261,48 @@ class RelationalBindings(CPBindings):
         # Do not silently delete explicit configuration after a transient refusal.
         raise AuthorityRefusal('storage_unavailable')
 
-    def end_idle(self, **kwargs):
-        raise AuthorityRefusal('storage_unavailable')
+    def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str) -> int:
+        from .._sessions import AuroraSessions
+        from .._transport import quote
+        from .transaction import fence_remote_epoch
+        from .._runtime_physical import observation
+
+        self._transaction.ensure_open(write=True)
+        sctx = self._effective_session_ctx()
+        if sctx is None:
+            raise AuthorityRefusal('owner_mismatch')
+        sctx.require_writable()
+
+        def prepare(_state):
+            remote_fenced = fence_remote_epoch(self._transaction, self._session_ctx, epoch, write=False)
+
+            def busy(state):
+                if not remote_fenced:
+                    if type(epoch) is not int or epoch < 1 or observation(sctx)['epoch'] != epoch:
+                        raise AuthorityRefusal('stale_epoch')
+                return any(row['session_id'] in (session_id, target_id)
+                           and row['status'] in ('registered', 'running', 'unknown')
+                           for row in state.workers['executions'])
+            return busy
+
+        with self._transaction._lock:
+            if self._transaction.run_prepared(prepare, write=False):
+                return 0
+            record = AuroraSessions(sctx).get(target_id)
+            if record is None or record.ended_at is not None:
+                return 0
+            body: dict[str, Any] = {'operation': 'end', 'end_reason': reason}
+            if sctx.coordination_owner is not None:
+                body['physical_owner'] = {**sctx.coordination_owner.wire(), 'epoch': epoch}
+            else:
+                body.update(sctx.rollback_owner_fields())
+            out = sctx.transport.request('PATCH', f'/v1/sessions/{quote(target_id)}/lifecycle-state',
+                                         body=body, entity_id=str(target_id))
+            if not isinstance(out, dict) or out.keys() != {'updated', 'session'} or type(out['updated']) is not bool:
+                raise PermanentStoreError('Invalid idle lifecycle acknowledgement')
+            row = out['session']
+            identity = row.get('identity') if isinstance(row, dict) else None
+            if ((row is not None and (not isinstance(identity, dict) or identity.get('id') != target_id))
+                    or (out['updated'] and row is None)):
+                raise PermanentStoreError('Invalid idle lifecycle acknowledgement')
+            return int(out['updated'])
