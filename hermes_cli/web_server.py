@@ -720,6 +720,8 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
 from hermes_cli.observability.http_metrics import HTTPMetricsMiddleware
 
 app.add_middleware(HTTPMetricsMiddleware)
+from hermes_cli.observability.request_tracing import TraceMiddleware
+app.add_middleware(TraceMiddleware)
 app.add_middleware(_LocalOriginCORSMiddleware, allow_methods=["*"], allow_headers=["*"])
 
 

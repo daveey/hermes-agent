@@ -979,7 +979,7 @@ DEFAULT_CONFIG = {
         },
     },
     "webapp": {"enabled": False, "host": "127.0.0.1", "port": 9120, "public_url": ""},  # gateway/webapp_listener.py
-    "dashboard": {
+    "dashboard": {"request_tracing": {"enabled": False, "endpoint": "http://127.0.0.1:10428/insert/opentelemetry/v1/traces"},
         # Visual theme: "default" | "midnight" | "ember" | "mono" | "cyberpunk" | "rose"
         "theme": "default",
         # Process-isolation rollout controls. Read via the raw config loader, so tui_gateway.server

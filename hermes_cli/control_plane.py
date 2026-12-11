@@ -262,6 +262,10 @@ class _BaseAuroraClient:
         data = None if body is None else json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, method=method_up)
         req.add_header("Accept", accept)
+        from hermes_cli.observability.request_tracing import traceparent
+        parent = traceparent()
+        if parent:
+            req.add_header("traceparent", parent)
         if data is not None:
             req.add_header("Content-Type", "application/json")
         token = self._auth_token()
@@ -319,7 +323,11 @@ class _BaseAuroraClient:
                 for k, v in (query or {}).items()
                 if (v not in (None, "") if omit_empty_query else v is not None)
             }
+            from hermes_cli.observability.request_tracing import traceparent
+            parent = traceparent()
             merged_headers = {**self._worker_provenance_headers(), **(extra_headers or {})}
+            if parent:
+                merged_headers["traceparent"] = parent
             try:
                 resp = test_client.request(method, path, params=params or None, json=body, headers=merged_headers or None)
             except Exception as exc:

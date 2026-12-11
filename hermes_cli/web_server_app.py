@@ -265,7 +265,9 @@ async def http_lifespan(app: FastAPI):
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
     lifespan = http_lifespan if getattr(app.state, "gateway_runner", None) is not None else standalone_lifespan
-    async with lifespan(app):
+    from hermes_cli.observability.request_trace_lifecycle import request_trace_lifespan
+
+    async with request_trace_lifespan(app), lifespan(app):
         if getattr(app.state, "warm_sidebar", False):
             # Uvicorn does not report startup complete or accept HTTP until these
             # real readers finish. The supervisor's existing readiness deadline
