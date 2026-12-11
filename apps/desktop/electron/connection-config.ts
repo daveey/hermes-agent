@@ -814,13 +814,7 @@ function localPrimaryRequestScope(opts: ProfileRouteOptions): boolean | null {
   // read-only. Keep ownership probes and transcript reads on the shared primary
   // instead of spawning one local backend per profile. Writes remain pooled so
   // their process-level profile scope and side effects are unchanged.
-  if (
-    method === 'GET' &&
-    (pathname === '/api/sessions' ||
-      pathname.startsWith('/api/sessions/') ||
-      pathname === '/api/aurora/sessions' ||
-      pathname.startsWith('/api/aurora/sessions/'))
-  ) {
+  if (method === 'GET' && /^\/api\/(?:aurora\/)?sessions(?:\/|$)/.test(pathname)) {
     return true
   }
 
