@@ -37,6 +37,8 @@ describe('ErrorBoundary assistant-ui lookup recovery', () => {
   })
   it.each([
     ['the current useClientLookup error', CURRENT_LOOKUP_ERROR],
+    ['the ephemeral assistant-stream key lookup error', new Error('useClientLookup: Key "assistant-stream-1796967233462-10" not found')],
+    ['the optimistic user message key lookup error', new Error('useClientLookup: Key "user-inflight-20261211" not found')],
     ['the legacy tapClientLookup error', new Error('tapClientLookup: Index 6 out of bounds (length: 2)')],
     ['the legacy tapClientResource error', new Error('tapClientResource: Index 6 out of bounds (length: 2)')]
   ])('recovers the production root composition without StrictMode after %s clears', (_label, error) => {
@@ -184,6 +186,32 @@ describe('ErrorBoundary assistant-ui lookup recovery', () => {
     expect(recoveryWarningCount(warnSpy.mock.calls)).toBe(1)
   })
 
+  it.each(['contrib:workspace', 'contrib:session-tile:20261211_053045_f49b49'])(
+    'auto-recovers Unstable_MessageById key lookup races inside %s so chat panes do not latch failed to render',
+    label => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+      const box: { error: Error | null } = {
+        error: new Error('useClientLookup: Key "assistant-stream-1796967233462-10" not found')
+      }
+
+      const Bomb = makeBomb(box)
+
+      render(
+        <ErrorBoundary fallback={() => <div>“workspace” failed to render</div>} label={label}>
+          <Bomb />
+        </ErrorBoundary>
+      )
+
+      box.error = null
+      act(() => vi.runOnlyPendingTimers())
+
+      expect(screen.getByText('recovered')).toBeTruthy()
+      expect(screen.queryByText('“workspace” failed to render')).toBeNull()
+      expect(recoveryWarningCount(warnSpy.mock.calls)).toBe(1)
+    }
+  )
+
   it('does not auto-recover the same error in a scoped boundary', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const Bomb = makeBomb({ error: CURRENT_LOOKUP_ERROR })
@@ -202,7 +230,7 @@ describe('ErrorBoundary assistant-ui lookup recovery', () => {
 
   it.each([
     ['a differently cased classifier near-miss', new Error('UseClientLookup: Index 6 out of bounds (length: 2)')],
-    ['a non-bounds lookup error', new Error('useClientLookup: Key "missing" not found')],
+    ['a malformed key lookup message', new Error('useClientLookup: Key missing without quotes')],
     ['an unrelated render error', new Error('some unrelated application error')]
   ])('does not auto-recover %s at root', (_label, error) => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -398,6 +426,7 @@ describe('RootErrorFallback classic recovery', () => {
         <Bomb />
       </RootErrorBoundary>
     )
+
     expect(screen.queryByRole(SWITCH.role, { name: SWITCH.name })).toBeNull()
     classic.unmount()
 

@@ -24,9 +24,13 @@ interface ErrorBoundaryState {
 }
 
 // Some assistant-ui lookup races escape the message-local boundary and reach
-// the root. Retry only that exact transient error class, never arbitrary render
-// failures, and cap retries so a persistent failure still exposes the fallback.
-const ASSISTANT_UI_LOOKUP_ERROR = /(useClientLookup|tapClient(Lookup|Resource)).*out of bounds/
+// `contrib:workspace`, `contrib:session-tile:*`, or `root` — including any
+// `Unstable_MessageById` key (`Key "<id>" not found`) that vanishes mid-commit
+// during streaming reconciliation, session switches, or rewind/sliding reads.
+// Retry only that exact transient error class, bounded by MAX_AUTO_RECOVERIES.
+const ASSISTANT_UI_LOOKUP_ERROR =
+  /(useClientLookup|tapClient(Lookup|Resource))(?:: Key "[^"]+" not found|.*out of bounds)/
+
 // Vendor React throws this when portal teardown races a host subtree swap
 // (Radix menus/dialogs unmounting mid-commit — #98654, also seen in #41693).
 // The fiber graph settles once the swap completes, so a scheduled re-render
@@ -82,7 +86,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
     this.props.onError?.(error, info)
 
-    const assistantUiLookupRace = this.props.label === 'root' && isTransientAssistantUiLookupError(error)
+    const assistantUiLookupRace =
+      (this.props.label === 'root' ||
+        this.props.label === 'contrib:workspace' ||
+        Boolean(this.props.label?.startsWith('contrib:session-tile:'))) &&
+      isTransientAssistantUiLookupError(error)
+
     const portalTeardownRace = isTransientPortalUnmountError(error)
 
     if ((assistantUiLookupRace || portalTeardownRace) && this.takeAutoRecoveryAttempt()) {
@@ -198,6 +207,7 @@ function RootErrorFallback({ error, reset }: ErrorBoundaryFallbackProps) {
                 // The recovery must still leave the crashed window.
                 console.error('[error-boundary] could not persist the classic choice', error)
               }
+
               document.documentElement.removeAttribute('data-shell')
               window.location.reload()
             }}

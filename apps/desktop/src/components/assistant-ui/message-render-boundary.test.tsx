@@ -42,6 +42,9 @@ class RecordingBoundary extends Component<{ children: ReactNode }, { error: Erro
 
 const lookupErrors = [
   ['useClientLookup', lookupError],
+  ['useClientLookup assistant-stream key', new Error('useClientLookup: Key "assistant-stream-1796967233462-10" not found')],
+  ['useClientLookup user row key', new Error('useClientLookup: Key "user-inflight-1" not found')],
+  ['useClientLookup hydrated positional key', new Error('useClientLookup: Key "1796967233-0-user" not found')],
   ['tapClientLookup', new Error('tapClientLookup: Index 2 out of bounds (length: 2)')],
   ['tapClientResource', new Error('tapClientResource: Index 2 out of bounds (length: 2)')]
 ] as const
