@@ -295,6 +295,7 @@ class AuroraMaintenance(UnsupportedRepository):
                 "include_subagents": "true",
                 "limit": _PAGE,
                 "offset": offset,
+                **ctx.rollback_owner_fields(),
             }
             if source:
                 query["source"] = source
@@ -477,7 +478,7 @@ class AuroraMaintenance(UnsupportedRepository):
             out = ctx.transport.request(
                 "PATCH",
                 f"/v1/sessions/{quote(rec.session_id)}/lifecycle-state",
-                body={"operation": "end", "end_reason": ORPHAN_REAP_END_REASON},
+                body={"operation": "end", "end_reason": ORPHAN_REAP_END_REASON, **ctx.rollback_owner_fields()},
                 entity="session",
                 entity_id=str(rec.session_id),
             )
@@ -520,6 +521,7 @@ class AuroraMaintenance(UnsupportedRepository):
                 "title": title,
                 "cwd": cwd,
                 "metadata": {"origin": {"imported_from": origin.as_dict()}},
+                **ctx.rollback_owner_fields(),
             },
             entity="session",
             entity_id=str(sid),
@@ -620,7 +622,7 @@ class AuroraMaintenance(UnsupportedRepository):
             ctx.transport.request(
                 "PUT",
                 f"/v1/sessions/{quote(sid)}",
-                body={k: v for k, v in body.items() if v is not None},
+                body={**{k: v for k, v in body.items() if v is not None}, **ctx.rollback_owner_fields()},
                 entity="session",
                 entity_id=str(sid),
             )

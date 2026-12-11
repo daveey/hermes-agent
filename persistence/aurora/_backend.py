@@ -29,6 +29,7 @@ from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
 from ._sessions import AuroraSessions
 from ._transport import AuroraTransport
+from ._usage import AuroraUsage
 from .home_cutover import physical_owner_enabled, physical_owner_override
 from .coordination_cp.transaction import Owner
 
@@ -173,12 +174,21 @@ class AuroraStore:
         self._physical_readers = force_physical or backend.physical_owner_enabled(scope)
         if not self._physical_readers:
             self._owner: Owner | None = None
+            primary = _aurora_primary(scope)
+            physical = (
+                backend.physical(scope)
+                if (primary or backend.coordination_owner(scope) is not None)
+                else None
+            )
+            if physical is not None:
+                self._owner = physical.owner
             ctx = Context(
                 backend.transport,
                 scope,
                 read_only,
                 turn_leases=backend.turn_leases(scope),
                 coordination_owner=None,
+                rollback_owner=self._owner,
             )
             self.health = AuroraStorageHealth(scope, backend.transport, context=None)
             for name, protocol in typing.get_type_hints(PersistenceStore).items():
@@ -189,17 +199,19 @@ class AuroraStore:
                 else:
                     repository = _unsupported(name, protocol, ctx)
                 setattr(self, name, repository)
-            primary = _aurora_primary(scope)
-            if primary or backend.coordination_owner(scope) is not None:
+            if physical is not None:
                 # Reader rollback is independent of receipt and runtime authority.
                 # Keep labelled conversations above, but never assemble primary
                 # receipt/admission writers without their physical owner.
-                physical = backend.physical(scope)
-                self._owner = physical.owner
-                authority_ctx, repositories = physical.bind(scope, relational_receipts=bool(primary))
+                authority_ctx, repositories = physical.bind(
+                    scope,
+                    relational_receipts=bool(primary),
+                    remote_ctx=ctx,
+                )
                 # New rows need the same owner as runtime mutations even while
                 # conversation readers remain on the rollback routes.
                 self.sessions = AuroraSessions(ctx, creation_context=authority_ctx)
+                self.usage = AuroraUsage(ctx, owner=self._owner)
                 for name in (
                     'bindings',
                     'coordination',
@@ -214,7 +226,7 @@ class AuroraStore:
                     'hosted_room_attachments',
                 ):
                     setattr(self, name, repositories[name])
-                self.runtime = _SERVED['runtime'](authority_ctx)
+                self.runtime = _SERVED['runtime'](authority_ctx, session_context=ctx)
                 self.admissions = AuroraAdmissions(authority_ctx, read_context=ctx)
                 self.health = AuroraStorageHealth(scope, backend.transport, context=authority_ctx)
             return

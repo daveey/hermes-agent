@@ -390,3 +390,19 @@ def test_physical_session_key_handles_typed_legacy_sessions_and_compression_chai
     assert hygiene_mod._physical_session_key(ctx, 'legacy-fork') == 'legacy-fork'
     assert hygiene_mod._physical_session_key(ctx, 'large-exact') == 'large-exact'
     assert hygiene_mod._physical_session_key(ctx, 'legacy-orphan') == 'legacy-orphan'
+
+
+def test_remote_ctx_rejects_physical_coordination_owner(cp, control_plane):
+    from persistence.aurora._base import Context
+    from persistence.aurora.coordination_cp.transaction import Owner
+    from persistence.aurora.coordination_cp.transport import PhysicalTransport
+
+    owner = Owner('a' * 32, str(control_plane.scope.profile_dir))
+    owned_ctx = Context(
+        PhysicalTransport(cp.transaction.client.transport, owner),
+        control_plane.scope,
+        read_only=False,
+        coordination_owner=owner,
+    )
+    with pytest.raises(ValueError, match='remote_ctx must not carry a physical coordination_owner'):
+        CPHygiene(cp.transaction, owned_ctx, remote_ctx=owned_ctx)

@@ -217,7 +217,7 @@ class AuroraSessions(UnsupportedRepository):
         return row, tuple(SessionId(str(i)) for i in (lineage or [row["id"]]))
 
     def _owner_query(self) -> dict[str, str]:
-        owner = self._creation_context.coordination_owner
+        owner = self._creation_context.coordination_owner or self._ctx.rollback_owner
         if owner is None:
             return {}
         return {"install_id": owner.install_id, "profile_home": owner.profile_home}
@@ -271,13 +271,23 @@ class AuroraSessions(UnsupportedRepository):
 
     def _patch(self, session_id: SessionId, body: dict[str, Any]) -> bool:
         """One ``PATCH``; False when the row is gone."""
+        payload = {**body, **self._owner_query()} if self._ctx.coordination_owner is None else body
         out = self._ctx.transport.request(
             "PATCH",
             f"/v1/sessions/{quote(session_id)}",
-            body=body,
+            body=payload,
             entity_id=str(session_id),
         )
         return out is not None
+
+    def _put(self, session_id: SessionId, body: dict[str, Any]) -> Optional[dict[str, Any]]:
+        payload = {**body, **self._owner_query()} if self._ctx.coordination_owner is None else body
+        return self._ctx.transport.request(
+            "PUT",
+            f"/v1/sessions/{quote(session_id)}",
+            body=payload,
+            entity_id=str(session_id),
+        )
 
     def _patch_lineage(
         self, session_id: SessionId, body: dict[str, Any]
@@ -1255,18 +1265,16 @@ class AuroraSessions(UnsupportedRepository):
         if self._creation_context.coordination_owner is not None:
             from .coordination_cp.materialization import create
 
-            return create(self._creation_context, spec)
+            created_id = create(self._creation_context, spec)
+            _record_session_profile(ctx, str(created_id), ctx.profile)
+            ctx.sync_pending_turn_lease(created_id)
+            return created_id
         existing = ctx.transport.request("GET", f"/v1/sessions/{quote(spec.session_id)}")
         row = (existing or {}).get("session")
         if isinstance(row, dict) and str(row.get("id")) == str(spec.session_id):
             if row.get("profile_name") != ctx.profile:
                 raise AuthorityRefusal("permission_denied", detail="session belongs to another profile")
-        ctx.transport.request(
-            "PUT",
-            f"/v1/sessions/{quote(spec.session_id)}",
-            body=new_session_body(spec, ctx.profile),
-            entity_id=str(spec.session_id),
-        )
+        self._put(spec.session_id, new_session_body(spec, ctx.profile))
         _record_session_profile(ctx, str(spec.session_id), ctx.profile)
         ctx.sync_pending_turn_lease(spec.session_id)
         return spec.session_id
@@ -1305,19 +1313,14 @@ class AuroraSessions(UnsupportedRepository):
                 if v is not None
             },
         }
-        out = ctx.transport.request(
-            "PUT",
-            f"/v1/sessions/{quote(session_id)}",
-            body={k: v for k, v in body.items() if v is not None},
-            entity_id=str(session_id),
-        )
+        out = self._put(session_id, {k: v for k, v in body.items() if v is not None})
         _record_session_profile(ctx, str(session_id), ctx.profile)
         ctx.sync_pending_turn_lease(session_id)
         return session_record((out or {}).get("session") or {"id": str(session_id), "source": source})
 
     def end(self, session_id: SessionId, reason: str) -> None:
         self._ctx.require_writable()
-        lifecycle(self._creation_context, session_id, {"operation": "end", "end_reason": reason})
+        lifecycle(self._ctx, session_id, {"operation": "end", "end_reason": reason})
 
     def reopen(self, session_id: SessionId) -> None:
         ctx: Context = self._ctx
@@ -1326,12 +1329,7 @@ class AuroraSessions(UnsupportedRepository):
         if found is None:
             return
         rec = session_record(found[0])
-        ctx.transport.request(
-            "PUT",
-            f"/v1/sessions/{quote(session_id)}",
-            body={"clear_ended_at": True, "metadata": {"end_reason": None}},
-            entity_id=str(session_id),
-        )
+        self._put(session_id, {"clear_ended_at": True, "metadata": {"end_reason": None}})
         if rec.archived and rec.auto_archived:
             for member in found[1]:
                 self._patch(member, {"archived": False, "metadata": {"auto_archived": False}})
@@ -1352,12 +1350,7 @@ class AuroraSessions(UnsupportedRepository):
             return False
         if rec.ended_at is not None and rec.end_reason not in RECOVERABLE_END_REASONS:
             return False
-        self._ctx.transport.request(
-            "PUT",
-            f"/v1/sessions/{quote(session_id)}",
-            body={"ended_at": time.time(), "metadata": {"end_reason": reason}},
-            entity_id=str(session_id),
-        )
+        self._put(session_id, {"ended_at": time.time(), "metadata": {"end_reason": reason}})
         return True
 
     def reopen_if_explicitly_closed(
@@ -1375,12 +1368,7 @@ class AuroraSessions(UnsupportedRepository):
         if AuroraLineage(self._ctx).tip(session_id) != session_id:
             return None
         old_reason = rec.end_reason
-        self._ctx.transport.request(
-            "PUT",
-            f"/v1/sessions/{quote(session_id)}",
-            body={"clear_ended_at": True, "metadata": {"end_reason": None}},
-            entity_id=str(session_id),
-        )
+        self._put(session_id, {"clear_ended_at": True, "metadata": {"end_reason": None}})
         return old_reason
 
     def set_title(self, session_id: SessionId, title: Optional[str]) -> bool:
@@ -1619,9 +1607,9 @@ class AuroraSessions(UnsupportedRepository):
         self._ctx.require_writable()
         if not session_id or not cwd:
             return None
-        if self._creation_context.coordination_owner is not None:
+        if self._ctx.coordination_owner is not None:
             from .coordination_cp.session_observations import cwd as claim_cwd
-            return claim_cwd(self._creation_context, session_id, cwd, git_branch, git_repo_root, replace_git_meta)
+            return claim_cwd(self._ctx, session_id, cwd, git_branch, git_repo_root, replace_git_meta)
         body: dict[str, Any] = {"operation": "cwd", "cwd": cwd, "replace_git_meta": replace_git_meta}
         if git_branch is not None:
             body["git_branch"] = git_branch
@@ -1644,13 +1632,13 @@ class AuroraSessions(UnsupportedRepository):
         git_repo_root: Optional[str] = None,
     ) -> bool:
         self._ctx.require_writable()
-        if self._creation_context.coordination_owner is not None:
+        if self._ctx.coordination_owner is not None:
             from .coordination_cp.session_observations import git
             if not session_id or not cwd or type(generation) is not int or generation < 1:
                 return False
             if not ((git_branch or '').strip() or (git_repo_root or '').strip()):return False
             if generation>2**63-1:raise AuthorityRefusal('storage_unavailable')
-            return git(self._creation_context, session_id, cwd, generation, git_branch, git_repo_root)
+            return git(self._ctx, session_id, cwd, generation, git_branch, git_repo_root)
         if not session_id or not cwd or generation < 1:
             return False
         if not ((git_branch or "").strip() or (git_repo_root or "").strip()):
@@ -1712,12 +1700,7 @@ class AuroraSessions(UnsupportedRepository):
         if found is None:
             return False
         for member in found[1]:
-            self._ctx.transport.request(
-                "PUT",
-                f"/v1/sessions/{quote(member)}",
-                body={"last_read_at": 0},
-                entity_id=str(member),
-            )
+            self._put(member, {"last_read_at": 0})
         return True
 
     def unarchive_recoverable(self, session_id: SessionId) -> bool:
@@ -1739,12 +1722,7 @@ class AuroraSessions(UnsupportedRepository):
             return False
         for member in found[1]:
             self._patch(member, {"archived": False, "metadata": {"auto_archived": False}})
-        self._ctx.transport.request(
-            "PUT",
-            f"/v1/sessions/{quote(tip_id)}",
-            body={"clear_ended_at": True, "metadata": {"end_reason": None}},
-            entity_id=str(tip_id),
-        )
+        self._put(tip_id, {"clear_ended_at": True, "metadata": {"end_reason": None}})
         return True
 
     def delete_many(
@@ -1782,6 +1760,7 @@ class AuroraSessions(UnsupportedRepository):
                     f"/v1/sessions/{quote(target)}",
                     entity_id=str(target),
                 )
+                _invalidate_session_profile(ctx, str(target))
                 already_removed.add(target)
                 removed.append(target)
             deleted += 1
@@ -1799,7 +1778,11 @@ class AuroraSessions(UnsupportedRepository):
             return ()
         if AuroraAdmissions(self._ctx).ledger_busy(str(session_id), str(session_id)):
             return ()
-        self._ctx.transport.request("DELETE", f"/v1/sessions/{quote(session_id)}", entity_id=str(session_id))
+        self._ctx.transport.request(
+            "DELETE",
+            f"/v1/sessions/{quote(session_id)}",
+            entity_id=str(session_id),
+        )
         _invalidate_session_profile(self._ctx, str(session_id))
         return (session_id,)
 
@@ -1868,7 +1851,7 @@ class AuroraSessions(UnsupportedRepository):
         body: dict[str, Any] = {"last_activity_at": stamp}
         if meta:
             body["metadata"] = meta
-        self._ctx.transport.request("PUT", f"/v1/sessions/{quote(session_id)}", body=body, entity_id=str(session_id))
+        self._put(session_id, body)
 
     def clear_activity_labels(self, session_id: SessionId) -> None:
         self._ctx.require_writable()

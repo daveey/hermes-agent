@@ -75,14 +75,25 @@ class PhysicalRepositories:
             'hosted_room_attachments': CPHostedRoomAttachments(attachments, shared_attachments),
         }
 
-    def bind(self, scope, *, relational_receipts=False):
+    def bind(self, scope, *, relational_receipts=False, remote_ctx: Context | None = None):
         """Keep handle labels local while sharing owner, transactions and queue."""
-        if not relational_receipts and scope == self.context.scope and scope.name == self.context.scope.name:
+        if (
+            not relational_receipts
+            and remote_ctx is None
+            and scope == self.context.scope
+            and scope.name == self.context.scope.name
+        ):
             return self.context, self.repositories
         ctx = replace(self.context, scope=scope, relational_receipts=relational_receipts)
         repositories = {**self.repositories,
             'usage': PhysicalUsage(ctx),
-            'coordination': CPCoordination(self._profile, ctx, ledger=self._ledger, gateway=self._gateway),
+            'coordination': CPCoordination(
+                self._profile,
+                ctx,
+                ledger=self._ledger,
+                gateway=self._gateway,
+                remote_ctx=remote_ctx,
+            ),
             'bindings': (RelationalBindings if relational_receipts else CPBindings)(self._graph, ctx),
         }
         return ctx, repositories

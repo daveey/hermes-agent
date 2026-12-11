@@ -106,6 +106,8 @@ def lifecycle(ctx: Context, session_id: str, payload: dict[str, Any]) -> Any:
         if epoch is None:
             raise AuthorityRefusal('stale_epoch')
         body['physical_owner'] = {**owner.wire(), 'epoch': epoch}
+    else:
+        body.update(ctx.rollback_owner_fields())
     out = ctx.transport.request('PATCH', f'/v1/sessions/{quote(session_id)}/lifecycle-state',
         body=body, entity_id=str(session_id))
     if owner is not None:
