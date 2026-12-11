@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 363
+   "undecided": 366
   },
   "rpc": {
    "authority": 117,
@@ -54,6 +54,9 @@
   {"current_path": "hermes_cli.web_routers.audio:get_elevenlabs_voices", "decision": "undecided", "handler": "GET /api/audio/elevenlabs/voices", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:get_client_voice_config", "decision": "undecided", "handler": "GET /api/audio/voice-config", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.audio:get_voice_live_status", "decision": "undecided", "handler": "GET /api/audio/voice-live/status", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_server:api_aurora_sessions", "decision": "undecided", "handler": "GET /api/aurora/sessions", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_server:api_aurora_session", "decision": "undecided", "handler": "GET /api/aurora/sessions/{session_id}", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.web_server:api_aurora_session_messages", "decision": "undecided", "handler": "GET /api/aurora/sessions/{session_id}/messages", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.dashboard_auth.routes:api_auth_me", "decision": "undecided", "handler": "GET /api/auth/me", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.dashboard_auth.routes:api_auth_providers", "decision": "undecided", "handler": "GET /api/auth/providers", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.chat_workspaces:get_chat_workspaces", "decision": "undecided", "handler": "GET /api/chat/workspaces", "kind": "http", "ref": ""},
