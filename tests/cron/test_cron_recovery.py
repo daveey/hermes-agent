@@ -67,6 +67,42 @@ def test_lost_ack_reconciles_frozen_delivery_once(tmp_path, monkeypatch):
             db.close()
 
 
+@pytest.mark.parametrize('terminal', [False, True])
+def test_cold_recovery_observes_receipt_without_executable_mount(tmp_path, monkeypatch, terminal):
+    from gateway import session_local_recovery
+    from persistence.core.errors import AuthorityRefusal
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='original', schedule='every 1h', deliver='local')
+        authority, db = _owner(tmp_path, monkeypatch)
+
+        async def probe():
+            params = {'job_id': job['id'], 'request_id': 'cold-fire', 'extra_prompt': 'original-extra'}
+            receipt = await session_cron.operation(authority, 'submit', params)
+            if terminal:
+                row = db.admissions.claim(epoch=authority.epoch, session_id=receipt['session_id'])
+                db.admissions.settle(epoch=authority.epoch, admission_id=row.admission_id,
+                    generation=row.generation, outcome='completed',
+                    result={'result': {'cron_result': [True, 'document', 'answer', None]}, 'usage': {}})
+            authority.sessions.clear()
+            def refuse_mount(*args, **kwargs):
+                raise AssertionError('observation must not restore/adopt executable state')
+            monkeypatch.setattr(session_local_recovery, 'restore_local_session', refuse_mount)
+            state = await session_cron.operation(authority, 'recover', params)
+            assert state['status'] == ('terminal' if terminal else 'queued')
+            assert state['job']['prompt'] == 'original'
+            assert state['result'] == ([True, 'document', 'answer', None] if terminal else None)
+            assert not authority.sessions
+            with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+                await session_cron.operation(authority, 'recover', dict(params, extra_prompt='tampered'))
+            # An admission ID cannot disclose another session's result.
+            with pytest.raises(AuthorityRefusal):
+                await session_cron.operation(authority, 'status', dict(receipt, session_id='other-session'))
+        try:
+            asyncio.run(probe())
+        finally:
+            db.close()
+
+
 def test_failed_manual_run_exits_nonzero(monkeypatch):
     from hermes_cli import cron
     monkeypatch.setattr(cron, '_cron_api', lambda **kw: {'success': True, 'job': {'executed': True, 'execution_success': False}})

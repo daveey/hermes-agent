@@ -131,17 +131,30 @@ def _settled(state: ProfileSnapshot, sid: str, now: float, dead: frozenset[str],
 
 
 class CPHygiene:
-    def __init__(self, transaction: ProfileTransaction, ctx: Context | None = None) -> None:
+    def __init__(
+        self,
+        transaction: ProfileTransaction,
+        ctx: Context | None = None,
+        *,
+        remote_ctx: Context | None = None,
+    ) -> None:
+        if remote_ctx is not None and remote_ctx.coordination_owner is not None:
+            raise ValueError('remote_ctx must not carry a physical coordination_owner')
         self._transaction, self._ctx = transaction, ctx
+        self._explicit_remote_ctx = remote_ctx
 
     @property
     def _remote_ctx(self) -> Context | None:
+        if self._explicit_remote_ctx is not None:
+            return self._explicit_remote_ctx
         # Physical-owner stores wrap ctx.transport in PhysicalTransport, which
         # rejects unowned /v1/sessions/*/turn-lease calls; keep turn leases on
         # the owner-fenced ProfileTransaction (enforced by transcript_edit).
         return None if self._ctx is None or self._ctx.coordination_owner is not None else self._ctx
 
     def _resolved_turn_key(self, sid: str, *, write: bool) -> str | None:
+        if self._remote_ctx is not None:
+            return None
         ctx = self._ctx
         if ctx is None or ctx.coordination_owner is None:
             return None
@@ -331,11 +344,36 @@ class CPHygiene:
             state.hygiene['entries'] = [r for r in state.hygiene['entries'] if r['session_key'] != session_key]
         self._transaction.run(reduce, write=True)
 
+    def _assert_remote_turn_lease_settled(self, sid: str, now: float) -> None:
+        rctx = self._remote_ctx
+        if rctx is None:
+            return
+        self._transaction.ensure_open(write=True)
+        rctx.require_writable()
+        out = self._session_lease('GET', sid)
+        if not isinstance(out, dict):
+            return
+        lease = out.get('lease')
+        if not isinstance(lease, dict):
+            return
+        holder = lease.get('holder')
+        expires_at = lease.get('expires_at')
+        if (
+            isinstance(holder, str)
+            and holder
+            and isinstance(expires_at, (int, float))
+            and float(expires_at) > now
+            and not holder_process_is_dead(holder)
+        ):
+            raise HandoffUnsettled('session_busy')
+
     def request_handoff(self, *, session_id: SessionId, platform: str, require_settled: bool = False) -> bool:
         if not session_id:
             return False
         resolved = self._resolved_turn_key(session_id, write=True) if require_settled else None
         now = time.time()
+        if require_settled:
+            self._assert_remote_turn_lease_settled(str(session_id), now)
         def build(dead):
             def reduce(state):
                 if require_settled:
@@ -357,6 +395,7 @@ class CPHygiene:
     def check_handoff_settled(self, *, session_id: SessionId) -> None:
         resolved = self._resolved_turn_key(session_id, write=True)
         now = time.time()
+        self._assert_remote_turn_lease_settled(str(session_id), now)
         self._observed(lambda dead: lambda s: _settled(s, session_id, now, dead, extra_key=resolved), write=True)
 
     def claim_handoff(self, *, session_id: SessionId) -> bool:

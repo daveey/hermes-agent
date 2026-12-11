@@ -26,6 +26,7 @@ from ..core.identity import JsonValue, SessionId
 from ._base import Context, UnsupportedRepository
 from ._codec import session_record
 from ._transport import quote
+from .coordination_cp.transaction import Owner
 
 __all__ = ["AuroraUsage", "AuroraUsageAnalytics"]
 
@@ -42,6 +43,15 @@ class AuroraUsage(UnsupportedRepository):
 
     _name = "usage"
     _protocol = UsageRepository
+
+    def __init__(self, ctx: Context, *, owner: Optional[Owner] = None) -> None:
+        super().__init__(ctx)
+        self._owner = owner if owner is not None else ctx.rollback_owner
+
+    def _owner_fields(self) -> dict[str, str]:
+        if self._ctx.coordination_owner is not None or self._owner is None:
+            return {}
+        return self._owner.wire()
 
     def original_model_usage(self):
         from ..core.errors import CapabilityUnsupported
@@ -61,6 +71,7 @@ class AuroraUsage(UnsupportedRepository):
             "reasoning_tokens": tokens.reasoning_tokens,
             "api_call_count": delta.api_call_count,
             "profile_name": ctx.profile,
+            **self._owner_fields(),
         }
         if delta.estimated_cost_usd is not None:
             body["estimated_cost_usd"] = float(delta.estimated_cost_usd)
@@ -100,7 +111,7 @@ class AuroraUsage(UnsupportedRepository):
             ctx.transport.request(
                 "PATCH",
                 f"/v1/sessions/{quote(session_id)}",
-                body={"metadata": meta_patch},
+                body={"metadata": meta_patch, **self._owner_fields()},
                 entity="session",
                 entity_id=str(session_id),
             )
@@ -199,7 +210,7 @@ class AuroraUsage(UnsupportedRepository):
         ctx.transport.request(
             "PATCH",
             f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"auxiliary_usage": entries}},
+            body={"metadata": {"auxiliary_usage": entries}, **self._owner_fields()},
             entity="session",
             entity_id=str(session_id),
         )
@@ -223,7 +234,7 @@ class AuroraUsage(UnsupportedRepository):
         ctx.transport.request(
             "PATCH",
             f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": meta},
+            body={"metadata": meta, **self._owner_fields()},
             entity="session",
             entity_id=str(session_id),
         )
@@ -389,6 +400,7 @@ class AuroraUsageAnalytics(UnsupportedRepository):
                     "include_subagents": "true",
                     "limit": _PAGE,
                     "offset": offset,
+                    **ctx.rollback_owner_fields(),
                 },
             )
             batch = [r for r in ((page or {}).get("sessions") or ()) if isinstance(r, dict) and "id" in r]

@@ -74,6 +74,10 @@ class _SessionRuntime(UnsupportedRepository):
     _name = "runtime"
     _protocol = SessionRuntimeRepository
 
+    def __init__(self, ctx: Context, *, session_context: Context | None = None) -> None:
+        super().__init__(ctx)
+        self._session_ctx = session_context if session_context is not None else ctx
+
     # ── epochs ──
 
     def begin_epoch(self, *, instance_id: str) -> int:
@@ -122,7 +126,7 @@ class _SessionRuntime(UnsupportedRepository):
         """Delegate runtime boot recovery to ``POST /v1/runtime/recover``."""
         from ._admissions import AuroraAdmissions
 
-        return AuroraAdmissions(self._ctx).recover(epoch=epoch)
+        return AuroraAdmissions(self._ctx, read_context=self._session_ctx).recover(epoch=epoch)
 
     def _check_epoch(self, epoch: int) -> None:
         current = self.current_epoch()
@@ -156,7 +160,7 @@ class _SessionRuntime(UnsupportedRepository):
         ):
             raise AuthorityRefusal("invalid_params", field="expected_generation")
         self._check_epoch(epoch)
-        record = AuroraSessions(self._ctx).get(SessionId(session_id))
+        record = AuroraSessions(self._session_ctx).get(SessionId(session_id))
         if record is None:
             raise _not_found(session_id)
         if record.runtime_revision != expected_revision:
@@ -203,7 +207,7 @@ class _SessionRuntime(UnsupportedRepository):
             from ._maintenance import AuroraMaintenance
 
             self._check_epoch(epoch)
-            imp = AuroraMaintenance(ctx).import_sessions(command.sessions)
+            imp = AuroraMaintenance(self._session_ctx).import_sessions(command.sessions)
             if not imp.ok:
                 raise AuthorityRefusal("invalid_params", detail=str(imp.errors[0]) if imp.errors else "import rejected")
             return MutationOutcome(
@@ -259,7 +263,7 @@ class _SessionRuntime(UnsupportedRepository):
     def _raw_meta(self, session_id: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         from ._sessions import AuroraSessions
 
-        found = AuroraSessions(self._ctx)._fetch(SessionId(session_id))
+        found = AuroraSessions(self._session_ctx)._fetch(SessionId(session_id))
         if found is None:
             return None, {}
         raw = found[0]
@@ -302,9 +306,10 @@ class _SessionRuntime(UnsupportedRepository):
             if pick.payload.get("reasoning") is not None:
                 slot["reasoning"] = pick.payload["reasoning"]
         encoded = canonical_json(slot)
-        ctx.transport.request(
+        sctx: Context = self._session_ctx
+        sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_deferred_pick": encoded}},
+            body={"metadata": {"_deferred_pick": encoded}, **sctx.rollback_owner_fields()},
             entity="session", entity_id=session_id,
         )
         receipt: dict[str, Any] = {
@@ -327,9 +332,10 @@ class _SessionRuntime(UnsupportedRepository):
         current = self.deferred_pick(session_id)
         if current is None or current.stored != stored:
             return
-        self._ctx.transport.request(
+        sctx: Context = self._session_ctx
+        sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_deferred_pick": None}},
+            body={"metadata": {"_deferred_pick": None}, **sctx.rollback_owner_fields()},
             entity="session", entity_id=session_id,
         )
 
@@ -339,9 +345,10 @@ class _SessionRuntime(UnsupportedRepository):
         if current is None or current.stored != stored:
             return
         updated = {**dict(current.pick), "awaiting_confirm": confirm}
-        self._ctx.transport.request(
+        sctx: Context = self._session_ctx
+        sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_deferred_pick": canonical_json(updated)}},
+            body={"metadata": {"_deferred_pick": canonical_json(updated)}, **sctx.rollback_owner_fields()},
             entity="session", entity_id=session_id,
         )
 
@@ -353,9 +360,10 @@ class _SessionRuntime(UnsupportedRepository):
             raise AuthorityRefusal("invalid_params", field="pick", detail=str(exc)) from exc
         current = self.deferred_pick(session_id)
         if current is not None and current.stored == stored:
-            self._ctx.transport.request(
+            sctx: Context = self._session_ctx
+            sctx.transport.request(
                 "PATCH", f"/v1/sessions/{quote(session_id)}",
-                body={"metadata": {"_deferred_pick": encoded}},
+                body={"metadata": {"_deferred_pick": encoded}, **sctx.rollback_owner_fields()},
                 entity="session", entity_id=session_id,
             )
         return encoded
@@ -366,7 +374,7 @@ class _SessionRuntime(UnsupportedRepository):
         from ._sessions import AuroraSessions
 
         self._check_epoch(epoch)
-        record = AuroraSessions(self._ctx).get(SessionId(session_id))
+        record = AuroraSessions(self._session_ctx).get(SessionId(session_id))
         if record is None:
             raise _not_found(session_id)
         if record.runtime_revision != params.expected_revision:
@@ -418,17 +426,18 @@ class _SessionRuntime(UnsupportedRepository):
         from ._sessions import AuroraSessions
 
         ctx: Context = self._ctx
+        sctx: Context = self._session_ctx
         ctx.require_writable()
         self._check_epoch(epoch)
         raw, meta = self._raw_meta(session_id)
         if raw is None:
             raise _not_found(session_id)
-        if AuroraAdmissions(ctx).has_pending(session_ids=(session_id,)):
+        if AuroraAdmissions(ctx, read_context=sctx).has_pending(session_ids=(session_id,)):
             raise AuthorityRefusal("session_busy", field="session_id")
         stored_policy = meta.get("_frozen_policy")
         if isinstance(stored_policy, Mapping) and dict(stored_policy) != dict(old):
             raise AuthorityRefusal("revision_conflict", field="old")
-        record = AuroraSessions(ctx).get(SessionId(session_id))
+        record = AuroraSessions(sctx).get(SessionId(session_id))
         if record is None:
             raise _not_found(session_id)
         if record.runtime_generation != generation:
@@ -458,10 +467,10 @@ class _SessionRuntime(UnsupportedRepository):
         new_gen = (out or {}).get("execution_generation")
         if type(new_gen) is not int:
             raise PermanentStoreError(f"aurora commit_refreshed_policy on {session_id!r}: missing integer generation")
-        ctx.transport.request(
+        sctx.transport.request(
             "PATCH",
             f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_frozen_policy": dict(new)}},
+            body={"metadata": {"_frozen_policy": dict(new)}, **sctx.rollback_owner_fields()},
             entity="session",
             entity_id=session_id,
         )
@@ -481,9 +490,10 @@ class _SessionRuntime(UnsupportedRepository):
     def store_viewer_close(self, epoch: int, *, session_id: str, record: str) -> None:
         self._ctx.require_writable()
         self._check_epoch(epoch)
-        self._ctx.transport.request(
+        sctx: Context = self._session_ctx
+        sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_viewer_close": record}},
+            body={"metadata": {"_viewer_close": record}, **sctx.rollback_owner_fields()},
             entity="session", entity_id=session_id,
         )
 
@@ -493,9 +503,10 @@ class _SessionRuntime(UnsupportedRepository):
         current = self.viewer_close(session_id)
         if current != record:
             return False
-        self._ctx.transport.request(
+        sctx: Context = self._session_ctx
+        sctx.transport.request(
             "PATCH", f"/v1/sessions/{quote(session_id)}",
-            body={"metadata": {"_viewer_close": None}},
+            body={"metadata": {"_viewer_close": None}, **sctx.rollback_owner_fields()},
             entity="session", entity_id=session_id,
         )
         return True
@@ -517,8 +528,8 @@ class _SessionRuntime(UnsupportedRepository):
             raise
         if not closes:
             return 0
-        sessions = AuroraSessions(self._ctx)
-        admissions = AuroraAdmissions(self._ctx)
+        sessions = AuroraSessions(self._session_ctx)
+        admissions = AuroraAdmissions(self._ctx, read_context=self._session_ctx)
         removed = 0
         for sid, rec in closes:
             row = sessions.get(SessionId(sid))
@@ -538,12 +549,13 @@ class _SessionRuntime(UnsupportedRepository):
         return val if isinstance(val, str) else None
 
     def viewer_closes(self) -> list[tuple[str, str]]:
-        ctx: Context = self._ctx
-        out = ctx.transport.request(
+        sctx: Context = self._session_ctx
+        out = sctx.transport.request(
             "GET", "/v1/sessions",
             query={
-                "profile_name": ctx.profile, "archived": "include", "include_hidden": "true",
+                "profile_name": sctx.profile, "archived": "include", "include_hidden": "true",
                 "include_children": "true", "include_subagents": "true", "limit": 500,
+                **sctx.rollback_owner_fields(),
             },
         )
         closes: list[tuple[str, str]] = []
@@ -560,41 +572,39 @@ class _SessionRuntime(UnsupportedRepository):
 
     def end_unless_ledger_busy(self, session_id: str, *, session_key: str | None, end_reason: str) -> bool:
         from ._admissions import AuroraAdmissions
+        from ._runtime_physical import lifecycle
         from ._sessions import AuroraSessions
 
         ctx: Context = self._ctx
+        sctx: Context = self._session_ctx
         ctx.require_writable()
-        admissions = AuroraAdmissions(ctx)
+        admissions = AuroraAdmissions(ctx, read_context=sctx)
         if admissions.ledger_busy(session_id, session_key or session_id):
             return False
-        row = AuroraSessions(ctx).get(SessionId(session_id))
+        row = AuroraSessions(sctx).get(SessionId(session_id))
         if row is None:
             return False
         if row.ended_at is not None:
             return True
-        out = ctx.transport.request(
-            "PATCH",
-            f"/v1/sessions/{quote(session_id)}/lifecycle-state",
-            body={"operation": "end", "end_reason": end_reason},
-            entity="session",
-            entity_id=session_id,
-        )
+        out = lifecycle(sctx, session_id, {"operation": "end", "end_reason": end_reason})
         return bool((out or {}).get("updated"))
 
     def end_after_settlement(
         self, epoch: int, *, session_id: str, admission_id: str, generation: int, admission_epoch: int, reason: str
     ) -> bool:
         from ._admissions import AuroraAdmissions
+        from ._runtime_physical import lifecycle
         from ._sessions import AuroraSessions
 
         ctx: Context = self._ctx
+        sctx: Context = self._session_ctx
         ctx.require_writable()
         if self.current_epoch() != epoch:
             return False
-        row = AuroraSessions(ctx).get(SessionId(session_id))
+        row = AuroraSessions(sctx).get(SessionId(session_id))
         if row is None or row.ended_at is not None or row.runtime_generation != generation:
             return False
-        admissions = AuroraAdmissions(ctx)
+        admissions = AuroraAdmissions(ctx, read_context=sctx)
         adm = admissions.get(admission_id=admission_id)
         if (
             adm is None
@@ -606,13 +616,7 @@ class _SessionRuntime(UnsupportedRepository):
             return False
         if admissions.has_pending(session_ids=(session_id,)):
             return False
-        out = ctx.transport.request(
-            "PATCH",
-            f"/v1/sessions/{quote(session_id)}/lifecycle-state",
-            body={"operation": "end", "end_reason": reason},
-            entity="session",
-            entity_id=session_id,
-        )
+        out = lifecycle(sctx, session_id, {"operation": "end", "end_reason": reason})
         return bool((out or {}).get("updated"))
 
     # ── reads ──
@@ -629,7 +633,7 @@ class _SessionRuntime(UnsupportedRepository):
         from ._sessions import AuroraSessions
 
         sid = _derive(chain)(start)
-        row = AuroraSessions(self._ctx).get(SessionId(sid))
+        row = AuroraSessions(self._session_ctx).get(SessionId(sid))
         return GenerationPick(
             generation=start,
             session_id=sid,
@@ -642,7 +646,9 @@ class _SessionRuntime(UnsupportedRepository):
     def pending_ledger_status(self, session_key: str) -> str | None:
         from ._admissions import AuroraAdmissions
 
-        pending = AuroraAdmissions(self._ctx).list(session_id=session_key, pending_only=True)
+        pending = AuroraAdmissions(self._ctx, read_context=self._session_ctx).list(
+            session_id=session_key, pending_only=True
+        )
         for row in pending:
             if row.status is not AdmissionStatus.TERMINAL:
                 return row.status.value
@@ -651,7 +657,8 @@ class _SessionRuntime(UnsupportedRepository):
     def delete_footprint(self, session_id: SessionId, owner: OwnerRule | None) -> DeleteFootprint:
         from ._sessions import AuroraSessions
 
-        sessions = AuroraSessions(self._ctx)
+        sctx: Context = self._session_ctx
+        sessions = AuroraSessions(sctx)
         found = sessions._fetch(session_id)
         if found is None:
             return DeleteFootprint(targets=(session_id,), children=())
@@ -661,12 +668,13 @@ class _SessionRuntime(UnsupportedRepository):
         children: list[SessionId] = []
         seen_children: set[SessionId] = set()
         for tid in ordered_targets:
-            page = self._ctx.transport.request(
+            page = sctx.transport.request(
                 "GET", "/v1/sessions",
                 query={
-                    "profile_name": self._ctx.profile, "parent_session_id": str(tid),
+                    "profile_name": sctx.profile, "parent_session_id": str(tid),
                     "archived": "include", "include_hidden": "true",
                     "include_children": "true", "include_subagents": "true", "limit": 500,
+                    **sctx.rollback_owner_fields(),
                 },
             )
             for crow in (page or {}).get("sessions") or ():

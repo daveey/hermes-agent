@@ -2,7 +2,29 @@
 import asyncio
 import hashlib
 import json
+import time
 import uuid
+
+
+def _defer_recovery(journal, record, exc):
+    """Retain uncertain work with a restart-safe, capped observation cooldown."""
+    import logging
+    from hermes_cli.gateway_client import GatewayRPCError
+    from persistence.core.errors import AuthorityRefusal
+    from utils import atomic_json_write
+
+    prior = record.get('recovery_retry') or {}
+    delay = min(max(prior.get('delay_seconds', 30) * 2, 60), 3600)
+    record['recovery_retry'] = {'delay_seconds': delay, 'after': time.time() + delay}
+    atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
+    # Expected authority/owner refusals already carry a bounded diagnostic. Do not
+    # multiply their transport exception chains into full tracebacks every tick.
+    expected = isinstance(exc, (AuthorityRefusal, GatewayRPCError))
+    reason = exc.reason if isinstance(exc, AuthorityRefusal) else type(exc).__name__
+    logging.getLogger(__name__).warning(
+        'Cron receipt recovery deferred: %s (%s); retry in %ss', journal, reason, delay,
+        exc_info=not expected)
+
 
 
 class CronExecutionUnknown(RuntimeError):
@@ -191,6 +213,11 @@ def reconcile_pending(*, allow_connect=True):
             if 'refusal' in record:
                 state = {'status': 'terminal', 'result': record['refusal'], 'job': record['job']}
             else:
+                retry = record.get('recovery_retry') or {}
+                # Clamp a wall-clock rollback/future timestamp to the maximum cooldown.
+                now = time.time()
+                if now < retry.get('after', 0) <= now + 3600:
+                    continue
                 owner = owner_for_home(get_hermes_home())
                 if owner is None and not allow_connect:
                     continue
@@ -199,10 +226,16 @@ def reconcile_pending(*, allow_connect=True):
                         return await operation(owner[0], 'recover', params)
                     async with connect_gateway() as client:
                         return await client.rpc('cron.recover', **params)
-                if owner is not None:
-                    state = asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
-                else:
-                    state = asyncio.run(observe())
+                try:
+                    if owner is not None:
+                        state = asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
+                    else:
+                        state = asyncio.run(observe())
+                except Exception as exc:  # health: allow BLE001 -- _defer_recovery logs unexpected tracebacks; expected refusals are bounded diagnostics
+                    _defer_recovery(journal, record, exc)
+                    continue
+                if record.pop('recovery_retry', None) is not None:
+                    atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
             if state['status'] == 'missing':
                 # The owner holds no admission for this fire: a definite non-admission, booked as
                 # the same failed run the in-submit refusal books. Only ``unknown`` pauses.

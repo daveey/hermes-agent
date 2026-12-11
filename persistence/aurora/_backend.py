@@ -29,6 +29,7 @@ from .coordination_cp.assembly import PhysicalRepositories
 from ._remote_registry import REMOTE_SERVED
 from ._sessions import AuroraSessions
 from ._transport import AuroraTransport
+from ._usage import AuroraUsage
 from .home_cutover import physical_owner_enabled
 from .coordination_cp.transaction import Owner
 
@@ -173,13 +174,16 @@ class AuroraStore:
         self._physical_readers = force_physical or backend.physical_owner_enabled(scope)
         if not self._physical_readers:
             self._owner: Owner | None = None
+            primary = _aurora_primary(scope)
+            runtime_scope = backend.runtime_scope(scope)
             ctx = Context(
                 backend.transport,
                 scope,
                 read_only,
                 turn_leases=backend.turn_leases(scope),
                 coordination_owner=None,
-                runtime_scope=backend.runtime_scope(scope),
+                runtime_scope=runtime_scope,
+                rollback_owner=runtime_scope if primary else None,
             )
             self.health = AuroraStorageHealth(scope, backend.transport, context=None)
             for name, protocol in typing.get_type_hints(PersistenceStore).items():
@@ -190,12 +194,12 @@ class AuroraStore:
                 else:
                     repository = _unsupported(name, protocol, ctx)
                 setattr(self, name, repository)
-            primary = _aurora_primary(scope)
             if primary:
                 # Control-state repositories retain their existing authority;
                 # conversation and runtime repositories use only typed routes.
                 physical = backend.physical(scope)
-                _, repositories = physical.bind(scope, relational_receipts=True)
+                _, repositories = physical.bind(scope, relational_receipts=True, remote_ctx=ctx)
+                self.usage = AuroraUsage(ctx, owner=runtime_scope)
                 for name in (
                     'bindings',
                     'coordination',
@@ -210,9 +214,6 @@ class AuroraStore:
                     'hosted_room_attachments',
                 ):
                     setattr(self, name, repositories[name])
-                # Epoch fencing is independent of the retired cell-backed owner.
-                self.runtime = _SERVED['runtime'](ctx)
-                self.admissions = AuroraAdmissions(ctx)
             return
 
         physical = backend.physical(scope)

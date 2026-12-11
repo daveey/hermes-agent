@@ -68,6 +68,9 @@ interface LoadOptions {
   /** Agent package whose desktop half this is (unified packages). */
   packageName?: string
   packageOrigin?: PackageOrigin
+  /** Disk door collects validated graph paths, including reads that fail. */
+  onModuleRead?: (file: string) => void
+  isCurrent?: () => boolean
 }
 
 /** Live runtime plugins: id -> disposers (unload/reload support). */
@@ -388,6 +391,31 @@ export function unloadRuntimePlugin(id: string): void {
   })
 }
 
+function runtimePluginGraph(source: string, options: LoadOptions) {
+  const root = options.file?.replace(/[\\/][^\\/]*$/, '')
+
+  return createPluginModuleGraph(
+    source,
+    root
+      ? async path => {
+          const reader = window.hermesDesktop?.readPluginModule
+
+          if (!reader) {
+            throw new Error('Update Hermes Desktop to load sibling plugin modules safely')
+          }
+
+          const file = `${root}/${path}`
+
+          options.onModuleRead?.(file)
+
+          return (await reader(root, file)).text
+        }
+      : undefined,
+    unsupportedImports,
+    rewriteSpecifiers
+  )
+}
+
 /** Evaluate + register one runtime plugin. Returns its id, or null on failure. */
 export async function loadRuntimePlugin(
   source: string,
@@ -397,24 +425,7 @@ export async function loadRuntimePlugin(
   installPluginSdk()
 
   try {
-    const root = options.file?.replace(/[\\/][^\\/]*$/, '')
-
-    const graph = await createPluginModuleGraph(
-      source,
-      root
-        ? async path => {
-            const reader = window.hermesDesktop?.readPluginModule
-
-            if (!reader) {
-              throw new Error('Update Hermes Desktop to load sibling plugin modules safely')
-            }
-
-            return (await reader(root, `${root}/${path}`)).text
-          }
-        : undefined,
-      unsupportedImports,
-      rewriteSpecifiers
-    )
+    const graph = await runtimePluginGraph(source, options)
 
     let mod: { default?: HermesPlugin }
     let deadline: ReturnType<typeof setTimeout> | undefined
@@ -435,6 +446,10 @@ export async function loadRuntimePlugin(
     } finally {
       clearTimeout(deadline)
       graph.dispose()
+    }
+
+    if (options.isCurrent?.() === false) {
+      return null
     }
 
     const plugin = mod.default
@@ -548,6 +563,10 @@ export async function loadRuntimePlugin(
 
     return plugin.id
   } catch (error) {
+    if (options.isCurrent?.() === false) {
+      return null
+    }
+
     console.error(`[plugins] runtime load failed (${origin})`, error)
     notifyError(error, `Plugin "${origin}" failed to load`)
     publishPlugin({
@@ -703,7 +722,11 @@ interface DiskPlugin {
   sourceFile?: string
   /** Watch on `sourceFile` — a save re-syncs the copy, then reloads it. */
   sourceWatchId?: null | string
-  watchId: null | string
+  moduleFiles: Set<string>
+  watchIds: Map<string, string>
+  fallbackWatchIds: Set<string>
+  reloadTimer?: ReturnType<typeof setTimeout>
+  refresh?: Promise<boolean>
 }
 
 /** Live disk plugins keyed by ENTRY FILE path — unique across both roots
@@ -761,6 +784,7 @@ async function readPluginSourceText(file: string): Promise<string> {
  *  live ghost for a missing entry. */
 async function loadDiskPlugin(entry: DiskPlugin): Promise<boolean> {
   const prevId = entry.id
+  const moduleFiles = new Set([entry.file])
 
   try {
     const text = await readPluginSourceText(entry.file)
@@ -769,8 +793,18 @@ async function loadDiskPlugin(entry: DiskPlugin): Promise<boolean> {
       defaultEnabled: entry.defaultEnabled,
       file: entry.file,
       packageName: entry.packageName,
-      packageOrigin: entry.packageOrigin
+      packageOrigin: entry.packageOrigin,
+      onModuleRead: file => moduleFiles.add(file),
+      isCurrent: () => disk.get(entry.file) === entry
     })
+
+    if (disk.get(entry.file) !== entry) {
+      return false
+    }
+
+    // A broken edit must keep the old dependencies watched so fixing a sibling
+    // (without touching plugin.js) can recover it. Successful graphs prune them.
+    entry.moduleFiles = id ? moduleFiles : new Set([...entry.moduleFiles, ...moduleFiles])
 
     // loadRuntimePlugin only disposes the NEW id, so the previous incarnation
     // is unloaded here when the file no longer yields it: a hot-edit that
@@ -851,22 +885,115 @@ async function resolveDiskPluginEntry(
 /** Bind (or, on a manual reload, re-bind) the hot-reload watch for one entry.
  *  An atomic directory replacement leaves the old watch attached to the
  *  unlinked inode, so a forced reload must drop it and watch the current file. */
-async function watchDiskPluginFile(desktop: NonNullable<Window['hermesDesktop']>, record: DiskPlugin): Promise<void> {
-  if (record.watchId) {
-    void desktop.stopPreviewFileWatch(record.watchId)
-    record.watchId = null
+async function watchDiskPluginFile(
+  desktop: NonNullable<Window['hermesDesktop']>,
+  record: DiskPlugin,
+  rebind = false
+): Promise<void> {
+  for (const [file, id] of record.watchIds) {
+    if (rebind || !record.moduleFiles.has(file) || record.fallbackWatchIds.has(id)) {
+      void desktop.stopPreviewFileWatch(id)
+      record.watchIds.delete(file)
+      record.fallbackWatchIds.delete(id)
+    }
   }
 
-  try {
-    const watch = await desktop.watchPreviewFile(record.file)
+  for (const file of record.moduleFiles) {
+    if (record.watchIds.has(file) || disk.get(record.file) !== record) {
+      continue
+    }
 
-    // Structured "folder gone" answer — nothing to watch; the poll still
-    // reconciles new folders and edits need a manual reload.
-    record.watchId = isReadFileErrorResult(watch) ? null : watch.id
-  } catch {
-    // Unwatchable — the poll still reconciles new folders; edits need a
-    // manual "Reload desktop plugins".
+    try {
+      let watch = await desktop.watchPreviewFile(file)
+
+      // A dependency can be temporarily missing during a checkout. Observe its
+      // parent so recreating only that module can recover the broken graph.
+      if (isReadFileErrorResult(watch) && desktop.watchDirectory) {
+        const root = record.file.replace(/[\\/][^\\/]*$/, '')
+        let parent = file.replace(/[\\/][^\\/]*$/, '')
+
+        // A checkout may introduce the containing directory and module in
+        // separate writes. Stay inside the plugin root, watching the nearest
+        // existing ancestor until the module can acquire its own file watch.
+        while (parent.length >= root.length) {
+          try {
+            watch = await desktop.watchDirectory(parent)
+
+            if (!isReadFileErrorResult(watch)) {
+              break
+            }
+          } catch {
+            // Missing parents are expected during a checkout.
+          }
+
+          if (parent === root) {
+            break
+          }
+
+          parent = parent.replace(/[\\/][^\\/]*$/, '')
+        }
+
+        if (!isReadFileErrorResult(watch)) {
+          record.fallbackWatchIds.add(watch.id)
+        }
+      }
+
+      if (isReadFileErrorResult(watch)) {
+        continue
+      }
+
+      if (disk.get(record.file) === record) {
+        record.watchIds.set(file, watch.id)
+      } else {
+        void desktop.stopPreviewFileWatch(watch.id)
+      }
+    } catch {
+      // Unwatchable — the poll still reconciles new folders; edits need a
+      // manual "Reload desktop plugins".
+    }
   }
+}
+
+/** Manual scans and linked-copy refreshes share the watch reload queue. */
+function refreshDiskPlugin(
+  desktop: NonNullable<Window['hermesDesktop']>,
+  record: DiskPlugin,
+  rebind = false
+): Promise<boolean> {
+  const refresh = (record.refresh ?? Promise.resolve(true))
+    .then(async () => {
+      if (disk.get(record.file) !== record) {
+        return false
+      }
+
+      const readable = await loadDiskPlugin(record)
+
+      if (readable && disk.get(record.file) === record) {
+        await watchDiskPluginFile(desktop, record, rebind)
+      }
+
+      return readable
+    })
+    .finally(() => {
+      if (record.refresh === refresh) {
+        record.refresh = undefined
+      }
+    })
+
+  record.refresh = refresh
+
+  return refresh
+}
+
+/** One git pull can change several modules. Coalesce the burst and serialize
+ * graph evaluation; a save during evaluation requests one more fresh pass. */
+function scheduleDiskPluginReload(desktop: NonNullable<Window['hermesDesktop']>, record: DiskPlugin): void {
+  clearTimeout(record.reloadTimer)
+  record.reloadTimer = setTimeout(async () => {
+    if (!(await refreshDiskPlugin(desktop, record))) {
+      void scanDiskPlugins()
+    }
+  }, 100)
 }
 
 /** Watch a linked dev package's SOURCE `plugin.js`. Without it the developer
@@ -904,9 +1031,7 @@ async function resyncLinkedDiskPlugins(): Promise<void> {
       continue
     }
 
-    if (await loadDiskPlugin(record)) {
-      await watchDiskPluginFile(desktop, record)
-    } else {
+    if (!(await refreshDiskPlugin(desktop, record, true))) {
       void scanDiskPlugins()
     }
   }
@@ -989,8 +1114,7 @@ async function scanOnce(desktop: NonNullable<Window['hermesDesktop']>, reloadKno
             // plugin): re-read it, or the card keeps offering Install until restart.
             Object.assign(known, await readFolderIdentity(desktop, dir.path))
 
-            if (await loadDiskPlugin(known)) {
-              await watchDiskPluginFile(desktop, known)
+            if (await refreshDiskPlugin(desktop, known, true)) {
               await watchDiskPluginSource(desktop, known)
             }
           }
@@ -1004,18 +1128,19 @@ async function scanOnce(desktop: NonNullable<Window['hermesDesktop']>, reloadKno
           origin: dir.name,
           ...(await readFolderIdentity(desktop, dir.path)),
           sourceWatchId: null,
-          watchId: null
+          moduleFiles: new Set([file]),
+          watchIds: new Map(),
+          fallbackWatchIds: new Set()
         }
 
         disk.set(file, record)
 
-        if (!(await loadDiskPlugin(record))) {
+        if (!(await refreshDiskPlugin(desktop, record))) {
           disk.delete(file)
 
           continue
         }
 
-        await watchDiskPluginFile(desktop, record)
         await watchDiskPluginSource(desktop, record)
       }
     }
@@ -1045,8 +1170,10 @@ function retireDiskPlugin(file: string, record: DiskPlugin): void {
 
   dropOriginRecord(record.origin, record)
 
-  if (record.watchId) {
-    void window.hermesDesktop?.stopPreviewFileWatch(record.watchId)
+  clearTimeout(record.reloadTimer)
+
+  for (const id of record.watchIds.values()) {
+    void window.hermesDesktop?.stopPreviewFileWatch(id)
   }
 
   if (record.sourceWatchId) {
@@ -1144,12 +1271,8 @@ export function watchRuntimePlugins(): void {
         return
       }
 
-      if (record.watchId === id) {
-        void loadDiskPlugin(record).then(readable => {
-          if (!readable) {
-            void scanDiskPlugins()
-          }
-        })
+      if ([...record.watchIds.values()].includes(id)) {
+        scheduleDiskPluginReload(desktop, record)
 
         return
       }

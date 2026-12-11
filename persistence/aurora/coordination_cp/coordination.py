@@ -16,7 +16,15 @@ __all__ = ['CPCoordination']
 
 
 class CPCoordination(CPHygiene, CPObligations, CPDelegations, CPSubagents):
-    def __init__(self, transaction: ProfileTransaction, ctx: Context | None = None, *, ledger=None, gateway=None) -> None:
-        CPHygiene.__init__(self, transaction, ctx)
+    def __init__(
+        self,
+        transaction: ProfileTransaction,
+        ctx: Context | None = None,
+        *,
+        ledger=None,
+        gateway=None,
+        remote_ctx: Context | None = None,
+    ) -> None:
+        CPHygiene.__init__(self, transaction, ctx, remote_ctx=remote_ctx)
         self._ledger_transaction = transaction if ledger is None else ledger
         self._gateway_transaction = transaction if gateway is None else gateway

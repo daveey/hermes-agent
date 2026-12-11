@@ -59,6 +59,7 @@ class Context:
     runtime_scope: Owner | None = None
     relational_receipts: bool = False
     usage_order: UsageOrder | None = field(default=None, compare=False, repr=False)
+    rollback_owner: Owner | None = None
 
     def flush_usage_for_read(self, *, skip_running_loop: bool = False) -> bool:
         """Finite exact-reader barrier on this physical holder, never a replay."""
@@ -83,11 +84,18 @@ class Context:
                 raise PermanentStoreError('Typed runtime scope and physical owner are mutually exclusive')
         if self.coordination_owner is not None and self.coordination_owner.profile_home != str(self.scope.profile_dir):
             raise PermanentStoreError('Physical runtime owner does not match the bound profile home')
+        if self.rollback_owner is not None and self.rollback_owner.profile_home != str(self.scope.profile_dir):
+            raise PermanentStoreError('Physical runtime owner does not match the bound profile home')
 
     def runtime_fields(self) -> dict[str, Any]:
         if self.coordination_owner is not None:
             return {'physical_owner': self.coordination_owner.wire()}
         return self.runtime_scope.wire() if self.runtime_scope is not None else {}
+
+    def rollback_owner_fields(self) -> dict[str, str]:
+        if self.coordination_owner is not None or self.rollback_owner is None:
+            return {}
+        return self.rollback_owner.wire()
 
     @property
     def profile(self) -> str:

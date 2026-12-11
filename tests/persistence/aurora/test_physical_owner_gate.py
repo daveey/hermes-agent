@@ -406,10 +406,10 @@ def test_rollback_primary_binds_hosted_rooms_repositories(tmp_path, monkeypatch)
         backend.close()
 
 
-def test_physical_primary_lifecycle_sends_physical_owner(tmp_path, monkeypatch):
+def test_rollback_primary_lifecycle_sends_owner_scope_without_physical_owner(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
-    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
     (tmp_path / "install_id").write_text("a" * 32 + "\n")
     scope = ProfileScope(tmp_path, "default")
     calls = []
@@ -417,10 +417,8 @@ def test_physical_primary_lifecycle_sends_physical_owner(tmp_path, monkeypatch):
     class _LifecycleTransport(_StubTransport):
         def request(self, method, path, *, body=None, params=None, **kwargs):
             calls.append((method, path, body))
-            if method == "POST" and path == "/v1/coordination/runtime/latest":
-                return {"epoch": 7, "revision": 1, "instance_id": "gw-1"}
             if method == "PATCH" and path.endswith("/lifecycle-state"):
-                return {"updated": True, "session": {"identity": {"id": "sess-1"}}}
+                return {"updated": True, "session": {"id": "sess-1", "metadata": {"git_metadata_generation": 3}}}
             return super().request(method, path, body=body, params=params, **kwargs)
 
     backend = AuroraBackend(transport=_LifecycleTransport())
@@ -429,52 +427,39 @@ def test_physical_primary_lifecycle_sends_physical_owner(tmp_path, monkeypatch):
         store.sessions.end("sess-1", reason="disconnect")
         patch_calls = [c for c in calls if c[0] == "PATCH" and c[1] == "/v1/sessions/sess-1/lifecycle-state"]
         assert len(patch_calls) == 1
-        assert patch_calls[0][2]["physical_owner"] == {
-            "install_id": "a" * 32,
-            "profile_home": str(tmp_path),
-            "epoch": 7,
-        }
+        assert "physical_owner" not in patch_calls[0][2]
+        assert patch_calls[0][2]["install_id"] == "a" * 32
+        assert patch_calls[0][2]["profile_home"] == str(tmp_path)
     finally:
         backend.close()
 
 
-def test_physical_primary_cwd_and_git_use_session_observations(tmp_path, monkeypatch):
+def test_rollback_primary_cwd_and_git_use_typed_lifecycle_state_with_owner_scope(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
-    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
     (tmp_path / "install_id").write_text("a" * 32 + "\n")
     scope = ProfileScope(tmp_path, "default")
-    obs_calls = []
     http_calls = []
 
     class _ObsTransport(_StubTransport):
         def request(self, method, path, *, body=None, params=None, **kwargs):
             http_calls.append((method, path, body))
-            if method == "POST" and path == "/v1/coordination/runtime/latest":
-                return {"epoch": 7, "revision": 1, "instance_id": "gw-1"}
+            if method == "PATCH" and path.endswith("/lifecycle-state"):
+                return {"updated": True, "session": {"id": "sess-1", "metadata": {"git_metadata_generation": 3}}}
             return super().request(method, path, body=body, params=params, **kwargs)
-
-    from persistence.aurora.coordination_cp import session_observations
-
-    def _fake_cwd(ctx, session_id, cwd, git_branch, git_repo_root, replace_git_meta):
-        obs_calls.append(("cwd", ctx.coordination_owner, session_id, cwd))
-        return 3
-
-    def _fake_git(ctx, session_id, cwd, generation, git_branch, git_repo_root):
-        obs_calls.append(("git", ctx.coordination_owner, session_id, cwd, generation))
-        return True
-
-    monkeypatch.setattr(session_observations, "cwd", _fake_cwd)
-    monkeypatch.setattr(session_observations, "git", _fake_git)
 
     backend = AuroraBackend(transport=_ObsTransport())
     try:
         store = backend.open(scope)
         assert store.sessions.update_cwd("sess-1", "/tmp/work", git_branch="main") == 3
         assert store.sessions.publish_git_metadata("sess-1", "/tmp/work", 3, git_branch="main") is True
-        assert [c[0] for c in obs_calls] == ["cwd", "git"]
-        assert all(c[1] is not None for c in obs_calls)
-        assert not [c for c in http_calls if c[0] == "PATCH" and c[1].endswith("/lifecycle-state")]
+        lifecycle_calls = [c for c in http_calls if c[0] == "PATCH" and c[1] == "/v1/sessions/sess-1/lifecycle-state"]
+        assert [c[2]["operation"] for c in lifecycle_calls] == ["cwd", "git_metadata"]
+        for _, _, body in lifecycle_calls:
+            assert "physical_owner" not in body
+            assert body["install_id"] == "a" * 32
+            assert body["profile_home"] == str(tmp_path)
     finally:
         backend.close()
 
@@ -510,8 +495,594 @@ def test_typed_primary_session_listing_and_cwds_never_use_physical_routes(
         cwds_call = next(q for m, p, q in transport.calls if m == "GET" and p == "/v1/sessions/cwds")
         assert sessions_call["profile_name"] == "default"
         assert cwds_call["profile_name"] == "default"
+        assert sessions_call["install_id"] == cwds_call["install_id"] == install_id
+        assert sessions_call["profile_home"] == cwds_call["profile_home"] == str(tmp_path.resolve())
         assert len(transport.calls) == 2
         assert store.sessions._ctx.coordination_owner is None
         assert store.runtime._ctx.runtime_scope.install_id == install_id
+    finally:
+        backend.close()
+
+
+def test_rollback_primary_turn_leases_sync_to_cp_existing_and_precreation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    from persistence.aurora.coordination_cp.profile_graph import EXTRA_TABLES, PROFILE_DOMAINS
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence.core.errors import HandoffUnsettled, TurnLeaseLost
+    from persistence.core.identity import SessionId
+    from tests.persistence.aurora import worker_graph_helpers as helpers
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    monkeypatch.setattr("persistence.aurora.coordination_cp.hygiene.time.time", lambda: 500.0)
+    monkeypatch.setattr("persistence.aurora.coordination_cp.hygiene.holder_process_is_dead", lambda _h: False)
+    install_id = "c" * 32
+    expected_home = str(tmp_path.resolve())
+    (tmp_path / "install_id").write_text(install_id + "\n", encoding="utf-8")
+
+    graph_state = helpers.empty()
+    for domain in PROFILE_DOMAINS:
+        graph_state.setdefault(domain, {})
+    for table in EXTRA_TABLES:
+        graph_state[table.domain][table.label] = []
+    graph_revisions = dict.fromkeys(PROFILE_DOMAINS, 1)
+
+    sessions_db: dict[str, dict] = {
+        "sess-existing": {
+            "id": "sess-existing",
+            "source": "desktop",
+            "profile_name": "default",
+            "state_version": 1,
+            "coordination_install_id": install_id,
+            "coordination_profile_home": expected_home,
+            "metadata": {},
+        }
+    }
+    remote_leases: dict[str, dict] = {}
+    calls: list[tuple[str, str, dict | None, dict | None]] = []
+
+    class _TurnLeaseTransport(_StubTransport):
+        def _apply_patch_changes(self, changes):
+            from persistence.aurora._worker_graph_rows import TABLES
+
+            all_tables = (*TABLES, *EXTRA_TABLES)
+            for change in changes or ():
+                domain, label = change["table"].split(".")
+                table = next(t for t in all_tables if (t.domain, t.label) == (domain, label))
+                key_fn = lambda r, ks=table.keys: tuple(r[k] for k in ks)
+                deleted = {key_fn(r) for r in change["deletes"]}
+                rows = [r for r in graph_state[domain][label] if key_fn(r) not in deleted]
+                for put_row in change["puts"]:
+                    idx = next((i for i, old in enumerate(rows) if key_fn(old) == key_fn(put_row)), len(rows))
+                    if idx == len(rows):
+                        rows.append(copy.deepcopy(put_row))
+                    else:
+                        rows[idx] = copy.deepcopy(put_row)
+                graph_state[domain][label] = rows
+
+        def _handle_coordination(self, path: str, body, missing):
+            if path == "/v1/coordination/runtime/latest":
+                return {"epoch": 9, "revision": 1, "instance_id": "gw-hub"}
+            if path == "/v1/coordination/worker-graph/pages":
+                from hermes_cli.control_plane import ControlPlaneError
+
+                assert missing is not None
+                raise missing() from ControlPlaneError("not found", status=404)
+            if path == "/v1/coordination/worker-graph/page":
+                domain, label = body["table"].split(".")
+                start = body["after"] or 0
+                rows = graph_state[domain][label][start : start + body["limit"]]
+                end = start + len(rows)
+                return {
+                    "revisions": dict(graph_revisions),
+                    "rows": copy.deepcopy(rows),
+                    "next": end if end < len(graph_state[domain][label]) else None,
+                }
+            if path == "/v1/coordination/profile-graph/read":
+                return {"revisions": dict(graph_revisions), **copy.deepcopy(graph_state)}
+            if path in ("/v1/coordination/profile-graph/replace", "/v1/coordination/worker-graph/patch"):
+                if path.endswith("/replace"):
+                    for dom in PROFILE_DOMAINS:
+                        graph_state[dom] = copy.deepcopy(body[dom])
+                else:
+                    self._apply_patch_changes(body.get("changes"))
+                for dom in PROFILE_DOMAINS:
+                    graph_revisions[dom] += 1
+                return {"revisions": dict(graph_revisions)}
+            raise AssertionError(f"Unexpected coordination request: {path}")
+
+        def _handle_lease(self, method: str, sid: str, tail: list[str], query, body):
+            if sid not in sessions_db:
+                return None
+            if tail == ["turn-lease", "refresh"] and method == "POST":
+                cur = remote_leases.get(sid)
+                if cur is None or cur["holder"] != body["holder"]:
+                    return {"refreshed": False}
+                cur["expires_at"] = 2000.0 + float(body["ttl_seconds"])
+                return {"refreshed": True, "lease": copy.deepcopy(cur)}
+            if method == "POST":
+                cur = remote_leases.get(sid)
+                holder = body["holder"]
+                if cur is not None and cur["holder"] != holder:
+                    return {"acquired": False, "lease": copy.deepcopy(cur)}
+                remote_leases[sid] = {"holder": holder, "expires_at": 1000.0 + float(body["ttl_seconds"])}
+                return {"acquired": True, "lease": copy.deepcopy(remote_leases[sid])}
+            if method == "GET":
+                cur = remote_leases.get(sid)
+                return {"lease": copy.deepcopy(cur), "live": cur is not None}
+            cur = remote_leases.get(sid)
+            if cur is not None and cur["holder"] == (query or {}).get("holder"):
+                del remote_leases[sid]
+                return {"released": True}
+            return {"released": False}
+
+        def _handle_session_route(self, method: str, sid: str, tail: list[str], query, body, missing):
+            if not tail and method == "GET":
+                row = sessions_db.get(sid)
+                return {"session": copy.deepcopy(row), "lineage_ids": [sid]} if row else None
+            if not tail and method == "PUT":
+                assert "physical_owner" not in (body or {})
+                assert body["install_id"] == install_id
+                assert body["profile_home"] == expected_home
+                row = {
+                    "id": sid,
+                    "source": (body or {}).get("source", "desktop"),
+                    "profile_name": (body or {}).get("profile_name", "default"),
+                    "state_version": 1,
+                    "coordination_install_id": install_id,
+                    "coordination_profile_home": expected_home,
+                    "metadata": dict((body or {}).get("metadata") or {}),
+                }
+                sessions_db[sid] = row
+                return {"session": copy.deepcopy(row)}
+            if tail and tail[0] == "turn-lease":
+                return self._handle_lease(method, sid, tail, query, body)
+            if tail == ["messages"] and method == "POST":
+                if sid not in sessions_db:
+                    raise missing()
+                holder = (body or {}).get("turn_lease_holder")
+                cur = remote_leases.get(sid)
+                if holder and (cur is None or cur["holder"] != holder):
+                    from persistence.core.errors import AuthorityRefusal
+
+                    raise AuthorityRefusal("turn_lease_lost", detail="missing or mismatched CP turn lease")
+                return {"message": {"id": 101, "message_uid": (body or {}).get("message_uid") or "m1"}}
+            raise AssertionError(f"Unexpected session request: {method} {sid} {tail}")
+
+        def request(self, method: str, path: str, *, query=None, body=None, missing=None, **kwargs):
+            q_copy = dict(query) if query else None
+            b_copy = copy.deepcopy(body) if isinstance(body, dict) else body
+            calls.append((method, path, q_copy, b_copy))
+            assert "original-cells" not in path, f"Unexpected condemned route call: {method} {path}"
+            if method == "POST" and path.startswith("/v1/coordination/"):
+                return self._handle_coordination(path, body, missing)
+            if path.startswith("/v1/sessions/"):
+                parts = path[len("/v1/sessions/"):].split("/")
+                return self._handle_session_route(method, parts[0], parts[1:], query, body, missing)
+            raise AssertionError(f"Unexpected CP request: {method} {path}")
+
+    backend = AuroraBackend(transport=_TurnLeaseTransport())
+    try:
+        store = backend.open(ProfileScope(tmp_path, "default"))
+
+        # 1. Existing session: acquires, refreshes, checks settlement, appends, and releases on /v1/sessions/{id}/turn-lease.
+        assert store.coordination.try_acquire_turn_lease(
+            session_id=SessionId("sess-existing"), holder="holder-1", ttl_seconds=120.0
+        ) is True
+        assert remote_leases["sess-existing"]["holder"] == "holder-1"
+        assert store.coordination.try_acquire_turn_lease(
+            session_id=SessionId("sess-existing"), holder="holder-2", ttl_seconds=120.0
+        ) is False
+        assert store.coordination.turn_lease_expires_at(
+            session_id=SessionId("sess-existing"), holder="holder-1"
+        ) == 1120.0
+        assert store.coordination.refresh_turn_lease(
+            session_id=SessionId("sess-existing"), holder="holder-1", ttl_seconds=180.0
+        ) is True
+        assert store.coordination.turn_lease_expires_at(
+            session_id=SessionId("sess-existing"), holder="holder-1"
+        ) == 2180.0
+
+        with pytest.raises(HandoffUnsettled) as unsettled:
+            store.coordination.check_handoff_settled(session_id=SessionId("sess-existing"))
+        assert unsettled.value.reason == "session_busy"
+
+        msg_id = store.messages.append(
+            SessionId("sess-existing"),
+            NewMessage(role="user", content="hello"),
+            turn_lease_holder="holder-1",
+        )
+        assert int(msg_id) == 101
+
+        with pytest.raises(TurnLeaseLost):
+            store.messages.append(
+                SessionId("sess-existing"),
+                NewMessage(role="user", content="intruder"),
+                turn_lease_holder="holder-2",
+            )
+
+        store.coordination.release_turn_lease(session_id=SessionId("sess-existing"), holder="holder-1")
+        assert "sess-existing" not in remote_leases
+
+        # 2. Pre-creation session: acquires locally + marks pending, then sessions.create syncs to CP before append.
+        assert store.coordination.try_acquire_turn_lease(
+            session_id=SessionId("sess-pre"), holder="holder-pre", ttl_seconds=90.0
+        ) is True
+        assert "sess-pre" not in remote_leases
+        assert backend.turn_leases(ProfileScope(tmp_path, "default")).is_pending("sess-pre", "holder-pre")
+
+        created = store.sessions.create(NewSession(session_id=SessionId("sess-pre"), source="desktop"))
+        assert created == SessionId("sess-pre")
+        assert remote_leases["sess-pre"]["holder"] == "holder-pre"
+        assert not backend.turn_leases(ProfileScope(tmp_path, "default")).is_pending("sess-pre", "holder-pre")
+
+        msg_id_pre = store.messages.append(
+            SessionId("sess-pre"),
+            NewMessage(role="assistant", content="first reply"),
+            turn_lease_holder="holder-pre",
+        )
+        assert int(msg_id_pre) == 101
+
+        store.coordination.release_turn_lease(session_id=SessionId("sess-pre"), holder="holder-pre")
+        assert "sess-pre" not in remote_leases
+    finally:
+        backend.close()
+
+
+def test_rollback_primary_session_and_usage_writes_send_owner_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta, UsageTotalsQuery
+    from persistence.core.identity import SessionId
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    install_id = "d" * 32
+    expected_home = str(tmp_path.resolve())
+    (tmp_path / "install_id").write_text(install_id + "\n", encoding="utf-8")
+
+    sessions_db: dict[str, dict] = {
+        "sess-owned": {
+            "id": "sess-owned",
+            "source": "desktop",
+            "profile_name": "default",
+            "title": None,
+            "archived": False,
+            "message_count": 0,
+            "started_at": 100.0,
+            "ended_at": None,
+            "state_version": 1,
+            "coordination_install_id": install_id,
+            "coordination_profile_home": expected_home,
+            "metadata": {},
+        }
+    }
+    recorded: list[tuple[str, str, dict | None, dict | None]] = []
+
+    def _assert_owner(payload: dict | None, label: str) -> None:
+        assert payload is not None, f"{label} missing payload"
+        assert payload.get("install_id") == install_id, f"{label} missing install_id: {payload}"
+        assert payload.get("profile_home") == expected_home, f"{label} missing profile_home: {payload}"
+
+    class _OwnerEnforcingTransport(_StubTransport):
+        def _patch_row(self, path: str, sid: str, b_copy: dict | None):
+            _assert_owner(b_copy, f"PATCH {path}")
+            row = sessions_db[sid]
+            for k in ("title", "archived", "pinned", "hidden", "model"):
+                if k in (b_copy or {}) and b_copy[k] is not None:
+                    row[k] = b_copy[k]
+            if isinstance((b_copy or {}).get("metadata"), dict):
+                row["metadata"] = {**row["metadata"], **b_copy["metadata"]}
+            return {"session": copy.deepcopy(row)}
+
+        def _put_row(self, path: str, sid: str, b_copy: dict | None):
+            _assert_owner(b_copy, f"PUT {path}")
+            row = sessions_db.setdefault(
+                sid,
+                {
+                    "id": sid,
+                    "source": (b_copy or {}).get("source", "desktop"),
+                    "profile_name": "default",
+                    "archived": False,
+                    "message_count": 0,
+                    "started_at": 100.0,
+                    "ended_at": None,
+                    "state_version": 1,
+                    "coordination_install_id": install_id,
+                    "coordination_profile_home": expected_home,
+                    "metadata": {},
+                },
+            )
+            if isinstance((b_copy or {}).get("metadata"), dict):
+                row["metadata"] = {**row["metadata"], **b_copy["metadata"]}
+            return {"session": copy.deepcopy(row)}
+
+        def _handle_session(self, method: str, path: str, sid: str, tail: list[str], q_copy, b_copy):
+            if not tail and method == "GET":
+                row = sessions_db.get(sid)
+                return {"session": copy.deepcopy(row), "lineage_ids": [sid]} if row else None
+            if tail == ["admissions"] and method == "GET":
+                return {"session_id": sid, "admissions": [], "has_more": False}
+            if tail == ["lifecycle-state"] and method == "PATCH":
+                _assert_owner(b_copy, f"PATCH {path}")
+                return {"updated": True, "session": copy.deepcopy(sessions_db.get(sid))}
+            if not tail and method == "PATCH":
+                return self._patch_row(path, sid, b_copy)
+            if not tail and method == "PUT":
+                return self._put_row(path, sid, b_copy)
+            if tail == ["usage"] and method == "POST":
+                _assert_owner(b_copy, f"POST {path}")
+                return {"ok": True}
+            if not tail and method == "DELETE":
+                assert q_copy is None, f"DELETE {path} expects no query params, got {q_copy}"
+                assert b_copy is None, f"DELETE {path} expects no JSON body, got {b_copy}"
+                return {"ok": True, "deleted": sessions_db.pop(sid, None) is not None, "session_id": sid}
+            raise AssertionError(f"Unexpected session request: {method} {path}")
+
+        def request(self, method: str, path: str, *, query=None, body=None, **kwargs):
+            q_copy = dict(query) if query else None
+            b_copy = copy.deepcopy(body) if isinstance(body, dict) else body
+            recorded.append((method, path, q_copy, b_copy))
+            if method == "GET" and path == "/v1/sessions":
+                _assert_owner(q_copy, "GET /v1/sessions")
+                rows = [] if (q_copy or {}).get("parent_session_id") else [copy.deepcopy(r) for r in sessions_db.values()]
+                return {"sessions": rows}
+            if method == "GET" and path == "/v1/usage/totals":
+                assert "install_id" not in (q_copy or {}) and "profile_home" not in (q_copy or {})
+                return {"tokens": 42, "cost_usd": 0.125}
+            if method == "DELETE" and path == "/v1/sessions/empty":
+                assert b_copy is None
+                return {"ok": True, "deleted": 0, "deleted_ids": []}
+            if path.startswith("/v1/sessions/"):
+                parts = path[len("/v1/sessions/"):].split("/")
+                return self._handle_session(method, path, parts[0], parts[1:], q_copy, b_copy)
+            raise AssertionError(f"Unexpected CP request: {method} {path}")
+
+    backend = AuroraBackend(transport=_OwnerEnforcingTransport())
+    try:
+        store = backend.open(ProfileScope(tmp_path, "default"))
+        sid = SessionId("sess-owned")
+
+        # Session PATCH / PUT writes (including internal AuroraSessions(ctx) via AuroraMessages.rewrite_pruned_rows)
+        change = store.sessions.set_archived(sid, True)
+        assert change.changed is True
+        store.sessions.set_archived(sid, False)
+        store.sessions.touch_activity(sid, 250.0, description="working", provenance="tool")
+        store.sessions.set_read(sid, False)
+        store.messages.rewrite_pruned_rows(
+            sid,
+            (),
+            model_config_patch={"_context_pruned": True},
+        )
+
+        # Usage POST / PATCH writes + GET /v1/usage/totals guard
+        store.usage.queue_usage(
+            sid,
+            UsageDelta(
+                tokens=TokenCounts(input_tokens=10, output_tokens=20),
+                estimated_cost_usd=0.05,
+                api_call_count=1,
+                route=BillingRoute(model="claude-sonnet-4-6", billing_provider="anthropic"),
+                prompt_cache_clock='{"ttl":"5m"}',
+                cost_status="estimated",
+                task="title_gen",
+            ),
+        )
+        store.usage.set_billing_route(sid, provider="anthropic", base_url="https://api.anthropic.com")
+        totals = store.usage.usage_totals(UsageTotalsQuery())
+        assert totals.tokens == 42
+
+        # Delete paths (delete_if_empty, delete_many, delete_empty)
+        assert store.sessions.delete_if_empty(sid, media_root="/tmp/media") == (sid,)
+        sessions_db["sess-owned-2"] = {
+            "id": "sess-owned-2",
+            "source": "desktop",
+            "profile_name": "default",
+            "title": "Second",
+            "archived": False,
+            "message_count": 2,
+            "started_at": 100.0,
+            "ended_at": None,
+            "state_version": 1,
+            "coordination_install_id": install_id,
+            "coordination_profile_home": expected_home,
+            "metadata": {},
+        }
+        del_out = store.sessions.delete_many(
+            (SessionId("sess-owned-2"),), skip_guarded=True, media_root="/tmp/media"
+        )
+        assert del_out.deleted == 1
+        assert del_out.removed_ids == (SessionId("sess-owned-2"),)
+        assert store.sessions.delete_empty(media_root="/tmp/media") == ()
+
+        assert any(m == "POST" and p == "/v1/sessions/sess-owned/usage" for m, p, _, _ in recorded)
+        assert any(m == "PATCH" and p == "/v1/sessions/sess-owned" for m, p, _, _ in recorded)
+        assert any(m == "PUT" and p == "/v1/sessions/sess-owned" for m, p, _, _ in recorded)
+        assert any(m == "DELETE" and p == "/v1/sessions/sess-owned" for m, p, _, _ in recorded)
+        assert any(m == "DELETE" and p == "/v1/sessions/sess-owned-2" for m, p, _, _ in recorded)
+    finally:
+        backend.close()
+
+
+def test_rollback_primary_runtime_uses_session_context_for_reads_and_patches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    from persistence.authority.runtime import Archive, DeleteFootprint, LocalSnapshot
+    from persistence.core.identity import SessionId
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    install_id = "e" * 32
+    expected_home = str(tmp_path.resolve())
+    (tmp_path / "install_id").write_text(install_id + "\n", encoding="utf-8")
+
+    sessions_db: dict[str, dict] = {
+        "sess-rt": {
+            "id": "sess-rt",
+            "source": "desktop",
+            "profile_name": "default",
+            "archived": False,
+            "message_count": 2,
+            "started_at": 100.0,
+            "ended_at": None,
+            "runtime_revision": 4,
+            "runtime_generation": 2,
+            "state_version": 1,
+            "coordination_install_id": install_id,
+            "coordination_profile_home": expected_home,
+            "metadata": {"_frozen_policy": {"mode": "old"}},
+        },
+        "sess-child": {
+            "id": "sess-child",
+            "parent_session_id": "sess-rt",
+            "source": "subagent",
+            "profile_name": "default",
+            "archived": False,
+            "message_count": 1,
+            "started_at": 110.0,
+            "ended_at": None,
+            "runtime_revision": 0,
+            "runtime_generation": 0,
+            "state_version": 1,
+            "coordination_install_id": install_id,
+            "coordination_profile_home": expected_home,
+            "metadata": {},
+        },
+    }
+    settled_admission = {
+        "admission_id": "adm-1",
+        "seq": 1,
+        "principal_id": "user",
+        "request_id": "req-1",
+        "session_id": "sess-rt",
+        "target_session_id": "sess-rt",
+        "intent": "queue",
+        "status": "terminal",
+        "outcome": "completed",
+        "owner_epoch": 11,
+        "generation": 3,
+        "payload": {},
+        "created_at": 100.0,
+        "updated_at": 105.0,
+    }
+    recorded: list[tuple[str, str, dict | None, dict | None]] = []
+
+    def _check_owner(payload: dict | None, label: str) -> None:
+        assert payload is not None, f"{label} missing payload"
+        assert payload.get("install_id") == install_id, f"{label} missing install_id"
+        assert payload.get("profile_home") == expected_home, f"{label} missing profile_home"
+
+    class _RuntimeRollbackTransport(_StubTransport):
+        def _handle_session(self, method: str, path: str, sid: str, tail: list[str], b_copy: dict | None):
+            if not tail and method == "GET":
+                row = sessions_db.get(sid)
+                return {"session": copy.deepcopy(row), "lineage_ids": [sid]} if row else None
+            if tail == ["mutate"] and method == "POST":
+                assert "physical_owner" not in (b_copy or {})
+                _check_owner(b_copy, path)
+                assert (b_copy or {}).get("epoch") == 11
+                sessions_db[sid]["runtime_revision"] += 1
+                sessions_db[sid]["runtime_generation"] += 1
+                return {
+                    "revision": sessions_db[sid]["runtime_revision"],
+                    "execution_generation": sessions_db[sid]["runtime_generation"],
+                }
+            if not tail and method == "PATCH":
+                _check_owner(b_copy, f"PATCH {path}")
+                assert "physical_owner" not in (b_copy or {})
+                sessions_db[sid]["metadata"].update((b_copy or {}).get("metadata") or {})
+                return {"session": copy.deepcopy(sessions_db[sid])}
+            if tail == ["lifecycle-state"] and method == "PATCH":
+                _check_owner(b_copy, f"PATCH {path}")
+                assert "physical_owner" not in (b_copy or {})
+                sessions_db[sid]["ended_at"] = 200.0
+                sessions_db[sid]["metadata"]["end_reason"] = (b_copy or {}).get("end_reason")
+                return {"updated": True, "session": copy.deepcopy(sessions_db[sid])}
+            raise AssertionError(f"Unexpected session request: {method} {path}")
+
+        def request(self, method: str, path: str, *, query=None, body=None, **kwargs):
+            q_copy = dict(query) if query else None
+            b_copy = copy.deepcopy(body) if isinstance(body, dict) else body
+            recorded.append((method, path, q_copy, b_copy))
+            assert "original-cells" not in path, f"Condemned original-cells route reached: {method} {path}"
+            assert not path.startswith("/v1/coordination/"), path
+            if method == "GET" and path == "/v1/runtime/epochs/latest":
+                _check_owner(q_copy, path)
+                return {"epoch": 11, "instance_id": "gw-rt"}
+            if method == "GET" and path == "/v1/admissions/adm-1":
+                _check_owner(q_copy, path)
+                return {"admission": copy.deepcopy(settled_admission)}
+            if method == "GET" and path == "/v1/sessions/sess-rt/admissions":
+                _check_owner(q_copy, path)
+                return {"admissions": [], "has_more": False, "next_after_seq": None}
+            if method == "GET" and path.startswith("/v1/state/session-receipts/"):
+                _check_owner(q_copy, path)
+                return None
+            if method == "GET" and path == "/v1/sessions":
+                _check_owner(q_copy, "GET /v1/sessions")
+                parent_filter = (q_copy or {}).get("parent_session_id")
+                rows = [
+                    copy.deepcopy(r)
+                    for r in sessions_db.values()
+                    if not parent_filter or r.get("parent_session_id") == parent_filter
+                ]
+                return {"sessions": rows}
+            if path.startswith("/v1/sessions/"):
+                parts = path[len("/v1/sessions/"):].split("/")
+                return self._handle_session(method, path, parts[0], parts[1:], b_copy)
+            raise AssertionError(f"Unexpected CP request: {method} {path}")
+
+    backend = AuroraBackend(transport=_RuntimeRollbackTransport())
+    try:
+        store = backend.open(ProfileScope(tmp_path, "default"))
+
+        snap = store.runtime.prepare_mutation(
+            11,
+            principal_id="user",
+            session_id="sess-rt",
+            request_id="req-arch",
+            expected_revision=4,
+            command=Archive(archived=True),
+        )
+        assert isinstance(snap, LocalSnapshot) and snap.target_revision == 4
+
+        new_gen = store.runtime.commit_refreshed_policy(
+            11,
+            session_id="sess-rt",
+            old={"mode": "old"},
+            new={"mode": "new"},
+            generation=2,
+        )
+        assert new_gen == 3
+        assert sessions_db["sess-rt"]["metadata"]["_frozen_policy"] == {"mode": "new"}
+
+        footprint = store.runtime.delete_footprint(SessionId("sess-rt"), owner=None)
+        assert footprint == DeleteFootprint(
+            targets=(SessionId("sess-rt"),),
+            children=(SessionId("sess-child"),),
+        )
+
+        assert store.runtime.end_after_settlement(
+            11,
+            session_id="sess-rt",
+            admission_id="adm-1",
+            generation=3,
+            admission_epoch=11,
+            reason="settled",
+        ) is True
+        sessions_db["sess-rt"]["ended_at"] = None
+
+        assert store.runtime.end_unless_ledger_busy(
+            "sess-rt", session_key="sess-rt", end_reason="idle"
+        ) is True
+        assert sessions_db["sess-rt"]["metadata"]["end_reason"] == "idle"
     finally:
         backend.close()

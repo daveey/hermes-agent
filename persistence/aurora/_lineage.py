@@ -163,7 +163,7 @@ class AuroraLineage(UnsupportedRepository):
             ctx.transport.request(
                 "PUT",
                 f"/v1/sessions/{quote(parent_session_id)}",
-                body={"ended_at": time.time(), "metadata": {"end_reason": END_REASON_COMPRESSION}},
+                body={"ended_at": time.time(), "metadata": {"end_reason": END_REASON_COMPRESSION}, **ctx.rollback_owner_fields()},
                 entity="session",
                 entity_id=str(parent_session_id),
             )
@@ -171,7 +171,7 @@ class AuroraLineage(UnsupportedRepository):
             ctx.transport.request(
                 "PATCH",
                 f"/v1/sessions/{quote(parent_session_id)}/lifecycle-state",
-                body={"operation": "end", "end_reason": END_REASON_COMPRESSION},
+                body={"operation": "end", "end_reason": END_REASON_COMPRESSION, **ctx.rollback_owner_fields()},
                 entity="session",
                 entity_id=str(parent_session_id),
             )
@@ -210,7 +210,7 @@ class AuroraLineage(UnsupportedRepository):
         ctx.transport.request(
             "PUT",
             f"/v1/sessions/{quote(child.session_id)}",
-            body={k: v for k, v in child_body.items() if v is not None},
+            body={**{k: v for k, v in child_body.items() if v is not None}, **ctx.rollback_owner_fields()},
             entity="session",
             entity_id=str(child.session_id),
         )
@@ -307,7 +307,7 @@ class AuroraLineage(UnsupportedRepository):
         ctx.transport.request(
             "PUT",
             f"/v1/sessions/{quote(session_id)}",
-            body={"clear_ended_at": True, "metadata": {"end_reason": None}},
+            body={"clear_ended_at": True, "metadata": {"end_reason": None}, **ctx.rollback_owner_fields()},
             entity="session",
             entity_id=str(session_id),
         )

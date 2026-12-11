@@ -369,6 +369,37 @@ def control_plane_token(env: Mapping[str, str] | None = None) -> str | None:
     return tok or None
 
 
+def _validate_card_page(page: list[Any], requested_limit: int) -> list[str]:
+    if len(page) > requested_limit:
+        raise AuroraKanbanError(503, "Aurora card page exceeds requested limit")
+    ids = [str(c.get("id") or "") for c in page if isinstance(c, Mapping)]
+    id_set = set(ids)
+    if len(ids) != len(page) or len(id_set) != len(page) or "" in id_set:
+        raise AuroraKanbanError(503, "Aurora card page repeats or omits IDs")
+    return ids
+
+
+def _append_card_page(
+    card_list: list[dict[str, Any]],
+    page_ids: set[str],
+    page: list[dict[str, Any]],
+    ids: list[str],
+    *,
+    strict_unique: bool,
+) -> None:
+    if strict_unique:
+        if page_ids.intersection(ids):
+            raise AuroraKanbanError(503, "Aurora card page repeats or omits IDs")
+        page_ids.update(ids)
+        card_list.extend(page)
+        return
+    for item, item_id in zip(page, ids):
+        if item_id in page_ids:
+            continue
+        page_ids.add(item_id)
+        card_list.append(item)
+
+
 class AuroraKanbanClient(_BaseAuroraClient):
     """Thread-safe HTTP client for ``hermes-control-plane`` ``/v1/*`` Kanban & Workers endpoints."""
 
@@ -510,6 +541,48 @@ class AuroraKanbanClient(_BaseAuroraClient):
             self.__dict__["_aurora_cache_scope"] = scope
         return scope
 
+    def _fetch_card_pages(
+        self,
+        query: dict[str, Any],
+        clamped_limit: int,
+        clamped_offset: int,
+    ) -> list[dict[str, Any]]:
+        """Follow CP's capped full-row pages via offset (default order) or cursor (when present)."""
+        card_list: list[dict[str, Any]] = []
+        cursors: set[str] = set()
+        page_ids: set[str] = set()
+        next_offset = clamped_offset
+        using_cursor = False
+        for _ in range(clamped_limit + 10):
+            if len(card_list) >= clamped_limit:
+                return card_list
+            query["limit"] = clamped_limit - len(card_list)
+            payload = self._request("GET", "/v1/cards", query=query)
+            page = list(payload.get("cards")) if isinstance(payload.get("cards"), list) else []
+            ids = _validate_card_page(page, query["limit"])
+            has_cursor_field = "next_cursor" in payload
+            _append_card_page(card_list, page_ids, page, ids, strict_unique=using_cursor or has_cursor_field)
+            if payload.get("has_more") is not True or len(card_list) >= clamped_limit:
+                return card_list
+            if not page:
+                raise AuroraKanbanError(503, "Aurora card continuation is malformed")
+            if has_cursor_field:
+                cursor = payload.get("next_cursor")
+                if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                    raise AuroraKanbanError(503, "Aurora card continuation is malformed")
+                using_cursor = True
+                cursors.add(cursor)
+                query.pop("offset", None)
+                query["after"] = cursor
+            elif using_cursor:
+                raise AuroraKanbanError(503, "Aurora card continuation is malformed")
+            else:
+                next_offset += len(page)
+                query["offset"] = next_offset
+        if len(card_list) < clamped_limit:
+            raise AuroraKanbanError(503, "Aurora card continuation exceeded page budget")
+        return card_list
+
     def list_cards(
         self,
         *,
@@ -551,32 +624,7 @@ class AuroraKanbanClient(_BaseAuroraClient):
             if include_archived:
                 query["include_archived"] = "1"
             gen_stamps = _CARD_STAMP_CACHE.generation()
-            # CP bounds full-row pages below the requested limit (currently
-            # 50). A short page is not a complete collection: otherwise panel
-            # membership and stamp coverage silently stop at the first page.
-            card_list: list[dict[str, Any]] = []
-            cursors: set[str] = set()
-            page_ids: set[str] = set()
-            while len(card_list) < clamped_limit:
-                query["limit"] = clamped_limit - len(card_list)
-                payload = self._request("GET", "/v1/cards", query=query)
-                cards = payload.get("cards")
-                page = list(cards) if isinstance(cards, list) else []
-                if len(page) > query["limit"]:
-                    raise AuroraKanbanError(503, "Aurora card page exceeds requested limit")
-                ids = {str(c.get("id") or "") for c in page if isinstance(c, Mapping)}
-                if len(ids) != len(page) or "" in ids or page_ids.intersection(ids):
-                    raise AuroraKanbanError(503, "Aurora card page repeats or omits IDs")
-                page_ids.update(ids)
-                card_list.extend(page)
-                if payload.get("has_more") is not True or len(card_list) == clamped_limit:
-                    break
-                cursor = payload.get("next_cursor")
-                if not page or not isinstance(cursor, str) or not cursor or cursor in cursors:
-                    raise AuroraKanbanError(503, "Aurora card continuation is malformed")
-                cursors.add(cursor)
-                query.pop("offset", None)
-                query["after"] = cursor
+            card_list = self._fetch_card_pages(query, clamped_limit, clamped_offset)
             scope = self._cache_scope()
             seen_ids: set[str] = set()
             for item in card_list:
