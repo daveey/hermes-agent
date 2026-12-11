@@ -1063,6 +1063,13 @@ hermes kanban schedule <id> [reason...] [--wait KIND:TARGET|JSON] [--until <ISO8
 hermes kanban diagnostics [--json]                     # board health snapshot (alias: diag)
 hermes kanban link <parent_id> <child_id>
 hermes kanban unlink <parent_id> <child_id>
+# For authorized Aurora scoped graph surgery, supply explicit evidence for BOTH IDs:
+hermes kanban unlink <parent_id> <child_id> --justification "Why the edge is redundant" \
+  --touch-paths '{"<parent_id>":["src/parent.py"],"<child_id>":["src/child.py"]}' \
+  --expected-versions '{"<parent_id>":12,"<child_id>":7}'
+# kanban_unlink accepts the same justification, touch_paths and expected_versions fields.
+# CP validates persisted accelerate authority, frozen nonempty/disjoint touch sets,
+# exact versions and idle dependent state. Evidence never bypasses those checks.
 hermes kanban claim <id> [--ttl SECONDS]
 hermes kanban comment <id> "<text>" [--author NAME]
 

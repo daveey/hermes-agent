@@ -588,6 +588,22 @@ KANBAN_LINK_SCHEMA = _schema(
     ["parent_id", "child_id"],
 )
 
+KANBAN_UNLINK_SCHEMA = _schema(
+    "kanban_unlink",
+    "Remove a prerequisite parent → dependent child edge through Aurora. CP retains graph-authority checks; "
+    "accelerate callers must supply explicit justification, frozen touch sets and exact versions for both cards.",
+    {
+        "parent_id": _prop("string", "Prerequisite card ID."),
+        "child_id": _prop("string", "Dependent card ID."),
+        "justification": _prop("string", "Nonblank reason this dependency is redundant; CP validates it."),
+        "touch_paths": {"type": "object", "description": "Both card IDs mapped to their frozen nonempty touch-path lists.",
+                        "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+        "expected_versions": {"type": "object", "description": "Both card IDs mapped to their current integer versions.",
+                              "additionalProperties": {"type": "integer"}},
+    },
+    ["parent_id", "child_id"],
+)
+
 KANBAN_CONTINUE_SCHEMA = _schema(
     "kanban_continue",
     (

@@ -27,7 +27,7 @@ from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CONTINUE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA,
-    KANBAN_LINK_SCHEMA, KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA,
+    KANBAN_LINK_SCHEMA, KANBAN_UNLINK_SCHEMA, KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA,
     KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA,
     KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA, normalize_completion_outcome)
 
@@ -82,7 +82,7 @@ def _is_dispatcher_owned_worker() -> bool:
     return _delegation_ctx("is_dispatcher_owned_worker_context", True)
 
 
-_DAG_MUTATION_TOOLS = frozenset({"kanban_create", "kanban_depend_on", "kanban_link"})
+_DAG_MUTATION_TOOLS = frozenset({"kanban_create", "kanban_depend_on", "kanban_link", "kanban_unlink"})
 _WORKER_CANNOT_MUTATE_DAG_ERROR = kanban_aurora_tools.WORKER_CANNOT_MUTATE_DAG_ERROR
 
 
@@ -1384,6 +1384,12 @@ def _handle_link(args: dict, **kw) -> str:
                    **({"gated_by": parent_id} if gated else {}))
 
 
+@_kanban_handler("kanban_unlink")
+def _handle_unlink(args: dict, **kw) -> str:
+    """The Aurora dispatcher handles this; no local policy bypass."""
+    return tool_error("kanban_unlink requires the Aurora control plane.")
+
+
 @_kanban_handler("kanban_continue")
 def _handle_continue(args: dict, **kw) -> str:
     """Checkpoint and re-queue the current task (requires Aurora control plane)."""
@@ -1424,7 +1430,8 @@ _TOOLS = (
     ("kanban_attachments", KANBAN_ATTACHMENTS_SCHEMA, _handle_attachments, "📎"),
     ("kanban_create", KANBAN_CREATE_SCHEMA, _handle_create, "➕"),
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
-    ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
+    ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"),
+    ("kanban_unlink", KANBAN_UNLINK_SCHEMA, _handle_unlink, "🔗"))
 
 for _name, _sch, _handler, _emoji in _TOOLS:
     if _name in _ORCHESTRATOR_TOOLS:

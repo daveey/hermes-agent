@@ -104,6 +104,11 @@ class ControlPlaneError(RuntimeError):
                          "if genuinely distinct, pass --confirm-distinct-from <card_id>[,...] "
                          "(tool: confirm_distinct_from).")
             return "\n".join(lines)
+        if self.status == 422 and detail == "nonempty_touch_set_justification_required":
+            return (super().__str__() + " Hint: pass --justification TEXT, --touch-paths JSON "
+                    "and --expected-versions JSON to hermes kanban unlink "
+                    "(tool: justification, touch_paths, expected_versions); both maps must "
+                    "name both cards and match their frozen touch sets/current versions.")
         return super().__str__()
 
     @property
@@ -468,10 +473,21 @@ class _BaseAuroraClient:
         self._invalidate_cache(prerequisite_card_id)
         return res
 
-    def remove_dependency(self, waiting_card_id: str, prerequisite_card_id: str) -> dict[str, Any]:
+    def remove_dependency(
+        self, waiting_card_id: str, prerequisite_card_id: str, *,
+        justification: str | None = None,
+        touch_paths: Mapping[str, list[str]] | None = None,
+        expected_versions: Mapping[str, int] | None = None,
+    ) -> dict[str, Any]:
+        """Forward explicit CP TouchJustification evidence; never infer graph authority."""
+        payload = {k: v for k, v in {
+            "justification": justification, "touch_paths": touch_paths,
+            "expected_versions": expected_versions,
+        }.items() if v is not None}
         res = self._call(
             "DELETE",
             f"/v1/cards/{_q(waiting_card_id)}/dependencies/{_q(prerequisite_card_id)}",
+            **({"body": payload} if payload else {}),
         )
         self._invalidate_cache(waiting_card_id)
         self._invalidate_cache(prerequisite_card_id)

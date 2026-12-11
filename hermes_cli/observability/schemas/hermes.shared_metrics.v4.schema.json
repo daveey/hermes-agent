@@ -5245,6 +5245,7 @@
                 "kanban_depend_on",
                 "kanban_heartbeat",
                 "kanban_link",
+                "kanban_unlink",
                 "kanban_list",
                 "kanban_request_changes",
                 "kanban_request_review",

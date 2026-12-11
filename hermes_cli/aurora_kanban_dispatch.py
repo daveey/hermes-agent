@@ -565,7 +565,12 @@ def _cli_unlink(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     child_id = str(getattr(args, "child_id", None) or getattr(args, "child", "") or "").strip()
     if not parent_id or not child_id:
         return _cli_err("kanban unlink: parent_id and child_id are required")
-    res = ak.unlink_cards(parent_id, child_id, client=cli)
+    res = ak.unlink_cards(
+        parent_id, child_id, client=cli,
+        justification=getattr(args, "justification", None),
+        touch_paths=getattr(args, "touch_paths", None),
+        expected_versions=getattr(args, "expected_versions", None),
+    )
     if as_json:
         print(json.dumps(res, indent=2))
     else:

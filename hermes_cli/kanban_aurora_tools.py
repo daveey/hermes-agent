@@ -53,6 +53,7 @@ _DAG_MUTATION_TOOLS = frozenset({
     "kanban_create",
     "kanban_depend_on",
     "kanban_link",
+    "kanban_unlink",
 })
 _NON_DAG_MUTATING_WORKER_ROLES = frozenset({"", "worker", "builder"})
 _WORKER_CARD_ROLE_CACHE: dict[tuple[str, str], str] = {}
@@ -826,7 +827,8 @@ def _tool_unlink(a: dict[str, Any], *, cli: Any, tid: str, **_kw: Any) -> str:
     child_id = str(a.get("child_id") or a.get("child") or "").strip()
     if not parent_id or not child_id:
         return _err("both parent_id and child_id are required")
-    res = cli.remove_dependency(child_id, parent_id)
+    evidence = {k: a[k] for k in ("justification", "touch_paths", "expected_versions") if k in a}
+    res = cli.remove_dependency(child_id, parent_id, **evidence)
     return json.dumps({
         "ok": True,
         "source": "aurora",

@@ -1533,11 +1533,16 @@ def unlink_cards(
     parent_id: str,
     child_id: str,
     *,
+    justification: str | None = None,
+    touch_paths: Mapping[str, list[str]] | None = None,
+    expected_versions: Mapping[str, int] | None = None,
     client: AuroraKanbanClient | None = None,
 ) -> dict[str, Any]:
     """Remove Hermes ``parent_id`` (prerequisite) -> ``child_id`` (dependent) link in Aurora."""
     cli = client or AuroraKanbanClient()
-    resp = cli.remove_dependency(child_id, parent_id)
+    evidence = {k: v for k, v in {"justification": justification, "touch_paths": touch_paths,
+                "expected_versions": expected_versions}.items() if v is not None}
+    resp = cli.remove_dependency(child_id, parent_id, **evidence)
     return {"ok": True, "source": "aurora", "parent_id": parent_id, "child_id": child_id, "removed": True, "card": resp.get("card")}
 
 
