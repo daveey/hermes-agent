@@ -161,3 +161,45 @@ def test_primary_cp_refusal_never_retries_or_selects_local(tmp_path, monkeypatch
         assert (tmp_path / 'state.db').stat().st_size == 0
     finally:
         backend.close()
+
+
+def test_unset_primary_binds_control_state_repositories(tmp_path, monkeypatch):
+    """Ephemeral worker workspaces scrub HERMES_AURORA_PRIMARY; unset must still bind control state."""
+    (tmp_path / 'install_id').write_text('a' * 32 + '\n')
+    (tmp_path / 'aurora-cp.env').write_text('HERMES_AURORA_CP_URL=http://127.0.0.1:8780\n')
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    transport = ReceiptTransport(json.dumps(receipt()))
+    backend = AuroraBackend(transport=transport)
+    try:
+        store = backend.open(ProfileScope(profile_dir=tmp_path, name='default'))
+        for name in ('bindings', 'coordination', 'routing', 'worker_executions'):
+            assert not type(getattr(store, name)).__name__.startswith('Unsupported_'), name
+        assert callable(getattr(store.bindings, 'reserve', None))
+        saved = store.bindings.receipt('logical')
+        assert saved.session_id == 'logical'
+        assert transport.calls == [
+            ('GET', '/v1/state/session-receipts/logical', {
+                'install_id': 'a' * 32, 'profile_home': str(tmp_path.resolve()),
+            }),
+        ]
+    finally:
+        backend.close()
+
+
+def test_unset_primary_disposable_home_without_install_id_opens_cleanly(tmp_path, monkeypatch):
+    """Disposable homes (no install_id) with unset HERMES_AURORA_PRIMARY must not crash on open."""
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_AURORA_PRIMARY', raising=False)
+    monkeypatch.delenv('HERMES_AURORA_PHYSICAL_OWNER', raising=False)
+    transport = ReceiptTransport(None)
+    backend = AuroraBackend(transport=transport)
+    try:
+        store = backend.open(ProfileScope(profile_dir=tmp_path, name='default'))
+        assert store.runtime._ctx.runtime_scope is None
+        with pytest.raises(CapabilityUnsupported):
+            store.bindings.receipt('logical')
+        assert transport.calls == []
+    finally:
+        backend.close()
