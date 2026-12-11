@@ -22,7 +22,7 @@ def scheduled_instant(value):
 def completed_occurrence(job, instant):
     """Unknown/failed/pruned attempts cannot prove completion: keep them eligible."""
     from cron.constants import FIRE_CLAIM_SKEW_SECONDS
-    from cron.executions import _transaction
+    from cron.executions import _run_one, _transaction
 
     instant = scheduled_instant(instant)
     if instant is None:
@@ -31,10 +31,10 @@ def completed_occurrence(job, instant):
     earliest_real = datetime.fromisoformat(instant) - timedelta(seconds=FIRE_CLAIM_SKEW_SECONDS)
     try:
         with _transaction() as conn:
-            rows = conn.execute(
+            rows = _run_one(conn,
                 "SELECT id, finished_at, claimed_at FROM executions "
                 "WHERE job_id=? AND scheduled_instant=? "
-                "AND status='completed'", (str(job['id']), instant)
+                "AND status='completed'", (str(job['id']), instant), read_only=True
             ).fetchall()
         for row in rows:
             completed_at = scheduled_instant(row["finished_at"] or row["claimed_at"])
@@ -64,15 +64,16 @@ def redelivered_occurrence_taken(job, occurrence, current_instant):
     clears the claim before the ledger row turns ``completed``. Failed, unknown and cancelled
     attempts stay eligible, as for :func:`completed_occurrence`. Raises when the ledger cannot be
     read, so the transport answers a retryable error instead of running twice."""
-    from cron.executions import _transaction
+    from cron.executions import _run_one, _transaction
 
     instant = scheduled_instant(occurrence)
     if instant is None or instant == current_instant:
         return False  # no identity, or the job's own current slot (the claim checks that one)
     with _transaction() as conn:
-        in_flight = conn.execute(
+        in_flight = _run_one(conn,
             "SELECT 1 FROM executions WHERE job_id=? AND scheduled_instant=? "
-            "AND status IN ('claimed','running') LIMIT 1", (str(job['id']), instant)).fetchone()
+            "AND status IN ('claimed','running') LIMIT 1", (str(job['id']), instant),
+            read_only=True).fetchone()
     return in_flight is not None or completed_occurrence(job, instant)
 
 
