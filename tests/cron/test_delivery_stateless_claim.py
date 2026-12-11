@@ -5,7 +5,9 @@ import pytest
 
 from cron import delivery_queue as queue
 from persistence.core.errors import StoreUnavailable
-from tests.fixtures.cron_primary import remote_queue  # noqa: F401
+from tests.fixtures import cron_primary
+
+remote_queue = cron_primary.remote_queue
 
 
 def test_claim_is_one_atomic_write_batch(remote_queue):
@@ -49,6 +51,42 @@ def test_two_remote_claimers_never_own_the_same_send(remote_queue):
         claimed = list(pool.map(lambda _: queue.claim_next(), range(2)))
     assert {item['execution_id'] for item in claimed if item} == {'0', '1'}
     assert not any('/tx/' in path for _, path, _ in requests)
+
+
+def test_recovery_cannot_enter_between_claim_commit_and_registration(remote_queue, monkeypatch):
+    from contextlib import contextmanager
+
+    queue.enqueue('register-race', {'id': 'a'}, 'hello')
+    original = queue._transaction
+    exits = 0
+    recovery = []
+
+    def recover_if_unlocked():
+        # Nonblocking acquisition makes the interleaving deterministic without
+        # deadlocking a correct claimant that still owns the local lock.
+        if not queue._lock.acquire(blocking=False):
+            return None
+        try:
+            return queue.recover_abandoned()
+        finally:
+            queue._lock.release()
+
+    @contextmanager
+    def after_commit():
+        nonlocal exits
+        with original() as conn:
+            yield conn
+        exits += 1
+        if exits == 2:  # First exit is the idle observation, second is claim commit.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                recovery.append(pool.submit(recover_if_unlocked).result(timeout=5))
+
+    monkeypatch.setattr(queue, '_transaction', after_commit)
+    claimed = queue.claim_next()
+    assert claimed is not None and claimed['execution_id'] == 'register-race'
+    assert recovery == [None]
+    assert queue.get_status('register-race')['status'] == 'delivering'
+    assert 'register-race' in queue._ACTIVE_DELIVERIES
 
 
 def test_lost_claim_response_does_not_register_or_replay(remote_queue, monkeypatch):
