@@ -252,6 +252,25 @@ def add_folder(conn: AuroraConnection, project_id: str, path: str, *, label: Opt
     norm = _normalize_path(path)
     if not norm:
         raise ValueError("folder path must not be empty")
+    if isinstance(conn, AuroraConnection):
+        results = conn.exec_batch([
+            ("SELECT 1 FROM projects WHERE id = ?", (project_id,)),
+            ("INSERT INTO project_folders (project_id, path, label, is_primary, added_at) "
+             "SELECT ?, ?, ?, 0, ? WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?) "
+             "ON CONFLICT(project_id, path) DO NOTHING", (project_id, norm, label, _now(), project_id)),
+            *([("UPDATE project_folders SET label = ? WHERE project_id = ? AND path = ?",
+                (label, project_id, norm))] if label is not None else []),
+            ("UPDATE project_folders SET is_primary = CASE WHEN path = ? THEN 1 ELSE 0 END "
+             "WHERE project_id = ? AND (? = 1 OR NOT EXISTS "
+             "(SELECT 1 FROM project_folders WHERE project_id = ? AND is_primary = 1))",
+             (norm, project_id, int(is_primary), project_id)),
+            ("UPDATE projects SET primary_path = ? WHERE id = ? AND EXISTS "
+             "(SELECT 1 FROM project_folders WHERE project_id = ? AND path = ? AND is_primary = 1)",
+             (norm, project_id, project_id, norm)),
+        ])
+        if results[0].fetchone() is None:
+            raise ValueError(f"no such project: {project_id}")
+        return norm
     if get_project(conn, project_id) is None:
         raise ValueError(f"no such project: {project_id}")
     with write_txn(conn):
