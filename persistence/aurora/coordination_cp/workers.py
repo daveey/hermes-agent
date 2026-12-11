@@ -15,7 +15,7 @@ from session_rules.session_ids import new_session_id
 
 from ...authority.coordination import COMPLETION_DELIVERIES, DELEGATION_COMPLETION_STATUSES, DELEGATION_EVENT_KEYS, DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ROUTE_KEYS, DELEGATION_TASK_KEYS
 from ...authority.vocabulary import admission_fingerprint
-from ...core.errors import AuthorityRefusal, FenceStale, StaleFenceKind
+from ...core.errors import AuthorityRefusal
 from ...core.identity import SessionId
 from ...workers.delegations import WorkerDelegationPayload
 from ...workers.executions import ChildExecution, ChildReservation, WorkerExecutionId, WorkerKind
@@ -25,7 +25,7 @@ from .._worker_api import AuroraWorkerExecutions, _number, _REMOTE_ONLY_OPS, _sh
 from . import worker_state as ws
 from .delegations import clear_claim, find
 from .hygiene import turn_key
-from .transaction import GraphTransaction
+from .transaction import GraphTransaction, fence_remote_epoch
 
 __all__ = ['CPWorkerExecutions']
 
@@ -94,22 +94,7 @@ class CPWorkerExecutions(AuroraWorkerExecutions):
         self._remote_ctx = remote_ctx
 
     def _check_remote_epoch(self, epoch: int) -> bool:
-        if self._remote_ctx is None:
-            return False
-        if type(epoch) is not int or epoch < 1:
-            raise FenceStale(StaleFenceKind.STALE_EPOCH, 'runtime_epoch', 'singleton')
-        self._transaction.ensure_open(write=True)
-        self._remote_ctx.require_writable()
-        out = self._remote_ctx.transport.request(
-            'GET',
-            '/v1/runtime/epochs/latest',
-            query={'profile_name': self._remote_ctx.profile, **self._remote_ctx.runtime_fields()},
-            entity='runtime_epoch',
-        )
-        current = (out or {}).get('epoch')
-        if type(current) is not int or current != epoch:
-            raise FenceStale(StaleFenceKind.STALE_EPOCH, 'runtime_epoch', 'singleton')
-        return True
+        return fence_remote_epoch(self._transaction, self._remote_ctx, epoch, write=True)
 
     def _apply_receipt(self, *, epoch, execution_id, session_id, generation, sequence, operation, payload, handlers):
         if type(sequence) is not int or sequence < 1 or not isinstance(operation, str):

@@ -18,12 +18,39 @@ from typing import Any, Generic, TypeVar, cast
 from hermes_cli.control_plane import ControlPlaneError
 
 from ...core.context import ProfileScope
-from ...core.errors import AuthorityRefusal, PermanentStoreError, StoreUnavailable, TransientStoreError
+from ...core.errors import (
+    AuthorityRefusal,
+    FenceStale,
+    PermanentStoreError,
+    StaleFenceKind,
+    StoreUnavailable,
+    TransientStoreError,
+)
 from .._transport import AuroraTransport
 from .._worker_graph_rows import DOMAINS, bad, clocks, snapshots
 
 T = TypeVar('T')
 CONFLICT_ATTEMPTS = 16
+
+
+def fence_remote_epoch(transaction: Any, remote_ctx: Any, epoch: int, *, write: bool = True) -> bool:
+    if remote_ctx is None or remote_ctx.coordination_owner is not None:
+        return False
+    if type(epoch) is not int or epoch < 1:
+        raise FenceStale(StaleFenceKind.STALE_EPOCH, 'runtime_epoch', 'singleton')
+    transaction.ensure_open(write=write)
+    if write:
+        remote_ctx.require_writable()
+    out = remote_ctx.transport.request(
+        'GET',
+        '/v1/runtime/epochs/latest',
+        query={'profile_name': remote_ctx.profile, **remote_ctx.runtime_fields()},
+        entity='runtime_epoch',
+    )
+    current = (out or {}).get('epoch')
+    if type(current) is not int or current != epoch:
+        raise FenceStale(StaleFenceKind.STALE_EPOCH, 'runtime_epoch', 'singleton')
+    return True
 
 
 @dataclass(frozen=True)

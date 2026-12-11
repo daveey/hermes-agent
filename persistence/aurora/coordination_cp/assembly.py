@@ -54,6 +54,7 @@ class PhysicalRepositories:
         placement = HostedPlacementTransaction(client, placement='profile', read_only=read_only)
         shared = HostedPlacementTransaction(client, placement='shared', read_only=read_only)
         transfer = HostedTransferTransaction(client, read_only=read_only, preserve_epoch=True)
+        self._hosted, self._shared, self._transfer = hosted, shared, transfer
         attachments = HostedAttachmentTransaction(client, placement='profile', read_only=read_only)
         shared_attachments = HostedAttachmentTransaction(client, placement='shared', read_only=read_only)
         metadata = CPMetadata(client, read_only=read_only)
@@ -100,6 +101,7 @@ class PhysicalRepositories:
                 session_ctx=remote_ctx,
             ),
             'worker_executions': CPWorkerExecutions(self._graph, remote_ctx=remote_ctx),
+            'hosted_rooms': CPHostedRooms(self._hosted, self._shared, self._transfer, remote_ctx=remote_ctx),
         }
         return ctx, repositories
 

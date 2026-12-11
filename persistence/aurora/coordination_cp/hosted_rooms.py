@@ -27,9 +27,11 @@ from session_rules.hosted_rooms import (
     retry_fields, validate_context,
 )
 
+from .._base import Context
 from . import hosted_authority as auth, hosted_events as events
 from .hosted_graph import HostedGraphTransaction, HostedPlacementTransaction, HostedTransferTransaction
 from .hosted_rows import find, limit as row_limit, put
+from .transaction import fence_remote_epoch
 from .worker_state import epoch as check_epoch
 from .hosted_work import import_evidence
 
@@ -38,9 +40,18 @@ TITLE_CONFLICT = 'Another group already uses this room title on the target gatew
 
 
 class CPHostedRooms:
-    def __init__(self, profile: HostedGraphTransaction, shared: HostedPlacementTransaction,
-                 transfer: HostedTransferTransaction) -> None:
+    def __init__(
+        self,
+        profile: HostedGraphTransaction,
+        shared: HostedPlacementTransaction,
+        transfer: HostedTransferTransaction,
+        *,
+        remote_ctx: Context | None = None,
+    ) -> None:
+        if remote_ctx is not None and remote_ctx.coordination_owner is not None:
+            raise ValueError('remote_ctx must use unowned AuroraTransport')
         self._profile, self._shared, self._transfer = profile, shared, transfer
+        self._remote_ctx = remote_ctx
 
     def _run(self, placement: HostedPlacement, reducer: Any, *, write: bool) -> Any:
         if placement == 'profile':
@@ -49,32 +60,48 @@ class CPHostedRooms:
             return self._shared.run(lambda state: reducer(state.hosted), write=write)
         raise ValueError('unknown hosted placement')
 
+    def _run_profile_epoch(self, value: int, reducer: Any, *, write: bool) -> Any:
+        def prepare(_state):
+            remote_fenced = fence_remote_epoch(self._profile, self._remote_ctx, value, write=write)
+            def wrapped(state):
+                if not remote_fenced:
+                    check_epoch(state, value, write=write)
+                return reducer(state, remote_fenced)
+            return wrapped
+        return self._profile.run_prepared(prepare, write=write)
+
     def claim_owner(self, *, epoch: int, room_id: str, actor: str, owner: OwnerRule | None) -> None:
         self._prepare_epoch(epoch)
-        self._profile.run(lambda state: auth.claim_owner(state, epoch, room_id, actor, owner, create=False), write=True)
+        self._run_profile_epoch(
+            epoch,
+            lambda state, remote_fenced: auth.claim_owner(
+                state, epoch, room_id, actor, owner, create=False, check_authority_epoch=not remote_fenced,
+            ),
+            write=True,
+        )
 
     def _prepare_epoch(self, value: int) -> None:
         # Existing Aurora commits this monotonic fence BEFORE its public
         # operation. A refused claim/create/import must not revive old callers.
         # An uncertain prefence outcome escapes; never proceed or replay it.
+        if fence_remote_epoch(self._profile, self._remote_ctx, value, write=True):
+            return
         self._profile.run(lambda state: check_epoch(state, value, write=True), write=True)
 
     def bind_transport(self, *, epoch: int, session_id: str, binding: str) -> None:
         self._prepare_epoch(epoch)
         key = auth.TRANSPORT_PREFIX+session_id
-        def reduce(state):
-            check_epoch(state, epoch, write=True)
+        def reduce(state, _remote_fenced):
             row = find(state.authority['receipts'], key=key)
             if row is not None and row['value'] != binding:
                 raise AuthorityRefusal('permission_denied')
             if row is None:
                 state.authority['receipts'].append({'key': key, 'value': binding})
-        self._profile.run(reduce, write=True)
+        self._run_profile_epoch(epoch, reduce, write=True)
 
     def label_room_session(self, *, epoch: int, session_id: str, title: str) -> None:
         now = time.time()
-        def reduce(state):
-            check_epoch(state, epoch, write=True)
+        def reduce(state, _remote_fenced):
             rows = state.hosted['hosted_room_member_sessions']
             conflict = next((r for r in rows if r['title'] == title and r['session_id'] != session_id), None)
             if conflict is not None:
@@ -84,7 +111,7 @@ class CPHostedRooms:
                 rows.append(dict(session_id=session_id, source='bot_room', title=title, hidden=1, started_at=now))
             else:
                 current.update(title=title, hidden=1)
-        self._profile.run(reduce, write=True)
+        self._run_profile_epoch(epoch, reduce, write=True)
 
     def ensure_room_member_session(self, *, session_id: str, title: str) -> str:
         now = time.time()
@@ -159,10 +186,13 @@ class CPHostedRooms:
             return {**events.room_view({k: v for k, v in row.items() if k not in ('next_seq', 'disbanded_at')}), 'members': normalized}
         if owner is None:
             return self._run(placement, reduce, write=True)
-        def owned(state):
-            auth.claim_owner(state, owner.epoch, room_id, owner.actor, owner.rule, create=True)
+        def owned(state, remote_fenced):
+            auth.claim_owner(
+                state, owner.epoch, room_id, owner.actor, owner.rule,
+                create=True, check_authority_epoch=not remote_fenced,
+            )
             return reduce(state.hosted)
-        return self._profile.run(owned, write=True)
+        return self._run_profile_epoch(owner.epoch, owned, write=True)
 
     def rename_room(self, *, placement: HostedPlacement, room_id: str, event_id: str, name: str, now: float | None = None) -> Mapping[str, JsonValue]:
         timestamp, actor, payload = clock(now), _system_actor_json('room-control'), _payload_json({'name': name})
@@ -286,10 +316,11 @@ class CPHostedRooms:
         return self._meta(auth.TRANSPORT_PREFIX+session_id)
 
     def member_authorized(self, guard: HostedMemberGuard, *, epoch: int, operation: str) -> bool:
-        def reduce(state):
-            check_epoch(state, epoch, write=False)
-            return auth.member_authorized(state, guard, operation=operation)
-        return self._profile.run(reduce, write=False)
+        return self._run_profile_epoch(
+            epoch,
+            lambda state, _remote_fenced: auth.member_authorized(state, guard, operation=operation),
+            write=False,
+        )
 
     def list_rooms(self, *, placement: HostedPlacement, include_disbanded: bool = False, limit: int = 500, offset: int = 0) -> list[Mapping[str, JsonValue]]:
         return self._run(placement, lambda rows: [events.room_view(r) for r in row_limit(sorted(
@@ -338,11 +369,18 @@ class CPHostedRooms:
         if epoch is not None:
             self._prepare_epoch(epoch)
         timestamp, wanted = clock(now), set(room_ids)
-        def reduce(state):
-            if epoch is not None:
-                check_epoch(state, epoch, write=True)
-            return _import(state, wanted, owner, local_gateway_id, handoff_gateway_id, timestamp)
-        return self._transfer.run(reduce, write=True)
+        def prepare(_state):
+            remote_fenced = (
+                fence_remote_epoch(self._transfer, self._remote_ctx, epoch, write=True)
+                if epoch is not None
+                else False
+            )
+            def reduce(state):
+                if epoch is not None and not remote_fenced:
+                    check_epoch(state, epoch, write=True)
+                return _import(state, wanted, owner, local_gateway_id, handoff_gateway_id, timestamp)
+            return reduce
+        return self._transfer.run_prepared(prepare, write=True)
 
 
 def _adopt(rows, current, members_json, gateway, timestamp):

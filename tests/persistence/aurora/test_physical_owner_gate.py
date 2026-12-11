@@ -1506,3 +1506,183 @@ def test_rollback_primary_relational_adoption_sends_typed_epoch_while_physical_o
     physical_bodies = _run_mode("1", 733)
     assert len(physical_bodies) == 3
     assert all("typed_epoch" not in b and b.get("epoch") == 733 for b in physical_bodies)
+
+
+def test_rollback_primary_bind_api_and_hosted_rooms_fence_on_typed_runtime_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import copy
+    from persistence.aurora._worker_graph_rows import DOMAINS, TABLES
+    from persistence.aurora.coordination_cp.hosted_graph import HOSTED_DOMAINS
+    from persistence.authority.bindings import NewApiBinding
+    from persistence.core.errors import FenceStale
+    from persistence.core.identity import SessionId
+    from persistence.gateway.hosted_rooms import HostedMemberGuard, HostedOwnerClaim
+    from tests.persistence.aurora import test_cp_hosted_graph as hosted_helpers
+    from tests.persistence.aurora import worker_graph_helpers as helpers
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    install_id = "3" * 32
+    expected_home = str(tmp_path.resolve())
+    (tmp_path / "install_id").write_text(install_id + "\n", encoding="utf-8")
+
+    worker_state = helpers.empty()
+    worker_state["authority"]["epochs"] = [{"singleton": 1, "epoch": 733, "instance_id": "old-physical"}]
+    worker_revs = dict.fromkeys(DOMAINS, 1)
+
+    hosted_state = hosted_helpers.profile()
+    hosted_state["authority"]["epochs"] = [{"singleton": 1, "epoch": 733, "instance_id": "old-physical"}]
+    hosted_state["revisions"] = dict.fromkeys(HOSTED_DOMAINS, 1)
+
+    class _ApiAndHostedTransport(_StubTransport):
+        def _patch_worker_graph(self, changes):
+            for change in changes or ():
+                domain, label = change["table"].split(".")
+                table = next(t for t in TABLES if (t.domain, t.label) == (domain, label))
+                key_fn = lambda r, ks=table.keys: tuple(r[k] for k in ks)
+                deleted = {key_fn(r) for r in change["deletes"]}
+                rows = [r for r in worker_state[domain][label] if key_fn(r) not in deleted]
+                for put_row in change["puts"]:
+                    idx = next((i for i, old in enumerate(rows) if key_fn(old) == key_fn(put_row)), len(rows))
+                    if idx == len(rows):
+                        rows.append(copy.deepcopy(put_row))
+                    else:
+                        rows[idx] = copy.deepcopy(put_row)
+                worker_state[domain][label] = rows
+
+        def _handle_worker_coord(self, path: str, body: dict, missing):
+            if path == "/v1/coordination/worker-graph/pages":
+                from hermes_cli.control_plane import ControlPlaneError
+
+                assert missing is not None
+                raise missing() from ControlPlaneError("not found", status=404)
+            if path == "/v1/coordination/worker-graph/page":
+                domain, label = body["table"].split(".")
+                start = body["after"] or 0
+                rows = worker_state[domain][label][start : start + body["limit"]]
+                end = start + len(rows)
+                return {
+                    "revisions": dict(worker_revs),
+                    "rows": copy.deepcopy(rows),
+                    "next": end if end < len(worker_state[domain][label]) else None,
+                }
+            if path == "/v1/coordination/worker-graph/patch":
+                self._patch_worker_graph(body.get("changes"))
+                for dom in DOMAINS:
+                    worker_revs[dom] += 1
+                return {"revisions": dict(worker_revs)}
+            raise AssertionError(f"Unexpected worker coordination request: {path}")
+
+        def _handle_hosted_coord(self, path: str, body: dict):
+            if path == "/v1/coordination/hosted-graph/read":
+                return {
+                    "revisions": dict(hosted_state["revisions"]),
+                    **{dom: copy.deepcopy(hosted_state[dom]) for dom in HOSTED_DOMAINS},
+                }
+            if path == "/v1/coordination/hosted-graph/replace":
+                for dom in HOSTED_DOMAINS:
+                    hosted_state[dom] = copy.deepcopy(body[dom])
+                    hosted_state["revisions"][dom] += 1
+                return {"revisions": dict(hosted_state["revisions"])}
+            raise AssertionError(f"Unexpected hosted coordination request: {path}")
+
+        def request(self, method: str, path: str, *, query=None, body=None, missing=None, **kwargs):
+            if method == "GET" and path == "/v1/runtime/epochs/latest":
+                assert (query or {}).get("install_id") == install_id
+                assert (query or {}).get("profile_home") == expected_home
+                return {"epoch": 2891, "instance_id": "gw-typed"}
+            if method == "POST" and path.startswith("/v1/coordination/worker-graph/"):
+                return self._handle_worker_coord(path, body or {}, missing)
+            if method == "POST" and path.startswith("/v1/coordination/hosted-graph/"):
+                return self._handle_hosted_coord(path, body or {})
+            raise AssertionError(f"Unexpected CP request: {method} {path}")
+
+    transport = _ApiAndHostedTransport()
+    backend = AuroraBackend(transport=transport)
+    ro_backend = AuroraBackend(transport=transport, read_only=True)
+    try:
+        store = backend.open(ProfileScope(tmp_path, "default"))
+        ro_store = ro_backend.open(ProfileScope(tmp_path, "default"))
+
+        # 1. store.bindings.bind_api (/v1/chat/completions & /v1/responses)
+        api_sid = SessionId("api-sess-1")
+        entry = {
+            "session_id": str(api_sid),
+            "session_key": "agent:main:api:api-sess-1",
+            "created_at": "2026-12-11T00:00:00+00:00",
+            "updated_at": "2026-12-11T00:00:00+00:00",
+            "origin": {"user_id": "api-user"},
+        }
+        api_binding = NewApiBinding(
+            session_id=api_sid,
+            route="agent:main:api:api-sess-1",
+            storage_source="api_server",
+            title=None,
+            declared_key="decl-1",
+            caller_key=None,
+            origin={"user_id": "api-user"},
+            entry=entry,
+            receipt={
+                "profile_id": expected_home,
+                "session_id": str(api_sid),
+                "route": "agent:main:api:api-sess-1",
+                "entry": entry,
+                "storage_source": "api_server",
+                "declared_key": "decl-1",
+            },
+            started_at=100.0,
+        )
+        with pytest.raises(FenceStale):
+            store.bindings.bind_api(epoch=2890, binding=api_binding)
+
+        store.bindings.bind_api(epoch=2891, binding=api_binding)
+        assert worker_state["authority"]["epochs"] == [
+            {"singleton": 1, "epoch": 733, "instance_id": "old-physical"}
+        ]
+        assert any(r["session_id"] == "api-sess-1" for r in worker_state["authority"]["targets"])
+
+        # 2. store.hosted_rooms (create_room w/ owner claim, claim_owner, bind_transport, label_room_session, read-only member_authorized)
+        with pytest.raises(FenceStale):
+            store.hosted_rooms.create_room(
+                placement="profile",
+                room_id="room-1",
+                name="Design Sync",
+                members=[{"member_id": "default", "display_name": "Default", "profile": "default"}],
+                authority_gateway_id="gw-1",
+                owner=HostedOwnerClaim(epoch=2890, actor="owner-a", rule=None),
+                now=100.0,
+            )
+
+        created = store.hosted_rooms.create_room(
+            placement="profile",
+            room_id="room-1",
+            name="Design Sync",
+            members=[{"member_id": "default", "display_name": "Default", "profile": "default"}],
+            authority_gateway_id="gw-1",
+            owner=HostedOwnerClaim(epoch=2891, actor="owner-a", rule=None),
+            now=100.0,
+        )
+        assert created["room_id"] == "room-1"
+        store.hosted_rooms.claim_owner(epoch=2891, room_id="room-1", actor="owner-a", owner=None)
+        store.hosted_rooms.bind_transport(epoch=2891, session_id="room-sess-1", binding="bind-1")
+        store.hosted_rooms.label_room_session(epoch=2891, session_id="room-sess-1", title="Room 1")
+
+        guard = HostedMemberGuard(
+            room_id="room-1",
+            owner="owner-a",
+            gateway_id="gw-1",
+            authority_epoch=1,
+            member_id="default",
+            profile="default",
+            home_current=True,
+        )
+        with pytest.raises(FenceStale):
+            ro_store.hosted_rooms.member_authorized(guard, epoch=2890, operation="submit")
+        assert ro_store.hosted_rooms.member_authorized(guard, epoch=2891, operation="submit") is True
+        assert hosted_state["authority"]["epochs"] == [
+            {"singleton": 1, "epoch": 733, "instance_id": "old-physical"}
+        ]
+    finally:
+        backend.close()

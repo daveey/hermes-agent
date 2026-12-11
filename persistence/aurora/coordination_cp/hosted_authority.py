@@ -13,7 +13,7 @@ from session_rules.legacy_local import same_owner
 
 from .hosted_graph import HostedSnapshot
 from .hosted_rows import find
-from .worker_state import epoch
+from .worker_state import _require_positive_epoch, epoch
 
 OWNER_PREFIX = 'gateway.hosted.owner.v1:'
 TRANSPORT_PREFIX = 'gateway.hosted.transport.v1:'
@@ -22,11 +22,23 @@ LIVE_ATTEMPT = frozenset({'running', 'stopping', 'deferred', 'indeterminate'})
 STOPPING = frozenset({'stopping', 'deferred'})
 
 
-def claim_owner(state: HostedSnapshot, value: int, room_id: str, actor: str, rule: OwnerRule | None, *, create: bool) -> None:
+def claim_owner(
+    state: HostedSnapshot,
+    value: int,
+    room_id: str,
+    actor: str,
+    rule: OwnerRule | None,
+    *,
+    create: bool,
+    check_authority_epoch: bool = True,
+) -> None:
     if (not isinstance(actor, str) or not actor or not isinstance(room_id, str) or len(room_id) > 128
             or not IDENTIFIER_RE.fullmatch(room_id)):
         raise AuthorityRefusal('invalid_params')
-    epoch(state, value, write=True)
+    if check_authority_epoch:
+        epoch(state, value, write=True)
+    else:
+        _require_positive_epoch(value)
     key = OWNER_PREFIX+room_id
     rows = state.authority['receipts']
     row = find(rows, key=key)

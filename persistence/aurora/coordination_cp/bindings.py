@@ -35,7 +35,7 @@ from .._binding_sessions import BindingSessions
 from .._coordination_payloads import _encode_json, _legacy_record_matches, _legacy_record_payload
 from .adoption_write import adopt as adopt_original
 from .binding_rows import lineage_owner, permanent_fence, raw_delete, raw_get, raw_has, raw_put, raw_rows, target
-from .transaction import GraphSnapshot, GraphTransaction
+from .transaction import GraphSnapshot, GraphTransaction, fence_remote_epoch
 from .worker_state import epoch as check_epoch
 
 __all__ = ['CPBindings']
@@ -100,6 +100,16 @@ class CPBindings(BindingSessions):
         self._transaction, self._ctx = transaction, ctx
         self._session_ctx = session_ctx
 
+    def _run_epoch_write(self, epoch: int, reducer: Any) -> Any:
+        def prepare(_state):
+            remote_fenced = fence_remote_epoch(self._transaction, self._session_ctx, epoch, write=True)
+            def wrapped(state):
+                if not remote_fenced:
+                    check_epoch(state, epoch, write=True)
+                return reducer(state)
+            return wrapped
+        return self._transaction.run_prepared(prepare, write=True)
+
     def reserve(self, *, epoch: int, binding: NewSessionBinding,
                 client_request: Mapping[str, JsonValue] | None = None, owner: OwnerRule | None) -> ReservedBinding:
         del owner
@@ -111,7 +121,6 @@ class CPBindings(BindingSessions):
         sid, route = receipt['session_id'], receipt['route']
         key = POLICY_PREFIX+sid
         def reduce(state):
-            check_epoch(state, epoch, write=True)
             if raw_has(state, key):
                 try:
                     saved = json.loads(raw_get(state, key))
@@ -147,17 +156,17 @@ class CPBindings(BindingSessions):
             return receipt, True
         self._transaction.ensure_open(write=True)
         self._check_aurora_session_ownership(str(sid))
-        saved, created = self._transaction.run(reduce, write=True)
+        saved, created = self._run_epoch_write(epoch, reduce)
         remote_created = self._ensure_aurora_session(session_id=str(saved['session_id']), receipt=saved,
             entry=saved.get('entry') or {}, created_source=binding.created_source, epoch=epoch)
         return ReservedBinding(binding=binding_record(saved), created=created or remote_created)
 
     def adopt_untracked_compression(self, *, epoch: int, session_id: SessionId, expected: SessionBinding) -> None:
-        if self._ctx is not None:
+        if self._ctx is not None and self._session_ctx is None:
             adopt_original(self._transaction, epoch=epoch, session_id=session_id, expected=expected)
             return
-        # Explicit graph-only fixtures cannot observe physical compression rows.
-        self._transaction.run(lambda s: check_epoch(s, epoch, write=True), write=True)
+        # Explicit graph-only or rollback-reader fixtures cannot observe physical compression rows.
+        self._run_epoch_write(epoch, lambda _s: None)
 
     def reset_target(self, *, epoch: int, parent_session_id: SessionId, entry: Mapping[str, JsonValue]) -> None:
         entry = dict(entry)
@@ -166,7 +175,6 @@ class CPBindings(BindingSessions):
             raise AuthorityRefusal('invalid_params')
         now = time.time()
         def reduce(state):
-            check_epoch(state, epoch, write=True)
             parent = target(state, parent_session_id)
             if parent is None or parent['end_reason'] == 'compression':
                 raise AuthorityRefusal('admission_conflict')
@@ -197,12 +205,11 @@ class CPBindings(BindingSessions):
                 row.update(owner_id=owner, route=receipt['route'])
             _route(state, receipt['route'], _encode_json(entry), now)
             raw_put(state, POLICY_PREFIX+owner, _encode_json(dict(receipt, entry=entry, lineage=lineage)))
-        self._transaction.run(reduce, write=True)
+        self._run_epoch_write(epoch, reduce)
 
     def end_idle(self, *, epoch: int, session_id: SessionId, target_id: SessionId, reason: str) -> int:
         now = time.time()
         def reduce(state):
-            check_epoch(state, epoch, write=True)
             if any(r['session_id'] in (session_id, target_id) and r['status'] in ('registered', 'running', 'unknown')
                    for r in state.workers['executions']):
                 return 0
@@ -211,17 +218,22 @@ class CPBindings(BindingSessions):
                 return 0
             row.update(ended_at=now, end_reason=reason)
             return 1
-        return self._transaction.run(reduce, write=True)
+        return self._run_epoch_write(epoch, reduce)
 
     def bind_api(self, *, epoch: int, binding: NewApiBinding, gate: AdmissionGate = None,
                  walked_from: SessionId | None = None) -> None:
         receipt = dict(binding.receipt)
         def prepare(observed):
-            check_epoch(observed, epoch, write=False)
+            remote_fenced = fence_remote_epoch(self._transaction, self._session_ctx, epoch, write=True)
+            if not remote_fenced:
+                check_epoch(observed, epoch, write=False)
             raise_gate(gate)
-            return reduce
+            def wrapped(state):
+                if not remote_fenced:
+                    check_epoch(state, epoch, write=True)
+                return reduce(state)
+            return wrapped
         def reduce(state):
-            check_epoch(state, epoch, write=True)
             sid = binding.session_id
             if raw_has(state, RETIRED_PREFIX+sid):
                 raise AuthorityRefusal('not_found')
@@ -270,7 +282,7 @@ class CPBindings(BindingSessions):
         self._transaction.run_prepared(prepare, write=True)
 
     def release_handed_off_receipts(self, *, epoch: int, lanes: frozenset[str]) -> dict[str, tuple[str, str]]:
-        if self._ctx is not None:
+        if self._ctx is not None and self._session_ctx is None:
             # PRIMARY may not allocate or advance an epoch during startup.
             # Enforce the same predicate inside CP's atomic authority cut.
             with self._transaction._lock:
@@ -287,7 +299,6 @@ class CPBindings(BindingSessions):
                 raise PermanentStoreError('Invalid physical handoff acknowledgement')
             return {owner: tuple(pair) for owner, pair in handed.items()}
         def reduce(state):
-            check_epoch(state, epoch, write=True)
             if getattr(self._transaction.client, 'receipts', None) is not None:
                 from .receipt_retirement import retire_deleted
 
@@ -312,12 +323,11 @@ class CPBindings(BindingSessions):
                     raw_delete(state, {key, LEGACY_PREFIX+owner})
                     handed[owner] = (str(sid), str(peer['source']))
             return handed
-        return self._transaction.run(reduce, write=True)
+        return self._run_epoch_write(epoch, reduce)
 
     def quarantine_receipt(self, *, epoch: int, session_id: SessionId, reason: str = '') -> bool:
         now = time.time()
         def reduce(state):
-            check_epoch(state, epoch, write=True)
             key = POLICY_PREFIX+session_id
             if not raw_has(state, key):
                 return False
@@ -325,7 +335,7 @@ class CPBindings(BindingSessions):
                     _encode_json(dict(quarantined_at=now, reason=str(reason or ''), receipt=raw_get(state, key))))
             raw_delete(state, {key, LEGACY_PREFIX+session_id, VIEWER_CLOSE_PREFIX+session_id})
             return True
-        return self._transaction.run(reduce, write=True)
+        return self._run_epoch_write(epoch, reduce)
 
     def target_has_history(self, session_id: str) -> bool:
         if self._ctx is not None:
