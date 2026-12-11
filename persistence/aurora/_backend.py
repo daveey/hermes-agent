@@ -176,7 +176,6 @@ class AuroraStore:
         self._owner: Owner | None = None
         primary = _aurora_primary(scope)
         runtime_scope = backend.runtime_scope(scope)
-        use_control_state = primary is True or (primary is None and runtime_scope is not None)
         ctx = Context(
             backend.transport,
             scope,
@@ -184,7 +183,7 @@ class AuroraStore:
             turn_leases=backend.turn_leases(scope),
             coordination_owner=None,
             runtime_scope=runtime_scope,
-            relational_receipts=use_control_state,
+            relational_receipts=bool(primary),
         )
         self.health = AuroraStorageHealth(scope, backend.transport, context=None)
         for name, protocol in typing.get_type_hints(PersistenceStore).items():
@@ -195,7 +194,7 @@ class AuroraStore:
             else:
                 repository = _unsupported(name, protocol, ctx)
             setattr(self, name, repository)
-        if use_control_state:
+        if primary:
             # Control state uses typed rows; ancillary repositories retain their API.
             physical = backend.physical(scope)
             _, repositories = physical.bind(scope, relational_receipts=True, remote_ctx=ctx)
