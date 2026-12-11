@@ -264,23 +264,21 @@ def recover_abandoned() -> int:
         to_fence.append((dict(row), error))
     if not to_fence:
         return 0
-    fenced: list[tuple[Optional[str], str]] = []
+    # The observation owns no transaction while probing OS liveness. Reject an
+    # intervening adoption instead of terminalizing a different owner.
+    statements = [(
+        """UPDATE deliveries SET status='unknown', finished_at=?, error=?
+           WHERE execution_id=? AND status='delivering'
+             AND owner_process_id IS ? AND owner_pid IS ? AND owner_started_at IS ?
+           RETURNING job_json, execution_id""",
+        (_hermes_now().isoformat(), error, row["execution_id"],
+         row["owner_process_id"], row["owner_pid"], row["owner_started_at"]),
+    ) for row, error in to_fence]
     with _transaction() as conn:
-        for row, error in to_fence:
-            cur = conn.execute(
-                """UPDATE deliveries SET status='unknown', finished_at=?, error=?
-                   WHERE execution_id=? AND status='delivering'""",
-                (
-                    _hermes_now().isoformat(),
-                    error,
-                    row["execution_id"],
-                ),
-            )
-            if cur.rowcount:
-                # Read the job id now: pruning below redacts a terminal row's job_json.
-                fenced.append((json.loads(row["job_json"] or "{}").get("id"), row["execution_id"]))
-        if fenced:
-            _prune_terminal_unlocked(conn)
+        cursors = _run_batch(conn, [*statements, *_terminal_prune_statements()])
+        rows = [row for cursor in cursors[:len(statements)] for row in cursor.fetchall()]
+    fenced = [(json.loads(row["job_json"] or "{}").get("id"), row["execution_id"])
+              for row in rows]
     from cron.delivery_outcome import settle_quietly
 
     for job_id, execution_id in fenced:
@@ -337,27 +335,21 @@ def _terminalize_wait_timeout(execution_id: str) -> str:
         "was not retried"
     )
     with _transaction() as conn:
-        row = conn.execute(
-            "SELECT status FROM deliveries WHERE execution_id=?",
-            (str(execution_id),),
-        ).fetchone()
-        if row is not None and row["status"] == "pending":
-            logger.warning(
-                "Cron delivery %s: no live gateway within the wait budget; "
-                "left queued for the next gateway",
-                execution_id,
-            )
-            return ""
-        conn.execute(
+        cursors = _run_batch(conn, [(
             """UPDATE deliveries SET status='unknown', finished_at=?, error=?
                WHERE execution_id=? AND status='delivering'""",
             (now, uncertain_error, str(execution_id)),
-        )
-        row = conn.execute(
+        ), (
             "SELECT status, error FROM deliveries WHERE execution_id=?",
             (str(execution_id),),
-        ).fetchone()
-        _prune_terminal_unlocked(conn)
+        ), *_terminal_prune_statements()])
+        row = cursors[1].fetchone()
+    if row is not None and row["status"] == "pending":
+        logger.warning(
+            "Cron delivery %s: no live gateway within the wait budget; "
+            "left queued for the next gateway", execution_id,
+        )
+        return ""
     if row is None:
         return "timed out waiting for live gateway delivery"
     if row["status"] in {"delivered", "suppressed"}:
