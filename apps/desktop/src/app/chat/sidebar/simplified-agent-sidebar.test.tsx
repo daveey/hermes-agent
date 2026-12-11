@@ -249,6 +249,7 @@ describe('Portal sidebar', () => {
   it('gives session search New chat’s own row, so nothing under it moves when the field comes out', () => {
     const { container } = mount()
     const content = container.querySelector('.portal-sidebar-content')!
+
     // The slot the header hands down: New chat's row, or the search field standing in its place.
     const leadSlot = () =>
       [...content.children].findIndex(child =>
@@ -578,20 +579,21 @@ describe('Portal sidebar', () => {
   })
 
   it('keeps fetched native rows owned by local while the remote replacement is pending', async () => {
-    const pending = deferred<sessionsApi.SidebarSessionsResponse>()
+    const pending = deferred<{ sessions: unknown[]; total: number }>()
     const local = makeSessionInfo({ id: 'cached', title: 'Cached local', profile: 'default' })
     const mutate = vi.spyOn(sessionsApi, 'mutateSessionHttp').mockResolvedValue({})
     let switched = false
     $apiRequestScope.set({ connectionId: 'local', profile: 'default' })
     vi.spyOn(apiClient, 'hermesApi').mockImplementation(request => {
-      if (request.path.includes('/api/profiles/sessions/sidebar')) {
+      if (request.path === '/api/profiles') {return Promise.resolve({ profiles: [{ name: 'default' }] }) as never}
+
+      if (request.path.includes('/api/aurora/sessions?')) {
         return (
           switched
             ? pending.promise
             : Promise.resolve({
-                recents: { sessions: [local] },
-                cron: { sessions: [] },
-                messaging: { sessions: [] }
+                sessions: request.path.includes('exclude_sources=') ? [{ ...local, profile_name: 'default' }] : [],
+                total: 1
               })
         ) as never
       }
@@ -622,7 +624,7 @@ describe('Portal sidebar', () => {
       )
     )
     await act(async () => {
-      pending.resolve({ recents: { sessions: [] }, cron: { sessions: [] }, messaging: { sessions: [] } })
+      pending.resolve({ sessions: [], total: 0 })
       await refresh
     })
   })
@@ -644,7 +646,11 @@ describe('Portal sidebar', () => {
     const telegram = makeSessionInfo({ id: 'tg', source: 'telegram', connection_id: 'local' })
     $messagingSessions.set([telegram])
     $messagingTruncated.set(true)
-    const request = vi.spyOn(apiClient, 'hermesApi').mockResolvedValue({ sessions: [telegram], total: 160 })
+
+    const request = vi.spyOn(apiClient, 'hermesApi').mockImplementation(async req =>
+      req.path === '/api/profiles' ? { profiles: [{ name: 'default' }] } : { sessions: [{ ...telegram, profile_name: 'default' }], total: 160 }
+    )
+
     const actions = renderHook(() => useSessionListActions({ profileScope: ALL_PROFILES }))
     mount({ onLoadMoreMessaging: actions.result.current.loadMoreMessagingForPlatform })
 
@@ -653,10 +659,10 @@ describe('Portal sidebar', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Load more' }).hasAttribute('disabled')).toBe(false))
     fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
     await waitFor(() =>
-      expect(request.mock.calls.filter(([call]) => call.path.includes('/api/profiles/sessions?'))).toHaveLength(2)
+      expect(request.mock.calls.filter(([call]) => call.path.includes('/api/aurora/sessions?'))).toHaveLength(2)
     )
 
-    for (const [call] of request.mock.calls.filter(([call]) => call.path.includes('/api/profiles/sessions?'))) {
+    for (const [call] of request.mock.calls.filter(([call]) => call.path.includes('/api/aurora/sessions?'))) {
       expect(new URL(call.path, 'https://example.test').searchParams.get('source')).toBe('telegram')
     }
 
@@ -1069,6 +1075,7 @@ describe('Portal sidebar', () => {
 
     const agent = within(screen.getByRole('group', { name: /^Research ·/ }))
     const pins = within(screen.getByRole('region', { name: 'Pinned' }))
+
     const titles = () =>
       agent.getAllByText(/^(Newest|Oldest|Pinned older)$/).map(row => row.textContent)
 

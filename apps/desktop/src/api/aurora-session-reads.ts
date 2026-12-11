@@ -37,17 +37,21 @@ export async function auroraSessionRead<T>(request: HermesApiRequest): Promise<T
   const url = new URL(request.path, 'http://desktop.local')
   const scope = { connectionId: undefined, ...connectionScoped(), ...request }
   const profile = url.searchParams.get('profile') || request.profile
+
   if (profile === 'all') {
     // Native grants authorize one profile per request. Discovery is read-only;
     // never widen a ticket to 'all' or use the gateway's session aggregator.
     const { profiles } = await getProfiles({ connectionId: scope.connectionId, profile: request.profile })
+
     const pages = await Promise.all(
       profiles.map(({ name }) => {
         const path = new URL(request.path, url)
         path.searchParams.set('profile', name)
+
         return auroraSessionRead<PaginatedSessions>({ ...scope, profile: name, path: path.pathname + path.search })
       })
     )
+
     return {
       limit: Number(url.searchParams.get('limit') || 40),
       offset: Number(url.searchParams.get('offset') || 0),
@@ -60,22 +64,35 @@ export async function auroraSessionRead<T>(request: HermesApiRequest): Promise<T
         )
     } as T
   }
+
   url.searchParams.delete('include_compacted') // DISPLAY includes compaction-retained rows by definition.
+
   if (profile) {
     url.searchParams.set('profile', profile)
     url.searchParams.set('profile_name', profile)
   }
-  if (url.searchParams.get('order') === 'recent') url.searchParams.set('order', 'last_activity')
+
+  if (url.searchParams.get('order') === 'recent') {
+    url.searchParams.set('order', 'last_activity')
+  }
   const path = url.pathname.replace(/^\/api\/(?:profiles\/)?sessions/, '/api/aurora/sessions')
   const result = await hermesApi<any>({ ...scope, path: `${path}?${url.searchParams}` })
+
   if (path.endsWith('/messages')) {
-    if (result.view !== 'display') throw new Error('Aurora DISPLAY projection unavailable')
-    if (result.session_found === false) throw Object.assign(new Error('Session not found'), { statusCode: 404 })
+    if (result.view !== 'display') {
+      throw new Error('Aurora DISPLAY projection unavailable')
+    }
+
+    if (result.session_found === false) {
+      throw Object.assign(new Error('Session not found'), { statusCode: 404 })
+    }
+
     const messages = (result.messages as AuroraMessage[]).map(row => ({
       ...row.metadata,
       ...row,
       timestamp: seconds(row.created_at)
     }))
+
     return {
       ...result,
       messages,
@@ -88,7 +105,6 @@ export async function auroraSessionRead<T>(request: HermesApiRequest): Promise<T
       }
     } as T
   }
-  return (
-    Array.isArray(result.sessions) ? { ...result, sessions: result.sessions.map(session) } : session(result.session)
-  ) as T
+
+  return { ...result, sessions: result.sessions.map(session) } as T
 }

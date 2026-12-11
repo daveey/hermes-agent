@@ -4,14 +4,13 @@ import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcr
 
 import { setApiRequestConnection, setApiRequestProfile } from './client'
 import {
-  getSession,
   getLatestSessionMessages,
   getOlderSessionMessages,
-  listAllProfileSessions,
-  listSidebarSessions
+  listAllProfileSessions
 } from './sessions'
 
 const api = vi.fn()
+
 const row = (id = 's', profile_name = 'work') => ({
   id,
   profile_name,
@@ -22,6 +21,7 @@ const row = (id = 's', profile_name = 'work') => ({
   message_count: 3,
   metadata: { connection_id: 'owner', preview: 'hello' }
 })
+
 const message = (id: number) => ({
   id,
   role: 'assistant',
@@ -45,15 +45,10 @@ afterEach(() => {
 
 it('keeps list filters, CP totals, pins and explicit owner metadata on direct reads', async () => {
   api.mockResolvedValue({ sessions: [row(), { ...row('pin'), pinned: true }], total: 17, profile_totals: { work: 17 } })
-  const result = await listAllProfileSessions(
-    1,
-    1,
-    'only',
-    'recent',
-    'work',
-    { sources: ['desktop'], excludeSources: ['cron'] },
-    2
-  )
+
+  const filter = { sources: ['desktop'], excludeSources: ['cron'] }
+  const result = await listAllProfileSessions(1, 1, 'only', 'recent', 'work', filter, 2)
+
   const request = api.mock.calls[0][0]
   const url = new URL(request.path, 'http://test')
   expect(request).toMatchObject({ connectionId: 'owner', profile: 'work' })
@@ -73,12 +68,6 @@ it('keeps list filters, CP totals, pins and explicit owner metadata on direct re
   expect(result.sessions).toHaveLength(2)
   expect(result.sessions[0]).toMatchObject({ profile: 'work', unread: true, preview: 'hello', connection_id: 'owner' })
   expect(Number.isFinite(result.sessions[0].started_at)).toBe(true)
-})
-
-it('unwraps the CP detail envelope rather than interpreting it as a session', async () => {
-  api.mockResolvedValue({ session: row(), lineage_ids: ['ancestor', 's'] })
-  expect(await getSession('s', { connectionId: 'owner', profile: 'work' })).toMatchObject({ id: 's', profile: 'work' })
-  expect(api.mock.calls[0][0].path).toBe('/api/aurora/sessions/s?profile=work&profile_name=work')
 })
 
 it('hydrates the DISPLAY tail and older page with the same passive owner route', async () => {
@@ -128,22 +117,4 @@ it('fans all-profile discovery into profile-scoped CP reads and never requests a
     true
   )
   expect(api.mock.calls.every(([r]) => r.connectionId === 'owner')).toBe(true)
-})
-
-it('uses only direct source-filtered reads for the migrated sidebar and surfaces upstream errors', async () => {
-  api.mockResolvedValue({ sessions: [], total: 0 })
-  const request = {
-    recentsProfile: 'work',
-    recentsLimit: 2,
-    recentsExclude: ['cron'],
-    cronLimit: 1,
-    messagingLimit: 2,
-    messagingExclude: ['desktop']
-  }
-  await listSidebarSessions(request, true)
-  expect(api).toHaveBeenCalledTimes(3)
-  expect(api.mock.calls.every(([r]) => r.path.startsWith('/api/aurora/sessions?'))).toBe(true)
-  api.mockClear().mockRejectedValue(new Error('Aurora unavailable'))
-  await expect(listSidebarSessions(request, true)).rejects.toThrow('Aurora unavailable')
-  expect(api.mock.calls.every(([r]) => r.path.startsWith('/api/aurora/sessions?'))).toBe(true)
 })

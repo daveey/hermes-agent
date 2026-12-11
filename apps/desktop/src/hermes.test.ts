@@ -36,6 +36,9 @@ import {
 import { $transcriptTailBySessionId, transcriptTailState } from './store/transcript-tail'
 
 const emptySessionsResponse = {
+  profiles: [{ name: 'default' }],
+  view: 'display',
+  messages: [],
   limit: 0,
   offset: 0,
   sessions: [],
@@ -149,7 +152,7 @@ describe('Hermes REST helpers', () => {
       expect.objectContaining({
         connectionId: 'cubi',
         profile: 'default',
-        path: expect.stringContaining('/api/profiles/sessions?')
+        path: expect.stringContaining('/api/aurora/sessions?')
       })
     )
   })
@@ -306,9 +309,9 @@ describe('Hermes REST helpers', () => {
 
     const paths = api.mock.calls.map(call => (call[0] as { path: string }).path)
     expect(paths.filter(p => p.startsWith('/api/profiles/sessions/sidebar'))).toHaveLength(1)
-    expect(paths.filter(p => p.startsWith('/api/profiles/sessions?'))).toHaveLength(3)
+    expect(paths.filter(p => p.startsWith('/api/aurora/sessions?'))).toHaveLength(3)
     expect(
-      paths.filter(path => path.startsWith('/api/profiles/sessions?') && path.includes('profile=work'))
+      paths.filter(path => path.startsWith('/api/aurora/sessions?') && path.includes('profile=work'))
     ).toHaveLength(3)
     expect(paths.some(path => path.includes('profile=all'))).toBe(false)
     expect(paths).toContainEqual(expect.stringContaining('source=cron'))
@@ -376,7 +379,7 @@ describe('Hermes REST helpers', () => {
     // First refresh probes once and learns; the second goes straight to the
     // per-slice route (3 calls each refresh, no repeated dead probe).
     expect(batchedProbes).toHaveLength(1)
-    expect(api.mock.calls.length).toBe(1 + 3 + 3)
+    expect(api.mock.calls.length).toBe(1 + 4 + 4)
   })
 
   it('re-probes the batched route after a gateway switch resets the capability flag', async () => {
@@ -527,18 +530,18 @@ describe('Hermes REST helpers', () => {
   // Explicit profile/connection writes (deleting a profile) carry the foreground
   // dial tag; session reads stay on the ambient default (#111651).
   it('tags cross-profile message reads for Electron routing and backend lookup', async () => {
-    api.mockResolvedValue({ messages: [], session_id: 'session-1' })
+    api.mockResolvedValue({ view: 'display', messages: [], session_id: 'session-1' })
 
     await getSessionMessages('session-1', 'xiaoxuxu')
 
     expect(api).toHaveBeenCalledWith({
-      path: '/api/sessions/session-1/messages?profile=xiaoxuxu',
+      path: '/api/aurora/sessions/session-1/messages?profile=xiaoxuxu&profile_name=xiaoxuxu',
       profile: 'xiaoxuxu'
     })
   })
 
   it('pins session metadata and transcripts to an explicit connection scope', async () => {
-    api.mockResolvedValue({ messages: [], session_id: 'session-1' })
+    api.mockResolvedValue({ view: 'display', messages: [], session_id: 'session-1' })
     const scope = { connectionId: 'source-a', profile: 'backend-default' }
 
     await getSession('session-1', scope)
@@ -551,7 +554,7 @@ describe('Hermes REST helpers', () => {
     })
     expect(api).toHaveBeenNthCalledWith(2, {
       connectionId: 'source-a',
-      path: '/api/sessions/session-1/messages?profile=backend-default',
+      path: '/api/aurora/sessions/session-1/messages?profile=backend-default&profile_name=backend-default',
       profile: 'backend-default'
     })
   })
@@ -576,6 +579,7 @@ describe('Hermes REST helpers', () => {
 
   it('hydrates the latest transcript with a small tail page (latest, compacted rows included)', async () => {
     api.mockResolvedValue({
+      view: 'display',
       messages: [],
       pagination: { limit: 120, offset: 0, order: 'latest', returned: 0 },
       session_id: 'session-1'
@@ -584,7 +588,7 @@ describe('Hermes REST helpers', () => {
     await getLatestSessionMessages('session-1', 'xiaoxuxu')
 
     expect(api).toHaveBeenCalledWith({
-      path: `/api/sessions/session-1/messages?profile=xiaoxuxu&limit=${LATEST_SESSION_MESSAGES_LIMIT}&order=latest&include_compacted=true`,
+      path: `/api/aurora/sessions/session-1/messages?profile=xiaoxuxu&limit=${LATEST_SESSION_MESSAGES_LIMIT}&order=latest&profile_name=xiaoxuxu`,
       profile: 'xiaoxuxu'
     })
   })
@@ -592,6 +596,7 @@ describe('Hermes REST helpers', () => {
   it('records tail truncation state under the requested and resolved session ids', async () => {
     $transcriptTailBySessionId.set({})
     api.mockResolvedValue({
+      view: 'display',
       messages: Array.from({ length: 120 }, (_, index) => ({ content: `m${index}`, id: index, role: 'user' })),
       pagination: { limit: 120, offset: 0, order: 'latest', returned: 120 },
       session_id: 'resolved-1'
@@ -604,12 +609,12 @@ describe('Hermes REST helpers', () => {
   })
 
   it('requests older pages backwards from the newest message', async () => {
-    api.mockResolvedValue({ messages: [], session_id: 'session-1' })
+    api.mockResolvedValue({ view: 'display', messages: [], session_id: 'session-1' })
 
     await getOlderSessionMessages('session-1', 'xiaoxuxu', 240)
 
     expect(api).toHaveBeenCalledWith({
-      path: `/api/sessions/session-1/messages?profile=xiaoxuxu&limit=${LATEST_SESSION_MESSAGES_LIMIT}&offset=240&order=latest&include_compacted=true`,
+      path: `/api/aurora/sessions/session-1/messages?profile=xiaoxuxu&limit=${LATEST_SESSION_MESSAGES_LIMIT}&offset=240&order=latest&profile_name=xiaoxuxu`,
       profile: 'xiaoxuxu'
     })
   })
@@ -617,31 +622,34 @@ describe('Hermes REST helpers', () => {
   it('loads complete transcripts through bounded oldest-first pages', async () => {
     api
       .mockResolvedValueOnce({
-        messages: [{ id: 1 }, { id: 2 }],
+        view: 'display',
+        messages: Array.from({ length: 500 }, (_, id) => ({ id })),
         session_id: 'session-1',
         pagination: { limit: 2, offset: 0, order: 'oldest', returned: 2 }
       })
       .mockResolvedValueOnce({
-        messages: [{ id: 3 }],
+        view: 'display',
+        messages: [{ id: 500 }],
         session_id: 'session-1',
         pagination: { limit: 2, offset: 2, order: 'oldest', returned: 1 }
       })
 
     const result = await getAllSessionMessages('session-1', 'xiaoxuxu')
 
-    expect(result.messages).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }])
+    expect(result.messages.map(row => row.id)).toEqual(Array.from({ length: 501 }, (_, id) => id))
     expect(api).toHaveBeenNthCalledWith(1, {
-      path: '/api/sessions/session-1/messages?profile=xiaoxuxu&limit=500&offset=0&order=oldest&include_compacted=true',
+      path: '/api/aurora/sessions/session-1/messages?profile=xiaoxuxu&limit=500&offset=0&order=oldest&profile_name=xiaoxuxu',
       profile: 'xiaoxuxu'
     })
     expect(api).toHaveBeenNthCalledWith(2, {
-      path: '/api/sessions/session-1/messages?profile=xiaoxuxu&limit=500&offset=2&order=oldest&include_compacted=true',
+      path: '/api/aurora/sessions/session-1/messages?profile=xiaoxuxu&limit=500&offset=500&order=oldest&profile_name=xiaoxuxu',
       profile: 'xiaoxuxu'
     })
   })
 
   it('stops complete transcript loads before Desktop memory becomes unbounded', async () => {
     api.mockResolvedValueOnce({
+      view: 'display',
       messages: [{ id: 1, content: 'large transcript page' }],
       session_id: 'session-1',
       pagination: { limit: 1, offset: 0, order: 'oldest', returned: 1 }

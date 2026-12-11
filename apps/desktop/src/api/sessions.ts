@@ -17,6 +17,7 @@ import {
   type SessionMutationSnapshot
 } from '../../../shared/src/session-http-mutations'
 
+import { auroraSessionRead } from './aurora-session-reads'
 import {
   ambientOwnerConnectionId,
   capabilityScoped,
@@ -28,8 +29,6 @@ import {
   profileScoped,
   sessionReadOwnerPin
 } from './client'
-
-import { auroraSessionRead } from './aurora-session-reads'
 
 const SESSION_LIST_REQUEST_TIMEOUT_MS = 60_000
 
@@ -342,7 +341,7 @@ export async function listSidebarSessions(
   req: SidebarSessionsRequest,
   directAurora = false
 ): Promise<SidebarSessionsResponse> {
-  if (directAurora) return listSidebarSessionsLegacy(req)
+  if (directAurora) {return listSidebarSessionsLegacy(req)}
 
   const capabilityKey = getApiRequestConnection() ?? ''
 
@@ -542,7 +541,7 @@ export function getSession(id: string, profile?: ProfileScope): Promise<SessionI
   const scope = { ...sessionScoped(profile), ...sessionReadOwnerPin(id, profile) }
   const suffix = scope.profile ? `?profile=${encodeURIComponent(scope.profile)}` : ''
 
-  return auroraSessionRead<SessionInfo>({
+  return hermesApi<SessionInfo>({
     ...scope,
     path: `/api/sessions/${encodeURIComponent(id)}${suffix}`
   })
