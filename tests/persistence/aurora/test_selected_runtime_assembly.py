@@ -33,7 +33,7 @@ def test_explicit_physical_handle_preserves_default_rollback(install, monkeypatc
     try:
         default = backend.open(scope)
         selected = backend.open_physical(scope)
-        assert (default._owner is not None) == primary
+        assert default._owner is None
         assert default.sessions._ctx.coordination_owner is None
         assert selected._owner is not None
         assert selected.scope == default.scope and selected.read_only is readonly
@@ -45,7 +45,7 @@ def test_explicit_physical_handle_preserves_default_rollback(install, monkeypatc
         for name in ('sessions', 'runtime', 'admissions', 'messages'):
             assert getattr(selected, name)._ctx.coordination_owner == selected._owner
         assert selected.bindings._ctx.coordination_owner == selected._owner
-        assert (backend.open(scope)._owner is not None) == primary
+        assert backend.open(scope)._owner is None
         assert not list(install.rglob('*.db'))
     finally:
         backend.close()

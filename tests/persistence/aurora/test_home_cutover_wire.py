@@ -52,7 +52,7 @@ def test_policy_wire(tmp_path, monkeypatch, mode, primary):
     try:
         scope = ProfileScope(home, "name with spaces")
         store = backend.open(scope)
-        assert (store._owner is not None) == (primary is None or mode == "on")
+        assert (store._owner is not None) == (mode == "on")
         assert backend.coordination_owner(scope) == store._owner
         assert store.runtime._ctx.coordination_owner == store._owner
         assert store.admissions._ctx.coordination_owner == store._owner

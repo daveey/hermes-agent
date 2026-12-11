@@ -82,14 +82,14 @@ def opened(tmp_path, monkeypatch, physical_owner_enabled):
 
 @pytest.mark.parametrize('profile', ['default', 'coder'])
 @pytest.mark.parametrize('failure', [None, 'stale_epoch', 'owner_mismatch'])
-def test_rollback_readers_create_with_physical_authority(tmp_path, monkeypatch, profile, failure):
+def test_physical_readers_create_with_physical_authority(tmp_path, monkeypatch, profile, failure):
     root = tmp_path / 'home'
     home = root if profile == 'default' else root / 'profiles' / profile
     home.mkdir(parents=True)
     (root / 'install_id').write_text('a' * 32 + '\n')
     monkeypatch.setenv('HERMES_HOME', str(root))
     monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
-    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '1')
     wire = Wire()
     if failure == 'stale_epoch':
         wire.epoch = None
@@ -105,9 +105,9 @@ def test_rollback_readers_create_with_physical_authority(tmp_path, monkeypatch, 
                 store.sessions.create(spec)
         else:
             assert store.sessions.create(spec) == sid
-        assert store.sessions._ctx.coordination_owner is None
-        assert store.messages._ctx.coordination_owner is None
-        assert not store._physical_readers
+        assert store.sessions._ctx.coordination_owner == store._owner
+        assert store.messages._ctx.coordination_owner == store._owner
+        assert store._physical_readers
         assert [method for method, _, _, _ in wire.calls] == (
             ['POST'] if failure == 'stale_epoch' else ['POST', 'PUT'])
         if failure != 'stale_epoch':
@@ -115,6 +115,44 @@ def test_rollback_readers_create_with_physical_authority(tmp_path, monkeypatch, 
             assert body['physical_owner'] == {
                 'install_id': 'a' * 32, 'profile_home': str(home), 'epoch': 3}
             assert body['profile_name'] == profile
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize('profile', ['default', 'coder'])
+@pytest.mark.parametrize('refused', [False, True])
+def test_off_creation_uses_only_typed_session_routes(tmp_path, monkeypatch, profile, refused):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    monkeypatch.setenv('HERMES_AURORA_PHYSICAL_OWNER', '0')
+    (tmp_path / 'install_id').write_text('a' * 32 + '\n')
+    home = tmp_path if profile == 'default' else tmp_path / 'profiles' / profile
+    wire = Wire()
+    original = wire.request
+
+    def request(method, path, **kwargs):
+        if method == 'GET' and path == '/v1/sessions/canonical-session':
+            wire.calls.append((method, path, None, kwargs.get('query')))
+            if refused:
+                raise AuthorityRefusal('owner_mismatch')
+            return None
+        return original(method, path, **kwargs)
+
+    wire.request = request
+    backend = AuroraBackend(transport=wire)
+    try:
+        store = backend.open(ProfileScope(home, profile))
+        spec = NewSession(session_id=SessionId('canonical-session'), source='desktop', profile_name=profile)
+        if refused:
+            with pytest.raises(AuthorityRefusal, match='owner_mismatch'):
+                store.sessions.create(spec)
+        else:
+            assert store.sessions.create(spec) == spec.session_id
+            assert wire.calls[-1][2]['profile_name'] == profile
+            assert 'physical_owner' not in wire.calls[-1][2]
+        assert [method for method, _, _, _ in wire.calls] == (['GET'] if refused else ['GET', 'PUT'])
+        assert all(path == '/v1/sessions/canonical-session' for _, path, _, _ in wire.calls)
+        assert store.sessions._ctx.coordination_owner is None
     finally:
         backend.close()
 

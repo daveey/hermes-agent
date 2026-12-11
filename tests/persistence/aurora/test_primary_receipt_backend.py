@@ -74,10 +74,16 @@ def test_primary_receipt_uses_aurora_without_local_fallback(
     try:
         store = backend.open(scope)
         assert backend.coordination_owner(scope) == store._owner
-        assert store._owner is not None
+        assert (store._owner is not None) == physical_readers
         assert store.runtime._ctx.coordination_owner == store._owner
         assert store.admissions._ctx.coordination_owner == store._owner
-        assert store.coordination._ctx.coordination_owner == store._owner
+        control_owner = store.coordination._ctx.coordination_owner
+        assert control_owner is not None
+        assert control_owner.install_id == 'a' * 32
+        assert control_owner.profile_home == str(home.resolve())
+        if not physical_readers:
+            assert store.runtime._ctx.runtime_scope == control_owner
+            assert store.admissions._ctx.runtime_scope == control_owner
         assert (store.sessions._ctx.coordination_owner is not None) == physical_readers
         assert (store.messages._ctx.coordination_owner is not None) == physical_readers
         if present:

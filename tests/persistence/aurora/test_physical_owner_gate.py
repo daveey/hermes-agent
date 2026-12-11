@@ -80,8 +80,10 @@ def test_rollback_primary_webhook_recovery_uses_labelled_session_reader(
     backend = AuroraBackend(transport=transport)
     try:
         store = backend.open(ProfileScope(home, profile))
-        assert store.admissions._ctx.coordination_owner == store._owner
-        assert store._owner is not None
+        assert store.admissions._ctx.coordination_owner is None
+        assert store._owner is None
+        assert store.admissions._ctx.runtime_scope.install_id == 'a' * 32
+        assert store.admissions._ctx.runtime_scope.profile_home == str(home)
         assert store.admissions.unfinalized_webhook_admissions() == []
         assert len(transport.calls) == 1
         method, path, query = transport.calls[0]
@@ -174,13 +176,18 @@ def test_cp_policy_controls_ordinary_assembly(tmp_path, monkeypatch, mode, prima
     try:
         owner = backend.coordination_owner(scope)
         store = backend.open(scope)
-        assert (owner is not None) == (primary or mode == "on")
+        assert (owner is not None) == (mode == "on")
         assert store._owner == owner
         assert store._physical_readers == (mode == "on")
         assert store.sessions._ctx.coordination_owner == (owner if mode == "on" else None)
+        assert store.runtime._ctx.coordination_owner == owner
         if primary:
-            assert store.runtime._ctx.coordination_owner == owner
-            assert store.bindings._ctx.coordination_owner == owner
+            control_owner = store.bindings._ctx.coordination_owner
+            assert control_owner is not None
+            assert control_owner.install_id == 'a' * 32
+            assert control_owner.profile_home == str(tmp_path)
+            if mode != "on":
+                assert store.runtime._ctx.runtime_scope == control_owner
         if mode != "on":
             with pytest.raises(CapabilityUnsupported):
                 store.state_meta.get("key")
@@ -213,12 +220,9 @@ def test_ephemeral_home_runtime_authority_without_reader_cutover(tmp_path, monke
             assert query == {'profile_home': str(home)}
             return {'configured': False, 'physical_owner': False, 'revision': 0}
         assert method == 'POST'
-        assert body['install_id'] == 'a' * 32
-        assert body['profile_home'] == str(home)
-        if path == '/v1/coordination/runtime/latest':
-            return {'epoch': None, 'revision': 0}
-        assert path == '/v1/coordination/runtime/epochs'
-        assert body['expected_revision'] == 0
+        assert body == {'profile_name': profile, 'instance_id': 'ephemeral-gateway',
+                        'install_id': 'a' * 32, 'profile_home': str(home)}
+        assert path == '/v1/runtime/epochs'
         return {'epoch': 1, 'revision': 1, 'instance_id': body['instance_id']}
 
     transport = _StubTransport()
@@ -227,19 +231,22 @@ def test_ephemeral_home_runtime_authority_without_reader_cutover(tmp_path, monke
     try:
         scope = ProfileScope(home, profile)
         store = backend.open(scope)
-        owner = store.runtime._ctx.coordination_owner
+        assert store.runtime._ctx.coordination_owner is None
+        owner = store.runtime._ctx.runtime_scope
         assert owner is not None
-        assert backend.coordination_owner(scope) == owner
-        assert store.admissions._ctx.coordination_owner == owner
-        assert store.bindings._ctx.coordination_owner == owner
-        assert store.coordination._ctx.coordination_owner == owner
+        assert owner.install_id == 'a' * 32 and owner.profile_home == str(home)
+        assert backend.coordination_owner(scope) is None
+        assert store.admissions._ctx.coordination_owner is None
+        assert store.admissions._ctx.runtime_scope == owner
+        with pytest.raises(CapabilityUnsupported):
+            store.bindings.receipt('logical')
         assert not store._physical_readers
         assert store.sessions._ctx.coordination_owner is None
         assert store.messages._ctx.coordination_owner is None
         assert store.runtime.begin_epoch(instance_id='ephemeral-gateway') == 1
         assert [path for _, path, _, _ in calls] == [
             '/v1/hosts/Worker-A/home-cutover-policy',
-            '/v1/coordination/runtime/latest', '/v1/coordination/runtime/epochs',
+            '/v1/runtime/epochs',
         ]
         assert not (root / 'state.db').exists()
     finally:
@@ -399,10 +406,10 @@ def test_rollback_primary_binds_hosted_rooms_repositories(tmp_path, monkeypatch)
         backend.close()
 
 
-def test_rollback_primary_lifecycle_sends_physical_owner(tmp_path, monkeypatch):
+def test_physical_primary_lifecycle_sends_physical_owner(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
-    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "1")
     (tmp_path / "install_id").write_text("a" * 32 + "\n")
     scope = ProfileScope(tmp_path, "default")
     calls = []
@@ -431,10 +438,10 @@ def test_rollback_primary_lifecycle_sends_physical_owner(tmp_path, monkeypatch):
         backend.close()
 
 
-def test_rollback_primary_cwd_and_git_use_session_observations(tmp_path, monkeypatch):
+def test_physical_primary_cwd_and_git_use_session_observations(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
-    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "0")
+    monkeypatch.setenv("HERMES_AURORA_PHYSICAL_OWNER", "1")
     (tmp_path / "install_id").write_text("a" * 32 + "\n")
     scope = ProfileScope(tmp_path, "default")
     obs_calls = []
@@ -472,7 +479,7 @@ def test_rollback_primary_cwd_and_git_use_session_observations(tmp_path, monkeyp
         backend.close()
 
 
-def test_rollback_primary_session_listing_and_cwds_filter_by_physical_owner(
+def test_typed_primary_session_listing_and_cwds_never_use_physical_routes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -501,10 +508,10 @@ def test_rollback_primary_session_listing_and_cwds_filter_by_physical_owner(
         assert store.sessions.distinct_session_cwds() == ()
         sessions_call = next(q for m, p, q in transport.calls if m == "GET" and p == "/v1/sessions")
         cwds_call = next(q for m, p, q in transport.calls if m == "GET" and p == "/v1/sessions/cwds")
-        expected_home = str(tmp_path.resolve())
-        assert sessions_call["install_id"] == install_id
-        assert sessions_call["profile_home"] == expected_home
-        assert cwds_call["install_id"] == install_id
-        assert cwds_call["profile_home"] == expected_home
+        assert sessions_call["profile_name"] == "default"
+        assert cwds_call["profile_name"] == "default"
+        assert len(transport.calls) == 2
+        assert store.sessions._ctx.coordination_owner is None
+        assert store.runtime._ctx.runtime_scope.install_id == install_id
     finally:
         backend.close()
