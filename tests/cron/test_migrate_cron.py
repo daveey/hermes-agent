@@ -95,7 +95,8 @@ def test_catch_up_does_not_resurrect_pruned_deliveries(tmp_path, monkeypatch, st
             conn.execute("INSERT INTO deliveries (execution_id,job_json,content,status,created_at,finished_at) "
                          "VALUES ('old','{}','',?,'2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')", (status,))
             monkeypatch.setattr(delivery_queue, "MAX_TERMINAL_DELIVERIES", 0)
-            delivery_queue._prune_terminal_unlocked(conn)
+            for sql, params in delivery_queue._terminal_prune_statements():
+                conn.execute(sql, params)
             assert conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == 0
             assert conn.execute("SELECT terminal_status FROM delivery_tombstones").fetchone()[0] == status
     with sqlite3.connect(source) as conn:
@@ -163,7 +164,8 @@ def test_catch_up_reconciles_previously_imported_pending(
     with sqlite3.connect(source) as conn:
         conn.execute("UPDATE deliveries SET status=?, finished_at='2026-01-02T00:00:00Z'", (status,))
         monkeypatch.setattr(delivery_queue, "MAX_TERMINAL_DELIVERIES", int(tombstone_home == "unpruned"))
-        delivery_queue._prune_terminal_unlocked(conn)
+        for sql, params in delivery_queue._terminal_prune_statements():
+            conn.execute(sql, params)
         assert conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == int(tombstone_home == "unpruned")
         conn.execute("INSERT INTO deliveries (execution_id,job_json,content,status,created_at) "
                      "VALUES ('healthy','{}','new work','pending','2026-01-02T00:00:00Z')")
