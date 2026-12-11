@@ -111,3 +111,42 @@ def test_oversized_config_refuses_before_http():
     with pytest.raises(StoreUnavailable):
         SessionConfigs(cp, Owner('a' * 32, '/fixture')).put({'config_json': 'x' * 65536})
     assert cp.calls == []
+
+
+def test_receipt_with_large_prompt_in_request_stays_under_cp_receipt_cap_and_round_trips():
+    # A worker's whole prompt (and non-ASCII text, which JSON-escapes larger) can ride the frozen
+    # request/skills fields; the CP refuses a receipt above 64 KiB with 422 invalid_params.
+    cp = CP()
+    adapter = RelationalReceipts(cp, Owner('a' * 32, '/fixture'))
+    request = json.dumps({'source': 'oneshot', 'extra_prompt': ('é\n"' * 30000) + 'x' * 70000}, sort_keys=True)
+    assert len(request) > 2 * 65536
+    policy = {'config_json': '{"a": 1}', 'request_json': request, 'skills_prompt': 'p' * 200000,
+              'cwd': '/w', 'safe_mode': False, 'toolsets': ['a']}
+    raw = json.dumps({'policy': policy, 'lineage': ['session']}, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    assert adapter.publish('session', raw)
+    stored = cp.receipts['session']
+    assert len(stored.encode('utf-8')) < 65536
+    assert all(len(canonical(entry['config']).encode('utf-8')) <= 65536 for entry in cp.configs.values())
+    assert json.loads(stored)['policy']['cwd'] == '/w'
+    assert adapter.read('session') == raw
+    # CAS against the decoded receipt still addresses the stored representation.
+    changed = json.dumps({'policy': policy, 'lineage': ['session', 'child']}, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    assert not adapter.publish('session', changed, expected_receipt=raw)
+    assert adapter.read('session') == changed
+
+
+def test_small_request_json_stays_inline():
+    cp = CP()
+    adapter = RelationalReceipts(cp, Owner('a' * 32, '/fixture'))
+    raw = json.dumps({'policy': {'request_json': '{"source":"cli"}'}}, sort_keys=True, separators=(',', ':'))
+    adapter.publish('session', raw)
+    assert cp.receipts['session'] == raw and cp.configs == {}
+
+
+def test_missing_prompt_part_fails_closed():
+    cp = CP()
+    adapter = RelationalReceipts(cp, Owner('a' * 32, '/fixture'))
+    adapter.publish('session', json.dumps({'policy': {'request_json': 'r' * 100000}}))
+    cp.configs.pop(json.loads(cp.receipts['session'])['policy']['request_json']['parts'][1])
+    with pytest.raises(StoreUnavailable):
+        adapter.read('session')
