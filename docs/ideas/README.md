@@ -20,3 +20,4 @@ created: 2026-12-08
 | --- | --- | --- | --- | --- |
 | [Guarded Tool-Call Chains (`run_guarded_chain`) & Trace Replay Tags](guarded-tool-chains-and-compiled-skills.md) | `passed` | high | — | `chengwu2020/HarnessMM`, `kevinb6e/pi-harnessmm` |
 | [Hermes Client & `always-on-backend` Performance Audit & Ideas (2026-12-09)](2026-12-09-hermes-client-backend-perf.md) | `passed` | high | — | `2026-12-09 client/backend performance investigation` |
+| [ContextGuru `observe`/`conservative` proxy evaluation, `pre_expiry` cache-aware compaction, and Cortex placeholder-credential injection](context-guru-cortex-observe-and-cache-compaction.md) | `idea` | high | — | [`rossoctl/context-guru`](https://github.com/rossoctl/context-guru) & [`rossoctl/cortex`](https://github.com/rossoctl/cortex) |
