@@ -130,31 +130,29 @@ def upsert_incident(
     failure_type = failure_type or _classify_failure_type(error)
     output_file = str(output_file) if output_file is not None else None
 
+    from cron.storage import run_batch
+
     with _transaction() as conn:
-        row = conn.execute(
-            "SELECT id, state FROM cron_incidents WHERE id=?", (incident_id,)
-        ).fetchone()
-        if row is not None:
-            reopen = row["state"] == "resolved"
-            conn.execute(
-                """UPDATE cron_incidents
-                   SET last_seen_at=?, error=?, failure_type=?, output_file=?,
-                       state=CASE WHEN state='resolved' THEN 'detected' ELSE state END,
-                       alerted_at=CASE WHEN state='resolved' THEN NULL ELSE alerted_at END,
-                       closed_at=CASE WHEN state='resolved' THEN NULL ELSE closed_at END
-                   WHERE id=?""",
-                (now, stored_error, failure_type, output_file, incident_id),
-            )
-            return incident_id, reopen
-        conn.execute(
-            """INSERT INTO cron_incidents
-               (id, job_id, error_sig, state, failure_type,
-                first_seen_at, last_seen_at, error, output_file)
-               VALUES (?, ?, ?, 'detected', ?, ?, ?, ?, ?)""",
-            (incident_id, job_id, sig, failure_type, now, now,
-             stored_error, output_file),
-        )
-        return incident_id, True
+        # Read the previous lifecycle and write in one scope-locked request.
+        previous, _ = run_batch(conn, [
+            ("SELECT id, state FROM cron_incidents WHERE id=?", (incident_id,)),
+            ("""INSERT INTO cron_incidents
+                (id, job_id, error_sig, state, failure_type,
+                 first_seen_at, last_seen_at, error, output_file)
+                VALUES (?, ?, ?, 'detected', ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  last_seen_at=excluded.last_seen_at, error=excluded.error,
+                  failure_type=excluded.failure_type, output_file=excluded.output_file,
+                  state=CASE WHEN cron_incidents.state='resolved'
+                             THEN 'detected' ELSE cron_incidents.state END,
+                  alerted_at=CASE WHEN cron_incidents.state='resolved'
+                                  THEN NULL ELSE cron_incidents.alerted_at END,
+                  closed_at=CASE WHEN cron_incidents.state='resolved'
+                                 THEN NULL ELSE cron_incidents.closed_at END""",
+             (incident_id, job_id, sig, failure_type, now, now, stored_error, output_file)),
+        ])
+        row = previous.fetchone()
+        return incident_id, row is None or row["state"] == "resolved"
 
 
 def set_incident_state(incident_id: str, state: str) -> bool:
@@ -166,32 +164,17 @@ def set_incident_state(incident_id: str, state: str) -> bool:
         return False
     now = _hermes_now().isoformat()
     with _transaction() as conn:
-        row = conn.execute(
-            "SELECT state FROM cron_incidents WHERE id=?", (incident_id,)
+        row = _run_one(
+            conn,
+            """UPDATE cron_incidents SET state=?,
+                 alerted_at=CASE WHEN ?='alerted' THEN ? ELSE alerted_at END,
+                 closed_at=CASE WHEN ?='closed' THEN ? ELSE closed_at END,
+                 acked_at=CASE WHEN ?='closed' THEN ? ELSE acked_at END
+               WHERE id=? AND state!='closed' AND (state!=? OR ?='alerted')
+               RETURNING id""",
+            (state, state, now, state, now, state, now, incident_id, state, state),
         ).fetchone()
-        if row is None or row["state"] == "closed":
-            return False
-        if state == "alerted":
-            conn.execute(
-                "UPDATE cron_incidents SET state='alerted', alerted_at=? WHERE id=?",
-                (now, incident_id),
-            )
-            return True
-        if row["state"] == state:
-            return False
-        if state == "closed":
-            conn.execute(
-                """UPDATE cron_incidents
-                   SET state='closed', closed_at=?, acked_at=?
-                   WHERE id=? AND state != 'closed'""",
-                (now, now, incident_id),
-            )
-        else:
-            conn.execute(
-                "UPDATE cron_incidents SET state=? WHERE id=?",
-                (state, incident_id),
-            )
-        return True
+        return row is not None
 
 
 def ack_incident(incident_id: str) -> bool:
