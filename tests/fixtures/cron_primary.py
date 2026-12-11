@@ -40,7 +40,10 @@ def remote_queue(tmp_path, monkeypatch):
             cron_sqlite_oracle.executions_schema(db)
             databases[scope] = db
         db = databases[scope]
-        if path == "/observe":
+        if path in ("/observe", "/v1/stores/cron/pending-delivery-keys"):
+            if path != "/observe":
+                rows = db.execute("SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id").fetchall()
+                return {"execution_ids": [row[0] for row in rows]}
             path = "/exec"
             payload = {"read_only": True, "statements": [{"sql":
                 "SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id"}]}
@@ -87,6 +90,14 @@ def remote_queue(tmp_path, monkeypatch):
         return {"columns": [c[0] for c in cursor.description or []],
                 "rows": cursor.fetchall(), "rowcount": cursor.rowcount}
 
+    original_send = Connection._send_post
+
+    def send(client, full_url, payload, **kwargs):
+        if full_url.endswith('/v1/stores/cron/pending-delivery-keys'):
+            return client._post('/v1/stores/cron/pending-delivery-keys', {})
+        return original_send(client, full_url, payload, **kwargs)
+
+    monkeypatch.setattr(Connection, "_send_post", send)
     monkeypatch.setattr(Connection, "_post", post)
     yield home, requests
     for db in databases.values():

@@ -22,7 +22,7 @@ def test_cron_observe_fallback_only_for_old_cp(monkeypatch, status):
     class Opener:
         def open(self, request, timeout):
             calls.append(request)
-            if request.full_url.endswith('/observe'):
+            if request.full_url.endswith(('/pending-delivery-keys', '/observe')):
                 raise urllib.error.HTTPError(request.full_url, status, 'fixture', {}, io.BytesIO(b'{}'))
             return io.BytesIO(json.dumps({'results': [{'columns': ['execution_id'], 'rows': [['p']], 'rowcount': 1}]}).encode())
 
@@ -30,13 +30,31 @@ def test_cron_observe_fallback_only_for_old_cp(monkeypatch, status):
     connection = Connection(PrimaryConfig('http://127.0.0.1:1', 'fixture', 'scope-a'))
     if status == 404:
         assert connection.pending_delivery_keys() == ('p',)
-        assert len(calls) == 2
-        assert json.loads(calls[1].data)['read_only'] is True
+        assert len(calls) == 3
+        assert json.loads(calls[2].data)['read_only'] is True
     else:
         with pytest.raises(StoreUnavailable):
             connection.pending_delivery_keys()
         assert len(calls) == 1
     assert calls[0].headers['X-hermes-store-scope'] == 'scope-a'
+    assert not connection.in_transaction
+
+
+def test_cron_typed_missing_uses_existing_observation(monkeypatch):
+    calls = []
+
+    class Opener:
+        def open(self, request, timeout):
+            calls.append(request)
+            if request.get_method() == 'GET':
+                raise urllib.error.HTTPError(request.full_url, 404, 'fixture', {}, io.BytesIO(b'{}'))
+            return io.BytesIO(json.dumps({'results': [{'columns': ['execution_id'], 'rows': [['p']], 'rowcount': 1}]}).encode())
+
+    monkeypatch.setattr('urllib.request.build_opener', lambda *args: Opener())
+    connection = Connection(PrimaryConfig('http://127.0.0.1:1', 'fixture', 'scope-a'))
+    assert connection.pending_delivery_keys() == ('p',)
+    assert [call.get_method() for call in calls] == ['GET', 'POST']
+    assert calls[-1].full_url.endswith('/observe')
     assert not connection.in_transaction
 
 

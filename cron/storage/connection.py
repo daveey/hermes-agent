@@ -139,6 +139,23 @@ class Connection:
         The server owns the whole transaction so a timed-out observation leaks no tx handle.
         """
         self._check_open()
+        headers = {"X-Hermes-Store-Scope": self.config.scope}
+        if self.config.token:
+            headers["Authorization"] = f"Bearer {self.config.token}"
+        try:
+            result = self._send_post(
+                self.config.url + "/v1/stores/cron/pending-delivery-keys", None,
+                headers=headers, timeout=0.5, method="GET",
+            )
+        except _BridgeRouteNotFound:
+            return self._legacy_pending_delivery_keys()
+        keys = result.get("execution_ids")
+        if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
+            raise StoreUnavailable("invalid cron queue observation")
+        return tuple(keys)
+
+    def _legacy_pending_delivery_keys(self) -> tuple[str, ...]:
+        """Compatibility during CP expansion; only a missing route permits fallback."""
         try:
             result = self._post("/observe", {}, timeout=0.5)
         except _BridgeRouteNotFound:

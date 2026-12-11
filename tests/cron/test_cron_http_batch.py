@@ -57,9 +57,11 @@ class _MockCronBridge:
 
     def post(self, path: str, payload: dict, *, timeout: float = 30):
         self.calls.append((path, payload))
-        if path == "/observe":
+        if path in ("/observe", "/v1/stores/cron/pending-delivery-keys"):
             rows = self.db.execute(
                 "SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id").fetchall()
+            if path != "/observe":
+                return {"execution_ids": [row[0] for row in rows]}
             return {"results": [{"columns": ["execution_id"], "rows": [list(row) for row in rows], "rowcount": -1}]}
         if path == "/exec":
             read_only = bool(payload.get("read_only", False))
@@ -128,6 +130,12 @@ def cron_bridge(tmp_path, monkeypatch):
     _activate(home)
     bridge = _MockCronBridge()
     monkeypatch.setattr(Connection, "_post", lambda _conn, path, payload, *, timeout=30: bridge.post(path, payload, timeout=timeout))
+
+    def send(_conn, full_url, payload, **kwargs):
+        assert full_url.endswith('/cron/pending-delivery-keys')
+        return _conn._post('/v1/stores/cron/pending-delivery-keys', {})
+
+    monkeypatch.setattr(Connection, "_send_post", send)
     try:
         yield bridge
     finally:
@@ -265,7 +273,7 @@ def test_delivery_queue_idle_reads_use_single_read_only_exec(cron_bridge):
 
     cron_bridge.clear_calls()
     assert delivery_queue.claim_next() is None
-    assert _paths(cron_bridge) == ["/observe"]
+    assert _paths(cron_bridge) == ["/v1/stores/cron/pending-delivery-keys"]
 
 
 def test_delivery_claim_rechecks_positive_stale_hint_in_atomic_batch(cron_bridge, monkeypatch):

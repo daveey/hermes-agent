@@ -36,7 +36,7 @@ def test_remote_pending_rows_wake_once_and_settle_after_drain(remote_queue):
     before = len(requests)
     assert watch.changed() is False
     assert len(requests) == before + 1, "one read-only request per idle poll, no lock/tx churn"
-    assert requests[-1][1] == "/observe"
+    assert requests[-1][1] == "/v1/stores/cron/pending-delivery-keys"
     assert not (home / "cron").exists()
 
 
@@ -64,7 +64,7 @@ def test_primary_outage_does_not_kill_watch_or_open_local_queue(remote_queue, mo
     def unavailable(*args, **kwargs):
         raise StoreUnavailable("offline primary")
 
-    monkeypatch.setattr(Connection, "_post", unavailable)
+    monkeypatch.setattr(Connection, "_send_post", unavailable)
     assert watch.changed() is False
     assert not list(home.rglob("*.db"))
 
@@ -75,7 +75,7 @@ def test_one_unavailable_home_does_not_hide_another_queue(remote_queue, monkeypa
     other.mkdir(parents=True)
     _activate(other)
     watch = DeliveryQueueWatch(lambda: [home, other], lambda: None)
-    original = Connection._post
+    original = Connection._send_post
     from cron.storage.config import primary_config
     config = primary_config(home)
     assert config is not None
@@ -86,7 +86,7 @@ def test_one_unavailable_home_does_not_hide_another_queue(remote_queue, monkeypa
             raise StoreUnavailable("offline primary")
         return original(client, path, payload, **kwargs)
 
-    monkeypatch.setattr(Connection, "_post", sometimes_unavailable)
+    monkeypatch.setattr(Connection, "_send_post", sometimes_unavailable)
     token = set_hermes_home_override(str(other))
     try:
         delivery_queue.enqueue("healthy-1", {"id": "job"}, "hello")
@@ -131,8 +131,7 @@ def test_queue_observation_is_one_short_read_only_http_request(monkeypatch):
     class Opener:
         def open(self, request, timeout):
             observed.append((request, timeout))
-            return io.BytesIO(json.dumps({"results": [{"columns": ["execution_id"],
-                "rows": [["pending-1"]], "rowcount": 1}]}).encode())
+            return io.BytesIO(json.dumps({"execution_ids": ["pending-1"]}).encode())
 
     monkeypatch.setattr("urllib.request.build_opener", lambda *handlers: Opener())
     conn = Connection(PrimaryConfig("http://127.0.0.1:1", "offline", "test-scope"))
@@ -141,17 +140,18 @@ def test_queue_observation_is_one_short_read_only_http_request(monkeypatch):
     conn.close()
     assert len(observed) == 1
     request, timeout = observed[0]
-    assert request.full_url.endswith("/hermes_cron/observe")
-    assert json.loads(request.data) == {}
+    assert request.full_url.endswith("/cron/pending-delivery-keys")
+    assert request.get_method() == "GET"
+    assert request.data is None
     assert request.headers['X-hermes-store-scope'] == 'test-scope'
     assert timeout == 0.5
 
 
-@pytest.mark.parametrize("response", [{}, {"results": []}, {"results": [{}]}, {"results": None}])
+@pytest.mark.parametrize("response", [{}, {"execution_ids": None}, {"execution_ids": "bad"}, {"execution_ids": [None]}])
 def test_malformed_observation_is_a_storage_error(monkeypatch, response):
     from cron.storage.config import PrimaryConfig
 
-    monkeypatch.setattr(Connection, "_post", lambda *args, **kwargs: response)
+    monkeypatch.setattr(Connection, "_send_post", lambda *args, **kwargs: response)
     conn = Connection(PrimaryConfig("http://127.0.0.1:1", "offline", "test-scope"))
     with pytest.raises(StoreUnavailable, match="invalid cron queue observation"):
         conn.pending_delivery_keys()

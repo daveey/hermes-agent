@@ -74,7 +74,7 @@ def test_claim_is_one_atomic_write_batch(remote_queue):
     queue.enqueue('claim-a', {'id': 'a'}, 'hello')
     requests.clear()
     assert queue.claim_next()['execution_id'] == 'claim-a'
-    assert [path for _, path, _ in requests] == ['/observe', '/exec']
+    assert [path for _, path, _ in requests] == ['/v1/stores/cron/pending-delivery-keys', '/exec']
     write = requests[-1][2]
     assert write['read_only'] is False
     assert 'RETURNING *' in write['statements'][-1]['sql']
@@ -84,7 +84,7 @@ def test_claim_is_one_atomic_write_batch(remote_queue):
 def test_idle_claim_never_opens_a_writer(remote_queue):
     _, requests = remote_queue
     assert queue.claim_next() is None
-    assert [path for _, path, _ in requests] == ['/observe']
+    assert [path for _, path, _ in requests] == ['/v1/stores/cron/pending-delivery-keys']
 
 
 def test_claim_preserves_instant_order_across_dst(remote_queue, monkeypatch):
