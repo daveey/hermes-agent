@@ -13,7 +13,7 @@ from typing import Iterable, List, Optional, Mapping, Any
 
 from hermes_cli.project_store.aurora import Connection as AuroraConnection, open_primary
 from hermes_cli.project_store.transactions import write_txn
-from persistence.core.errors import StoreUnavailable
+from persistence.core.errors import PermanentStoreError, StoreUnavailable
 from hermes_constants import get_hermes_home
 
 
@@ -133,6 +133,9 @@ def project_from_rows(row, folders) -> Project:
     )
 
 
+_CREATE_SLUG_ATTEMPTS = 3
+
+
 def _unique_slug(conn: AuroraConnection, candidate: str) -> str:
     """Return ``candidate`` or ``candidate-2``, ``-3`` ... if taken."""
     n, slug = 1, candidate
@@ -185,15 +188,32 @@ def create_project(
             f"folder already belongs to project '{existing.slug}' ({existing.id}); "
             "switch to it instead of creating a duplicate"
         )
+    insert_sql = (
+        "INSERT INTO projects (id, slug, name, description, icon, color, board_slug,  primary_path, created_at, archived) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)"
+    )
+    folder_sql = "INSERT INTO project_folders (project_id, path, label, is_primary, added_at) VALUES (?, ?, ?, ?, ?)"
+    if isinstance(conn, AuroraConnection):
+        # One stateless atomic request per attempt (no retained HTTP transaction). The slug is chosen from a fresh
+        # read; a concurrent creator taking it first surfaces as a unique-violation refusal and we re-pick.
+        for attempt in range(_CREATE_SLUG_ATTEMPTS):
+            statements = [(insert_sql, (pid, _unique_slug(conn, slug_candidate), name, description, icon, color,
+                                        normalize_slug(board_slug) if board_slug else None, primary, now))]
+            statements += [(folder_sql, (pid, path, None, 1 if path == primary else 0, now)) for path in folder_paths]
+            try:
+                conn.exec_batch(statements)
+                return pid
+            except PermanentStoreError:
+                if attempt == _CREATE_SLUG_ATTEMPTS - 1:
+                    raise
     with write_txn(conn):
         conn.execute(
-            "INSERT INTO projects (id, slug, name, description, icon, color, board_slug,  primary_path, created_at, archived) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            insert_sql,
             (pid, _unique_slug(conn, slug_candidate), name, description, icon, color,
              normalize_slug(board_slug) if board_slug else None, primary, now),
         )
         conn.executemany(
-            "INSERT INTO project_folders (project_id, path, label, is_primary, added_at) VALUES (?, ?, ?, ?, ?)",
+            folder_sql,
             [(pid, path, None, 1 if path == primary else 0, now) for path in folder_paths],
         )
     return pid
