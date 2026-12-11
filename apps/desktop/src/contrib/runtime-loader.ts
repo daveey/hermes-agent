@@ -724,6 +724,7 @@ interface DiskPlugin {
   sourceWatchId?: null | string
   moduleFiles: Set<string>
   watchIds: Map<string, string>
+  fallbackWatchIds: Set<string>
   reloadTimer?: ReturnType<typeof setTimeout>
   refresh?: Promise<boolean>
 }
@@ -890,9 +891,10 @@ async function watchDiskPluginFile(
   rebind = false
 ): Promise<void> {
   for (const [file, id] of record.watchIds) {
-    if (rebind || !record.moduleFiles.has(file)) {
+    if (rebind || !record.moduleFiles.has(file) || record.fallbackWatchIds.has(id)) {
       void desktop.stopPreviewFileWatch(id)
       record.watchIds.delete(file)
+      record.fallbackWatchIds.delete(id)
     }
   }
 
@@ -907,7 +909,33 @@ async function watchDiskPluginFile(
       // A dependency can be temporarily missing during a checkout. Observe its
       // parent so recreating only that module can recover the broken graph.
       if (isReadFileErrorResult(watch) && desktop.watchDirectory) {
-        watch = await desktop.watchDirectory(file.replace(/[\\/][^\\/]*$/, ''))
+        const root = record.file.replace(/[\\/][^\\/]*$/, '')
+        let parent = file.replace(/[\\/][^\\/]*$/, '')
+
+        // A checkout may introduce the containing directory and module in
+        // separate writes. Stay inside the plugin root, watching the nearest
+        // existing ancestor until the module can acquire its own file watch.
+        while (parent.length >= root.length) {
+          try {
+            watch = await desktop.watchDirectory(parent)
+
+            if (!isReadFileErrorResult(watch)) {
+              break
+            }
+          } catch {
+            // Missing parents are expected during a checkout.
+          }
+
+          if (parent === root) {
+            break
+          }
+
+          parent = parent.replace(/[\\/][^\\/]*$/, '')
+        }
+
+        if (!isReadFileErrorResult(watch)) {
+          record.fallbackWatchIds.add(watch.id)
+        }
       }
 
       if (isReadFileErrorResult(watch)) {
@@ -1101,7 +1129,8 @@ async function scanOnce(desktop: NonNullable<Window['hermesDesktop']>, reloadKno
           ...(await readFolderIdentity(desktop, dir.path)),
           sourceWatchId: null,
           moduleFiles: new Set([file]),
-          watchIds: new Map()
+          watchIds: new Map(),
+          fallbackWatchIds: new Set()
         }
 
         disk.set(file, record)

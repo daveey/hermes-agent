@@ -301,8 +301,11 @@ describe('resolvePreviewFileWatchTarget and matchesPreviewWatchFilename', () => 
 
       fs.writeFileSync(path.join(realDir, 'series.js'), 'export const value = 2\n')
       await changed
-      assert.equal(owner.sends[0].payload.id, 'series-watch')
-      assert.equal(owner.sends[0].payload.path, logicalFile)
+      assert.deepEqual(owner.sends[0].payload, {
+        id: 'series-watch',
+        path: logicalFile,
+        url: pathToFileURL(logicalFile).toString()
+      })
       assert.equal(fs.readFileSync(entry, 'utf8'), "import './series.js'\n")
       assert.equal(fs.statSync(entry).mtimeMs, before.mtimeMs)
     } finally {

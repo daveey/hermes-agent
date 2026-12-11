@@ -144,6 +144,93 @@ describe('disk sibling module graphs', () => {
     }
   })
 
+  it.each([false, true])('recovers a missing nested module and upgrades ancestor watches (throws=%s)', async throws => {
+    vi.resetModules()
+    vi.unstubAllGlobals()
+    const { watchRuntimePlugins, discoverRuntimePlugins } = await import('./runtime-loader')
+    restore()
+    restore = routeBlobImportsToDataUrls()
+    vi.stubGlobal('window', {
+      ...window,
+      hermesDesktop: { readPluginModule: (_root: string, file: string) => read(file) }
+    })
+
+    const proof: unknown[] = []
+
+    ;(globalThis as Record<string, unknown>).__moduleProof = proof
+    let present = true
+    let directoryExists = false
+    let moduleExists = false
+
+    let changed: (event: { id: string }) => void = () => {}
+    const stop = vi.fn(async () => true)
+
+    const watchFile = vi.fn(async (file: string) =>
+      file.endsWith('/plugin.js') || moduleExists
+        ? { id: file }
+        : { ok: false as const, error: 'not_found' as const, message: 'missing' }
+    )
+
+    const watchDirectory = vi.fn(async (dir: string) => {
+      if (dir === `${root}/lib` && !directoryExists) {
+        if (throws) {
+          throw new Error('missing directory')
+        }
+
+        return { ok: false as const, error: 'not_found' as const, message: 'missing' }
+      }
+
+      return { id: `dir:${dir}` }
+    })
+
+    Object.assign(window.hermesDesktop!, {
+      desktopPluginsRoot: async () => '/local/desktop-plugins',
+      readDir: async (dir: string) => ({
+        entries:
+          dir === '/local/desktop-plugins'
+            ? present
+              ? [{ name: 'modules', path: root, isDirectory: true }]
+              : []
+            : [{ name: 'plugin.js', path: `${root}/plugin.js`, isDirectory: false }]
+      }),
+      readPluginSource: async () => ({
+        text: `import { value } from './lib/series.js';
+        export default { id: 'modules', register() { globalThis.__moduleProof.push(value) } }`
+      }),
+      watchPreviewFile: watchFile,
+      watchDirectory,
+      stopPreviewFileWatch: stop,
+      onPreviewFileChanged: (listener: typeof changed) => {
+        changed = listener
+      }
+    })
+    read.mockImplementation(async () => {
+      if (!moduleExists) {
+        throw new Error('missing module')
+      }
+
+      return { text: 'export const value = 42' }
+    })
+
+    try {
+      watchRuntimePlugins()
+      await vi.waitFor(() => expect(watchDirectory).toHaveBeenCalledWith(root))
+      expect(watchDirectory).toHaveBeenCalledWith(`${root}/lib`)
+      directoryExists = true
+      changed({ id: `dir:${root}` })
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledWith(`dir:${root}`))
+      await vi.waitFor(() => expect(watchDirectory.mock.results).toHaveLength(4))
+      moduleExists = true
+      changed({ id: `dir:${root}/lib` })
+      await vi.waitFor(() => expect(proof).toEqual([42]))
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledWith(`dir:${root}/lib`))
+      expect(watchFile).toHaveBeenCalledWith(`${root}/lib/series.js`)
+    } finally {
+      present = false
+      await discoverRuntimePlugins()
+    }
+  })
+
   it.each([false, true])('a retired disk load cannot publish after a sibling read (failed=%s)', async failed => {
     let current = true
     const before = $pluginRecords.get().modules
