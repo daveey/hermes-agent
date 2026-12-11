@@ -71,3 +71,35 @@ async def test_startup_recovery_reads_the_store_off_the_event_loop(tmp_path, mon
             assert loop_thread not in threads, f'the {kind} read ran on the event loop thread'
     finally:
         runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_skips_unknown_targets_in_detached_pass(tmp_path, monkeypatch):
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+    from gateway.run import GatewayRunner
+    from gateway.run_runtime import recover_profile_native_sessions
+    from gateway.session_authority import initialize_session_authority
+    from tests.gateway.test_command_bypass_active_session import _StubAdapter
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr('gateway.run._hermes_home', tmp_path)
+    monkeypatch.setattr('hermes_state.DEFAULT_DB_PATH', tmp_path / 'state.db')
+    runner = GatewayRunner(GatewayConfig(multiplex_profiles=False, sessions_dir=tmp_path / 'sessions'))
+    adapter = _StubAdapter(PlatformConfig(enabled=True, token='fixture', typing_indicator=False), Platform.TELEGRAM)
+    adapter.gateway_runner = runner
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='new')
+    authority._schedule = lambda ref: None
+
+    monkeypatch.setattr(authority.persistence.admissions, 'pending_targets',
+                        lambda *, statuses, **kw: frozenset({'unknown-only'}) if 'unknown' in statuses else frozenset())
+    list_calls = []
+    orig_list = authority.persistence.admissions.list
+    monkeypatch.setattr(authority.persistence.admissions, 'list',
+                        lambda **kw: list_calls.append(kw) or orig_list(**kw))
+    try:
+        outcome = await recover_profile_native_sessions(runner, authority)
+        assert outcome == {}
+        assert list_calls == [], f'unknown-only sessions should not probe admissions.list on loop: {list_calls}'
+    finally:
+        runner.session_store.close_all_db_handles()

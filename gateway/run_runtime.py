@@ -713,7 +713,8 @@ def _native_recovery_bindings(runner, authority):
             raise StoreUnavailable(f'no storage handle for {authority.profile_id}')
         pending = store.admissions.pending_targets(statuses=frozenset({'queued', 'unknown'}))
         if not pending:
-            return pending, []
+            return frozenset(), []
+        queued = store.admissions.pending_targets(statuses=frozenset({'queued'}))
         entries = runner.session_store.list_sessions()
         owners = native_route_owners(runner, authority, entries)
 
@@ -732,7 +733,7 @@ def _native_recovery_bindings(runner, authority):
 
         bindings = [item for item in bounded_native_reads(bind, entries)
                     if item is not None]
-    return pending, bindings
+    return queued, bindings
 
 
 def _prime_recovered_egress(bindings):
@@ -752,14 +753,14 @@ async def recover_profile_native_sessions(runner, authority):
     """Bind one authority's queued native rows to the adapters connected now."""
     from gateway.session_authorities import owner_scope
     from gateway.session_native_recovery_routes import joined_native_read
-    pending, bindings = await joined_native_read(authority, _native_recovery_bindings, runner, authority)
+    queued, bindings = await joined_native_read(authority, _native_recovery_bindings, runner, authority)
     from gateway.session_detached import recover_detached_sessions
     # Validation reads are bounded off-loop; authorization, egress priming, live-session
     # publication and task creation remain on the owner loop under the scan's scope.
     with owner_scope(authority):
         _prime_recovered_egress(bindings)
         outcome = await authority.recover_native_sessions(bindings)
-        outcome.update(dict.fromkeys(recover_detached_sessions(authority, pending - set(outcome)), 'detached'))
+        outcome.update(dict.fromkeys(recover_detached_sessions(authority, queued - set(outcome)), 'detached'))
     for sid, verdict in outcome.items():
         logger.info('Native session startup recovery %s (%s): %s', sid, authority.profile_id, verdict)
     return outcome
