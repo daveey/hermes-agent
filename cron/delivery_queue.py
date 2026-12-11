@@ -109,35 +109,29 @@ def enqueue(
 ) -> dict:
     """Persist one idempotent delivery request before the worker waits."""
     with _transaction() as conn:
-        # Serialize the tombstone check and insert with retention in other
-        # processes, which can move a terminal delivery into the tombstone table.
-        conn.execute("BEGIN IMMEDIATE")
-        tombstone = conn.execute(
-            "SELECT terminal_status, finished_at FROM delivery_tombstones "
-            "WHERE execution_id=?",
-            (str(execution_id),),
-        ).fetchone()
-        if tombstone is not None:
-            return {
-                "execution_id": str(execution_id),
-                "status": tombstone["terminal_status"],
-                "finished_at": tombstone["finished_at"],
-            }
-        conn.execute(
-            """INSERT OR IGNORE INTO deliveries
-               (execution_id, job_json, content, for_failure, status, created_at)
-               VALUES (?, ?, ?, ?, 'pending', ?)""",
+        # The scope writer lock covers the tombstone check, insert and result
+        # reads in one request, including concurrent retention in other processes.
+        eid = str(execution_id)
+        _, tomb_cur, row_cur = _run_batch(conn, [
             (
-                str(execution_id),
-                json.dumps(job, ensure_ascii=False, sort_keys=True),
-                str(content),
-                int(bool(for_failure)),
-                _hermes_now().isoformat(),
+                """INSERT OR IGNORE INTO deliveries
+                   (execution_id, job_json, content, for_failure, status, created_at)
+                   SELECT ?, ?, ?, ?, 'pending', ?
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM delivery_tombstones WHERE execution_id=?
+                   )""",
+                (eid, json.dumps(job, ensure_ascii=False, sort_keys=True),
+                 str(content), int(bool(for_failure)), _hermes_now().isoformat(), eid),
             ),
-        )
-        row = conn.execute(
-            "SELECT * FROM deliveries WHERE execution_id=?", (str(execution_id),)
-        ).fetchone()
+            ("SELECT terminal_status, finished_at FROM delivery_tombstones "
+             "WHERE execution_id=?", (eid,)),
+            ("SELECT * FROM deliveries WHERE execution_id=?", (eid,)),
+        ])
+        tombstone = tomb_cur.fetchone()
+        row = row_cur.fetchone()
+    if tombstone is not None:
+        return {"execution_id": eid, "status": tombstone["terminal_status"],
+                "finished_at": tombstone["finished_at"]}
     return dict(row)
 
 

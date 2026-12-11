@@ -10,6 +10,37 @@ from tests.fixtures import cron_primary
 remote_queue = cron_primary.remote_queue
 
 
+def test_enqueue_is_one_atomic_batch_and_preserves_existing_payload(remote_queue):
+    _, requests = remote_queue
+    first = queue.enqueue('enqueue-once', {'id': 'original'}, 'first')
+    assert [path for _, path, _ in requests] == ['/exec']
+    assert len(requests[0][2]['statements']) == 4  # writer lock + insert + two reads
+    requests.clear()
+    second = queue.enqueue('enqueue-once', {'id': 'replacement'}, 'second')
+    assert second == first
+    assert second['content'] == 'first'
+    assert [path for _, path, _ in requests] == ['/exec']
+
+
+def test_enqueue_tombstone_never_recreates_delivery(remote_queue):
+    from cron.storage import run_one
+
+    with queue._transaction() as conn:
+        run_one(conn, "INSERT INTO delivery_tombstones "
+                "(execution_id, terminal_status, finished_at) VALUES (?, ?, ?)",
+                ('retired', 'delivered', '2026-12-01T00:00:00+00:00'))
+    _, requests = remote_queue
+    requests.clear()
+    assert queue.enqueue('retired', {'id': 'job'}, 'never send') == {
+        'execution_id': 'retired', 'status': 'delivered',
+        'finished_at': '2026-12-01T00:00:00+00:00',
+    }
+    assert [path for _, path, _ in requests] == ['/exec']
+    with queue._transaction() as conn:
+        assert run_one(conn, 'SELECT * FROM deliveries WHERE execution_id=?',
+                       ('retired',), read_only=True).fetchone() is None
+
+
 def test_claim_is_one_atomic_write_batch(remote_queue):
     _, requests = remote_queue
     queue.enqueue('claim-a', {'id': 'a'}, 'hello')
