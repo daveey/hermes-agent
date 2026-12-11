@@ -37,7 +37,8 @@ from cron import delivery_queue as queue
 queue.MAX_TERMINAL_DELIVERIES = 0
 try:
     with sqlite3.connect(sys.argv[1], timeout=0) as conn:
-        queue._prune_terminal_unlocked(conn)
+        for sql, params in queue._terminal_prune_statements():
+            conn.execute(sql, params)
 except sqlite3.OperationalError as exc:
     if 'locked' not in str(exc):
         raise
@@ -60,7 +61,8 @@ check=False,
     # If enqueue held the SQLite writer lock, complete the deferred pruning now.
     monkeypatch.setattr(queue, "MAX_TERMINAL_DELIVERIES", 0)
     with queue._transaction() as conn:
-        queue._prune_terminal_unlocked(conn)
+        for sql, params in queue._terminal_prune_statements():
+            conn.execute(sql, params)
 
     assert replay["status"] == "delivered"
     assert queue.get_status("execution")["status"] == "delivered"
