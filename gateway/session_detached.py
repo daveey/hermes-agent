@@ -178,14 +178,18 @@ def watch_routes(runner, store) -> None:
 def recover_detached_sessions(authority, pending):
     """Boot: schedule the queued input of conversations their chats moved past (an app prompt
     accepted during a restart's after-turn wait). The routing index names only each chat's current
-    conversation, so native recovery never binds these, and no chat message will wake them."""
+    conversation, so native recovery never binds these, and no chat message will wake them.
+
+    ``pending`` is the queued-only target scan prepared off-loop by native startup.
+    Do not re-read every admission here: remote-backed reads block the owner loop
+    through its liveness budget. The ordinary drain still checks the live FIFO
+    before claiming, so a target that settled since the scan admits no new work.
+    """
     from gateway.session_contract import SessionRef
     from gateway.session_route_recovery import restore_routed_session
     scheduled = []
-    from gateway.session_persistence import authority_persistence
     for session_id in sorted(pending):
-        if session_id in authority.sessions or not any(  # a lost (unknown) turn waits for /discard
-                row.status == 'queued' for row in authority_persistence(authority).admissions.list(session_id=session_id)):
+        if session_id in authority.sessions:
             continue
         if restore_routed_session(authority, session_id) is None:
             continue
