@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from urllib.parse import urlencode
 
 from cron.storage.config import PrimaryConfig
 from cron.storage.connection import Connection as ScopedConnection, Cursor
@@ -69,6 +70,21 @@ class Connection(ScopedConnection):
             timeout=timeout,
             error_prefix="Aurora projects",
             include_error_detail=True,
+            close_on_transport_error=False,
+        )
+
+    def display_snapshot(self) -> dict:
+        """Fresh typed read; explicit transactions continue to use their own source."""
+        self._check_open()
+        return self._send_post(
+            f"{self.url}/v1/stores/projects/snapshot?" + urlencode({
+                "profile": self.profile, "include_archived": "true",
+            }),
+            None,
+            method="GET",
+            headers={"Authorization": f"Bearer {self.token}"},
+            timeout=15,
+            error_prefix="Aurora projects snapshot",
             close_on_transport_error=False,
         )
 

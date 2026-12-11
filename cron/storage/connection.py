@@ -89,13 +89,15 @@ class Connection:
         error_prefix: str = "cron control plane",
         include_error_detail: bool = False,
         close_on_transport_error: bool = True,
+        method: str = "POST",
     ):
         from hermes_cli.aurora_pytest_guard import live_cp_refusal_message
 
         refusal = live_cp_refusal_message(full_url)
         if refusal:
             raise StoreUnavailable(refusal)
-        req = urllib.request.Request(full_url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+        data = json.dumps(payload).encode() if method == "POST" else None
+        req = urllib.request.Request(full_url, data=data, headers=headers, method=method)
         try:
             # Do not inherit a proxy for loopback CP and never follow a redirect with the bearer.
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())

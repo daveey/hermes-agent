@@ -32,20 +32,17 @@ def bridge(tmp_path, monkeypatch):
             if state["fail"]:
                 raise StoreUnavailable("fixture unavailable")
             return {"results": [{"rows": [[state["revision"]]]}]}
-        assert suffix.strip("/") == "exec"
-        assert body["read_only"] is True
-        assert len(body["statements"]) == 1  # MVCC cut must not span statements
+        raise AssertionError("project display must not send SQL")
+
+    def snapshot(self):
+        self._check_open()
         state["exec"] += 1
-        db.execute("UPDATE change_revisions SET revision=?", (state["revision"],))
-        results = []
-        for statement in body["statements"]:
-            cursor = db.execute(statement["sql"], statement["params"])
-            columns = [col[0] for col in cursor.description]
-            rows = [tuple(row) for row in cursor.fetchall()]
-            results.append({"columns": columns, "rows": rows, "rowcount": -1})
-        return {"results": results}
+        return {"revision": state["revision"],
+                "projects": [p.to_dict() for p in pdb.list_projects(db, include_archived=True)],
+                "active_id": pdb.get_active_id(db)}
 
     monkeypatch.setattr(Connection, "_post", post)
+    monkeypatch.setattr(Connection, "display_snapshot", snapshot)
     try:
         yield db, pid, state
     finally:

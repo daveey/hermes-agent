@@ -5,6 +5,7 @@ import json
 import sqlite3
 import threading
 import urllib.error
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from persistence.core.errors import StoreUnavailable, PermanentStoreError
@@ -102,3 +103,51 @@ def test_display_revision_falls_back_only_when_route_absent(monkeypatch, status)
             conn.observed_revision()
         assert len(requests) == 1
     assert not conn.in_transaction
+
+
+@pytest.mark.parametrize("status", [200, 404, 401, 403, 503])
+def test_display_snapshot_uses_typed_get_without_sql_fallback(status):
+    requests = []
+    expected = {"revision": 7, "projects": [], "active_id": None}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("Authorization"),
+                             self.headers.get("Content-Length")))
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps(expected).encode())
+
+        def do_POST(self):
+            requests.append((self.path, None, None))
+            self.send_error(500)
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    conn = Connection(f"http://127.0.0.1:{server.server_port}", "fixture-only", "coder")
+    try:
+        if status == 200:
+            assert conn.display_snapshot() == expected
+        else:
+            with pytest.raises(StoreUnavailable):
+                conn.display_snapshot()
+        assert len(requests) == 1
+        path, auth, length = requests[0]
+        assert urlsplit(path).path == "/v1/stores/projects/snapshot"
+        assert parse_qs(urlsplit(path).query) == {"profile": ["coder"], "include_archived": ["true"]}
+        assert auth == "Bearer fixture-only"
+        assert length is None
+        assert not conn.in_transaction
+        conn.close()
+        with pytest.raises(PermanentStoreError, match="closed database"):
+            conn.display_snapshot()
+        assert len(requests) == 1
+    finally:
+        conn.close()
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()

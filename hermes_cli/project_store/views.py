@@ -2,7 +2,7 @@
 
 Only the Aurora display consumers opt in. A cache hit still validates the scoped
 observation (CP coalesces it for at most two seconds). Snapshot misses batch all
-rows in one read-only transaction, rather than issuing a request per project.
+rows through the typed snapshot endpoint, rather than sending SQL over HTTP.
 """
 from __future__ import annotations
 
@@ -25,34 +25,12 @@ def invalidate() -> None:
 
 
 def _snapshot(conn: Connection) -> tuple[int, dict]:
-    # One statement is one MVCC cut even on a READ COMMITTED bridge. Reading
-    # revision last in a multi-statement batch could stamp old rows with a new
-    # revision and then keep them indefinitely. The seed retains an empty store.
-    rows = conn.exec_one("""
-        SELECT p.*, f.path AS folder_path, f.label AS folder_label,
-               f.is_primary AS folder_primary, f.added_at AS folder_added,
-               (SELECT value FROM project_meta WHERE key='active_id') AS active_id,
-               (SELECT COALESCE(MAX(revision),0) FROM change_revisions) AS revision
-        FROM (SELECT 1) seed
-        LEFT JOIN projects p ON 1=1
-        LEFT JOIN project_folders f ON f.project_id=p.id
-        ORDER BY p.created_at ASC, f.is_primary DESC, f.added_at ASC
-        """, read_only=True).fetchall()
-    value = rows[0]["revision"]
+    # The server returns rows and revision from one repeatable-read transaction.
+    snapshot = conn.display_snapshot()
+    value = snapshot["revision"]
     if type(value) is not int or value < 0:
         raise ValueError("Invalid Aurora projects snapshot revision")
-    projects = {}
-    for row in rows:
-        if row["id"] is None:
-            continue
-        if row["id"] not in projects:
-            projects[row["id"]] = projects_db.project_from_rows(row, []).to_dict()
-        if row["folder_path"] is not None:
-            projects[row["id"]]["folders"].append({
-                "path": row["folder_path"], "label": row["folder_label"],
-                "is_primary": bool(row["folder_primary"]), "added_at": row["folder_added"],
-            })
-    return value, {"projects": list(projects.values()), "active_id": rows[0]["active_id"]}
+    return value, {"projects": snapshot["projects"], "active_id": snapshot["active_id"]}
 
 
 def payload(conn, *, include_archived: bool = False) -> dict:
