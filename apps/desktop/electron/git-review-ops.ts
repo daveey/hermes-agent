@@ -685,7 +685,11 @@ async function reviewShipInfo(repoPath, ghBin, gitBin?: string | null) {
 const PR_QUERY_BRANCH_CHUNK = 50
 const PR_QUERY_BRANCH_CAP = 300
 
-const PR_NODE_FIELDS = 'number state isDraft isCrossRepository title url headRefName'
+// `statusCheckRollup.state` is the head commit's combined CI verdict (SUCCESS,
+// FAILURE, ERROR, PENDING, EXPECTED); it is null when the commit has no checks.
+const PR_NODE_FIELDS =
+  'number state isDraft isCrossRepository title url headRefName ' +
+  'commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }'
 
 function prQueryFor(owner, name, branches, numbers) {
   const fields = [
@@ -704,8 +708,17 @@ function prQueryFor(owner, name, branches, numbers) {
   return `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) {\n${fields}\n} }`
 }
 
+// Collapse GitHub's rollup state into what the chip can show: red only for a
+// definite failure, so a pending or absent rollup never reads as broken.
+const prCiState = pr => {
+  const state = String(pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state || '').toUpperCase()
+
+  return state === 'FAILURE' || state === 'ERROR' ? 'failing' : state === 'SUCCESS' ? 'passing' : 'pending'
+}
+
 const prPayload = pr => ({
   branch: String(pr.headRefName),
+  ci: prCiState(pr),
   draft: Boolean(pr.isDraft),
   number: Number(pr.number) || 0,
   state: String(pr.state || '').toLowerCase(),

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import sys
+import time
 from typing import Any, Mapping
 
 from fastapi import FastAPI
@@ -465,6 +467,26 @@ def test_aurora_board_bounds_done_payload_and_cp_queries(aurora_client_env, monk
             "metadata": {},
         }
 
+    # Open/blocked cards are the board's live set and are never truncated, so
+    # their serialization cost must stay bounded too: 500 of them, each with a
+    # realistic body, have to come back inside the same payload budget.
+    open_total = 500
+    for i in range(open_total):
+        cid = f"t_open_bulk_{i:04d}"
+        fake.cards[cid] = {
+            "id": cid,
+            "title": f"Live card {i}",
+            "body": "y" * 512,
+            "lane": "hermes",
+            "tenant": "hermes",
+            "status": "blocked" if i % 2 else "ready",
+            "priority": i % 5,
+            "assignee": None,
+            "created_at": "2026-12-07T00:00:00Z",
+            "updated_at": "2026-12-07T00:00:00Z",
+            "metadata": {},
+        }
+
     calls: list[dict[str, Any]] = []
     orig_list_cards = fake.list_cards
 
@@ -484,6 +506,21 @@ def test_aurora_board_bounds_done_payload_and_cp_queries(aurora_client_env, monk
     done_col = next(c for c in payload["columns"] if c["name"] == "done")
     assert len(done_col["tasks"]) <= 80
     assert payload.get("done_truncated") is True
+    live = [
+        t
+        for c in payload["columns"]
+        if c["name"] != "done"
+        for t in c["tasks"]
+        if t["id"].startswith("t_open_bulk_")
+    ]
+    assert len(live) == open_total  # live cards are never dropped to fit the budget
+    # Serializing the live set must stay cheap (the payload is rebuilt on every
+    # cache miss): 500 open/blocked cards in well under a quarter second.
+    started = time.perf_counter()
+    encoded = json.dumps(payload, default=str)
+    serialize_ms = (time.perf_counter() - started) * 1000
+    assert serialize_ms < 250, f"board payload serialization took {serialize_ms:.0f}ms (budget 250ms)"
+    assert len(encoded) < 2 * 1024 * 1024
 
     assert payload["done_total"] == 2501
     assert len(calls) == 2

@@ -14,6 +14,19 @@ const PR_STYLE: Record<string, { className: string; icon: string }> = {
   open: { className: 'text-(--ui-green)', icon: 'git-pull-request' }
 }
 
+// An open PR whose head commit has a failing check reads red instead of the
+// "go" green — the one thing on the row that needs you. Merged/closed/draft
+// keep their own colour: a red check on landed or parked work is noise.
+export function prStyle(pr: HermesBranchPullRequest): { className: string; icon: string } {
+  const bucket = pullRequestBucket(pr)
+
+  if (bucket === 'open' && pr.ci === 'failing') {
+    return { ...PR_STYLE.open, className: 'text-(--ui-red)' }
+  }
+
+  return PR_STYLE[bucket] ?? PR_STYLE.open
+}
+
 export function openPullRequest(pr: HermesBranchPullRequest): void {
   if (pr.url) {
     void window.hermesDesktop?.openExternal?.(pr.url)
@@ -34,10 +47,11 @@ export function PrTag({
   pr: HermesBranchPullRequest
   showIcon?: boolean
 }) {
-  const style = PR_STYLE[pullRequestBucket(pr)] ?? PR_STYLE.open
+  const style = prStyle(pr)
+  const failing = pullRequestBucket(pr) === 'open' && pr.ci === 'failing'
 
   return (
-    <Tip label={`#${pr.number} ${pr.title}`}>
+    <Tip label={`#${pr.number} ${pr.title}${failing ? ' — CI failing' : ''}`}>
       <button
         aria-label={`Open pull request #${pr.number}`}
         // A flex box doesn't pass text-decoration down to its items, so the
@@ -50,6 +64,7 @@ export function PrTag({
         // Marks the chip as a live link for the row's hover rule: while the
         // pointer is on it, the row keeps its metadata and holds the kebab back
         // (see session-row) so the click can actually land.
+        data-pr-ci={pr.ci}
         data-pr-link
         onClick={event => {
           // The row underneath opens the session on click and pins on

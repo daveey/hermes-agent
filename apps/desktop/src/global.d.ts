@@ -1921,6 +1921,8 @@ export interface HermesReviewPr {
 // opened from — how a session row finds its own PR.
 export interface HermesBranchPullRequest {
   branch: string
+  /** Head commit's combined CI verdict; absent from older desktop builds. */
+  ci?: 'failing' | 'passing' | 'pending'
   draft: boolean
   number: number
   /** `open` | `closed` | `merged`, lowercased from gh. */
