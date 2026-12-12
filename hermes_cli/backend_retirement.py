@@ -45,6 +45,10 @@ class RetirementFence:
             self._committed = True
             self._token = self._token or secrets.token_urlsafe(32)
 
+    def committed(self):
+        with self._lock:
+            return self._committed
+
     def release(self):
         with self._lock:
             self._active -= 1

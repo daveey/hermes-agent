@@ -227,9 +227,22 @@ async def post_health_retirement(request: Request):
         body = await request.json()
     except ValueError:
         raise HTTPException(status_code=400, detail="JSON body required")
-    if not isinstance(body, dict) or body.get("action") not in ("prepare", "commit", "cancel"):
-        raise HTTPException(status_code=400, detail="action must be prepare, commit, or cancel")
+    if not isinstance(body, dict) or body.get("action") not in ("prepare", "commit", "cancel", "hold", "resume"):
+        raise HTTPException(status_code=400, detail="action must be prepare, commit, cancel, hold, or resume")
     action = body["action"]
+    if action in ("hold", "resume"):
+        # Warm standby: background producers (startup-resume, cron ticker, reaper, maintenance) stop or
+        # restart. Admission is untouched, so admitted and active chats are never interrupted; the
+        # permanent drain (commit / SIGUSR1) stays the only thing that closes admission, and once it
+        # has begun neither action can undo it.
+        pause = getattr(request.app.state, "pause_background", None)
+        resume = getattr(request.app.state, "resume_background", None)
+        if retirement.committed() or pause is None or resume is None:
+            return {"ok": False, "held": False, "reason": "retired" if retirement.committed() else "unsupported"}
+        if action == "hold":
+            pause()
+            return {"ok": True, "held": True}
+        return {"ok": resume(), "held": False}
     if action == "prepare":
         return await run_in_threadpool(retirement.prepare)
     token = body.get("token")

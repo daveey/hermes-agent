@@ -99,23 +99,12 @@ async def standalone_lifespan(app: "FastAPI"):
     )
     hosted_room_start_thread.start()
 
-    # desktop.auto_continue.resume_on_startup: continue every turn the last backend died in the
-    # middle of, instead of waiting for the user to re-open each session (tui_gateway/startup_resume.py).
-    startup_resume_stop = threading.Event()
-    if not os.environ.get("HERMES_TEST_ISOLATION"):
-        try:
-            from tui_gateway.startup_resume import start_startup_resume_sweep
-
-            start_startup_resume_sweep(stop=startup_resume_stop)
-        except Exception:
-            logger.warning("startup resume sweep did not start", exc_info=True)
-
-    # Desktop-spawned backends fire cron jobs themselves, since the app has no
-    # gateway running the scheduler. Server `hermes dashboard` is unaffected —
-    # it relies on its own gateway.
+    # Reversible producers (startup-resume sweep, Desktop cron ticker, reaper/self-test/maintenance
+    # loops): ``pause_background`` stops them and ``resume_background`` starts a fresh set, until the
+    # final ``quiesce_background`` (SIGUSR1 drain) which can never be undone. Hosted rooms are a
+    # service serving admitted chats, not a producer, so only the final quiesce touches them.
     from hermes_cli.process_identity import is_desktop_owned_backend
-    cron_stop: threading.Event | None = None
-    cron_thread: threading.Thread | None = None
+
     desktop_owned = is_desktop_owned_backend()
     if desktop_owned:
         # Reap an orphaned gateway from an abnormal previous exit (reparented to
@@ -132,23 +121,62 @@ async def standalone_lifespan(app: "FastAPI"):
         except Exception:
             logger.exception("Desktop startup: orphan gateway reap failed")
 
-        cron_stop = threading.Event()
-        cron_thread = threading.Thread(
-            target=_start_desktop_cron_ticker,
-            args=(cron_stop,),
-            daemon=True,
-            name="desktop-cron-ticker",
-        )
-        cron_thread.start()
+    producers: dict = {"stops": [], "tasks": [], "paused": False, "final": False}
 
-    # Reap idle/dead keep-alive PTY sessions (30-min TTL). The registry is process-wide and
-    # close_all() refuses new spawns, so a re-entered lifespan reopens it first.
-    PTY_REGISTRY.reopen()
-    pty_reaper_task = asyncio.create_task(run_reaper(PTY_REGISTRY))
-    # Periodic authenticated self-test feeding the ``dashboard`` component on /api/status.
-    selftest_task = asyncio.create_task(_dashboard_selftest_loop())
-    # Live auto-archive timer, independent of list requests.
-    auto_archive_task = asyncio.create_task(_auto_archive_ticker_loop())
+    def _start_producers() -> None:
+        # desktop.auto_continue.resume_on_startup: continue every turn the last backend died in the
+        # middle of, instead of waiting for the user to re-open each session (tui_gateway/startup_resume.py).
+        resume_stop = threading.Event()
+        producers["stops"] = [resume_stop]
+        if not os.environ.get("HERMES_TEST_ISOLATION"):
+            try:
+                from tui_gateway.startup_resume import start_startup_resume_sweep
+
+                start_startup_resume_sweep(stop=resume_stop)
+            except Exception:
+                logger.warning("startup resume sweep did not start", exc_info=True)
+
+        # Desktop-spawned backends fire cron jobs themselves, since the app has no
+        # gateway running the scheduler. Server `hermes dashboard` is unaffected —
+        # it relies on its own gateway.
+        if desktop_owned:
+            cron_stop = threading.Event()
+            producers["stops"].append(cron_stop)
+            threading.Thread(
+                target=_start_desktop_cron_ticker,
+                args=(cron_stop,),
+                daemon=True,
+                name="desktop-cron-ticker",
+            ).start()
+
+        # Reap idle/dead keep-alive PTY sessions (30-min TTL). The registry is process-wide and
+        # close_all() refuses new spawns, so a re-entered lifespan reopens it first.
+        PTY_REGISTRY.reopen()
+        producers["tasks"] = [
+            asyncio.create_task(run_reaper(PTY_REGISTRY)),
+            # Periodic authenticated self-test feeding the ``dashboard`` component on /api/status.
+            asyncio.create_task(_dashboard_selftest_loop()),
+            # Live auto-archive timer, independent of list requests.
+            asyncio.create_task(_auto_archive_ticker_loop()),
+        ]
+
+    def pause_background() -> None:
+        for stop in producers["stops"]:
+            stop.set()
+        for task in producers["tasks"]:
+            task.cancel()
+        producers["paused"] = True
+
+    def resume_background() -> bool:
+        """Start a fresh producer set after :func:`pause_background`; False once final."""
+        if producers["final"]:
+            return False
+        if producers["paused"]:
+            producers["paused"] = False
+            _start_producers()
+        return True
+
+    _start_producers()
 
     # Managed local runtime (local_runtime.enabled): bring llama-server back so a
     # restart doesn't strand a llamacpp main model. Off-thread and best-effort;
@@ -173,15 +201,14 @@ async def standalone_lifespan(app: "FastAPI"):
     start_background_bootstrap()
 
     def quiesce_background():
+        """Final: SIGUSR1 / lifespan exit. Irreversible."""
+        producers["final"] = True
         hosted_room_start_cancel.set()
-        startup_resume_stop.set()
-        if cron_stop is not None:
-            cron_stop.set()
-        pty_reaper_task.cancel()
-        selftest_task.cancel()
-        auto_archive_task.cancel()
+        pause_background()
 
     app.state.quiesce_background = quiesce_background
+    app.state.pause_background = pause_background
+    app.state.resume_background = resume_background
     try:
         yield
     finally:
@@ -190,15 +217,8 @@ async def standalone_lifespan(app: "FastAPI"):
             tui_gateway.server.clear_tui_message_injector()
         except Exception:
             logger.debug("TUI message injector clear skipped", exc_info=True)
-        hosted_room_start_cancel.set()
-        startup_resume_stop.set()
         _hosted_groups.stop_hosted_room_service(timeout=5.0)
         hosted_room_start_thread.join(timeout=1.0)
-        if cron_stop is not None:
-            cron_stop.set()
-        pty_reaper_task.cancel()
-        selftest_task.cancel()
-        auto_archive_task.cancel()
         eager_reconcile_thread.join()
         await PTY_REGISTRY.close_all()
 
