@@ -9,11 +9,17 @@ def add_column_if_missing(connection, table, column, ddl):
     connection.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
 
 
+class _OracleConnection(sqlite3.Connection):
+    # Match the standalone observation API without changing SQLite transaction semantics.
+    def read(self, sql, parameters=()):
+        return self.execute(sql, parameters)
+
+
 class SharedMetricsStore(metrics.SharedMetricsStore):
     @contextmanager
     def _connection(self, *, busy_timeout_ms=metrics._BUSY_TIMEOUT_MS):
         metrics._ensure_private(self.database_path, 0o600)
-        connection = sqlite3.connect(self.database_path, timeout=busy_timeout_ms / 1000)
+        connection = sqlite3.connect(self.database_path, timeout=busy_timeout_ms / 1000, factory=_OracleConnection)
         try:
             connection.row_factory = sqlite3.Row
             connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")

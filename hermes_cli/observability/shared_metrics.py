@@ -244,7 +244,7 @@ class SharedMetricsStore:
     def install_snapshot_due(self) -> bool:
         """Cheap read so the producer skips collecting a snapshot the latch would drop."""
         with self._connection() as connection:
-            row = connection.execute(
+            row = connection.read(
                 "SELECT value FROM telemetry_state WHERE key = ?", (_INSTALL_SNAPSHOT_STATE_KEY,)
             ).fetchone()
         last = self._parse_state_timestamp(row["value"]) if row is not None else None
@@ -377,7 +377,7 @@ class SharedMetricsStore:
 
     def _latched(self, prefix: str) -> frozenset[str]:
         with self._connection() as connection:
-            rows = connection.execute(
+            rows = connection.read(
                 "SELECT key FROM telemetry_state WHERE key LIKE ?", (f"{prefix}%",)
             ).fetchall()
         return frozenset(row["key"][len(prefix):] for row in rows)
@@ -431,7 +431,7 @@ class SharedMetricsStore:
     def create_and_export_package(self) -> list[Path]:
         """Commit every pending delta package (one per period), then export the outbox."""
         with self._connection() as connection:
-            row = connection.execute(_PENDING_PERIOD_COUNT_SQL).fetchone()
+            row = connection.read(_PENDING_PERIOD_COUNT_SQL).fetchone()
         for _ in range(int(row["period_count"]) if row is not None else 0):
             if self._create_package() is None:
                 break
@@ -494,7 +494,7 @@ class SharedMetricsStore:
     def counter_snapshot(self) -> list[dict[str, Any]]:
         """Return cumulative counters for focused tests and local inspection."""
         with self._connection() as connection:
-            rows = connection.execute(
+            rows = connection.read(
                 """
                 SELECT period_start, metric_name, hermes_version, os_family, architecture,
                     install_method, dimensions_json, value, packaged_value
@@ -724,7 +724,7 @@ class SharedMetricsStore:
 
     def _export_pending_packages(self) -> list[Path]:
         with self._connection() as connection:
-            rows = connection.execute(
+            rows = connection.read(
                 "SELECT package_id, payload_json FROM package_outbox"
                 " WHERE exported_at IS NULL ORDER BY created_at, package_id"
             ).fetchall()
@@ -751,7 +751,7 @@ class SharedMetricsStore:
         cutoff = (now or _utc_now()) - timedelta(days=_LOCAL_HISTORY_RETENTION_DAYS)
         cutoff_timestamp = _isoformat(cutoff)
         with self._connection() as connection:
-            rows = connection.execute(
+            rows = connection.read(
                 "SELECT package_id FROM package_outbox"
                 " WHERE exported_at IS NOT NULL AND exported_at < ?"
                 " ORDER BY exported_at, package_id",

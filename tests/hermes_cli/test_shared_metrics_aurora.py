@@ -84,6 +84,40 @@ def test_unavailable_primary_leaves_existing_file_unchanged(activated, monkeypat
     assert (path.stat().st_mtime_ns, path.stat().st_size) == before
 
 
+def test_standalone_read_is_one_readonly_batch_without_retained_transaction():
+    conn = aurora.Connection(PrimaryConfig("http://127.0.0.1:1", "token", "metrics-home-test"))
+    calls = []
+
+    def post(path, payload, **kwargs):
+        calls.append((path, payload))
+        return {"results": [{"columns": ["value"], "rows": [["yesterday"]], "rowcount": 1}]}
+
+    conn._post = post
+    row = conn.read("SELECT value FROM telemetry_state WHERE key = ?", ("snapshot",)).fetchone()
+    assert row["value"] == "yesterday"
+    assert not conn.in_transaction
+    conn.close()
+    assert calls == [("/exec", {"read_only": True, "statements": [{
+        "sql": "SELECT value FROM telemetry_state WHERE key = ?", "params": ["snapshot"],
+    }]})]
+
+
+def test_standalone_read_refuses_to_escape_existing_write_transaction():
+    conn = aurora.Connection(PrimaryConfig("http://127.0.0.1:1", "token", "metrics-home-test"))
+    calls = []
+
+    def post(path, payload, **kwargs):
+        calls.append(path)
+        return {"tx_id": "test-tx"} if path == "/tx/begin" else {"columns": [], "rows": [], "rowcount": 0}
+
+    conn._post = post
+    conn.execute("BEGIN IMMEDIATE")
+    with pytest.raises(PermanentStoreError):
+        conn.read("SELECT 1")
+    conn.close()
+    assert "/exec" not in calls
+
+
 def test_commit_failure_poisoned_connection_is_not_replayed():
     conn = aurora.Connection(PrimaryConfig("http://127.0.0.1:1", "token", "metrics-home-test"))
     calls = []

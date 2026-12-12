@@ -50,6 +50,10 @@ class Connection(ScopedConnection):
 
     _ROOT = "/v1/stores/pg-schema/shared_metrics"
 
+    def read(self, sql, parameters=()):
+        """Observe once without retaining a server transaction or acquiring a writer lock."""
+        return self.exec_one(sql, parameters, read_only=True)
+
     def execute(self, sql, parameters=()):
         command = sql.strip().rstrip(";").upper()
         if command in {"COMMIT", "ROLLBACK"}:
