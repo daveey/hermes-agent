@@ -165,10 +165,15 @@ def _checked_entry(authority, receipt, source, route, *, stored=None):
     row = stored if stored is not None else authority_persistence(authority).sessions.get(entry.session_id)
     if row is None:
         raise _MissingStoredSession('stored identity mismatch')
-    if (row.session_key, row.chat_id, row.user_id) != (route, source.chat_id, source.user_id):
-        if row.source == 'desktop' and (row.session_key, row.chat_id, row.user_id) == (None, None, None):
+    stored_identity = (row.session_key, row.chat_id, row.user_id)
+    if stored_identity != (route, source.chat_id, source.user_id):
+        if row.source == 'desktop' and stored_identity == (None, None, None):
             raise _UnroutedDesktopSession('legacy desktop row has no local identity')
-        raise ValueError('stored identity mismatch')
+        # A self-adopted legacy row predates route stamping: it may omit the route and user, but
+        # never names another one (the chat id must still be its own).
+        if not (receipt.get('legacy_session_id') == entry.session_id and row.chat_id == source.chat_id
+                and row.session_key in (None, route) and row.user_id in (None, source.user_id)):
+            raise ValueError('stored identity mismatch')
     return entry
 
 

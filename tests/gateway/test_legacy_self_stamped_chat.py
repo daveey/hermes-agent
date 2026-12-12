@@ -64,3 +64,40 @@ async def test_copied_chat_id_of_another_session_is_still_refused(tmp_path, monk
             resolve_local_target(authority, actor, sid)
     finally:
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_adopted_self_stamped_chat_restores_without_user_or_route_stamps(tmp_path, monkeypatch):
+    """The adopted row keeps its own chat id but no route/user stamp: restore must not call it a mismatch."""
+    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_recovery import owned_receipt
+    store, authority, actor = await _authority(tmp_path, monkeypatch)
+    sid = 'local-' + '12' * 32
+    seed_session(authority.persistence, sid, 'desktop', model='saved-model', chat_id=sid)
+    try:
+        import dataclasses
+        resolve_local_target(authority, actor, sid)
+        # The live row: only its own chat id, no route or user stamp.
+        row = dataclasses.replace(authority.persistence.sessions.get(sid), session_key=None, user_id=None)
+        receipt = owned_receipt(authority, sid, stored=row)[0]
+        assert receipt['legacy_session_id'] == sid
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_adopted_legacy_row_with_foreign_user_still_refuses_restore(tmp_path, monkeypatch):
+    from gateway.session_local_migration import resolve_local_target
+    from gateway.session_local_recovery import owned_receipt
+    store, authority, actor = await _authority(tmp_path, monkeypatch)
+    sid = 'local-' + '34' * 32
+    seed_session(authority.persistence, sid, 'desktop', model='saved-model', chat_id=sid)
+    try:
+        resolve_local_target(authority, actor, sid)
+        import dataclasses
+        row = dataclasses.replace(authority.persistence.sessions.get(sid), session_key=None,
+                                  user_id='uid:someone-else')
+        with pytest.raises(ValueError, match='stored identity mismatch'):
+            owned_receipt(authority, sid, stored=row)
+    finally:
+        store.close_all_db_handles()
