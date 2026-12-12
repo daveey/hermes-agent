@@ -221,7 +221,7 @@ class SharedMetricsStore:
         self._live = self.database_path.expanduser().resolve() == root / "metrics.sqlite3"
         self._primary = None
         self._ensure_schema()
-        self._deferred: list[Callable[[AuroraConnection], None]] = []
+        self._deferred: list[Callable[[AuroraConnection], None] | tuple[str, tuple]] = []
         self._deferred_lock = threading.Lock()
         self._drain_at_exit = False
 
@@ -295,8 +295,8 @@ class SharedMetricsStore:
         ):
             raise ValueError(f"Unsupported amount for shared metric: {metric_name}")
         period_start = _utc_now().date().isoformat()
-        self._write_or_defer(lambda connection: self._record_counter_in_transaction(
-            connection, metric_name, dimensions, resource, period_start, amount
+        self._write_or_defer(self._counter_statement(
+            metric_name, dimensions, resource, period_start, amount
         ))
 
     def update_rollup_state(
@@ -412,7 +412,21 @@ class SharedMetricsStore:
             raise ValueError("Unsupported shared-metrics client resource")
 
     @staticmethod
+    def _counter_statement(
+        metric_name: str, dimensions: dict[str, str], resource: dict[str, str],
+        period_start: str, amount: int = 1,
+    ) -> tuple[str, tuple]:
+        return (
+            _INCREMENT_COUNTER_SQL,
+            (
+                period_start, metric_name, *(resource[column] for column in _RESOURCE_COLUMNS),
+                _compact_json(dimensions), amount,
+            ),
+        )
+
+    @classmethod
     def _record_counter_in_transaction(
+        cls,
         connection: AuroraConnection,
         metric_name: str,
         dimensions: dict[str, str],
@@ -420,13 +434,7 @@ class SharedMetricsStore:
         period_start: str,
         amount: int = 1,
     ) -> None:
-        connection.execute(
-            _INCREMENT_COUNTER_SQL,
-            (
-                period_start, metric_name, *(resource[column] for column in _RESOURCE_COLUMNS),
-                _compact_json(dimensions), amount,
-            ),
-        )
+        connection.execute(*cls._counter_statement(metric_name, dimensions, resource, period_start, amount))
 
     def create_and_export_package(self) -> list[Path]:
         """Commit every pending delta package (one per period), then export the outbox."""
@@ -437,16 +445,26 @@ class SharedMetricsStore:
                 break
         return self._export_and_prune()
 
-    def _write_or_defer(self, write: Callable[[AuroraConnection], None]) -> None:
+    def _run_pending(self, pending: list, busy_timeout_ms: int = _BUSY_TIMEOUT_MS) -> None:
+        """Apply deferred writes. A plan made only of ``(sql, params)`` statements is one stateless
+        atomic request; any read-modify-write callback keeps the single write transaction."""
+        if all(isinstance(item, tuple) for item in pending):
+            with self._connection(busy_timeout_ms=busy_timeout_ms) as connection:
+                connection.exec_batch(pending)
+        else:
+            with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
+                for item in pending:
+                    item(connection) if callable(item) else connection.execute(*item)
+
+    def _write_or_defer(self, write: Callable[[AuroraConnection], None] | tuple[str, tuple]) -> None:
         """Run ``write`` (after any deferred ones) in one write transaction. A store another writer
         holds past the short busy timeout keeps them in memory for the next write or process exit
-        instead of losing them or stalling the caller."""
+        instead of losing them or stalling the caller. Blind counter increments are plain
+        ``(sql, params)`` statements so they commit in a single stateless request."""
         with self._deferred_lock:
             pending, self._deferred = [*self._deferred, write], []
         try:
-            with self._write() as connection:
-                for item in pending:
-                    item(connection)
+            self._run_pending(pending)
         except StoreUnavailable as exc:
             busy = "locked" in str(exc) or "busy" in str(exc)
             with self._deferred_lock:
@@ -467,9 +485,7 @@ class SharedMetricsStore:
         if not pending:
             return
         try:
-            with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
-                for item in pending:
-                    item(connection)
+            self._run_pending(pending, busy_timeout_ms)
         except Exception as exc:
             if isinstance(exc, StoreUnavailable) and ("locked" in str(exc) or "busy" in str(exc)):
                 with self._deferred_lock:  # still contended: keep them for the next write or exit drain

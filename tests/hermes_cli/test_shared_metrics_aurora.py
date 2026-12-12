@@ -182,6 +182,75 @@ def test_retention_cleanup_is_one_atomic_batch_and_keeps_unlink_failures(tmp_pat
     assert not conn.in_transaction
 
 
+def test_counter_increment_and_deferred_drain_use_one_stateless_batch(tmp_path, monkeypatch):
+    import threading
+    from hermes_cli.observability.shared_metrics import CLIENT_ACTIVE_METRIC
+
+    store, conn, calls = _batch_store(tmp_path, monkeypatch, [])
+    store._deferred = []
+    store._deferred_lock = threading.Lock()
+    store._drain_at_exit = True
+    resource = {"hermes_version": "0.1.0", "os_family": "linux", "architecture": "x86_64",
+                "install_method": "git"}
+    store.record_counter(CLIENT_ACTIVE_METRIC, {}, resource)
+    assert len(calls) == 1
+    statements = calls[0]["statements"]
+    assert not calls[0]["read_only"]
+    assert statements[0] == {"sql": "BEGIN IMMEDIATE", "params": []}
+    assert "DO UPDATE SET value = counter_aggregates.value + excluded.value" in statements[1]["sql"]
+    assert statements[1]["params"][-1] == 1
+    assert not conn.in_transaction
+
+    store._deferred = [store._counter_statement(CLIENT_ACTIVE_METRIC, {}, resource, "2026-12-12") for _ in range(2)]
+    store.drain_deferred()
+    assert len(calls) == 2
+    assert len(calls[1]["statements"]) == 3
+    assert not store._deferred
+    assert not conn.in_transaction
+
+
+def test_busy_counter_batch_retries_complete_plan_without_retained_tx(tmp_path, monkeypatch):
+    import threading
+    from hermes_cli.observability.shared_metrics import CLIENT_ACTIVE_METRIC
+
+    store, conn, calls = _batch_store(tmp_path, monkeypatch, [])
+    store._deferred = []
+    store._deferred_lock = threading.Lock()
+    store._drain_at_exit = True
+    resource = {"hermes_version": "0.1.0", "os_family": "linux", "architecture": "x86_64",
+                "install_method": "git"}
+    post = conn._post
+
+    def busy(path, payload, **kwargs):
+        assert path == "/exec"
+        raise StoreUnavailable("busy")
+
+    monkeypatch.setattr(conn, "_post", busy)
+    store.record_counter(CLIENT_ACTIVE_METRIC, {}, resource)
+    assert len(store._deferred) == 1
+    monkeypatch.setattr(conn, "_post", post)
+    store.record_counter(CLIENT_ACTIVE_METRIC, {}, resource)
+    assert not store._deferred
+    assert len(calls) == 1
+    assert len(calls[0]["statements"]) == 3
+    assert not conn.in_transaction
+
+
+def test_mixed_deferred_plan_keeps_rmw_callback_inside_same_writer(tmp_path):
+    from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+    store = SharedMetricsStore(tmp_path / "metrics.sqlite3", tmp_path / "outbox")
+    # A SQL plan followed by a callback must not commit the first part independently.
+    def fail(connection):
+        assert connection.execute("SELECT value FROM telemetry_state WHERE key='probe'").fetchone()[0] == "new"
+        raise ValueError("abort whole plan")
+
+    with pytest.raises(ValueError, match="abort whole plan"):
+        store._run_pending([("INSERT INTO telemetry_state(key,value) VALUES ('probe','new')", ()), fail])
+    with store._connection() as connection:
+        assert connection.execute("SELECT value FROM telemetry_state WHERE key='probe'").fetchone() is None
+
+
 def test_commit_failure_poisoned_connection_is_not_replayed():
     conn = aurora.Connection(PrimaryConfig("http://127.0.0.1:1", "token", "metrics-home-test"))
     calls = []
