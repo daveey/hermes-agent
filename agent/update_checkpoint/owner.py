@@ -12,6 +12,23 @@ from typing import Any
 from agent.update_checkpoint.cut import PauseRequest
 from agent.update_checkpoint.state import restore
 from agent.update_checkpoint.values import decode
+from persistence.core.errors import AuthorityRefusal, Conflict, NotFound
+
+
+def durable_tool_row_id(payload: dict[str, Any]) -> int:
+    """Highest durable row id of the completed tool batch, from the post-flush stamps.
+
+    CP independently re-derives the whole batch from its own rows; this id only
+    selects it. An unstamped result means the flush did not make it durable.
+    """
+    messages = decode(payload["loop"])["messages"]
+    last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "assistant"), None)
+    if last is None:
+        raise ValueError("completed tool batch required")
+    ids = [row.get("_row_id") for row in messages[last + 1:]]
+    if not ids or any(type(i) is not int or i <= 0 for i in ids):
+        raise ValueError("tool results are not durable")
+    return max(ids)
 
 
 class CheckpointOwner:
@@ -22,11 +39,13 @@ class CheckpointOwner:
     completed round from durable storage, not the agent's in-memory list.
     """
 
-    def __init__(self, transport: Any, identity: dict[str, Any], original_request: dict[str, Any], read_original: Any):
+    def __init__(self, transport: Any, identity: dict[str, Any], original_request: dict[str, Any], read_original: Any = None):
         self.transport = transport
         self.identity = deepcopy(identity)
         self.original_request = deepcopy(original_request)
-        self.read_original = read_original
+        # Default derives the id from the flushed tool rows; the request itself is
+        # the admission payload this owner was constructed with.
+        self.read_original = read_original or (lambda payload: (self.original_request, durable_tool_row_id(payload)))
         self.request: PauseRequest | None = None
 
     def _call(self, operation: str, **extra: Any) -> dict[str, Any]:
@@ -49,6 +68,10 @@ class CheckpointOwner:
         agent._update_pause_request = request
         return True
 
+    def refresh(self) -> bool:
+        """Renew the ordinary 60s lease while the original step is still running."""
+        return self._call("refresh").get("refreshed") is True
+
     def publish(self, agent: Any, request: PauseRequest, payload: dict[str, Any]) -> bool:
         """Called before unwinding the admitted turn, after its full flush."""
         if request is not self.request:
@@ -56,7 +79,12 @@ class CheckpointOwner:
         original, tool_id = self.read_original(payload)
         if original != self.original_request:
             raise ValueError("durable original request mismatch")
-        published = self._call("publish", tool_message_id=tool_id, execution_state=payload)["checkpoint"]
+        try:
+            published = self._call("publish", tool_message_id=tool_id, execution_state=payload)["checkpoint"]
+        except (AuthorityRefusal, Conflict, NotFound):
+            # A definite CP refusal (409/4xx) committed nothing: the original
+            # loop keeps control. Timeouts/5xx stay unknown and propagate.
+            return False
         if published["phase"] == "aborted":
             agent._update_pause_request = None
             return False
