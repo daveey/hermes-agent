@@ -23,6 +23,13 @@ def bad():
     return PermanentStoreError('Invalid typed adoption observation')
 
 
+def _legacy_identity(meta, binding, session_id):
+    """A self-adopted legacy row predates route stamping: absent identity fields are not a mismatch."""
+    return (meta.get('chat_id') in (None, session_id)
+            and meta.get('session_key') in (None, binding.route)
+            and meta.get('user_id') in (None, binding.principal_id))
+
+
 @dataclass(frozen=True)
 class AdoptionCut:
     raw: str
@@ -70,6 +77,8 @@ class AdoptionCut:
                         or 'original_compression_cells' in row
                         or (meta.get('session_key'), meta.get('chat_id'), meta.get('user_id')) != (
                             binding.route, session_id, binding.principal_id)
+                        and not (index == 0 and binding.legacy_session_id == session_id
+                                 and _legacy_identity(meta, binding, session_id))
                         or type(row['runtime_revision']) is not int or not 0 <= row['runtime_revision'] < 2**63):
                     raise bad()
                 if index and row.get('parent_session_id') != ids[index-1]:

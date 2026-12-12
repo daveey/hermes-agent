@@ -312,3 +312,35 @@ def test_decode_refuses_receipt_over_control_plane_cap():
     value['source']['receipt'] = json.dumps(receipt)
     with pytest.raises(PermanentStoreError):
         AdoptionCut.decode(value, OWNER, ROOT)
+
+
+def _legacy_observation(meta):
+    value = observation()
+    receipt = json.loads(value['source']['receipt'])
+    receipt['legacy_session_id'] = ROOT
+    receipt['principal_id'] = 'owner'
+    value['source']['receipt'] = json.dumps(receipt)
+    row = value['source']['sessions'][0]
+    row['ended_at'] = None
+    row['metadata'] = meta
+    del value['source']['sessions'][1:]
+    return value
+
+
+def test_decode_accepts_self_adopted_legacy_row_without_route_stamps():
+    # live hermes-hub Desktop rows carry only chat_id: adoption must not call that an invalid observation
+    cut = AdoptionCut.decode(_legacy_observation(dict(chat_id=ROOT, created_source='desktop')), OWNER, ROOT)
+    assert cut.binding.legacy_session_id == ROOT
+
+
+def test_decode_still_refuses_legacy_row_stamped_with_a_foreign_identity():
+    for meta in (dict(chat_id='other'), dict(chat_id=ROOT, user_id='intruder'), dict(chat_id=ROOT, session_key='x')):
+        with pytest.raises(PermanentStoreError):
+            AdoptionCut.decode(_legacy_observation(meta), OWNER, ROOT)
+
+
+def test_decode_still_requires_route_stamps_without_legacy_binding():
+    value = observation()
+    value['source']['sessions'][0]['metadata'] = dict(chat_id=ROOT, end_reason='compression')
+    with pytest.raises(PermanentStoreError):
+        AdoptionCut.decode(value, OWNER, ROOT)
