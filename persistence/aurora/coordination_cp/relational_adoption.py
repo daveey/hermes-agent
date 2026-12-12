@@ -30,6 +30,13 @@ def _legacy_identity(meta, binding, session_id):
             and meta.get('user_id') in (None, binding.principal_id))
 
 
+def _owned_row(row, owner, *, adopted_legacy):
+    """The row carries this owner's coordination stamps; a self-adopted legacy root row that predates
+    them (both absent) is owned by adoption itself. A foreign or half-present stamp still refuses."""
+    stamps = (row['coordination_install_id'], row['coordination_profile_home'])
+    return stamps == (owner.install_id, owner.profile_home) or adopted_legacy and stamps == (None, None)
+
+
 @dataclass(frozen=True)
 class AdoptionCut:
     raw: str
@@ -72,8 +79,7 @@ class AdoptionCut:
                     raise bad()
                 if ended is not None and datetime.fromisoformat(ended).utcoffset() is None:
                     raise bad()
-                if (row['coordination_install_id'] != owner.install_id
-                        or row['coordination_profile_home'] != owner.profile_home
+                if (not _owned_row(row, owner, adopted_legacy=index == 0 and binding.legacy_session_id == session_id)
                         or 'original_compression_cells' in row
                         or (meta.get('session_key'), meta.get('chat_id'), meta.get('user_id')) != (
                             binding.route, session_id, binding.principal_id)

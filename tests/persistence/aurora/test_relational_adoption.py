@@ -344,3 +344,26 @@ def test_decode_still_requires_route_stamps_without_legacy_binding():
     value['source']['sessions'][0]['metadata'] = dict(chat_id=ROOT, end_reason='compression')
     with pytest.raises(PermanentStoreError):
         AdoptionCut.decode(value, OWNER, ROOT)
+
+
+def test_decode_accepts_self_adopted_legacy_row_without_coordination_stamps():
+    # live hermes-hub rows from before coordination stamping carry neither install nor profile home
+    value = _legacy_observation(dict(chat_id=ROOT, created_source='desktop'))
+    value['source']['sessions'][0].update(coordination_install_id=None, coordination_profile_home=None)
+    assert AdoptionCut.decode(value, OWNER, ROOT).binding.legacy_session_id == ROOT
+
+
+def test_decode_refuses_foreign_or_half_stamped_legacy_row():
+    for stamps in (dict(coordination_install_id='other'), dict(coordination_profile_home='/other'),
+                   dict(coordination_install_id=None), dict(coordination_profile_home=None)):
+        value = _legacy_observation(dict(chat_id=ROOT, created_source='desktop'))
+        value['source']['sessions'][0].update(stamps)
+        with pytest.raises(PermanentStoreError):
+            AdoptionCut.decode(value, OWNER, ROOT)
+
+
+def test_decode_requires_coordination_stamps_without_legacy_binding():
+    value = observation()
+    value['source']['sessions'][0].update(coordination_install_id=None, coordination_profile_home=None)
+    with pytest.raises(PermanentStoreError):
+        AdoptionCut.decode(value, OWNER, ROOT)
