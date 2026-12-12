@@ -293,3 +293,21 @@ def test_completed_request_before_adoption_keeps_original_fifo_on_retry(monkeypa
         assert found.target_session_id == ROOT
     transport.request.assert_not_called()
     assert read.call_args.kwargs == {'request_id': 'input', 'principal_id': 'owner'}
+
+
+def test_decode_accepts_receipt_larger_than_64k_up_to_control_plane_cap():
+    value = observation()
+    receipt = json.loads(value['source']['receipt'])
+    receipt['policy'] = {'literal': 'x' * 108000}
+    value['source']['receipt'] = json.dumps(receipt)
+    assert 65536 < len(value['source']['receipt'].encode()) <= 262144
+    assert AdoptionCut.decode(value, OWNER, ROOT).raw == value['source']['receipt']
+
+
+def test_decode_refuses_receipt_over_control_plane_cap():
+    value = observation()
+    receipt = json.loads(value['source']['receipt'])
+    receipt['policy'] = {'literal': 'x' * 262144}
+    value['source']['receipt'] = json.dumps(receipt)
+    with pytest.raises(PermanentStoreError):
+        AdoptionCut.decode(value, OWNER, ROOT)

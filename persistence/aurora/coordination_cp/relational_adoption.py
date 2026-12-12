@@ -14,6 +14,11 @@ from .._codec import session_record
 from .transaction import proven_conflict
 
 
+# Must equal the control plane's RECEIPT_MAX_BYTES (routes/relational_state.py); a smaller cap
+# makes legitimate stored receipts unreadable (storage_unavailable at session restore).
+MAX_RECEIPT_BYTES = 262144
+
+
 def bad():
     return PermanentStoreError('Invalid typed adoption observation')
 
@@ -37,7 +42,7 @@ class AdoptionCut:
             if type(source) is not dict or source.keys() != {'receipt', 'adopted_lineage', 'sessions'}:
                 raise bad()
             raw, rows = source['receipt'], source['sessions']
-            if type(raw) is not str or not 0 < len(raw.encode()) <= 65536 or type(rows) is not list or not 1 <= len(rows) <= 100:
+            if type(raw) is not str or not 0 < len(raw.encode()) <= MAX_RECEIPT_BYTES or type(rows) is not list or not 1 <= len(rows) <= 100:
                 raise bad()
             saved = json.loads(raw)
             binding = binding_record(saved)
