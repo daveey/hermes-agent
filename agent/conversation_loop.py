@@ -1760,64 +1760,8 @@ def _run_conversation_turn(
     _prelude_action, _prelude_result = play_prelude(agent, s, prelude)
     if _prelude_action == "return":
         return _prelude_result
-    while _prelude_action != "break" and (
-        (s.api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call
-    ):
-        if _run_phase(begin_iteration, agent, s).action == "break":
-            break
-        _run_phase(prepare_iteration, agent, s)
-        _run_phase(route_change_offload, agent, s)
-        _run_phase(assemble_api_request, agent, s)
-        _pg = _run_phase(run_preflight_gate, agent, s)
-        if _pg.action == "return":
-            return _pg.result
-        if _pg.action == "break":
-            break
-        if _pg.action == "continue":
-            continue
-        _run_phase(announce_api_call, agent, s)
-
-        s.api_start_time, s.retry_count, s.max_retries = time.time(), 0, agent._api_max_retries
-        s._retry, s.finish_reason, s.response, s.api_kwargs = TurnRetryState(), "stop", None, None
-        s.api_request_id = agent._current_api_request_id = f"{s.turn_id}:api:{s.api_call_count}"
-
-        early_result = _run_api_retry_loop(agent, s)
-        if early_result is not None:
-            return early_result
-
-        _rs = _run_phase(apply_retry_restarts, agent, s)
-        if _rs.action == "break":
-            break
-        if _rs.action == "continue":
-            continue
-
-        try:
-            _ri = _run_phase(normalize_model_response, agent, s)
-            if _ri.action == "return":
-                return _ri.result
-            if _ri.action == "continue":
-                continue
-            stage_turn_meter(agent, s.messages, s.api_call_count, response=s.response, context_tokens=s.approx_tokens)
-            _v = _run_phase(
-                run_tool_round if s.assistant_message.tool_calls else finish_text_response, agent, s
-            )
-            attach_pending_turn_meter(agent, s.messages)
-            if _v.action == "return":
-                return _v.result
-            if _v.action == "break":
-                break
-            if _v.action == "continue":
-                continue
-        except Exception as e:
-            if _run_phase(handle_outer_loop_error, agent, s, e=e).action == "break":
-                break
-
-    result = _finalize_from_state(agent, s)
-    if s._compression_timeout_exhausted:
-        # Reuse the gateway's context-recovery contract: transcript stays intact while
-        # future input can move to a clean session (#98722).
-        result.update(error=_COMPRESSION_TIMEOUT_FINAL_RESPONSE, partial=True, compression_exhausted=True)
-    return result
+    from agent.turn_loop.driver import drive_turn_loop
+    return drive_turn_loop(agent, s, prelude_action=_prelude_action)
 
 
 def run_conversation(
@@ -1848,8 +1792,10 @@ def run_conversation(
     from agent.voice_turn_route import end_voice_turn_route
     from agent.final_admission.runtime import end_turn as end_final_admission
     from tools.vision_tools_history_budget import native_turn_images
+    from agent.update_checkpoint.cut import PostToolCheckpointReady
 
     result = None
+    update_ready = False
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
     agent._turn_user_intervened = False
     turn_tool_tally.reset(agent)
@@ -1874,10 +1820,14 @@ def run_conversation(
                 title_user_message=title_user_message,
                 prelude=prelude,
             )
+        except PostToolCheckpointReady:
+            update_ready = True
+            raise
         finally:
             from agent.context_pruning.runtime import finish_prune_turn
-            finish_prune_turn(agent)
-            end_final_admission(agent, result)
+            if not update_ready:
+                finish_prune_turn(agent)
+                end_final_admission(agent, result)
             end_voice_turn_route(agent)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
