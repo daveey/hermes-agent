@@ -98,8 +98,7 @@ class RelationalBindings(CPBindings):
                 raise AuthorityRefusal('invalid_params')
             return ReservedBinding(binding=saved, created=False)
         if binding.legacy_session_id is not None:
-            # A legacy policy must be explicitly reconciled, not newly inferred.
-            raise AuthorityRefusal('storage_unavailable')
+            return self._reserve_legacy(adapter, binding)
         encoded = _encode_json(_new_receipt(binding))
         value = json.loads(encoded)
         self._ensure_aurora_session(session_id=binding.session_id, receipt=value, entry=value['entry'],
@@ -113,6 +112,24 @@ class RelationalBindings(CPBindings):
         saved = self.receipt(binding.session_id)
         if not same_create_retry(saved.policy, binding.policy['request_json'], dict(client_request or {})):
             raise AuthorityRefusal('invalid_params')
+        return ReservedBinding(binding=saved, created=bool(created))
+
+    def _reserve_legacy(self, adapter, binding):
+        """Publish the frozen adoption receipt for an existing receiptless legacy row.
+
+        The row is the authority: never create one, never replace a stored receipt (the read above
+        already returned any), and only a self-owned legacy id is adoptable.
+        """
+        if binding.legacy_session_id != binding.session_id:
+            raise AuthorityRefusal('invalid_params')
+        from .._sessions import AuroraSessions
+        if AuroraSessions(self._effective_session_ctx()).get(binding.session_id) is None:
+            raise AuthorityRefusal('storage_unavailable')
+        encoded = _encode_json(_new_receipt(binding))
+        created = adapter.publish(binding.session_id, encoded)
+        saved = self.receipt(binding.session_id)
+        if saved.session_id != binding.session_id or saved.legacy_session_id != binding.legacy_session_id:
+            raise AuthorityRefusal('admission_conflict')
         return ReservedBinding(binding=saved, created=bool(created))
 
     def recover_creation(self, session_id, *, principal_id, request_id, request_json, client_request):

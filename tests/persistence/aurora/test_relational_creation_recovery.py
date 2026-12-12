@@ -127,3 +127,59 @@ def test_overlapping_reservations_publish_materialization_winner(monkeypatch, sa
     if same_request:
         assert contender[0].binding == result.binding
         assert contender[0].created and not result.created
+
+
+def _legacy_binding(sid, legacy):
+    from persistence.authority.bindings import NewSessionBinding
+    route = 'agent:main:local:dm:' + sid
+    return NewSessionBinding(profile_id='/fixture', principal_id='owner', request_id='legacy:' + sid,
+        session_id=sid, route=route, created_source='cli', legacy_session_id=legacy, lineage=(sid,),
+        entry=dict(session_id=sid, session_key=route, created_at='2026-01-01T00:00:00',
+                   updated_at='2026-01-01T00:00:00', origin=dict(platform='local', chat_id=sid, user_id='owner')),
+        policy=dict(source='cli', cwd=None, model='m', request_json='{}'))
+
+
+def _legacy_repo(monkeypatch, *, row, stored=None):
+    state = {'receipt': stored}
+    published = []
+    def publish(session_id, raw):
+        published.append((session_id, raw))
+        created = state['receipt'] is None
+        state['receipt'] = state['receipt'] or raw
+        return created
+    repo = object.__new__(RelationalBindings)
+    repo._ctx = Context(None, ProfileScope(profile_dir=Path('/fixture'), name='default'), False,
+        coordination_owner=Owner('a'*32, '/fixture'), relational_receipts=True)
+    monkeypatch.setattr(repo, '_receipts', lambda **kw: SimpleNamespace(
+        read=lambda session_id: state['receipt'], publish=publish))
+    monkeypatch.setattr(RelationalBindings, '_effective_session_ctx', lambda self: None, raising=False)
+    monkeypatch.setattr(AuroraSessions, 'get', lambda self, session_id: row)
+    return repo, published
+
+
+def test_legacy_adoption_publishes_receipt_for_existing_row(monkeypatch):
+    sid = 'local-' + 'b' * 64
+    repo, published = _legacy_repo(monkeypatch, row=SimpleNamespace(session_id=sid))
+    reserved = repo.reserve(epoch=1, binding=_legacy_binding(sid, sid), client_request={}, owner=None)
+    assert reserved.created is True
+    assert reserved.binding.legacy_session_id == sid and reserved.binding.session_id == sid
+    assert [s for s, _ in published] == [sid]
+    # an exact retry reads the stored receipt and never republishes
+    again = repo.reserve(epoch=1, binding=_legacy_binding(sid, sid), client_request={}, owner=None)
+    assert again.created is False and len(published) == 1
+
+
+def test_legacy_adoption_never_creates_a_missing_row(monkeypatch):
+    sid = 'local-' + 'c' * 64
+    repo, published = _legacy_repo(monkeypatch, row=None)
+    with pytest.raises(AuthorityRefusal):
+        repo.reserve(epoch=1, binding=_legacy_binding(sid, sid), client_request={}, owner=None)
+    assert published == []
+
+
+def test_legacy_adoption_refuses_foreign_legacy_id(monkeypatch):
+    sid = 'local-' + 'd' * 64
+    repo, published = _legacy_repo(monkeypatch, row=SimpleNamespace(session_id=sid))
+    with pytest.raises(AuthorityRefusal):
+        repo.reserve(epoch=1, binding=_legacy_binding(sid, 'other'), client_request={}, owner=None)
+    assert published == []
