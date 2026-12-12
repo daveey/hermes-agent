@@ -609,6 +609,14 @@ class GatewayChatView:
             fallback_summary=text or (str(outcome) if outcome else None),
         )
 
+    async def _close_completed_finite(self, result, outcome):
+        # A fresh finite success ends before its isolated gateway can idle-exit. Resumed,
+        # interrupted, blocked and unconfirmed turns remain resumable.
+        if (not self.resumed and outcome == "completed" and result.get("completed") is True
+                and not result["failed"] and not result["interrupted"] and self.subscription_id):
+            await self.client.rpc("session.detach", session_id=self.session_id,
+                                  subscription_id=self.subscription_id, end_reason="oneshot_complete")
+
     async def run(self, query=None, *, oneshot=False):
         self.quiet = self.quiet or oneshot
         self.finite = oneshot
@@ -657,12 +665,7 @@ class GatewayChatView:
                               interrupted=bool(result.get("interrupted")) or outcome == "cancelled")
                 exit_code = (_oneshot_exit_code(text, result) if self.unattended
                              else turn_exit_code(result, kanban_worker=False))
-                # A fresh finite success ends on the owner before its isolated gateway can idle-exit.
-                # Resumed, interrupted, blocked and unconfirmed turns remain resumable.
-                if (not self.resumed and outcome == "completed" and result.get("completed") is True
-                        and not result["failed"] and not result["interrupted"] and self.subscription_id):
-                    await self.client.rpc("session.detach", session_id=self.session_id,
-                                          subscription_id=self.subscription_id, end_reason="oneshot_complete")
+                await self._close_completed_finite(result, outcome)
                 self._maybe_write_failure_envelope(exit_code, result, terminal, text, outcome)
                 if self.usage_file:
                     self._write_usage_file(result, outcome)
