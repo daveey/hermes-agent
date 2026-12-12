@@ -8,7 +8,7 @@ import pytest
 
 from cron.storage.config import PrimaryConfig
 from hermes_cli.observability import shared_metrics
-from tests._fixtures.shared_metrics_store import SharedMetricsStore
+from tests._fixtures.shared_metrics_store import SharedMetricsStore, _OracleConnection
 from hermes_cli.observability.metrics_store import activate_empty as activation, aurora
 from hermes_cli.observability.metrics_store.handoff import admission
 
@@ -24,7 +24,7 @@ def homes(tmp_path, monkeypatch):
     SharedMetricsStore(destination)
     connect = sqlite3.connect
     def remote(config):
-        conn = connect(destination)
+        conn = connect(destination, factory=_OracleConnection)
         conn.row_factory = sqlite3.Row
         return conn
     monkeypatch.setattr(shared_metrics, 'AuroraConnection', remote)
