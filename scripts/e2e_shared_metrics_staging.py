@@ -76,16 +76,11 @@ def main() -> int:
     from hermes_cli.observability.shared_metrics_sender import (
         reconcile_send_consent,
     )
-    from hermes_cli.project_store.transactions import write_txn
-
     with store._connection() as connection:
-        with write_txn(connection):
-            reconcile_send_consent(
-                connection,
-                True,
-                now=datetime.now(UTC) - timedelta(days=2),
-            )
-            reconcile_send_consent(connection, True)
+        reconcile_send_consent(
+            connection, True, now=datetime.now(UTC) - timedelta(days=2),
+        )
+        reconcile_send_consent(connection, True)
     real_install_id = str(uuid.uuid4())
     packages = []
 

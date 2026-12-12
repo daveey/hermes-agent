@@ -19,7 +19,8 @@ class _OracleConnection(sqlite3.Connection):
 
     def exec_batch(self, statements):
         # Use the original SQLite writer boundary as the atomic-batch oracle.
-        self.execute("BEGIN IMMEDIATE")
+        if not self.in_transaction:
+            self.execute("BEGIN IMMEDIATE")
         return [self.execute(sql, parameters) for sql, parameters in statements]
 
 
