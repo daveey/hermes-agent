@@ -22,7 +22,7 @@ def db(tmp_path):
 
 @pytest.fixture()
 def persistence(db, tmp_path):
-    with open_persistence_reader(tmp_path / "state.db") as handle:
+    with open_persistence_reader(tmp_path) as handle:
         yield handle
 
 

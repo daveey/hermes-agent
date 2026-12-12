@@ -35,7 +35,6 @@ can add one small exercise function + a ``pytest.param`` to ``SURFACES``.
 """
 
 import os
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -44,7 +43,8 @@ from hermes_constants import (
     reset_hermes_home_override,
     set_hermes_home_override,
 )
-from persistence_assembly import open_persistence, profile_scope
+from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
+from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
@@ -160,11 +160,16 @@ def _exercise_session_db(tripwire: ProfileTripwire) -> None:
     with open_persistence(profile_scope()) as store:
         seed_session(store, "20260823_000000_tripwire", "cli")
         seed_messages(store, "20260823_000000_tripwire", {"role": "user", "content": "hello"})
-    profile_state_db = tripwire.profile / "state.db"
-    assert profile_state_db.exists(), (
-        f"open_persistence(profile_scope()) did not write to the active profile home "
-        f"({profile_state_db} missing)"
-    )
+        assert store.scope.profile_dir == tripwire.profile
+        assert store.capabilities.remote
+    # A fresh handle must observe the write in the selected profile, without
+    # assuming the backend materializes a local SQLite file.
+    with open_persistence_reader(tripwire.profile) as reader:
+        assert reader.sessions.get("20260823_000000_tripwire") is not None
+        assert conversation(reader, "20260823_000000_tripwire")[0]["content"] == "hello"
+    with open_persistence_reader(tripwire.root) as default_reader:
+        assert default_reader.sessions.get("20260823_000000_tripwire") is None
+    assert not (tripwire.profile / "state.db").exists()
 
 
 def _exercise_config_save(tripwire: ProfileTripwire) -> None:
