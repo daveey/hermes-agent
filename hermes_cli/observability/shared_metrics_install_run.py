@@ -122,7 +122,7 @@ def consented_day(home: Path) -> bool:
     root = home / "telemetry" / "shared_metrics"
     try:
         with SharedMetricsStore(root / "metrics.sqlite3", root / "outbox")._connection() as connection:
-            row = connection.execute(
+            row = connection.read(
                 "SELECT 1 FROM send_consent_windows WHERE closed_at IS NULL AND opened_at <= ? LIMIT 1",
                 (_today_start(),),
             ).fetchone()
