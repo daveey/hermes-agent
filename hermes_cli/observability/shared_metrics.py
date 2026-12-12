@@ -617,98 +617,107 @@ class SharedMetricsStore:
         return None if parsed.tzinfo is None else parsed.astimezone(UTC)
 
     def _create_pending_packages_if_due(self) -> None:
-        now = _utc_now()
-        with self._write() as connection:
-            # Gate on the committed package, not its file write, so a failed
-            # outbox export can be retried without packaging deltas twice.
-            package_created_today = connection.execute(
-                "SELECT 1 FROM package_outbox WHERE substr(created_at, 1, 10) >= ? LIMIT 1",
-                (now.date().isoformat(),),
-            ).fetchone()
-            if package_created_today is None:
-                while self._create_package_in_transaction(connection, now) is not None:
-                    pass
+        self._create_packages(_utc_now(), daily=True)
 
     def _create_package(self) -> dict[str, Any] | None:
-        with self._write() as connection:
-            return self._create_package_in_transaction(connection, _utc_now())
+        packages = self._create_packages(_utc_now(), daily=False)
+        return packages[0] if packages else None
 
-    def _create_package_in_transaction(
-        self, connection: AuroraConnection, now: datetime
-    ) -> dict[str, Any] | None:
-        period_row = connection.execute(
-            """
-                SELECT period_start, hermes_version, os_family, architecture, install_method
-                FROM counter_aggregates WHERE value > packaged_value
-                ORDER BY period_start, hermes_version, os_family, architecture, install_method
-                LIMIT 1
-                """
-        ).fetchone()
-        if period_row is None or not period_row["period_start"]:
-            return None
-        period_value = period_row["period_start"]
-
-        resource = _row_resource(period_row)
-        resource_values = tuple(resource[column] for column in _RESOURCE_COLUMNS)
-        rows = connection.execute(
-            """
-                SELECT metric_name, dimensions_json, value, packaged_value FROM counter_aggregates
-                WHERE period_start = ? AND hermes_version = ? AND os_family = ?
-                  AND architecture = ? AND install_method = ? AND value > packaged_value
-                ORDER BY metric_name, dimensions_json
-                """,
-            (period_value, *resource_values),
-        ).fetchall()
-        period_start = datetime.fromisoformat(str(period_value)).replace(tzinfo=UTC)
-        if not client_resource_is_valid(resource):
-            raise ValueError("Unsupported shared-metrics client resource")
-        metrics = self._package_metrics(rows)
-        if not metrics:  # every row was a retired value with no bucket: settle them, try the next period
-            self._mark_packaged(connection, rows, period_value, resource_values)
-            return self._create_package_in_transaction(connection, now)
-        payload = {
-            "schema_version": _PACKAGE_SCHEMA_VERSION,
-            "package_id": str(uuid.uuid4()),
-            "install_id": self._install_id(connection),
-            "period_start": _isoformat(period_start),
-            "period_end": _isoformat(period_start + timedelta(days=1)),
-            "generated_at": _isoformat(now),
-            "resource": resource,
-            "metrics": metrics,
-        }
-        connection.execute(
-            "INSERT INTO package_outbox( package_id, period_start, period_end, payload_json,"
-            " created_at ) VALUES (?, ?, ?, ?, ?)",
-            (
-                payload["package_id"], payload["period_start"], payload["period_end"],
-                _compact_json(payload), payload["generated_at"],
-            ),
-        )
-        # Advance the data high-water mark. This is the ONLY writer of the 'data' mark:
-        # it clamps consent-window opens so a rolled-back clock can never open a window
-        # underneath packages that already exist.
-        connection.execute(
-            "INSERT INTO consent_marks(name, stamp) VALUES ('data', ?)"
-            " ON CONFLICT(name) DO UPDATE SET stamp = MAX(consent_marks.stamp, excluded.stamp)",
-            (payload["period_end"],),
-        )
-        self._mark_packaged(connection, rows, period_value, resource_values)
-        return payload
-
-    @staticmethod
-    def _mark_packaged(
-        connection: AuroraConnection, rows: list[Row], period_value: str, resource_values: tuple,
-    ) -> None:
-        for row in rows:
-            connection.execute(
-                """
-                    UPDATE counter_aggregates SET packaged_value = value
-                    WHERE period_start = ? AND metric_name = ? AND hermes_version = ?
-                      AND os_family = ? AND architecture = ? AND install_method = ?
-                      AND dimensions_json = ?
-                    """,
-                (period_value, row["metric_name"], *resource_values, row["dimensions_json"]),
-            )
+    def _create_packages(self, now: datetime, *, daily: bool) -> list[dict[str, Any]]:
+        # Observe a complete pending cut, reduce outside the DB, and publish only if
+        # every observed counter is still current. Only acknowledged CAS misses retry.
+        pending_sql = ("SELECT * FROM counter_aggregates WHERE value > packaged_value "
+                       "ORDER BY period_start, hermes_version, os_family, architecture, "
+                       "install_method, metric_name, dimensions_json")
+        for _ in range(8):
+            with self._connection() as connection:
+                observed = connection.exec_batch([
+                    (pending_sql, ()),
+                    ("SELECT value FROM telemetry_state WHERE key='install_id'", ()),
+                    ("SELECT 1 FROM package_outbox WHERE substr(created_at, 1, 10) >= ? LIMIT 1",
+                     (now.date().isoformat(),)),
+                ], read_only=True)
+                rows = observed[0].fetchall()
+                if not rows or (daily and observed[2].fetchone() is not None):
+                    return []
+                identity = observed[1].fetchone()
+                install_id = str(identity['value']) if identity is not None else str(uuid.uuid4())
+                groups: dict[tuple, list] = {}
+                for row in rows:
+                    key = (row['period_start'], *(row[c] for c in _RESOURCE_COLUMNS))
+                    groups.setdefault(key, []).append(row)
+                packages, settled = [], []
+                for key, group in groups.items():
+                    if not key[0]:
+                        break
+                    resource = _row_resource(group[0])
+                    if not client_resource_is_valid(resource):
+                        raise ValueError("Unsupported shared-metrics client resource")
+                    period = datetime.fromisoformat(str(key[0])).replace(tzinfo=UTC)
+                    metrics = self._package_metrics(group)
+                    settled.extend(group)
+                    if metrics:
+                        packages.append({
+                            'schema_version': _PACKAGE_SCHEMA_VERSION,
+                            'package_id': str(uuid.uuid4()), 'install_id': install_id,
+                            'period_start': _isoformat(period),
+                            'period_end': _isoformat(period + timedelta(days=1)),
+                            'generated_at': _isoformat(now), 'resource': resource, 'metrics': metrics,
+                        })
+                        if not daily:
+                            break
+                if not settled:
+                    return []
+                predicate = "(SELECT COUNT(*) FROM counter_aggregates WHERE value > packaged_value) = ?"
+                params: list = [len(rows)]
+                for row in rows:
+                    predicate += (" AND EXISTS (SELECT 1 FROM counter_aggregates WHERE period_start=?"
+                                  " AND metric_name=? AND hermes_version=? AND os_family=?"
+                                  " AND architecture=? AND install_method=? AND dimensions_json=?"
+                                  " AND value=? AND packaged_value=?)")
+                    params.extend(row[c] for c in ('period_start', 'metric_name', *_RESOURCE_COLUMNS,
+                                                   'dimensions_json', 'value', 'packaged_value'))
+                if identity is None:
+                    predicate += " AND NOT EXISTS (SELECT 1 FROM telemetry_state WHERE key='install_id')"
+                else:
+                    predicate += " AND EXISTS (SELECT 1 FROM telemetry_state WHERE key='install_id' AND value=?)"
+                    params.append(install_id)
+                if daily:
+                    predicate += (" AND NOT EXISTS (SELECT 1 FROM package_outbox"
+                                  " WHERE substr(created_at, 1, 10) >= ?)")
+                    params.append(now.date().isoformat())
+                # This transient marker is created and removed inside the same batch.
+                # It freezes the CAS decision while the guarded updates change its inputs.
+                token = str(uuid.uuid4())
+                statements = [("INSERT INTO telemetry_state(key,value) SELECT '_package_plan', ? WHERE "
+                               + predicate + " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               (token, *params))]
+                guard = "EXISTS (SELECT 1 FROM telemetry_state WHERE key='_package_plan' AND value=?)"
+                if packages:
+                    statements.append(("INSERT INTO telemetry_state(key,value) SELECT 'install_id', ? WHERE "
+                                       + guard + " ON CONFLICT(key) DO NOTHING", (install_id, token)))
+                for payload in packages:
+                    statements.extend([
+                        ("INSERT INTO package_outbox(package_id,period_start,period_end,payload_json,created_at)"
+                         " SELECT ?,?,?,?,? WHERE " + guard,
+                         (payload['package_id'], payload['period_start'], payload['period_end'],
+                          _compact_json(payload), payload['generated_at'], token)),
+                        ("INSERT INTO consent_marks(name,stamp) SELECT 'data', ? WHERE " + guard
+                         + " ON CONFLICT(name) DO UPDATE SET stamp=MAX(consent_marks.stamp,excluded.stamp)",
+                         (payload['period_end'], token)),
+                    ])
+                for row in settled:
+                    statements.append((
+                        "UPDATE counter_aggregates SET packaged_value=value WHERE period_start=?"
+                        " AND metric_name=? AND hermes_version=? AND os_family=? AND architecture=?"
+                        " AND install_method=? AND dimensions_json=? AND " + guard,
+                        (*(row[c] for c in ('period_start', 'metric_name', *_RESOURCE_COLUMNS,
+                                            'dimensions_json')), token)))
+                statements.append(("DELETE FROM telemetry_state WHERE key='_package_plan' AND value=?", (token,)))
+                results = connection.exec_batch(statements)
+            if results[0].rowcount:
+                return packages
+        raise StoreUnavailable("shared metrics package contention")
 
     @classmethod
     def _package_metrics(cls, rows: list[Row]) -> list[dict[str, Any]]:
