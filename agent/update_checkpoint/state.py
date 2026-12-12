@@ -7,6 +7,7 @@ cannot authorize dispatch, stop a process or publish a checkpoint by itself.
 from __future__ import annotations
 
 import json
+import re
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -89,15 +90,16 @@ def _credential_free_route(agent: Any) -> None:
         raise ValueError("credential-bearing request overrides cannot be checkpointed")
 
 
+_APPROVAL_MARK = re.compile(r'"status"\s*:\s*"pending_approval"|"approval_pending"\s*:\s*true')
+
+
 def _approval_pending(content: Any) -> bool:
-    """A guard's pending-approval envelope is an open human ask, not a completed result."""
-    if type(content) is not str or len(content) >= 65536 or not content.lstrip().startswith("{"):
-        return False
-    try:
-        body = json.loads(content)
-    except ValueError:
-        return False
-    return type(body) is dict and (body.get("status") == "pending_approval" or body.get("approval_pending") is True)
+    """A guard's pending-approval envelope is an open human ask, not a completed result.
+
+    Matched textually so executor-appended hints/notices after the JSON cannot hide it;
+    a false positive only refuses an optional cut.
+    """
+    return bool(_APPROVAL_MARK.search(content if type(content) is str else json.dumps(content)))
 
 
 def _check_boundary(agent: Any, state: Any, *, budget: IterationBudget | None = None) -> None:

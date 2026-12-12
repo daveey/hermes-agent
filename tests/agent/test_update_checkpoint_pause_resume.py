@@ -158,8 +158,10 @@ def test_pending_human_approval_result_is_not_a_checkpoint_boundary():
     agent, state = fixture()
     state.messages[-1]["content"] = json.dumps({"output": "", "exit_code": -1, "error": "needs approval",
                                                 "status": "pending_approval", "approval_pending": True})
-    with pytest.raises(ValueError, match="approval"):
-        capture(agent, state)
+    for decorated in (state.messages[-1]["content"], state.messages[-1]["content"] + "\n\n[subdirectory hint] x"):
+        state.messages[-1]["content"] = decorated
+        with pytest.raises(ValueError, match="approval"):
+            capture(agent, state)
 
 
 def test_cancellation_during_publication_keeps_nonterminal_disposition():
