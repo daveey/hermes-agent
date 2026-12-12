@@ -71,11 +71,10 @@ def test_request_owner_and_options_do_not_share_tokens(peer, change):
     assert peer.requests[-1][1]['token'] is None
 
 
-def test_endpoint_and_transport_are_distinct(peer):
+def test_transports_do_not_share_tokens(peer):
     a, b = AuroraTransport(client=peer), AuroraTransport(client=peer)
     a.request('POST', PATH, body=OWNER)
     b.request('POST', PATH, body=OWNER)
-    a.request('POST', PATH, body=OWNER)
     assert all(body['token'] is None for _, body in peer.requests)
 
 

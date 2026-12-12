@@ -11,8 +11,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from tests.persistence.aurora.test_binding_original_cells import tagged
-from tests.persistence.aurora.test_session_records_physical import row
+from tests.persistence.aurora.cell_codec import cell as tagged
+from tests.persistence.aurora.cell_codec import row
 
 
 def prepare_home(cp):
