@@ -258,31 +258,47 @@ class SharedMetricsStore:
         """Transactional compare-and-set latch shared by concurrent Hermes processes."""
         self._validate_counter(metric_name, dimensions, resource)
         now = _utc_now()
-        with self._write() as connection:
-            row = connection.execute(
-                "SELECT value FROM telemetry_state WHERE key = ?", (state_key,)
-            ).fetchone()
-            last_recorded = self._parse_state_timestamp(row["value"]) if row is not None else None
-            if last_recorded is not None and last_recorded > now:
-                # A wall-clock correction must not suppress activity until the stale future
-                # timestamp plus another full interval.
-                connection.execute(
-                    "UPDATE telemetry_state SET value = ? WHERE key = ?",
-                    (_isoformat(now), state_key),
-                )
-                return False
-            if last_recorded is not None and now < last_recorded + _ACTIVE_INSTALL_INTERVAL:
-                return False
-            self._install_id(connection)
-            self._record_counter_in_transaction(
-                connection, metric_name, dimensions, resource, now.date().isoformat()
-            )
-            connection.execute(
-                "INSERT INTO telemetry_state(key, value) VALUES (?, ?)"
-                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (state_key, _isoformat(now)),
-            )
-        return True
+        # Parse timestamps in Python exactly as before, then compare the raw observed
+        # value inside one atomic batch. A concurrent winner invalidates the whole plan;
+        # reread only after an acknowledged no-op, never after an uncertain commit.
+        for _ in range(8):
+            with self._connection() as connection:
+                row = connection.read(
+                    "SELECT value FROM telemetry_state WHERE key = ?", (state_key,)
+                ).fetchone()
+                last_recorded = self._parse_state_timestamp(row["value"]) if row is not None else None
+                correction = last_recorded is not None and last_recorded > now
+                if last_recorded is not None and not correction and now < last_recorded + _ACTIVE_INSTALL_INTERVAL:
+                    return False
+                if row is None:
+                    predicate = "NOT EXISTS (SELECT 1 FROM telemetry_state WHERE key = ?)"
+                    guard = (state_key,)
+                else:
+                    predicate = "EXISTS (SELECT 1 FROM telemetry_state WHERE key = ? AND value = ?)"
+                    guard = (state_key, row["value"])
+                statements = []
+                if not correction:
+                    counter_sql, counter_params = self._counter_statement(
+                        metric_name, dimensions, resource, now.date().isoformat()
+                    )
+                    counter_sql = counter_sql.replace(
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                        f"SELECT ?, ?, ?, ?, ?, ?, ?, ?, 0 WHERE {predicate}",
+                    )
+                    statements.extend([
+                        ("INSERT INTO telemetry_state(key, value) SELECT 'install_id', ? WHERE " + predicate
+                         + " ON CONFLICT(key) DO NOTHING", (str(uuid.uuid4()), *guard)),
+                        (counter_sql, (*counter_params, *guard)),
+                    ])
+                statements.append((
+                    "INSERT INTO telemetry_state(key, value) SELECT ?, ? WHERE " + predicate
+                    + " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (state_key, _isoformat(now), *guard),
+                ))
+                results = connection.exec_batch(statements)
+            if results[-1].rowcount:
+                return not correction
+        raise StoreUnavailable("shared metrics interval latch contention")
 
     def record_counter(
         self, metric_name: str, dimensions: dict[str, str], resource: dict[str, str],
