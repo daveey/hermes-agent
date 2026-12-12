@@ -13,7 +13,9 @@ import type {
 
 import {
   createSessionMutationClient,
+  isRetryableSidebarFlagPatch,
   type SessionMutationIdentity,
+  type SessionMutationOptions,
   type SessionMutationSnapshot
 } from '../../../shared/src/session-http-mutations'
 
@@ -425,7 +427,8 @@ class MissingMutationSnapshotRoute extends Error {}
 export function mutateSessionFenced<T>(
   key: string,
   read: () => Promise<SessionMutationSnapshot>,
-  send: (identity: Partial<SessionMutationIdentity>) => Promise<T>
+  send: (identity: Partial<SessionMutationIdentity>) => Promise<T>,
+  options?: SessionMutationOptions
 ): Promise<T> {
   return runSessionMutation(
     key,
@@ -439,7 +442,9 @@ export function mutateSessionFenced<T>(
 
         throw error
       }),
-    send
+    send,
+    false,
+    options
   ).catch(error => {
     if (!(error instanceof MissingMutationSnapshotRoute)) {
       throw error
@@ -495,7 +500,8 @@ export function mutateSessionHttp<T>(
   return mutateSessionFenced(
     key,
     () => hermesApi<SessionMutationSnapshot>({ ...scope, path: `${path}/mutation-snapshot${suffix}` }),
-    send
+    send,
+    { retryOnConflict: isRetryableSidebarFlagPatch(method, payload) }
   )
 }
 

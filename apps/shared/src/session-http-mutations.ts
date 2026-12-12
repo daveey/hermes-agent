@@ -11,45 +11,117 @@ export interface SessionMutationIdentity {
   expected_generation?: number
 }
 
+export interface SessionMutationOptions {
+  /** Re-read the mutation snapshot and retry on `revision_conflict` / `stale_generation`.
+   *  Enable only for non-destructive, idempotent sidebar flag flips (archive/pin/hide/unread)
+   *  where a concurrent turn or mark-read advancing the revision should not fail the user's click. */
+  retryOnConflict?: boolean
+  maxConflictRetries?: number
+}
+
+const SIDEBAR_FLAG_KEYS = new Set(['archived', 'pinned', 'hidden', 'unread'])
+
+/** True when an HTTP PATCH only flips non-destructive sidebar flags (`archived`, `pinned`,
+ *  `hidden`, `unread`) and can safely re-read `/mutation-snapshot` and retry on `revision_conflict`. */
+export function isRetryableSidebarFlagPatch(
+  method: string,
+  payload: Record<string, unknown>
+): boolean {
+  if (method !== 'PATCH') {
+    return false
+  }
+
+  const keys = Object.keys(payload)
+
+  return keys.length > 0 && keys.every(key => SIDEBAR_FLAG_KEYS.has(key))
+}
+
 /** Keep an ambiguous write's identity until the same intent is acknowledged.
  * Keys include the captured destination and payload; neither retries nor a
  * profile switch may silently refresh the precondition of a possibly committed edit.
  * A key is a JSON array whose first two entries are the destination scope and the session id:
- * an acknowledged write retires that session's other retained identities (their revision is
- * superseded, so replaying them could only conflict or return a stale receipt).
+ * - Concurrent mutations for the same `(scope, sessionId)` are serialized so an automatic
+ *   `unread: false` on row select does not race with an immediate `archived: true` click.
+ * - An acknowledged write retires that session's other retained identities (their revision is
+ *   superseded, so replaying them could only conflict or return a stale receipt).
  */
 export function createSessionMutationClient() {
   const pending = new Map<string, Promise<SessionMutationIdentity>>()
+  const inFlight = new Map<string, Promise<unknown>>()
+  const ownerTails = new Map<string, Promise<void>>()
 
   return async function mutate<T>(key: string, read: () => Promise<SessionMutationSnapshot>,
-    send: (identity: SessionMutationIdentity) => Promise<T>, importing = false): Promise<T> {
-    let prepared = pending.get(key)
-    if (!prepared) {
-      prepared = read().then(snapshot => {
-        if (typeof snapshot?.exists !== 'boolean' || !Number.isSafeInteger(snapshot.runtime_revision)
-          || snapshot.runtime_revision < 0 || (!importing && !snapshot.exists)
-          || (snapshot.exists && (!Number.isSafeInteger(snapshot.runtime_generation) || snapshot.runtime_generation! < 0))) {
-          throw new Error('Session mutation snapshot unavailable; refresh before trying again')
-        }
-        return { request_id: randomUuid(), expected_revision: snapshot.runtime_revision,
-          ...(snapshot.exists ? { expected_generation: snapshot.runtime_generation! } : {}) }
-      })
-      pending.set(key, prepared)
+    send: (identity: SessionMutationIdentity) => Promise<T>, importing = false,
+    options?: SessionMutationOptions): Promise<T> {
+    const active = inFlight.get(key)
+    if (active) {
+      return active as Promise<T>
     }
-    let identity: SessionMutationIdentity
-    try { identity = await prepared } catch (error) { pending.delete(key); throw error }
-    try {
-      const result = await send(identity)
-      const owner = sessionOwner(key)
-      for (const other of [...pending.keys()]) { if (other === key || (owner && sessionOwner(other) === owner)) { pending.delete(other) } }
-      return result
-    } catch (error) {
-      // These responses definitively rejected the write. Show the conflict;
-      // only a later explicit user action may read a new precondition.
-      if (/revision_conflict|stale_generation|permission_denied|profile_mismatch|invalid_params|admission_conflict|session_busy|retained_receipts|runtime_coordination_required|unknown_execution|not_found|mutation_identity_required/.test(String(error))) {
-        pending.delete(key)
+    const owner = sessionOwner(key)
+    const run = async (): Promise<T> => {
+      const maxRetries = options?.retryOnConflict ? (options.maxConflictRetries ?? 2) : 0
+      for (let attempt = 0; ; attempt += 1) {
+        let prepared = pending.get(key)
+        if (!prepared) {
+          prepared = read().then(snapshot => {
+            if (typeof snapshot?.exists !== 'boolean' || !Number.isSafeInteger(snapshot.runtime_revision)
+              || snapshot.runtime_revision < 0 || (!importing && !snapshot.exists)
+              || (snapshot.exists && (!Number.isSafeInteger(snapshot.runtime_generation) || snapshot.runtime_generation! < 0))) {
+              throw new Error('Session mutation snapshot unavailable; refresh before trying again')
+            }
+            return { request_id: randomUuid(), expected_revision: snapshot.runtime_revision,
+              ...(snapshot.exists ? { expected_generation: snapshot.runtime_generation! } : {}) }
+          })
+          pending.set(key, prepared)
+        }
+        let identity: SessionMutationIdentity
+        try { identity = await prepared } catch (error) { pending.delete(key); throw error }
+        try {
+          const result = await send(identity)
+          for (const other of [...pending.keys()]) { if (other === key || (owner && sessionOwner(other) === owner)) { pending.delete(other) } }
+          return result
+        } catch (error) {
+          const message = String(error)
+          // These responses definitively rejected the write. Drop the rejected identity;
+          // non-destructive sidebar flag flips may re-read the fresh revision and retry.
+          if (/revision_conflict|stale_generation|permission_denied|profile_mismatch|invalid_params|admission_conflict|session_busy|retained_receipts|runtime_coordination_required|unknown_execution|not_found|mutation_identity_required/.test(message)) {
+            pending.delete(key)
+          }
+          if (attempt < maxRetries && /revision_conflict|stale_generation/.test(message)) {
+            continue
+          }
+          throw error
+        }
       }
-      throw error
+    }
+
+    const execute = (async (): Promise<T> => {
+      if (!owner) {
+        return run()
+      }
+      const prev = ownerTails.get(owner) ?? Promise.resolve()
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const tail = prev.then(() => gate)
+      ownerTails.set(owner, tail)
+      await prev
+      try {
+        return await run()
+      } finally {
+        release()
+        if (ownerTails.get(owner) === tail) {
+          ownerTails.delete(owner)
+        }
+      }
+    })()
+
+    inFlight.set(key, execute)
+    try {
+      return await execute
+    } finally {
+      if (inFlight.get(key) === execute) {
+        inFlight.delete(key)
+      }
     }
   }
 }

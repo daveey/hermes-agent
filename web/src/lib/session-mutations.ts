@@ -1,4 +1,4 @@
-import { createSessionMutationClient, type SessionMutationSnapshot } from '../../../apps/shared/src/session-http-mutations';
+import { createSessionMutationClient, isRetryableSidebarFlagPatch, type SessionMutationSnapshot } from '../../../apps/shared/src/session-http-mutations';
 
 export function createDashboardSessionMutations(fetchJSON: <T>(path: string, init?: RequestInit) => Promise<T>) {
   const mutate = createSessionMutationClient();
@@ -23,6 +23,6 @@ export function createDashboardSessionMutations(fetchJSON: <T>(path: string, ini
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...frozen, ...baseIdentity,
             ...(method === 'PATCH' ? { expected_generation: generation } : {}), profile: profile || undefined }) });
-      }, method === 'POST');
+      }, method === 'POST', { retryOnConflict: isRetryableSidebarFlagPatch(method, frozen) });
   };
 }
