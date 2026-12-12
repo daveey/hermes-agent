@@ -31,7 +31,6 @@ from .snapshots import Snapshots
 from .transaction import CoordinationClient, GraphTransaction, Owner
 from .transport import PhysicalTransport
 from .workers import CPWorkerExecutions
-from .usage import PhysicalUsage
 from .usage_order import UsageOrder
 
 
@@ -61,7 +60,6 @@ class PhysicalRepositories:
         self._handles = (graph, profile, hosted, placement, shared, transfer,
                          attachments, shared_attachments, metadata, transport)
         self.repositories = {
-            'usage': PhysicalUsage(self.context),
             'state_meta': metadata,
             'coordination': CPCoordination(profile, self.context, ledger=self._ledger, gateway=self._gateway),
             'bindings': CPBindings(graph, self.context),
@@ -87,7 +85,6 @@ class PhysicalRepositories:
             return self.context, self.repositories
         ctx = replace(self.context, scope=scope, relational_receipts=relational_receipts)
         repositories = {**self.repositories,
-            'usage': PhysicalUsage(ctx),
             'coordination': CPCoordination(
                 self._profile,
                 ctx,

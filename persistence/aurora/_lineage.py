@@ -27,8 +27,6 @@ from ..core.identity import MessageId, SessionId
 from ._base import Context, UnsupportedRepository
 from ._codec import row_snapshot, session_record
 from ._transport import quote
-from .coordination_cp.session_identity import SessionIdentity
-from .coordination_cp.session_records import SessionRecords
 
 __all__ = ["AuroraLineage"]
 
@@ -322,30 +320,15 @@ class AuroraLineage(UnsupportedRepository):
         return 0
 
     def set_compression_fallback_streak(self, session_id: SessionId, value: int) -> None:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.compression_counters import change
-            change(self._ctx, session_id, 'compression_fallback_streak', value)
-            return
         self._patch_compression_state(session_id, {"compression_fallback_streak": max(0, int(value))})
 
     def set_compression_ineffective_count(self, session_id: SessionId, value: int) -> None:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.compression_counters import change
-            change(self._ctx, session_id, 'compression_ineffective_count', value)
-            return
         self._patch_compression_state(session_id, {"compression_ineffective_count": max(0, int(value))})
 
     def set_compression_overload_streak(self, session_id: SessionId, value: int) -> None:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.compression_counters import change
-            change(self._ctx, session_id, 'compression_overload_streak', value)
-            return
         self._patch_compression_state(session_id, {"compression_overload_streak": max(0, int(value))})
 
     def increment_compression_overload_streak(self, session_id: SessionId) -> Optional[int]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.compression_counters import change
-            return change(self._ctx, session_id, 'compression_overload_streak', bump=True)
         self._ctx.require_writable()
         rec = self._sessions().get(session_id)
         if rec is None:
@@ -355,10 +338,6 @@ class AuroraLineage(UnsupportedRepository):
         return new_value
 
     def set_compression_recovery_deadline(self, session_id: SessionId, deadline: Optional[float]) -> None:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.compression_counters import change
-            change(self._ctx, session_id, 'compression_recovery_deadline', deadline)
-            return
         self._patch_compression_state(session_id, {"compression_recovery_deadline": _clean_deadline(deadline)})
 
     # ── reads ──
@@ -374,8 +353,6 @@ class AuroraLineage(UnsupportedRepository):
         return _sanitize_descendant_payload(session_id, out)
 
     def tip(self, session_id: SessionId) -> SessionId:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).tip(session_id)
         out = self._latest_descendant(session_id)
         if not out:
             return session_id
@@ -390,8 +367,6 @@ class AuroraLineage(UnsupportedRepository):
         return session_id
 
     def chain(self, session_id: SessionId) -> tuple[SessionId, ...]:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).chain(session_id)
         out = self._latest_descendant(session_id)
         if not out:
             return (session_id,)
@@ -405,8 +380,6 @@ class AuroraLineage(UnsupportedRepository):
         return (session_id,)
 
     def lineage(self, session_id: SessionId) -> tuple[SessionId, ...]:
-        if self._ctx.coordination_owner is not None:
-            return SessionRecords(self._ctx, session_id).lineage(session_id)
         sessions = self._sessions()
         found = sessions._fetch(session_id)
         if found is None:
@@ -434,30 +407,16 @@ class AuroraLineage(UnsupportedRepository):
         ids = tuple(dict.fromkeys(session_ids))
         if not ids:
             return {}
-        if self._ctx.coordination_owner is not None:
-            identity = SessionIdentity(self._ctx, ids[0])
-            return {sid: identity.tip(sid) for sid in ids}
         return {sid: self.tip(sid) for sid in ids}
 
     def owned_lineages(self, session_ids):
         ids = tuple(dict.fromkeys(session_ids))
         if not ids:
             return {}
-        if self._ctx.coordination_owner is not None:
-            # Both observations are owner/readiness fenced. Share their detached values
-            # only for this call; never turn a startup read cut into a durable cache.
-            membership = SessionIdentity(self._ctx, ids[0])
-            owned = [sid for sid in ids if membership.owns(sid)]
-            if not owned:
-                return {}
-            records = SessionRecords(self._ctx, owned[0])
-            return {sid: records.lineage(sid) for sid in owned}
         sessions = self._sessions()
         return {sid: self.lineage(sid) for sid in ids if sessions.owns_session(sid)}
 
     def conversation_root(self, session_id: SessionId) -> SessionId:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).conversation_root(session_id)
         sessions = self._sessions()
         cur = session_id
         seen: set[SessionId] = set()
@@ -475,8 +434,6 @@ class AuroraLineage(UnsupportedRepository):
         return cur
 
     def tool_rotation_root(self, session_id: SessionId) -> SessionId:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).tool_root(session_id)
         sessions = self._sessions()
         cur = sessions.get(session_id)
         if cur is None or cur.source != "tool":
@@ -496,8 +453,6 @@ class AuroraLineage(UnsupportedRepository):
         return cur.session_id
 
     def is_fork_child(self, session_id: SessionId) -> bool:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).fork(session_id)
         rec = self._sessions().get(session_id)
         if rec is None:
             return False
@@ -511,9 +466,6 @@ class AuroraLineage(UnsupportedRepository):
         )
 
     def is_compression_child(self, child: SessionRecord) -> bool:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, child.session_id).compression_child(dict(
-                source=child.source, parent_session_id=child.parent_session_id, model_config=child.model_config))
         if (
             not child.parent_session_id
             or child.source in _NON_CONTINUATION_SOURCES
@@ -533,8 +485,6 @@ class AuroraLineage(UnsupportedRepository):
         return True
 
     def resolve_resume_target(self, session_id: SessionId) -> SessionId:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).resume_target(session_id)
         resolved = session_id
         try:
             out = self._latest_descendant(session_id)
@@ -553,8 +503,6 @@ class AuroraLineage(UnsupportedRepository):
         return resolved
 
     def resume_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).resume(session_id)
         sessions = self._sessions()
         cur = sessions.get(session_id)
         if cur is None:
@@ -587,8 +535,6 @@ class AuroraLineage(UnsupportedRepository):
         return tuple(chain_rev)
 
     def delegated_child_lineage_ids(self, session_id: SessionId) -> tuple[SessionId, ...]:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).delegated(session_id)
         rec = self._sessions().get(session_id)
         if rec is None or not rec.model_config.get("_delegate_from"):
             return (session_id,)
@@ -706,30 +652,18 @@ class AuroraLineage(UnsupportedRepository):
         return tuple(collected)
 
     def compression_fallback_streak(self, session_id: SessionId) -> int:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.compression_counters import read
-            return read(self._ctx, session_id, 'compression_fallback_streak', int, 0)
         rec = self._sessions().get(session_id)
         return max(0, rec.compression_fallback_streak) if rec else 0
 
     def compression_ineffective_count(self, session_id: SessionId) -> int:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.compression_counters import read
-            return read(self._ctx, session_id, 'compression_ineffective_count', int, 0)
         rec = self._sessions().get(session_id)
         return max(0, rec.compression_ineffective_count) if rec else 0
 
     def compression_overload_streak(self, session_id: SessionId) -> int:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.compression_counters import read
-            return read(self._ctx, session_id, 'compression_overload_streak', int, 0)
         rec = self._sessions().get(session_id)
         return max(0, rec.compression_overload_streak) if rec else 0
 
     def compression_recovery_deadline(self, session_id: SessionId) -> float:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.compression_counters import read
-            return read(self._ctx, session_id, 'compression_recovery_deadline', float, 0.0)
         rec = self._sessions().get(session_id)
         if rec is None or rec.compression_recovery_deadline is None:
             return 0.0

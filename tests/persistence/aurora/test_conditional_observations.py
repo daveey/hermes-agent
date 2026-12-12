@@ -9,13 +9,11 @@ from hermes_cli.control_plane import ControlPlaneError
 from persistence.aurora._runtime_physical import observation
 from persistence.aurora._transport import AuroraTransport
 from persistence.aurora.coordination_cp.conditional_observations import ConditionalObservations, ROOT, ROUTES
-from persistence.aurora.coordination_cp.session_records import SessionRecords
 from persistence.aurora.coordination_cp.transaction import Owner
 from persistence.core.errors import PersistenceError
-from tests.persistence.aurora.test_session_records_physical import row, wire
 
 OWNER = dict(install_id='b' * 32, profile_home='/physical/home')
-PATH = ROOT + 'sessions/original-cells/records/read'
+PATH = ROOT + 'latest'
 
 
 class Peer:
@@ -24,7 +22,7 @@ class Peer:
     def __init__(self):
         self.requests = []
         self.version = 1
-        self.value = wire([row('sid')])
+        self.value = dict(revision=1, epoch=2, instance_id='native')
         self.error = None
         self.override = None
 
@@ -47,18 +45,6 @@ def peer():
     return Peer()
 
 
-def test_public_reader_uses_fresh_validation_and_detaches(peer):
-    transport = AuroraTransport(client=peer)
-    ctx = SimpleNamespace(transport=transport, coordination_owner=Owner(**OWNER))
-    assert SessionRecords(ctx, 'sid').list_row('sid').title is None
-    first = transport.request('POST', PATH, body=OWNER | dict(session_id='sid'))
-    first['sessions'].clear()
-    assert SessionRecords(ctx, 'sid').list_row('sid').session_id == 'sid'
-    assert all(path == ROUTES[PATH] for path, _ in peer.requests)
-    assert [body['token'] for _, body in peer.requests] == [None, '1', '1']
-    peer.version += 1
-    peer.value = wire([row('sid', title='new')])
-    assert SessionRecords(ctx, 'sid').list_row('sid').title == 'new'
 
 
 @pytest.mark.parametrize('status', [401, 403, 409, 422, 500, 503, None])
@@ -89,7 +75,7 @@ def test_endpoint_and_transport_are_distinct(peer):
     a, b = AuroraTransport(client=peer), AuroraTransport(client=peer)
     a.request('POST', PATH, body=OWNER)
     b.request('POST', PATH, body=OWNER)
-    a.request('POST', ROOT + 'sessions/original-cells/records/hydrated/read', body=OWNER)
+    a.request('POST', PATH, body=OWNER)
     assert all(body['token'] is None for _, body in peer.requests)
 
 

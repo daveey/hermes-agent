@@ -54,7 +54,7 @@ class PhysicalWire:
         if not path.startswith('/v1/coordination/') and not (method == 'PUT' and path.startswith('/v1/sessions/')):
             return None
         from urllib.parse import unquote
-        from persistence.aurora.coordination_cp.original_cells import scalar
+        from tests.persistence.aurora.cell_codec import scalar
 
         data = body.get('physical_owner', body)
         assert data['install_id'] == self.install_id

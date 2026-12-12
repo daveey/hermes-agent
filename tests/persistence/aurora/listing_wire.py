@@ -2,7 +2,7 @@
 import json
 
 from persistence.aurora.coordination_cp.listing_observation import METADATA, PREVIEW
-from persistence.aurora.coordination_cp.original_cells import scalar
+from tests.persistence.aurora.cell_codec import scalar
 from persistence.aurora.coordination_cp.original_compression import _trusted
 from tests.persistence.aurora.test_binding_original_cells import tagged
 

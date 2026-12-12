@@ -40,7 +40,7 @@ def fixture(*, install_id='a' * 32):
                 return self.transcript_route(method, path, body)
             if path.endswith('/runtime/transcript/edit/read'):
                 import copy
-                from persistence.aurora.coordination_cp.transcript_edit import digest
+                from tests.persistence.aurora.cell_codec import digest
 
                 owner = (body['install_id'], body['profile_home'])
                 source = dict(transcript=self.physical.transcript(owner),
@@ -158,7 +158,7 @@ def fixture(*, install_id='a' * 32):
                                  next_cursor=items[limit-1]['session_id'] if len(items) > limit else None)
             if path.endswith('/adoption/read'):
                 from datetime import UTC, datetime
-                from persistence.aurora.coordination_cp.transcript_edit import digest
+                from tests.persistence.aurora.cell_codec import digest
 
                 sid = unquote(path.split('/')[4])
                 raw = next(r['value'] for r in rows if r['key'] == prefix + sid)
@@ -190,8 +190,8 @@ def fixture(*, install_id='a' * 32):
 
         def transcript_route(self, method, path, body):
             if '/transcript/edit/session/' in path or '/sessions/prompts/' in path:
-                from persistence.aurora.coordination_cp.transcript_edit import cell, digest
-                from persistence.aurora.coordination_cp.original_cells import scalar
+                from tests.persistence.aurora.cell_codec import cell, digest
+                from tests.persistence.aurora.cell_codec import scalar
 
                 owner = (body['install_id'], body['profile_home'])
                 physical = self.physical

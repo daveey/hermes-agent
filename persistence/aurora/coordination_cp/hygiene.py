@@ -85,30 +85,7 @@ def _typed_legacy_session_key(ctx: Context, sid: str) -> str | None:
 
 
 def _physical_session_key(ctx: Context | None, sid: str) -> str | None:
-    if ctx is None:
-        return None
-    from persistence.conversation.continuation import _is_explicit_fork_child_row
-    from .session_records import SessionRecords
-
-    legacy_key = _typed_legacy_session_key(ctx, str(sid))
-    if legacy_key is not None:
-        return legacy_key
-
-    sessions = SessionRecords(ctx, str(sid)).rows
-    current = sessions.get(str(sid))
-    if current is None:
-        return None
-    seen = {str(sid)}
-    while current:
-        parent_id = current['parent_session_id']
-        if not parent_id or parent_id in seen or _is_explicit_fork_child_row(None, current, include_reset=True):
-            break
-        parent = sessions.get(parent_id)
-        if parent is None or parent['end_reason'] != 'compression':
-            break
-        seen.add(parent_id)
-        current = parent
-    return current['id']
+    return None if ctx is None else _typed_legacy_session_key(ctx, str(sid))
 
 
 def _settled(state: ProfileSnapshot, sid: str, now: float, dead: frozenset[str],

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import threading
 import time
@@ -69,14 +68,7 @@ from ._base import Context, UnsupportedRepository
 from ._codec import new_session_body, session_record
 from ._transport import quote
 from ._runtime_physical import lifecycle
-from ._config_physical import config_state, config_value
 from .coordination_cp.prompt_refresh import PromptRefresh
-from .coordination_cp.session_identity import SessionIdentity
-from .coordination_cp.session_records import SessionRecords
-from .coordination_cp.session_hydration import HydratedSessionRecords
-from .coordination_cp.catalog_metrics import CatalogMetrics
-from .coordination_cp.catalog_counts import CatalogCounts
-from .coordination_cp.session_titles import SessionTitles, scalar_title
 from .coordination_cp.transaction import CoordinationClient, GraphTransaction
 
 __all__ = ["AuroraSessions"]
@@ -304,30 +296,17 @@ class AuroraSessions(UnsupportedRepository):
     # ── reads ──
 
     def runtime_observation(self, session_id):
-        """Labelled typed projection for runtime decisions, never exact hydration."""
-        if self._ctx.coordination_owner is None:
-            return None
-        from .coordination_cp.typed_legacy_runtime import observe
-
-        self._ctx.flush_usage_for_read(skip_running_loop=True)
-        return observe(self._ctx, session_id)
+        return None
 
     def get(self, session_id: SessionId) -> Optional[SessionRecord]:
-        if self._ctx.coordination_owner is not None:
-            self._ctx.flush_usage_for_read(skip_running_loop=True)
-            return HydratedSessionRecords(self._ctx, session_id).get(session_id)
         found = self._fetch(session_id)
         return session_record(found[0]) if found else None
 
     def resolve_id(self, id_or_prefix: str) -> Optional[SessionId]:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, id_or_prefix).resolve(id_or_prefix)
         found = self._fetch(SessionId(id_or_prefix), exact=False)
         return SessionId(str(found[0]["id"])) if found else None
 
     def owns_session(self, session_id: SessionId) -> bool:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).owns(session_id)
         return self._fetch(session_id) is not None
 
     def store_owner(self) -> Optional[str]:
@@ -337,20 +316,14 @@ class AuroraSessions(UnsupportedRepository):
         return True
 
     def get_title(self, session_id: SessionId) -> Optional[str]:
-        if self._ctx.coordination_owner is not None:
-            return scalar_title(SessionRecords(self._ctx, session_id).rows, session_id)
         record = self.get(session_id)
         return record.title if record else None
 
     def get_title_source(self, session_id: SessionId) -> Optional[TitleSource]:
-        if self._ctx.coordination_owner is not None:
-            return scalar_title(SessionRecords(self._ctx, session_id).rows, session_id, source=True)
         record = self.get(session_id)
         return record.title_source if record else None
 
     def get_by_title(self, title: str) -> Optional[SessionRecord]:
-        if self._ctx.coordination_owner is not None:
-            return SessionTitles(self._ctx, title_catalog=True).get(title)
         if not title:
             return None
         holders = self._page({
@@ -378,8 +351,6 @@ class AuroraSessions(UnsupportedRepository):
         return None
 
     def resolve_by_title(self, title: str) -> Optional[SessionId]:
-        if self._ctx.coordination_owner is not None:
-            return SessionTitles(self._ctx).resolve(title)
         if not title:
             return None
         if title == CANONICAL_BOT_CHAT_TITLE:
@@ -413,8 +384,6 @@ class AuroraSessions(UnsupportedRepository):
         return exact_match
 
     def next_title_in_lineage(self, base_title: str) -> str:
-        if self._ctx.coordination_owner is not None:
-            return SessionTitles(self._ctx).next(base_title)
         clean = sanitize_title(base_title) or base_title.strip()
         if not clean:
             return clean
@@ -440,8 +409,6 @@ class AuroraSessions(UnsupportedRepository):
         return clean if highest == 0 else f"{clean} #{highest + 1}"
 
     def title_holder(self, title: str, *, excluding: SessionId) -> Optional[SessionId]:
-        if self._ctx.coordination_owner is not None:
-            return SessionTitles(self._ctx).holder(title, excluding) if title else None
         holders = self._page({
             "profile_name": self._ctx.profile,
             "title": title,
@@ -457,18 +424,12 @@ class AuroraSessions(UnsupportedRepository):
         return None
 
     def get_model_config_value(self, session_id: SessionId, key: str, default: JsonValue = None) -> JsonValue:
-        if self._ctx.coordination_owner is not None:
-            self._ctx.flush_usage_for_read()
-            return config_value(self._ctx, session_id, key, default)
         rec = self.get(session_id)
         if rec is None:
             return default
         return rec.model_config.get(key, default)
 
     def session_ids_with_model_config_key(self, key: str) -> tuple[SessionId, ...]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_selectors import CatalogSelectors
-            return CatalogSelectors(self._ctx).keyed(key)
         rows = self._fetch_all_raw({
             "profile_name": self._ctx.profile,
             "order": "created",
@@ -487,9 +448,6 @@ class AuroraSessions(UnsupportedRepository):
     def recent_model_config_key_ids(self, key: str, limit: int) -> tuple[SessionId, ...]:
         if limit <= 0:
             return ()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_selectors import CatalogSelectors
-            return CatalogSelectors(self._ctx).keyed(key, limit)
         if limit <= 0:
             return ()
         rows = self._fetch_all_raw({
@@ -512,8 +470,6 @@ class AuroraSessions(UnsupportedRepository):
         return tuple(out)
 
     def prompt_refresh_epoch(self, session_id: SessionId) -> int:
-        if self._ctx.coordination_owner is not None:
-            return self._physical_prompt_refresh().epoch(session_id)
         rec = self.get(session_id)
         if rec is None:
             return 0
@@ -521,8 +477,6 @@ class AuroraSessions(UnsupportedRepository):
         return int(val) if isinstance(val, int) and not isinstance(val, bool) else 0
 
     def count_with_stored_prompt(self) -> int:
-        if self._ctx.coordination_owner is not None:
-            return CatalogMetrics(self._ctx).stored_prompts()
         rows = self._fetch_all_raw({
             "profile_name": self._ctx.profile,
             "archived": "include",
@@ -539,9 +493,6 @@ class AuroraSessions(UnsupportedRepository):
         *,
         compact_rows: bool = False,
     ) -> tuple[SessionListEntry, ...]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_listing import CatalogListing
-            return CatalogListing(self._ctx).list(query, window, compact_rows)
         if window.limit == 0:
             return ()
         params: dict[str, Any] = {
@@ -617,9 +568,6 @@ class AuroraSessions(UnsupportedRepository):
         skip_launch_stubs: bool = False,
         window: SessionWindow = SessionWindow(limit=20),
     ) -> tuple[SessionRecencyEntry, ...]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_runtime import RuntimeCatalog
-            return RuntimeCatalog(self._ctx).search(sources, workspace_key, local_created_sources, skip_launch_stubs, window)
         entries = self.list_sessions(
             SessionQuery(
                 sources=tuple(sources) if sources is not None else None,
@@ -683,15 +631,10 @@ class AuroraSessions(UnsupportedRepository):
         return tuple(item[2] for item in ranked[:limit])
 
     def summary(self, session_id: SessionId, *, compact_rows: bool = False) -> Optional[SessionListEntry]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_listing import CatalogListing
-            return CatalogListing(self._ctx).summary(session_id, compact_rows)
         found = self._fetch(session_id)
         return self._entry(found[0]) if found else None
 
     def list_row(self, session_id: SessionId) -> Optional[SessionListRow]:
-        if self._ctx.coordination_owner is not None:
-            return SessionRecords(self._ctx, session_id).list_row(session_id)
         rec = self.get(session_id)
         if rec is None:
             return None
@@ -708,9 +651,6 @@ class AuroraSessions(UnsupportedRepository):
         )
 
     def last_active(self, session_id: SessionId) -> Optional[float]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_selectors import CatalogSelectors
-            return CatalogSelectors(self._ctx).last_active(session_id)
         rec = self.get(session_id)
         if rec is None:
             return None
@@ -731,25 +671,12 @@ class AuroraSessions(UnsupportedRepository):
         observation is never retained on this repository or shared with another
         call. Selected records still pass the usual bounded-source validation.
         """
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_listing import CatalogListing
-
-            listing = CatalogListing(self._ctx)
-            entries = listing.list(query, window, compact_rows)
-            return entries, listing.counts.count(count_query)
         return (
             self.list_sessions(query, window, compact_rows=compact_rows),
             self.count_sessions(count_query),
         )
 
     def count_sessions(self, query: SessionCountQuery = SessionCountQuery()) -> int:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_listing import CatalogListing
-
-            # A display total needs the same bounded predicate observations as
-            # its listing, not whole original records/prompts or exact-source
-            # readiness (which deliberately refuses legacy/mixed owners).
-            return CatalogListing(self._ctx).counts.count(query)
         params: dict[str, Any] = {
             "profile_name": self._ctx.profile,
             "archived": "only" if query.archived_only else ("include" if query.include_archived else "exclude"),
@@ -774,8 +701,6 @@ class AuroraSessions(UnsupportedRepository):
         )
 
     def count_at_least(self, minimum: int = 1) -> bool:
-        if self._ctx.coordination_owner is not None:
-            return CatalogMetrics(self._ctx).at_least(minimum)
         if minimum <= 0:
             return True
         page = self._page({
@@ -791,9 +716,6 @@ class AuroraSessions(UnsupportedRepository):
     def count_by_source(
         self, *, include_archived: bool = False, archived_only: bool = False, exclude_children: bool = False
     ) -> Mapping[str, int]:
-        if self._ctx.coordination_owner is not None:
-            return CatalogCounts(self._ctx).by_source(include_archived=include_archived,
-                archived_only=archived_only, exclude_children=exclude_children)
         rows = self._fetch_all_raw({
             "profile_name": self._ctx.profile,
             "archived": "only" if archived_only else ("include" if include_archived else "exclude"),
@@ -807,8 +729,6 @@ class AuroraSessions(UnsupportedRepository):
         return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
     def count_empty(self) -> int:
-        if self._ctx.coordination_owner is not None:
-            return CatalogMetrics(self._ctx).empty_count()
         out = self._ctx.transport.request(
             "GET",
             "/v1/sessions/empty/count",
@@ -817,8 +737,6 @@ class AuroraSessions(UnsupportedRepository):
         return int((out or {}).get("count") or 0)
 
     def is_empty_candidate(self, session_id: SessionId) -> bool:
-        if self._ctx.coordination_owner is not None:
-            return CatalogMetrics(self._ctx).empty_candidate(session_id)
         rec = self.get(session_id)
         if rec is None or rec.title or rec.message_count > 0:
             return False
@@ -844,8 +762,6 @@ class AuroraSessions(UnsupportedRepository):
         return tuple(targets)
 
     def declared_scope_identity(self, session_id: SessionId) -> DeclaredScopeIdentity:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).declared(session_id)
         rec = self.get(session_id)
         if rec is None:
             return DeclaredScopeIdentity(is_fork_child=False, source="")
@@ -857,8 +773,6 @@ class AuroraSessions(UnsupportedRepository):
         return DeclaredScopeIdentity(is_fork_child=is_fork, source=rec.source.strip())
 
     def is_kanban_owned(self, session_id: SessionId) -> bool:
-        if self._ctx.coordination_owner is not None:
-            return SessionIdentity(self._ctx, session_id).kanban_owned(session_id)
         from ._lineage import AuroraLineage
 
         for sid in AuroraLineage(self._ctx).resume_lineage_ids(session_id):
@@ -893,8 +807,6 @@ class AuroraSessions(UnsupportedRepository):
         return tuple(edges)
 
     def distinct_session_cwds(self, *, include_archived: bool = False) -> tuple[SessionCwdUsage, ...]:
-        if self._ctx.coordination_owner is not None:
-            return CatalogMetrics(self._ctx).cwds(include_archived)
         out = self._ctx.transport.request(
             "GET",
             "/v1/sessions/cwds",
@@ -917,9 +829,6 @@ class AuroraSessions(UnsupportedRepository):
     def list_cron_job_runs(
         self, job_id: str, window: SessionWindow = SessionWindow(limit=20)
     ) -> tuple[CronRunEntry, ...]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_runtime import RuntimeCatalog
-            return RuntimeCatalog(self._ctx).cron(job_id, window)
         if window.limit == 0 or not job_id:
             return ()
         rows = self._fetch_all_raw({
@@ -961,9 +870,6 @@ class AuroraSessions(UnsupportedRepository):
         return None
 
     def cron_run_identity(self, session_id: SessionId) -> Optional[CronRunIdentity]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_runtime import RuntimeCatalog
-            return RuntimeCatalog(self._ctx).identity(session_id)
         legacy = legacy_cron_run_job(str(session_id))
         if legacy is not None:
             return CronRunIdentity(cron_job_id=legacy, cron_execution_id=None)
@@ -1004,9 +910,6 @@ class AuroraSessions(UnsupportedRepository):
     def list_gateway_sessions(
         self, *, platform: Optional[str] = None, active_only: bool = True
     ) -> tuple[SessionRecencyEntry, ...]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_selectors import CatalogSelectors
-            return CatalogSelectors(self._ctx).gateway(platform, active_only)
         rows = self._fetch_all_raw({
             "profile_name": self._ctx.profile,
             "order": "last_activity",
@@ -1105,9 +1008,6 @@ class AuroraSessions(UnsupportedRepository):
         return RosterSessions(canonical_session=canonical, last_session=last_local, worker_session=worker)
 
     def live_listing_facts(self, session_ids: Sequence[SessionId]) -> LiveListingFacts:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_runtime import RuntimeCatalog
-            return RuntimeCatalog(self._ctx).live(session_ids)
         from ._admissions import AuroraAdmissions
 
         rows: dict[SessionId, LiveListingRow] = {}
@@ -1142,9 +1042,6 @@ class AuroraSessions(UnsupportedRepository):
         return LiveListingFacts(rows=rows, pending=pending)
 
     def sessions_in_workspace(self, session_ids: Sequence[SessionId], workspace: str) -> frozenset[SessionId]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_picker import CatalogPicker
-            return CatalogPicker(self._ctx).workspace(session_ids, workspace)
         matched: set[SessionId] = set()
         for sid in dict.fromkeys(s for s in session_ids if s):
             rec = self.get(sid)
@@ -1169,8 +1066,6 @@ class AuroraSessions(UnsupportedRepository):
         )
 
     def first_session_started_at(self) -> Optional[float]:
-        if self._ctx.coordination_owner is not None:
-            return CatalogMetrics(self._ctx).first_started()
         rows = self._fetch_all_raw({
             "profile_name": self._ctx.profile,
             "order": "created",
@@ -1184,8 +1079,6 @@ class AuroraSessions(UnsupportedRepository):
         return min(session_record(r).started_at for r in rows)
 
     def longest_session_id(self) -> Optional[SessionId]:
-        if self._ctx.coordination_owner is not None:
-            return CatalogMetrics(self._ctx).longest()
         rows = self._fetch_all_raw({
             "profile_name": self._ctx.profile,
             "archived": "include",
@@ -1201,9 +1094,6 @@ class AuroraSessions(UnsupportedRepository):
     def picker_session_facts(
         self, root_ids: Sequence[SessionId], segment_ids: Sequence[SessionId], reply_ids: Sequence[SessionId]
     ) -> PickerFacts:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_picker import CatalogPicker
-            return CatalogPicker(self._ctx).facts(root_ids, segment_ids, reply_ids)
         from ._messages import AuroraMessages
 
         roots: dict[SessionId, PickerRoot] = {}
@@ -1234,9 +1124,6 @@ class AuroraSessions(UnsupportedRepository):
         return PickerFacts(roots=roots, segments=segments, last_replies=last_replies)
 
     def list_skill_scaffolded_sessions(self, *, limit: int = 200) -> tuple[SkillScaffoldedSession, ...]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.catalog_picker import CatalogPicker
-            return CatalogPicker(self._ctx).scaffolds(limit)
         return ()
 
     def list_unlinked_telegram_sessions(
@@ -1262,13 +1149,6 @@ class AuroraSessions(UnsupportedRepository):
         ctx.require_writable()
         if spec.profile_name is not None and spec.profile_name != ctx.profile:
             raise AuthorityRefusal("permission_denied", detail="session profile differs from handle scope")
-        if self._creation_context.coordination_owner is not None:
-            from .coordination_cp.materialization import create
-
-            created_id = create(self._creation_context, spec)
-            _record_session_profile(ctx, str(created_id), ctx.profile)
-            ctx.sync_pending_turn_lease(created_id)
-            return created_id
         existing = ctx.transport.request("GET", f"/v1/sessions/{quote(spec.session_id)}")
         row = (existing or {}).get("session")
         if isinstance(row, dict) and str(row.get("id")) == str(spec.session_id):
@@ -1335,9 +1215,6 @@ class AuroraSessions(UnsupportedRepository):
                 self._patch(member, {"archived": False, "metadata": {"auto_archived": False}})
 
     def retire_undrained_queue_rows(self, session_id: SessionId) -> int:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.queue_retire import retire
-            return retire(self._ctx, session_id)
         self._ctx.require_writable()
         return 0
 
@@ -1356,9 +1233,6 @@ class AuroraSessions(UnsupportedRepository):
     def reopen_if_explicitly_closed(
         self, session_id: SessionId, *, provenance: str, patience_s: Optional[float] = None
     ) -> Optional[str]:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_reopen import reopen
-            return reopen(self._ctx, session_id, provenance=provenance)
         from ._lineage import AuroraLineage
 
         self._ctx.require_writable()
@@ -1373,9 +1247,6 @@ class AuroraSessions(UnsupportedRepository):
 
     def set_title(self, session_id: SessionId, title: Optional[str]) -> bool:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.title_write import change
-            return change(self._ctx, session_id, 'title', title)
         clean = sanitize_title(title)
         found = self._fetch(session_id)
         if found is None:
@@ -1401,9 +1272,6 @@ class AuroraSessions(UnsupportedRepository):
 
     def set_auto_title(self, session_id: SessionId, title: str, *, source: TitleSource) -> bool:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.title_write import change
-            return change(self._ctx, session_id, 'auto', title, source)
         if source is TitleSource.USER:
             raise ValueError("set_auto_title refuses TitleSource.USER")
         clean = sanitize_title(title)
@@ -1426,9 +1294,6 @@ class AuroraSessions(UnsupportedRepository):
 
     def set_title_source(self, session_id: SessionId, source: TitleSource) -> bool:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.title_write import change
-            return change(self._ctx, session_id, 'source', source=source)
         rec = self.get(session_id)
         if rec is None or not rec.title:
             return False
@@ -1436,9 +1301,6 @@ class AuroraSessions(UnsupportedRepository):
 
     def retitle_canonical_bot_chat(self, session_id: SessionId, title: str) -> bool:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.title_write import change
-            return change(self._ctx, session_id, 'retitle', title)
         clean = sanitize_title(title)
         if not clean:
             return False
@@ -1449,11 +1311,6 @@ class AuroraSessions(UnsupportedRepository):
 
     def replace_session_config(self, session_id: SessionId, command: ReplaceSessionConfig) -> None:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            self._ctx.flush_usage_for_read()
-            config_state(self._ctx, session_id, {'operation':'replace',
-                'config_json':json.dumps(dict(command.model_config)), 'model':command.model})
-            return
         if self._fetch(session_id) is None:
             return
         body: dict[str, Any] = {"metadata": {"model_config": dict(command.model_config)}}
@@ -1464,9 +1321,6 @@ class AuroraSessions(UnsupportedRepository):
     def patch_model_config(self, session_id: SessionId, patch: Mapping[str, Optional[JsonValue]]) -> None:
         self._ctx.require_writable()
         if not session_id or not patch:
-            return
-        if self._ctx.coordination_owner is not None:
-            config_state(self._ctx, session_id, {'operation':'patch','config_json':json.dumps(dict(patch))})
             return
         found = self._fetch(session_id)
         if found is None:
@@ -1502,11 +1356,6 @@ class AuroraSessions(UnsupportedRepository):
         api_mode: Optional[str] = None,
     ) -> None:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            self._ctx.flush_usage_for_read()
-            config_state(self._ctx, session_id, {'operation':'model','model':model,
-                'provider':provider,'base_url':base_url,'api_mode':api_mode})
-            return
         found = self._fetch(session_id)
         if found is None:
             return
@@ -1543,10 +1392,6 @@ class AuroraSessions(UnsupportedRepository):
 
     def set_runtime_lock(self, session_id: SessionId, lock: RuntimeLock) -> None:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            config_state(self._ctx, session_id, {'operation':'lock', 'model':lock.model,
-                'config_json':json.dumps({**lock.as_mapping(),'updated_at':time.time()})})
-            return
         found = self._fetch(session_id)
         if found is None:
             return
@@ -1563,17 +1408,12 @@ class AuroraSessions(UnsupportedRepository):
 
     def update_system_prompt(self, session_id: SessionId, system_prompt: Optional[str]) -> None:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.prompt_write import change
-            return change(self._ctx, session_id, 'system_prompt', system_prompt)
         if self._fetch(session_id) is None:
             return
         self._patch(session_id, {"metadata": {"system_prompt": system_prompt}})
 
     def request_prompt_refresh(self, session_id: Optional[SessionId] = None) -> int:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            return self._physical_prompt_refresh().request(session_id)
         epoch_val = int(time.time())
         if session_id is not None and self._fetch(session_id) is not None:
             self.patch_model_config(session_id, {"_prompt_refresh_epoch": epoch_val})
@@ -1588,9 +1428,6 @@ class AuroraSessions(UnsupportedRepository):
 
     def update_tool_pin(self, session_id: SessionId, tool_pin: Optional[JsonValue]) -> None:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.prompt_write import change
-            return change(self._ctx, session_id, 'tool_pin', tool_pin)
         if self._fetch(session_id) is None:
             return
         self._patch(session_id, {"metadata": {"tool_pin": tool_pin}})
@@ -1607,9 +1444,6 @@ class AuroraSessions(UnsupportedRepository):
         self._ctx.require_writable()
         if not session_id or not cwd:
             return None
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_observations import cwd as claim_cwd
-            return claim_cwd(self._ctx, session_id, cwd, git_branch, git_repo_root, replace_git_meta)
         body: dict[str, Any] = {"operation": "cwd", "cwd": cwd, "replace_git_meta": replace_git_meta}
         if git_branch is not None:
             body["git_branch"] = git_branch
@@ -1632,13 +1466,6 @@ class AuroraSessions(UnsupportedRepository):
         git_repo_root: Optional[str] = None,
     ) -> bool:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_observations import git
-            if not session_id or not cwd or type(generation) is not int or generation < 1:
-                return False
-            if not ((git_branch or '').strip() or (git_repo_root or '').strip()):return False
-            if generation>2**63-1:raise AuthorityRefusal('storage_unavailable')
-            return git(self._ctx, session_id, cwd, generation, git_branch, git_repo_root)
         if not session_id or not cwd or generation < 1:
             return False
         if not ((git_branch or "").strip() or (git_repo_root or "").strip()):
@@ -1652,9 +1479,6 @@ class AuroraSessions(UnsupportedRepository):
         return bool((out or {}).get("updated"))
 
     def set_archived(self, session_id: SessionId, archived: bool, *, notify: bool = True) -> ArchiveChange:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_flags import change
-            return change(self._ctx, session_id, 'archive', archived, notify=notify)
         self._ctx.require_writable()
         found = self._fetch(session_id)
         if found is None:
@@ -1668,9 +1492,6 @@ class AuroraSessions(UnsupportedRepository):
         return ArchiveChange(changed=True, archived_ids=found[1] if flipped and notify else ())
 
     def set_pinned(self, session_id: SessionId, pinned: bool) -> bool:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_flags import change
-            return change(self._ctx, session_id, 'pin', pinned)
         self._ctx.require_writable()
         found = self._fetch(session_id)
         if found is None:
@@ -1684,15 +1505,9 @@ class AuroraSessions(UnsupportedRepository):
         return True
 
     def set_hidden(self, session_id: SessionId, hidden: bool) -> bool:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_flags import change
-            return change(self._ctx, session_id, 'hide', hidden)
         return self._patch_lineage(session_id, {"hidden": hidden}) is not None
 
     def set_read(self, session_id: SessionId, read: bool = True) -> bool:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_flags import change
-            return change(self._ctx, session_id, 'read', read)
         self._ctx.require_writable()
         if read:
             return self._patch_lineage(session_id, {"mark_read": True}) is not None
@@ -1704,9 +1519,6 @@ class AuroraSessions(UnsupportedRepository):
         return True
 
     def unarchive_recoverable(self, session_id: SessionId) -> bool:
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_flags import change
-            return change(self._ctx, session_id, 'recover', False)
         from ._lineage import AuroraLineage
 
         self._ctx.require_writable()
@@ -1836,10 +1648,6 @@ class AuroraSessions(UnsupportedRepository):
         provenance: Optional[str] = None,
     ) -> None:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_observations import touch
-            if not session_id:return
-            return touch(self._ctx, session_id, float(at) if at is not None else time.time(), description, provenance)
         if self._fetch(session_id) is None:
             return
         stamp = float(at) if at is not None else time.time()
@@ -1855,10 +1663,6 @@ class AuroraSessions(UnsupportedRepository):
 
     def clear_activity_labels(self, session_id: SessionId) -> None:
         self._ctx.require_writable()
-        if self._ctx.coordination_owner is not None:
-            from .coordination_cp.session_observations import clear
-            if not session_id:return
-            return clear(self._ctx, session_id)
         rec = self.get(session_id)
         if rec is None:
             return

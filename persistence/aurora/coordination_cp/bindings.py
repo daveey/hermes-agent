@@ -33,7 +33,6 @@ from persistence.authority.metadata_keys import RETIRED_PREFIX, VIEWER_CLOSE_PRE
 from .._base import Context
 from .._binding_sessions import BindingSessions
 from .._coordination_payloads import _encode_json, _legacy_record_matches, _legacy_record_payload
-from .adoption_write import adopt as adopt_original
 from .binding_rows import lineage_owner, permanent_fence, raw_delete, raw_get, raw_has, raw_put, raw_rows, target
 from .transaction import GraphSnapshot, GraphTransaction, fence_remote_epoch
 from .worker_state import epoch as check_epoch
@@ -162,10 +161,6 @@ class CPBindings(BindingSessions):
         return ReservedBinding(binding=binding_record(saved), created=created or remote_created)
 
     def adopt_untracked_compression(self, *, epoch: int, session_id: SessionId, expected: SessionBinding) -> None:
-        if self._ctx is not None and self._session_ctx is None:
-            adopt_original(self._transaction, epoch=epoch, session_id=session_id, expected=expected)
-            return
-        # Explicit graph-only or rollback-reader fixtures cannot observe physical compression rows.
         self._run_epoch_write(epoch, lambda _s: None)
 
     def reset_target(self, *, epoch: int, parent_session_id: SessionId, entry: Mapping[str, JsonValue]) -> None:
@@ -439,11 +434,6 @@ class CPBindings(BindingSessions):
         return self._transaction.run(read, write=False)
 
     def validate_lineage(self, receipt: SessionBinding) -> SessionId:
-        if self._ctx is not None:
-            from .original_cells import observe
-
-            self._transaction.ensure_open()
-            return SessionId(observe(self._transaction.client, receipt.session_id).validate(receipt))
         if receipt.session_id != local_session_id(receipt.profile_id, receipt.principal_id, receipt.request_id):
             if not receipt.legacy_session_id or receipt.legacy_session_id != receipt.session_id:
                 raise AuthorityRefusal('storage_unavailable')
@@ -459,19 +449,9 @@ class CPBindings(BindingSessions):
 
     def compression_adoptable(self, receipt: SessionBinding) -> bool:
         self._transaction.ensure_open()
-        if self._ctx is not None:
-            from .original_adoption import observe
-
-            return observe(self._transaction.client, receipt.session_id).adoptable(receipt) is not None
-        # Explicit graph-only injection has no physical source predicates.
         return False
 
     def restorable(self, receipt: SessionBinding) -> SessionBinding:
-        self._transaction.ensure_open()
-        if self._ctx is not None:
-            from .original_adoption import observe
-
-            return observe(self._transaction.client, receipt.session_id).restorable(receipt)
         self.validate_lineage(receipt)
         return receipt
 

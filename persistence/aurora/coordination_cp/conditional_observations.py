@@ -14,8 +14,6 @@ from .._worker_graph_rows import bad
 
 ROOT = '/v1/coordination/runtime/'
 ROUTES = {
-    ROOT + 'sessions/original-cells/records/read': ROOT + 'sessions/original-cells/records/conditional/read',
-    ROOT + 'sessions/original-cells/records/hydrated/read': ROOT + 'sessions/original-cells/records/hydrated/conditional/read',
     ROOT + 'latest': ROOT + 'latest/conditional/read',
 }
 

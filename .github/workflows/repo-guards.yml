@@ -77,6 +77,10 @@ jobs:
 
       # ── Always: policy guards on the bare checkout ────────────────────────────────────────
 
+      - name: Reject retired Aurora SQLite-cell routes
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/check_aurora_sunset.py
+
       # PR infographics are rendered to an image-provider URL and embedded in the PR
       # *description*; the binary never belongs in git history. This leaked twice (#48261,
       # #54564) and `.gitignore` cannot stop `git add -f` or a differently-spelled directory
