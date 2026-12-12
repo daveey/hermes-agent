@@ -96,6 +96,43 @@ def test_plugin_hot_mount_consent_and_profile_scope(client, monkeypatch):
     assert client.get("/api/plugins/ui-fixture/missing", headers=HEADERS).status_code == 404
 
 
+def test_bulk_mount_during_ui_api_request_does_not_shadow_other_plugins(client):
+    """A plugin importing web_server (or triggering _mount_plugin_api_routes) inside a ui_api
+    request must never append sibling plugin routes behind _plugin_api_hot_mount."""
+    from hermes_cli.config import atomic_config_write
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+
+    for name, body in [
+        ("plugin-alpha", (
+            "from fastapi import APIRouter\n"
+            "from hermes_cli.web_server_dashboard import _mount_plugin_api_routes\n"
+            "router = APIRouter()\n"
+            "@router.get('/ping')\n"
+            "def ping():\n"
+            "    _mount_plugin_api_routes()\n"
+            "    return {'plugin': 'alpha'}\n"
+        )),
+        ("plugin-beta", (
+            "from fastapi import APIRouter\n"
+            "router = APIRouter()\n"
+            "@router.get('/status')\n"
+            "def status():\n"
+            "    return {'plugin': 'beta'}\n"
+        )),
+    ]:
+        dashboard = home / "plugins" / name / "dashboard"
+        dashboard.mkdir(parents=True)
+        (dashboard / "manifest.json").write_text(json.dumps({"name": name, "api": "plugin_api.py"}))
+        (dashboard / "plugin_api.py").write_text(body)
+
+    atomic_config_write(home / "config.yaml", {"plugins": {"enabled": ["plugin-alpha", "plugin-beta"]}})
+    assert client.get("/api/plugins/plugin-alpha/ping", headers=HEADERS).json() == {"plugin": "alpha"}
+    beta = client.get("/api/plugins/plugin-beta/status", headers=HEADERS)
+    assert beta.status_code == 200, beta.text
+    assert beta.json() == {"plugin": "beta"}
+
+
 def test_kanban_uses_aurora_without_local_fallback(client, monkeypatch):
     from hermes_cli import aurora_kanban
     from plugins.kanban.dashboard import aurora_routes

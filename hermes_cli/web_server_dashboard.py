@@ -1232,7 +1232,7 @@ def _hosted_plugin_for_request(name: str) -> Optional[tuple]:
     return requested_plugin_host(), str(plugin["_dir"]), str(plugin["_api_file"])
 
 
-def _mount_plugin_api_routes():
+def _mount_plugin_api_routes(target_app=None):
     """Import and mount backend API routes from plugins that declare them.
 
     Each plugin's ``api`` file must expose a ``router`` (FastAPI APIRouter), mounted under
@@ -1248,7 +1248,7 @@ def _mount_plugin_api_routes():
     user's intent. (#46435, GHSA-mcfc-hp25-cjv7)
     """
     from hermes_cli.ui_api.runtime import dashboard_app, dashboard_plugins as _get_dashboard_plugins
-    app = dashboard_app()
+    app = target_app if target_app is not None else dashboard_app()
     try:
         from hermes_cli.plugins_cmd import _get_enabled_set, _get_disabled_set
         enabled_set = _get_enabled_set()
@@ -1259,7 +1259,13 @@ def _mount_plugin_api_routes():
 
     for plugin in _get_dashboard_plugins():
         with _plugin_api_mount_lock:
-            _mount_one_plugin_api(app, plugin, enabled_set, disabled_set)
+            routes = app.router.routes
+            before = len(routes)
+            if _mount_one_plugin_api(app, plugin, enabled_set, disabled_set):
+                fresh, rest = routes[before:], routes[:before]
+                at = next((i for i, r in enumerate(rest) if getattr(r, "endpoint", None) is _plugin_api_hot_mount), len(rest))
+                if at < len(rest):
+                    routes[:] = rest[:at] + fresh + rest[at:]
     _register_plugin_api_fallback(app)
 
 

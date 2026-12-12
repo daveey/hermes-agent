@@ -1093,7 +1093,7 @@ app.include_router(_gateway_connections_reach_routes.router, dependencies=[_Depe
 # Plugin API routes and the dashboard auth routes (/login, /auth/*, /api/auth/*)
 # mount before the SPA catch-all so /{full_path:path} doesn't swallow them. Auth
 # routes are always mounted — the gate middleware decides enforcement.
-_mount_plugin_api_routes()
+_mount_plugin_api_routes(app)
 from hermes_cli.dashboard_auth.routes import router as _dashboard_auth_router
 
 app.include_router(_dashboard_auth_router)
