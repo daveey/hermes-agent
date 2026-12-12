@@ -58,7 +58,8 @@ def resolve_local_target(authority, actor, sid):
     # An already-served session keeps its route; only a receiptless self-stamped legacy row is adopted.
     adoptable = (row.source != 'local' and sid not in authority.sessions and self_stamped_chat(legacy_row(row)))
     if bound or (str(row.chat_id or '').startswith('local-') and not adoptable):
-        ref = SessionRef(authority.profile_id, row.chat_id)
+        # A bound row without a chat_id (a Desktop chat adopted under its own id) is its own owner.
+        ref = SessionRef(authority.profile_id, row.chat_id or sid)
         authority.authorize(actor, ref, 'session:read')
         from gateway.session_local_recovery import restore_local_session
         return restore_local_session(authority, ref.session_id) if bound else ref

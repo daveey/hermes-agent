@@ -101,3 +101,23 @@ async def test_adopted_legacy_row_with_foreign_user_still_refuses_restore(tmp_pa
             owned_receipt(authority, sid, stored=row)
     finally:
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_bound_desktop_row_without_chat_id_resolves_to_itself(tmp_path, monkeypatch):
+    """A Desktop chat adopted under its own id (receipt bound, no chat_id column) resumes, not not_found."""
+    from gateway.session_local_migration import resolve_local_target
+    store, authority, actor = await _authority(tmp_path, monkeypatch)
+    sid = "20261209_073715_7d0ce3"
+    seed_session(authority.persistence, sid, "desktop", model="saved-model")
+    try:
+        assert resolve_local_target(authority, actor, sid).session_id == sid
+        # The live hub row: receipt-bound, but its chat_id column was never stamped.
+        import dataclasses
+        sessions = authority.persistence.sessions
+        real_get = sessions.get
+        monkeypatch.setattr(sessions, "get", lambda s: (
+            dataclasses.replace(real_get(s), chat_id=None) if s == sid else real_get(s)))
+        assert resolve_local_target(authority, actor, sid).session_id == sid
+    finally:
+        store.close_all_db_handles()
