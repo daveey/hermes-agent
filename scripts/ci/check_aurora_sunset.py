@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[2]
-RETIRED = re.compile(r"original-cells|listing/v[12](?:/|[\"'])")
+RETIRED = re.compile(r"original-cells|listing/v[12](?=/|[\"']|$)")
 
 
 def check(root: Path) -> list[str]:
