@@ -53,14 +53,16 @@ def drive_turn_loop(agent: Any, state: Any, *, prelude_action: str = "continue")
                 return verdict.result
             if verdict.action == "break":
                 break
-            if verdict.action == "continue":
-                if s.assistant_message.tool_calls:
-                    from agent.update_checkpoint.cut import checkpoint_after_tool
-                    checkpoint_after_tool(agent, s)
-                continue
         except Exception as exc:  # health: allow BLE001 -- original loop recovery boundary delegates classification and traceback logging to handle_outer_loop_error
             if loop._run_phase(loop.handle_outer_loop_error, agent, s, e=exc).action == "break":
                 break
+            continue
+        # Publication may have committed even if its ACK was lost. It must not
+        # enter provider retry/finalization as though the original still owned
+        # an executable admission.
+        if verdict.action == "continue" and s.assistant_message.tool_calls:
+            from agent.update_checkpoint.cut import checkpoint_after_tool
+            checkpoint_after_tool(agent, s)
     result = loop._finalize_from_state(agent, s)
     if s._compression_timeout_exhausted:
         result.update(error=loop._COMPRESSION_TIMEOUT_FINAL_RESPONSE, partial=True, compression_exhausted=True)

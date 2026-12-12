@@ -72,4 +72,13 @@ def checkpoint_after_tool(agent: Any, state: Any) -> None:
     if (getattr(agent, "_update_pause_request", None) is not request
             or getattr(agent, "_update_checkpoint_enabled", False) is not True):
         return
+    owner = getattr(agent, "_update_checkpoint_owner", None)
+    if owner is not None:
+        try:
+            if not owner.publish(agent, request, payload):
+                return
+        except (OSError, RuntimeError, ValueError, PersistenceError) as exc:
+            # A committed publication with a lost reply cannot fall back to the
+            # original loop. Preserve the nonterminal disposition for recovery.
+            raise PostToolCheckpointReady(request, payload) from exc
     raise PostToolCheckpointReady(request, payload)
