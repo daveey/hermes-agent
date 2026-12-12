@@ -319,39 +319,21 @@ class SharedMetricsStore:
         self, state_key: str,
         update: Callable[[dict[str, Any] | None], tuple[dict[str, Any], list[tuple[str, dict, dict, str] | tuple[str, dict, dict, str, int]]]],
     ) -> None:
-        """Read-modify-write one JSON rollup state and record the ``(metric, dimensions, resource,
-        period_start[, amount])`` rows (an amount only for ``SUM_METRICS``) ``update`` closes, in one write transaction: every process of the profile
-        serializes here, so a closed period is emitted exactly once. Rows the contract rejects are
-        dropped (never retried) so one bad row cannot wedge the rollup. A busy store defers the update
-        to the next write (it then runs with that write's clock)."""
+        """Reduce JSON state and record its closed counters in one guarded atomic batch.
+
+        ``update`` must be a pure state reducer: acknowledged CAS misses may invoke it
+        again with the winning state. Invalid counters are dropped. A busy store defers
+        the update; an uncertain write is never replayed.
+        """
         self._write_or_defer(lambda connection: self._update_rollup_state(connection, state_key, update))
 
     def _update_rollup_state(
         self, connection: AuroraConnection, state_key: str,
         update: Callable[[dict[str, Any] | None], tuple[dict[str, Any], list[tuple[str, dict, dict, str] | tuple[str, dict, dict, str, int]]]],
     ) -> None:
-        row = connection.execute(
-            "SELECT value FROM telemetry_state WHERE key = ?", (state_key,)
-        ).fetchone()
-        try:
-            state = json.loads(row["value"]) if row is not None else None
-        except (TypeError, ValueError):
-            state = None
-        new_state, rows = update(state if isinstance(state, dict) else None)
-        valid = [
-            r for r in rows
-            if counter_dimensions_are_valid(r[0], r[1]) and client_resource_is_valid(r[2])
-            and (len(r) == 4 or r[4] == 1 or (r[0] in SUM_METRICS and type(r[4]) is int and r[4] > 1))
-        ]
-        if valid:
-            self._install_id(connection)
-        for metric_name, dimensions, resource, period_start, *amount in valid:
-            self._record_counter_in_transaction(connection, metric_name, dimensions, resource, period_start, *amount)
-        connection.execute(
-            "INSERT INTO telemetry_state(key, value) VALUES (?, ?)"
-            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (state_key, _compact_json(new_state)),
-        )
+        from .metrics_store.rollup import update_rollup
+
+        update_rollup(self, connection, state_key, update)
 
     def recorded_milestones(self) -> frozenset[str]:
         return self._latched(_MILESTONE_STATE_PREFIX)
@@ -474,21 +456,35 @@ class SharedMetricsStore:
         return self._export_and_prune()
 
     def _run_pending(self, pending: list, busy_timeout_ms: int = _BUSY_TIMEOUT_MS) -> None:
-        """Apply deferred writes. A plan made only of ``(sql, params)`` statements is one stateless
-        atomic request; any read-modify-write callback keeps the single write transaction."""
-        if all(isinstance(item, tuple) for item in pending):
-            with self._connection(busy_timeout_ms=busy_timeout_ms) as connection:
-                connection.exec_batch(pending)
-        else:
-            with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
-                for item in pending:
-                    item(connection) if callable(item) else connection.execute(*item)
+        """Commit statement runs and individual rollups without a retained HTTP transaction.
+
+        Consume acknowledged prefixes so later contention or uncertain replies cannot
+        replay already committed counters. Each rollup's state and counters remain atomic.
+        """
+        with self._connection(busy_timeout_ms=busy_timeout_ms) as connection:
+            while pending:
+                count = 1 if callable(pending[0]) else next(
+                    (i for i, item in enumerate(pending) if callable(item)), len(pending)
+                )
+                try:
+                    if callable(pending[0]):
+                        pending[0](connection)
+                    else:
+                        connection.exec_batch(pending[:count])
+                except StoreUnavailable as exc:
+                    if "locked" not in str(exc) and "busy" not in str(exc):
+                        # This unit may have committed. Never put it back in the queue.
+                        del pending[:count]
+                    raise
+                del pending[:count]
 
     def _write_or_defer(self, write: Callable[[AuroraConnection], None] | tuple[str, tuple]) -> None:
-        """Run ``write`` (after any deferred ones) in one write transaction. A store another writer
-        holds past the short busy timeout keeps them in memory for the next write or process exit
-        instead of losing them or stalling the caller. Blind counter increments are plain
-        ``(sql, params)`` statements so they commit in a single stateless request."""
+        """Run queued atomic units in order without a retained HTTP transaction.
+
+        A busy unit and its unattempted suffix stay queued for the next write or exit.
+        A unit with an uncertain outcome is dropped, never replayed. Adjacent plain
+        counter statements commit together in one stateless request.
+        """
         with self._deferred_lock:
             pending, self._deferred = [*self._deferred, write], []
         try:
@@ -497,7 +493,7 @@ class SharedMetricsStore:
             busy = "locked" in str(exc) or "busy" in str(exc)
             with self._deferred_lock:
                 # A failure that is not contention drops only this write: the earlier ones stay queued.
-                self._deferred = [*(pending if busy else pending[:-1]), *self._deferred][-_DEFERRED_WRITES_MAX:]
+                self._deferred = [*pending, *self._deferred][-_DEFERRED_WRITES_MAX:]
                 register, self._drain_at_exit = not self._drain_at_exit, True
             if register:
                 atexit.register(self.drain_deferred)
