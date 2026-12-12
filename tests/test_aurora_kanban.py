@@ -977,6 +977,7 @@ def test_kanban_block_rejects_worker_human_ask_in_favor_of_ask_human() -> None:
                 "situation": "PR #1033 landed, but train validates only changed packages.",
                 "tried": "Measured releases #137-#139.",
                 "why_human": "Only you can choose scope.",
+                "human_authority_reason": "product_ux_direction",
                 "choices": [
                     {"id": "A", "label": "A: Close with PR #1033 landed", "consequence": "Closes card"},
                     {"id": "B", "label": "B: Redesign CI workflow", "consequence": "Rewrites train"},

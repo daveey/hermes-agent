@@ -255,6 +255,24 @@ def test_structural_tool_schemas_registered_across_surfaces() -> None:
     assert {"watch", "replace_existing"} <= wait_props
 
 
+def test_kanban_ask_human_requires_valid_top_level_human_authority_reason() -> None:
+    cp = StructuralFakeCP(support_holds=True)
+    base = {
+        "ask_kind": "free_text",
+        "title": "Need owner",
+        "situation": "s",
+        "tried": "t",
+        "why_human": "w",
+    }
+    for bad in (None, "", "invented", "physical_action"):
+        args = dict(base) if bad is None else {**base, "human_authority_reason": bad}
+        out = json.loads(ak.try_tool_dispatch("kanban_ask_human", args, client=cp, env=_leased_env()) or "{}")
+        assert out["ok"] is False
+        assert out["status"] == 400
+        assert out["code"] == "missing_human_authority_reason"
+    assert cp.calls == []
+
+
 def test_kanban_ask_human_fenced_hold_choice_requirement_and_clean_payload(tmp_path: Path) -> None:
     res_file = tmp_path / "ask_result.json"
     cp = StructuralFakeCP(support_holds=True)
@@ -264,6 +282,7 @@ def test_kanban_ask_human_fenced_hold_choice_requirement_and_clean_payload(tmp_p
         "situation": "Migration 015 tested on staging; ready for prod Aurora cluster.",
         "tried": "Verified backward compatibility and zero-downtime lock bounds.",
         "why_human": "Production schema cutover requires owner sign-off.",
+        "human_authority_reason": "security_boundary_approval",
         "if_skipped": "Cards continue using legacy metadata projection.",
         "recommended_choice_id": "ship",
         "unblock_effect": "Applies migration 015 and deploys control plane",
@@ -308,6 +327,7 @@ def test_kanban_ask_human_fenced_hold_choice_requirement_and_clean_payload(tmp_p
     assert body["kind"] == "human_decision"
     assert body["expected_run_id"] == RUN_UUID
     assert body["lease_token"] == LEASE_UUID
+    assert body["human_authority_reason"] == "security_boundary_approval"
     assert body["ask"]["ask_kind"] == "approval"
     assert body["ask"]["title"] == "Approve production migration"
     assert body["ask"]["situation"] == args["situation"]
@@ -644,6 +664,7 @@ def test_sqlite_fallback_structural_tools(monkeypatch: pytest.MonkeyPatch, tmp_p
                 "situation": "Both us-west-2 and us-east-1 available.",
                 "tried": "Checked latency from hub.",
                 "why_human": "Region choice affects billing.",
+                "human_authority_reason": "security_boundary_approval",
                 "choices": [
                     {"id": "usw2", "label": "us-west-2", "consequence": "Co-located with hub"},
                     {"id": "use1", "label": "us-east-1", "consequence": "Closer to east-coast users"},
@@ -693,6 +714,7 @@ def test_structural_tools_redact_secrets_before_aurora_and_envelope_writes(tmp_p
                 "situation": f"Header carried {secret_pat}",
                 "tried": f"Tested {secret_key}",
                 "why_human": f"Owner rotates {secret_pat}",
+                "human_authority_reason": "security_boundary_approval",
                 "choices": [
                     {"id": "rot", "label": f"Rotate {secret_pat}", "consequence": f"Revokes {secret_key}"},
                     {"id": "keep", "label": "Defer", "consequence": "Leaves current auth"},
@@ -802,6 +824,7 @@ def test_depend_on_stale_lease_precheck_and_domain_404_not_swallowed() -> None:
                 "situation": "No USB target",
                 "tried": "Checked lsusb",
                 "why_human": "Physical cable required",
+                "human_authority_reason": "security_boundary_approval",
             },
             client=cp_dom,
             env=_leased_env(),

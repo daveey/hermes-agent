@@ -548,6 +548,7 @@ def test_aurora_block_clamps_choices_and_schedule_heartbeat_attach(aurora_server
         "situation": "Staging validated.",
         "tried": "Ran smoke suite.",
         "why_human": "Owner picks region.",
+        "human_authority_reason": "security_boundary_approval",
         "choices": [
             {"id": "west", "label": "us-west-2", "consequence": "Primary region"},
             {"id": "east", "label": "us-east-1", "consequence": "Secondary region"},

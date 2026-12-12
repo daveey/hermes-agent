@@ -30,6 +30,17 @@ from hermes_cli.run_exit_envelope import write_run_exit_envelope
 VALID_ASK_KINDS: frozenset[str] = frozenset(
     {"decision", "approval", "physical_step", "user_terminal", "pr_approval", "free_text"}
 )
+VALID_HUMAN_AUTHORITY_REASONS: frozenset[str] = frozenset(
+    {
+        "physical_auth_or_hardware",
+        "spend_over_threshold",
+        "irreversible_external_publication",
+        "product_ux_direction",
+        "security_boundary_approval",
+        "vetter_exhausted_failsafe",
+        "pipeline_down_oob",
+    }
+)
 NO_CHOICE_REQUIRED_ASK_KINDS: frozenset[str] = frozenset({"physical_step", "user_terminal", "free_text"})
 HUMAN_ASK_BLOCK_KINDS: frozenset[str] = frozenset(
     {"human", "needs_input", "human_decision", "human_physical_step", "capability"}
@@ -1061,6 +1072,16 @@ def tool_ask_human(
             "error": f"ask_kind must be one of {sorted(VALID_ASK_KINDS)}",
         })
 
+    authority_reason = str(a.get("human_authority_reason") or "").strip()
+    if authority_reason not in VALID_HUMAN_AUTHORITY_REASONS:
+        return json.dumps({
+            "ok": False,
+            "source": "aurora",
+            "status": 400,
+            "code": "missing_human_authority_reason",
+            "error": f"human_authority_reason must be one of {sorted(VALID_HUMAN_AUTHORITY_REASONS)}",
+        })
+
     required_text: dict[str, str] = {}
     for req_field in ("title", "situation", "tried", "why_human"):
         val = str(a.get(req_field) or "").strip()
@@ -1120,6 +1141,7 @@ def tool_ask_human(
         "choices": choices,
         "ask": ask_obj,
         "actor": actor,
+        "human_authority_reason": authority_reason,
     }
 
     sid = str(_current_session_id(eff_env) or "").strip()

@@ -12,6 +12,17 @@ ASK_KIND_ENUM: list[str] = [
     "free_text",
 ]
 
+# Mirrors control-plane ``HumanAuthorityReason`` (Phase 2 caller migration).
+HUMAN_AUTHORITY_REASON_ENUM: list[str] = [
+    "physical_auth_or_hardware",
+    "spend_over_threshold",
+    "irreversible_external_publication",
+    "product_ux_direction",
+    "security_boundary_approval",
+    "vetter_exhausted_failsafe",
+    "pipeline_down_oob",
+]
+
 CHOICE_ACTION_ENUM: list[str] = [
     "release",
     "retry",
@@ -150,6 +161,15 @@ def build_structural_tool_schemas(
             "situation": {"type": "string", "minLength": 1, "description": "Current verified state and context leading to this ask."},
             "tried": {"type": "string", "minLength": 1, "description": "What the agent already checked or attempted before asking."},
             "why_human": {"type": "string", "minLength": 1, "description": "Why the agent cannot resolve this autonomously."},
+            "human_authority_reason": {
+                "type": "string",
+                "enum": HUMAN_AUTHORITY_REASON_ENUM,
+                "description": (
+                    "The owner-only authority boundary that makes this ask legitimately human: "
+                    "physical_auth_or_hardware, spend_over_threshold, irreversible_external_publication, "
+                    "product_ux_direction, security_boundary_approval. Ordinary technical decisions are not human authority."
+                ),
+            },
             "if_skipped": prop_fn("string", "What happens if this ask is deferred or skipped."),
             "recommended_choice_id": prop_fn("string", "ID of the recommended option in choices, if applicable."),
             "unblock_effect": prop_fn("string", "Exact effect of unblocking/releasing this hold."),
@@ -179,7 +199,7 @@ def build_structural_tool_schemas(
                 "description": "Optional machine-readable context links/refs (PR URL, commit SHA, host, metrics).",
             },
         },
-        ["ask_kind", "title", "situation", "tried", "why_human"],
+        ["ask_kind", "title", "situation", "tried", "why_human", "human_authority_reason"],
     )
 
     wait_schema = schema_fn(
