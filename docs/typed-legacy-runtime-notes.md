@@ -10,11 +10,12 @@ changed. Unknown writes are not replayed.
 
 ## Runtime note integration
 
-`AuroraSessions.runtime_observation` explicitly opts into the CP records/read
-union. Typed envelopes require matching physical owner, session ID, complete
-adoption marker and valid lifecycle timestamps. An exact envelope is validated
-before selecting the existing strict reader. Refused reads never select a
-fallback. `get`, SessionRecords and HydratedSessionRecords stay exact-only.
+`AuroraSessions.runtime_observation` reads the plain relational
+`GET /v1/sessions/{id}` route. It scopes resolution by profile name and requires the exact session ID,
+matching returned profile and valid lifecycle timestamps, then labels the result as a
+non-original projection. No adoption marker or original-cells message endpoint
+is required. Missing, malformed and refused reads never select an original-cell
+fallback. `get`, SessionRecords and HydratedSessionRecords are unchanged.
 
 The gateway's closed-chat decision can consume this labelled observation.
 `note_if_unviewed` passes the existing authority epoch and claimed admission's

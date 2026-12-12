@@ -8,25 +8,24 @@ import pytest
 from persistence.aurora._messages import AuroraMessages
 from persistence.aurora._sessions import AuroraSessions
 from persistence.aurora.coordination_cp.transaction import Owner
-from persistence.aurora.coordination_cp.typed_legacy_runtime import PROVENANCE, ENDPOINT, observe
+from persistence.aurora.coordination_cp.typed_legacy_runtime import PROVENANCE
 from persistence.core.errors import PersistenceError, StoreUnavailable
 
 
 @pytest.fixture
 def ctx():
     owner = Owner('a'*32, '/fixture/home')
-    row = dict(id='root', source='desktop', started_at='2026-12-04T07:19:33.953913+00:00', ended_at=None,
+    row = dict(id='root', profile_name='default', source='desktop', started_at='2026-12-04T07:19:33.953913+00:00', ended_at=None,
                coordination_install_id=owner.install_id, coordination_profile_home=owner.profile_home,
                metadata={'_cp_legacy_projection': dict(version=1, install_id=owner.install_id,
                          provenance=PROVENANCE, representation='typed_legacy'),
                          'session_key': 'route', 'chat_id': 'root', 'user_id': 'owner'})
-    envelope = dict(representation='typed_legacy', provenance=PROVENANCE, exact_originals_available=False,
-                    session=row, messages_endpoint=ENDPOINT)
+    envelope = dict(session=row, lineage_ids=['root'])
     ack = dict(representation='typed_legacy', exact_originals_available=False, message_id_namespace='cp',
                message_id=17, deduplicated=False)
     transport = Mock()
-    transport.request.side_effect = lambda method, path, **kw: copy.deepcopy(envelope if path.endswith('/records/read') else ack)
-    return SimpleNamespace(coordination_owner=owner, transport=transport, require_writable=Mock(),
+    transport.request.side_effect = lambda method, path, **kw: copy.deepcopy(envelope if path == '/v1/sessions/root' else ack)
+    return SimpleNamespace(profile='default', coordination_owner=owner, transport=transport, require_writable=Mock(),
                            flush_usage_for_read=Mock(), envelope=envelope, ack=ack)
 
 
@@ -49,15 +48,12 @@ def test_labelled_observation_and_claimed_note(ctx, monkeypatch):
         content='result', display_kind='note', display_metadata={'completion_note':['id']}, epoch=605, generation=29)
 
 
-@pytest.mark.parametrize('damage', ['provenance','originals','endpoint','owner','session','marker','order','time','ended','identity'])
+@pytest.mark.parametrize('damage', ['shape','profile','session','order','time','ended','identity'])
 def test_malformed_projection_never_writes(ctx, damage):
     v, row = ctx.envelope, ctx.envelope['session']
-    if damage == 'provenance': v['provenance'] = 'source_original'
-    if damage == 'originals': v['exact_originals_available'] = True
-    if damage == 'endpoint': v['messages_endpoint'] = '/other'
-    if damage == 'owner': row['coordination_install_id'] = 'b'*32
+    if damage == 'shape': v['session'] = []
+    if damage == 'profile': row['profile_name'] = 'other'
     if damage == 'session': row['id'] = 'other'
-    if damage == 'marker': row['metadata'].pop('_cp_legacy_projection')
     if damage == 'order': row['source_row_order'] = 1
     if damage == 'time': row['started_at'] = 'not-time'
     if damage == 'ended': row.pop('ended_at')
@@ -86,7 +82,7 @@ def test_unknown_post_and_refused_read_never_replay(ctx):
     calls = []
     def request(method, path, **kw):
         calls.append(path)
-        if path.endswith('/records/read'): return copy.deepcopy(ctx.envelope)
+        if path == '/v1/sessions/root': return copy.deepcopy(ctx.envelope)
         raise StoreUnavailable('lost ACK')
     ctx.transport.request.side_effect = request
     with pytest.raises(StoreUnavailable): note(AuroraMessages(ctx))
@@ -96,14 +92,16 @@ def test_unknown_post_and_refused_read_never_replay(ctx):
     assert ctx.transport.request.call_count == 3
 
 
-def test_exact_envelope_selects_existing_strict_note(ctx, monkeypatch):
+@pytest.mark.parametrize('reply', [None, {'session': None}, dict(sessions=[], messages=[], receipts=[], routing=[])])
+def test_missing_or_original_reply_never_selects_strict_note(ctx, monkeypatch, reply):
     ctx.transport.request.side_effect = None
-    ctx.transport.request.return_value = dict(sessions=[],messages=[],receipts=[],routing=[])
-    existing = Mock(return_value=123)
+    ctx.transport.request.return_value = reply
+    existing = Mock(side_effect=AssertionError('original fallback'))
     monkeypatch.setattr(AuroraMessages, 'append_completion_note', existing)
-    assert note(AuroraMessages(ctx)) == 123
-    assert existing.call_count == 1 and ctx.transport.request.call_count == 1
-    assert observe(ctx, 'absent') is None
+    with pytest.raises(PersistenceError):
+        note(AuroraMessages(ctx))
+    existing.assert_not_called()
+    assert ctx.transport.request.call_count == 1
 
 
 def test_read_only_refuses_before_network(ctx):

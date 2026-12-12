@@ -64,6 +64,13 @@ class PhysicalTransport:
         if path.startswith('/v1/coordination/'):
             if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):
                 return self._transport.request(method, path, body=body, query=query, **kwargs)
+        elif (method == 'GET' and path.startswith('/v1/sessions/')
+                and len(path[len('/v1/sessions/'):].split('/')) == 1
+                and isinstance(query, dict)
+                and type(query.get('profile_name')) is str and query['profile_name']):
+            # Relational runtime observations validate the returned profile
+            # and exact ID; this grants no transcript or mutation route.
+            return self._transport.request(method, path, query=query, **kwargs)
         elif _receipt_route(method, path):
             fields = query if method == 'GET' or method == 'DELETE' and body is None else body
             if isinstance(fields, dict) and all(fields.get(k) == v for k, v in self.owner.wire().items()):

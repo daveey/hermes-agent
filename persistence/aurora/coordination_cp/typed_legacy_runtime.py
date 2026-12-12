@@ -13,11 +13,10 @@ from ...conversation.sessions import SessionRecord
 from ...core.errors import AuthorityRefusal
 from .._codec import session_record
 from .._worker_graph_rows import bad
-from .session_records import _rows
+from .._transport import quote
 from .transaction import CoordinationClient
 
 PROVENANCE = 'aurora_projection_not_source_original'
-ENDPOINT = '/v1/coordination/runtime/sessions/original-cells/messages/read'
 
 
 @dataclass(frozen=True)
@@ -30,34 +29,26 @@ class TypedLegacySession:
 
 
 def observe(ctx, session_id):
-    """Typed observation, or None for a validated exact-cut envelope.
+    """Read a profile-scoped relational row, never an original-cell cut or fallback.
 
-    None selects the caller's unchanged exact reader, never a projection fallback
-    after a refused read. Missing sessions are represented by that exact reader.
+    The GET may resolve prefixes; decode requires the exact requested identity.
+    Missing or refused observations cannot select a retired original reader.
     """
-    value = CoordinationClient(ctx.transport, ctx.coordination_owner).call(
-        'runtime/sessions/original-cells/records/read', session_id=session_id, allow_typed_legacy=True)
-    return decode(value, ctx.coordination_owner, session_id)
+    value = ctx.transport.request(
+        'GET', f'/v1/sessions/{quote(session_id)}',
+        query={'profile_name': ctx.profile}, entity_id=session_id)
+    return decode(value, ctx.profile, session_id)
 
 
-def decode(value, owner, session_id):
-    """Decode the disjoint envelope, also inside a composed observation cut."""
-    if 'representation' not in value:
-        _rows(value)
-        return None
-    if (value.keys() != {'representation', 'provenance', 'exact_originals_available', 'session', 'messages_endpoint'}
-            or value['representation'] != 'typed_legacy' or value['provenance'] != PROVENANCE
-            or value['exact_originals_available'] is not False or value['messages_endpoint'] != ENDPOINT):
+def decode(value, profile, session_id):
+    """Label a plain relational row without claiming original-cell provenance."""
+    if type(value) is not dict or type(value.get('session')) is not dict:
         raise bad()
     row = value['session']
     if (type(row) is not dict or row.get('id') != session_id
-            or row.get('coordination_install_id') != owner.install_id
-            or row.get('coordination_profile_home') != owner.profile_home
+            or row.get('profile_name') != profile
             or 'source_row_order' in row or 'original_compression_cells' in row
             or type(row.get('metadata')) is not dict or type(row.get('source')) is not str):
-        raise bad()
-    marker = dict(version=1, install_id=owner.install_id, provenance=PROVENANCE, representation='typed_legacy')
-    if row['metadata'].get('_cp_legacy_projection') != marker:
         raise bad()
     # No permissive lifecycle defaults may turn malformed/absent close data into
     # an unattended wake. CP stores these instants as ISO timestamptz strings.

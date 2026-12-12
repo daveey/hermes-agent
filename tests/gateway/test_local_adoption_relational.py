@@ -104,7 +104,7 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
     from persistence.aurora.coordination_cp.relational_bindings import RelationalBindings
     from persistence.aurora.coordination_cp.relational_receipts import PREFIX
     from persistence.aurora.coordination_cp.transaction import Owner
-    from persistence.aurora.coordination_cp.typed_legacy_runtime import ENDPOINT, PROVENANCE
+    from persistence.aurora.coordination_cp.typed_legacy_runtime import PROVENANCE
     from persistence.authority.bindings import local_session_id
 
     home = '/fixture/home'
@@ -118,7 +118,7 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
             updated_at='2026-01-01T00:00:00', origin=dict(platform='local', chat_id=sid, user_id='owner')),
         policy=policy))
     owner = Owner('a' * 32, home)
-    row = dict(id=sid, source='cli', parent_session_id=None, runtime_revision=1,
+    row = dict(id=sid, profile_name='default', source='cli', parent_session_id=None, runtime_revision=1,
         started_at='2026-01-01T00:00:00+00:00', ended_at=None,
         coordination_install_id=owner.install_id, coordination_profile_home=home,
         metadata=dict(session_key=route, chat_id=sid, user_id='owner', _cp_legacy_projection=dict(
@@ -134,12 +134,11 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
             return {'receipt': raw}
         if path == PREFIX + '/' + sid + '/adoption/read':
             return {'source': {'receipt': raw, 'adopted_lineage': None, 'sessions': [row]}, 'cut': 'a' * 64}
-        assert path == '/v1/coordination/runtime/sessions/original-cells/records/read'
-        assert kwargs['body']['allow_typed_legacy'] is True
-        return dict(representation='typed_legacy', provenance=PROVENANCE,
-            exact_originals_available=False, session=row, messages_endpoint=ENDPOINT)
+        assert method == 'GET' and path == '/v1/sessions/' + sid
+        assert kwargs['query'] == {'profile_name': 'default'}
+        return dict(session=row, lineage_ids=[sid])
 
-    ctx = SimpleNamespace(coordination_owner=owner, transport=SimpleNamespace(request=request))
+    ctx = SimpleNamespace(profile='default', coordination_owner=owner, transport=SimpleNamespace(request=request))
     transaction = SimpleNamespace(client=SimpleNamespace(owner=owner), ensure_open=lambda **kw: None)
     bindings = RelationalBindings(transaction, ctx)
     admissions = SimpleNamespace(list=lambda **kw: [SimpleNamespace(status='unknown')] if damage == 'unknown' else [])
@@ -160,5 +159,5 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
         await adoption.adopt_local_compressions(authority)
     expected = [PREFIX, PREFIX + '/' + sid, PREFIX + '/' + sid + '/adoption/read']
     if damage != 'route':
-        expected += [PREFIX + '/' + sid, '/v1/coordination/runtime/sessions/original-cells/records/read']
+        expected += [PREFIX + '/' + sid, '/v1/sessions/' + sid]
     assert [path for _, path, _ in calls] == expected
