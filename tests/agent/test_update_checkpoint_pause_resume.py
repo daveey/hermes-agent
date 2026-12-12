@@ -149,3 +149,22 @@ def test_unstamped_tool_result_is_not_durable():
     state.messages[-1].pop("_db_persisted", None)
     with pytest.raises(ValueError):
         durable_tool_row_id(capture(a, state))
+
+
+def test_pending_human_approval_result_is_not_a_checkpoint_boundary():
+    import json
+    from agent.update_checkpoint.state import capture
+    from tests.agent.test_update_checkpoint_state import fixture
+    agent, state = fixture()
+    state.messages[-1]["content"] = json.dumps({"output": "", "exit_code": -1, "error": "needs approval",
+                                                "status": "pending_approval", "approval_pending": True})
+    with pytest.raises(ValueError, match="approval"):
+        capture(agent, state)
+
+
+def test_cancellation_during_publication_keeps_nonterminal_disposition():
+    cp = FakeCP()
+    agent, _owner = original_with_owner(cp)
+    cp.fail_publish = KeyboardInterrupt()
+    assert run_original(agent) == [1]
+    assert cp.phase == "requested"

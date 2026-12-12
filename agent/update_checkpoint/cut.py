@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from agent.update_checkpoint.state import capture
-from persistence.core.errors import PersistenceError
 
 
 @dataclass(frozen=True)
@@ -76,7 +75,7 @@ def checkpoint_after_tool(agent: Any, state: Any) -> None:
         try:
             if not owner.publish(agent, request, payload):
                 return
-        except (OSError, RuntimeError, ValueError, PersistenceError) as exc:
+        except BaseException as exc:  # health: allow BLE001 -- cancellation/interrupt after a possibly committed publication must keep the nonterminal disposition
             # A committed publication with a lost reply cannot fall back to the
             # original loop. Preserve the nonterminal disposition for recovery.
             raise PostToolCheckpointReady(request, payload) from exc
