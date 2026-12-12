@@ -296,7 +296,13 @@ class AuroraSessions(UnsupportedRepository):
     # ── reads ──
 
     def runtime_observation(self, session_id):
-        return None
+        """Labelled typed projection for runtime decisions, never exact hydration."""
+        if self._ctx.coordination_owner is None:
+            return None
+        from .coordination_cp.typed_legacy_runtime import observe
+
+        self._ctx.flush_usage_for_read(skip_running_loop=True)
+        return observe(self._ctx, session_id)
 
     def get(self, session_id: SessionId) -> Optional[SessionRecord]:
         found = self._fetch(session_id)
@@ -470,6 +476,8 @@ class AuroraSessions(UnsupportedRepository):
         return tuple(out)
 
     def prompt_refresh_epoch(self, session_id: SessionId) -> int:
+        if self._ctx.coordination_owner is not None:
+            return self._physical_prompt_refresh().epoch(session_id)
         rec = self.get(session_id)
         if rec is None:
             return 0
@@ -1414,6 +1422,8 @@ class AuroraSessions(UnsupportedRepository):
 
     def request_prompt_refresh(self, session_id: Optional[SessionId] = None) -> int:
         self._ctx.require_writable()
+        if self._ctx.coordination_owner is not None:
+            return self._physical_prompt_refresh().request(session_id)
         epoch_val = int(time.time())
         if session_id is not None and self._fetch(session_id) is not None:
             self.patch_model_config(session_id, {"_prompt_refresh_epoch": epoch_val})

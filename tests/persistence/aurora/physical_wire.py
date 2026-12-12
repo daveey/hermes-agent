@@ -79,9 +79,6 @@ class PhysicalWire:
                     message_count=0, tool_call_count=0, transcript_revision=0)
                 self.rows[key] = item
             return 200, dict(session=dict(id=sid, state_version=1))
-        if '/sessions/listing/v1/' in path or path.endswith('/sessions/listing/v2/metadata/page'):
-            from tests.persistence.aurora.listing_wire import respond
-            return 200, respond(path, body, self.original(owner), self.transcript(owner)['messages'])
         if '/records/hydrated/' in path:
             value = self.original(owner)
             if 'session_id' in body:

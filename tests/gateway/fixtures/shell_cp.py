@@ -320,7 +320,7 @@ def fixture(*, install_id='a' * 32):
         def _materialize_targets(self, body):
             # The server's graph write owns the original session row as well as
             # its binding. Keep both views coherent in this loopback consumer fixture.
-            from tests.persistence.aurora.test_session_records_physical import row
+            from tests.persistence.aurora.cell_codec import row
             import json
 
             owner = (body['install_id'], body['profile_home'])

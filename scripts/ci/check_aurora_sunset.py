@@ -13,7 +13,7 @@ RETIRED = re.compile(r"original-cells|listing/v[12](?:/|[\"'])")
 def check(root: Path) -> list[str]:
     failures = []
     for path in sorted((root / 'persistence' / 'aurora').rglob('*.py')):
-        for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+        for number, line in enumerate(path.read_text(encoding='utf-8-sig').splitlines(), 1):
             if RETIRED.search(line):
                 failures.append(f'{path.relative_to(root)}:{number}: retired Aurora cell route')
     return failures
