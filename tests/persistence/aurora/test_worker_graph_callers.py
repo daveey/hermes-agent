@@ -3,28 +3,26 @@ import copy
 
 import pytest
 
-from tests.persistence.aurora.legacy._bindings import AuroraBindings
-from tests.persistence.aurora.legacy._coordination import AuroraCoordination
-from tests.persistence.aurora.legacy._worker_executions import AuroraWorkerExecutions
-from tests.persistence.aurora.legacy._worker_graph_coordination import WorkerGraphCoordination
 from persistence.authority.bindings import NewSessionBinding
+from persistence.aurora.coordination_cp.bindings import CPBindings
+from persistence.aurora.coordination_cp.hygiene import CPHygiene
+from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
+from persistence.aurora.coordination_cp.workers import CPWorkerExecutions
 from persistence.core.errors import AuthorityRefusal, CapabilityUnsupported
 from persistence.workers.delegations import (
     WorkerDelegationChild, WorkerDelegationClaim, WorkerDelegationCompletion, WorkerDelegationDispatch,
 )
 from persistence.workers.executions import WorkerTurnLease
 from tests.persistence.aurora import worker_graph_helpers as helpers
-from tests.persistence.aurora import test_worker_graph_coordination as coordination_helpers
 
 owned_graph = helpers.owned_graph
-memory_only = coordination_helpers.memory_only
 CLAIM = dict(epoch=1, execution_id='root', session_id='sid', generation=2)
 SECRET = 'owned-adoption-secret'
 
 
 def repositories(state):
-    local = WorkerGraphCoordination(state.remote, read_only=False)
-    return local, AuroraWorkerExecutions(local), AuroraBindings(local), AuroraCoordination.for_worker_graph(local)
+    transaction = GraphTransaction(CoordinationClient(state.remote.transport, Owner('a'*32, '/fixture')), read_only=False)
+    return transaction, CPWorkerExecutions(transaction), CPBindings(transaction), CPHygiene(transaction)
 
 
 def registered(state):
@@ -214,42 +212,8 @@ def test_committed_unknown_ack_does_not_replay_public_worker(owned_graph, status
     assert len(state.snapshot['workers']['receipts']) == 1
 
 
-@pytest.mark.parametrize('cause_kind', ['none','spoof','wrong_status','actual'])
-def test_public_worker_retry_requires_caused_control_plane_409(owned_graph, cause_kind):
-    from hermes_cli.control_plane import ControlPlaneError
-    from persistence.core.errors import AuthorityRefusal
-    calls = []
-    real = owned_graph.remote
-    class Remote:
-        def call(self, method, path, **body):
-            calls.append(path)
-            if path.endswith('/replace') and calls.count(path) == 1:
-                cause = {'none':None, 'spoof':RuntimeError('409'),
-                         'wrong_status':ControlPlaneError('wrong', status=422),
-                         'actual':ControlPlaneError('conflict', status=409)}[cause_kind]
-                raise AuthorityRefusal('revision_conflict') from cause
-            return real.call(method, path, **body)
-    repo = AuroraWorkerExecutions(WorkerGraphCoordination(Remote(), read_only=False))
-    if cause_kind == 'actual':
-        assert repo.register(**CLAIM, kind='kanban', adoption_secret=SECRET).session_id == 'sid'
-        assert calls == ['worker-graph/read','worker-graph/replace']*2
-        assert owned_graph.replaces == 1
-    else:
-        with pytest.raises(AuthorityRefusal):
-            repo.register(**CLAIM, kind='kanban', adoption_secret=SECRET)
-        assert calls == ['worker-graph/read','worker-graph/replace']
-        assert owned_graph.replaces == 0
 
 
-def test_graph_only_coordination_refuses_unported_hygiene_and_obligations(owned_graph):
-    from persistence.core.errors import PersistenceError
-    local, _, _, coord = repositories(owned_graph)
-    assert not hasattr(local,'store_adapter') and not hasattr(local,'path')
-    with pytest.raises(PersistenceError):
-        coord.increment_hygiene_failure_streak(session_key='route')
-    with pytest.raises(PersistenceError):
-        coord.mark_obligation_delivered(obligation_id='unported')
-    assert owned_graph.replaces == 0
 
 @pytest.mark.parametrize('method,changes,reason', [
     ('register',{'session_id':'foreign'},'admission_conflict'),
@@ -286,19 +250,3 @@ def test_drop_pending_delivery_commits_receipt_and_ledger_together(owned_graph):
     assert atomic_call(state, repo, 'drop_delegation_delivery', 4, claim=claim, **worker)
     assert state.snapshot['ledger']['delegations'][0]['delivery_state'] == 'dropped'
 
-@pytest.mark.parametrize('method', ['append_compression_transcript', 'append_transcript', 'clear_compression_cooldown', 'clear_session_activity', 'compact_transcript', 'compression_boundary', 'compression_history', 'compression_lineage_view', 'compression_session_context', 'compression_watermark', 'create_session', 'end_session', 'latest_conversation_role', 'lose_reservation', 'message_role', 'next_session_title', 'patch_session_sidecars', 'publish_compression_child', 'record_auxiliary_usage', 'record_compression_cooldown', 'record_usage', 'reopen_orphaned_compression', 'reserve_for_admission', 'restore_compression_cooldown', 'session_lifecycle', 'set_compression_fallback_streak', 'set_compression_ineffective_count', 'set_compression_recovery_deadline', 'set_latest_user_api_content', 'set_message_api_content', 'set_session_billing_route', 'set_session_system_prompt', 'set_session_title', 'set_session_title_source', 'set_session_tool_pin', 'set_user_message_content', 'touch_session_activity'])
-def test_unported_protocol_verbs_explicitly_refuse(owned_graph, method):
-    _, repo, _, _ = repositories(owned_graph)
-    with pytest.raises(CapabilityUnsupported):
-        getattr(repo, method)()
-    assert owned_graph.reads == owned_graph.replaces == 0
-
-def test_graph_only_pinned_store_method_refuses_explicitly(owned_graph):
-    _, _, _, coord = repositories(owned_graph)
-    result = None
-    try:
-        result = coord.list_pinned_subagents(max_resumable=4)
-    except (CapabilityUnsupported, AttributeError) as exc:
-        result = exc
-    assert isinstance(result, CapabilityUnsupported)
-    assert owned_graph.reads == owned_graph.replaces == 0

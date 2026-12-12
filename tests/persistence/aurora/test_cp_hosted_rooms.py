@@ -15,7 +15,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.persistence.aurora.legacy._hosted_rooms import AuroraHostedRooms
 from persistence.aurora.coordination_cp import hosted_authority as auth, hosted_events as events
 from persistence.aurora.coordination_cp.hosted_driver import CPHostedRoomDriver
 from persistence.aurora.coordination_cp.hosted_graph import HostedGraphTransaction, HostedTransferTransaction, HostedPlacementTransaction
@@ -24,7 +23,7 @@ from persistence.aurora.coordination_cp.hosted_rooms import CPHostedRooms
 from persistence.aurora.coordination_cp.worker_state import epoch
 from persistence.conversation.sessions import TitleConflict
 from persistence.core.errors import AuthorityRefusal, FenceStale, PersistenceError
-from persistence.gateway.hosted_rooms import HostedOwnerClaim, HostedRoomError, HostedRoomRefusal, HostedRoomRepository
+from persistence.gateway.hosted_rooms import HostedOwnerClaim, HostedRoomError, HostedRoomRefusal
 from tests.contracts.gateway import test_hosted_rooms_contract as owners, test_hosted_room_log_contract as log
 from tests.persistence.aurora import test_cp_hosted_graph as graph
 
@@ -75,18 +74,6 @@ def test_existing_room_owner_and_log_consumers(cp, backend, name, case):
     case(**{key: values[key] for key in inspect.signature(case).parameters})
 
 
-def test_every_room_public_method_and_signature_present(backend):
-    actual = type(backend.open('a').hosted_rooms)
-    for contract in (AuroraHostedRooms, HostedRoomRepository):
-        for name, fn in vars(contract).items():
-            if name.startswith('_') or not callable(fn):
-                continue
-            signature = inspect.signature(getattr(actual, name))
-            expected = inspect.signature(fn)
-            assert list(signature.parameters) == list(expected.parameters), name
-            for key, param in expected.parameters.items():
-                assert signature.parameters[key].kind == param.kind, (name, key)
-                assert signature.parameters[key].default == param.default, (name, key)
 
 
 @pytest.mark.parametrize('operation', ['claim', 'create', 'import'])

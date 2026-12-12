@@ -3,9 +3,7 @@ import inspect
 
 import pytest
 
-from persistence.authority.coordination import CoordinationRepository
-from persistence.authority.subagents import SubagentLedger, SubagentState, SubagentWrite
-from tests.persistence.aurora.legacy._coordination import AuroraCoordination
+from persistence.authority.subagents import SubagentState, SubagentWrite
 from persistence.aurora.coordination_cp.coordination import CPCoordination
 from persistence.core.errors import PersistenceError
 from tests.persistence.aurora import test_cp_hygiene as hygiene
@@ -26,12 +24,6 @@ def public(cls):
     return {name for name, value in inspect.getmembers(cls, inspect.isfunction) if not name.startswith('_')}
 
 
-def test_every_supported_coordination_and_subagent_public_verb_is_present():
-    protocol = public(CoordinationRepository) | public(SubagentLedger)
-    assert protocol <= public(CPCoordination)
-    assert public(AuroraCoordination)-{'for_worker_graph'} == public(CPCoordination)
-    for name in public(CPCoordination):
-        assert list(inspect.signature(getattr(CPCoordination, name)).parameters) == list(inspect.signature(getattr(AuroraCoordination, name)).parameters), name
 
 
 def test_complete_composed_repository_uses_one_transaction_and_no_sql(cp):

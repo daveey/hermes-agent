@@ -18,10 +18,7 @@ from persistence import (
     SessionRowMissing,
     TurnLeaseLost,
 )
-from persistence.aurora import AuroraBackend
 from persistence.aurora._base import Context
-from tests.persistence.aurora.legacy._coordination import AuroraCoordination
-from tests.persistence.aurora.legacy._local import LocalCoordination
 from persistence.aurora._remote_registry import REMOTE_SERVED
 from persistence.authority.completions import CompletionRepository
 from persistence.aurora._transport import AuroraTransport
@@ -1663,50 +1660,6 @@ def test_extended_sessions_and_messages_verbs(remote_plane, no_sqlite):
         repos.messages.append(SessionId("missing"), NewMessage(role="user", content="x"))
 
 
-def test_turn_lease_cp_sync_pre_creation_and_turn_lease_lost(remote_plane):
-    state, _repos, _ro = remote_plane
-    state.enforce_turn_lease_strict = True
-    from tests.persistence.aurora.legacy_wire import local_label_store
-    with local_label_store(state.transport, state.scope) as store:
-        # 1. Pre-creation acquire gets 404 from CP -> held locally & marked pending CP sync.
-        assert store.coordination.try_acquire_turn_lease(session_id=SessionId("new-s"), holder="h1", ttl_seconds=60.0) is True
-        assert store.coordination.try_acquire_turn_lease(session_id=SessionId("new-s"), holder="h2", ttl_seconds=60.0) is False
-        exp_local = store.coordination.turn_lease_expires_at(session_id=SessionId("new-s"), holder="h1")
-        assert exp_local is not None and exp_local > time.time()
-        assert store.coordination.refresh_turn_lease(session_id=SessionId("new-s"), holder="h1", ttl_seconds=120.0) is True
-        assert "new-s" not in state.turn_leases
-
-        # 2. sessions.create immediately syncs the pending lease to CP before any message append.
-        store.sessions.create(NewSession(session_id=SessionId("new-s"), source="cli"))
-        assert state.turn_leases["new-s"]["holder"] == "h1"
-        mid = store.messages.append(SessionId("new-s"), NewMessage(role="user", content="synced"), turn_lease_holder="h1")
-        assert mid == MessageId(1)
-
-        # 3. Foreign holder gets 409 turn_lease_lost -> TurnLeaseLost; raw 409 Conflict also -> TurnLeaseLost.
-        with pytest.raises(TurnLeaseLost):
-            store.messages.append(SessionId("new-s"), NewMessage(role="user", content="bad"), turn_lease_holder="h2")
-        state.raw_conflict_on_lease = True
-        with pytest.raises(TurnLeaseLost):
-            store.messages.append(SessionId("new-s"), NewMessage(role="user", content="raw"), turn_lease_holder="h1")
-        state.raw_conflict_on_lease = False
-
-        # 4. CP refresh, expires_at read, contention, and release hit exact turn-lease routes.
-        assert store.coordination.try_acquire_turn_lease(session_id=SessionId("new-s"), holder="h2", ttl_seconds=60.0) is False
-        exp_cp = store.coordination.turn_lease_expires_at(session_id=SessionId("new-s"), holder="h1")
-        assert exp_cp is not None
-        assert store.coordination.refresh_turn_lease(session_id=SessionId("new-s"), holder="h1", ttl_seconds=240.0) is True
-        assert store.coordination.turn_lease_expires_at(session_id=SessionId("new-s"), holder="h1") > exp_cp
-        store.coordination.release_turn_lease(session_id=SessionId("new-s"), holder="h1")
-        assert "new-s" not in state.turn_leases
-        assert store.coordination.turn_lease_expires_at(session_id=SessionId("new-s"), holder="h1") is None
-
-        # 5. Pre-creation lease synced on first _post_message when session was created externally.
-        assert store.coordination.try_acquire_turn_lease(session_id=SessionId("ext-s"), holder="h-ext", ttl_seconds=90.0) is True
-        state.sessions["ext-s"] = _session_wire("ext-s", "work")
-        mid_ext = store.messages.append(SessionId("ext-s"), NewMessage(role="user", content="hi"), turn_lease_holder="h-ext")
-        assert mid_ext == MessageId(2)
-        assert state.turn_leases["ext-s"]["holder"] == "h-ext"
-        store.coordination.release_turn_lease(session_id=SessionId("ext-s"), holder="h-ext")
 
 
 def test_atomic_compact_and_transcript_view_query_params(remote_plane, no_sqlite):
@@ -1850,7 +1803,7 @@ def test_commit_chat_pick_and_refreshed_policy_mutate_real_columns(remote_plane,
     assert gen_exc.value.reason == "revision_conflict"
 
 
-def test_search_messages_keyset_pagination_and_wal_mode(remote_plane, tmp_path):
+def test_search_messages_keyset_pagination(remote_plane):
     state, repos, _ro = remote_plane
     repos.sessions.create(NewSession(session_id=SessionId("sp1"), source="cli"))
     repos.messages.append(SessionId("sp1"), NewMessage(role="user", content="alpha needle 1"))
@@ -1865,16 +1818,6 @@ def test_search_messages_keyset_pagination_and_wal_mode(remote_plane, tmp_path):
     assert len(search_calls) == 3
     assert all("page_size" in c[2] for c in search_calls)
     assert [c[2].get("before_id") for c in search_calls] == [None, "3", "2"]
-
-    # LocalCoordination.write also enables WAL journal mode on aurora-coordination.db.
-    import sqlite3
-
-    local = LocalCoordination(tmp_path / "wal-check", read_only=False)
-    coord = AuroraCoordination(local)
-    assert coord.try_acquire_turn_lease(session_id=SessionId("s-wal"), holder="h-wal") is True
-    with sqlite3.connect(local.path) as conn:
-        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
-    local.close()
 
 
 def test_lineage_and_resume_isolate_card_working_and_non_continuation_children(remote_plane, no_sqlite):

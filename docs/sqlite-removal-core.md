@@ -19,8 +19,8 @@ baseline of operational production imports.
   rejects explicit SQLite provider/file assembly outside active pytest tests.
 - Aurora's physical-owner opt-out retains remote label operations, but formerly
   local coordination repositories refuse. No auxiliary SQLite backend is assembled.
-- Former local Aurora repositories and SQL callback graph evaluators are moved
-  into `tests/persistence/aurora/legacy` as explicit parity oracles. CP workers
+- Former local Aurora repositories and SQL callback graph evaluators (the
+  `tests/persistence/aurora/legacy` parity oracles) are deleted. CP workers
   inherit SQL-free payload wrappers, not the old local implementation.
 - Sealed retained-origin inspection uses an explicit read-only migration source;
   it has no writer, schema initializer or empty-memory source fallback.

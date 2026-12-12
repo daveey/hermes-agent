@@ -91,12 +91,8 @@ digest, replay, retirement, sequence, receipt insertion and descendant finish
 mutations remain inside the same evaluated cut and single replace. This is not
 proof of live PostgreSQL transactions; CP123 owns that separate proof.
 
-`python scripts/worker_graph_mutants.py --out PATH` compiles fault-injected
-modules only in each pytest process, invokes the canonical runner, and records
-per-mutant logs/manifests. It never edits production source. Import/collection
-errors are harness failures, never kills. Run healthy selected suites afterward.
-Frozen-base RED and exact execution results are delivered separately with the
-source handoff, not inferred from source inspection.
+`scripts/worker_graph_mutants.py` and the SQL-oracle evaluator were deleted with
+`tests/persistence/aurora/legacy`.
 
 ## Not authorized or covered
 

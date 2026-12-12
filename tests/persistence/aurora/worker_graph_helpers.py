@@ -4,17 +4,13 @@ from __future__ import annotations
 import copy
 import json
 import threading
-from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from hermes_cli.control_plane import ControlPlaneClient
-from tests.persistence.aurora.legacy._local import LocalCoordination
 from persistence.aurora._transport import AuroraTransport
-from tests.persistence.aurora.legacy import _worker_graph as graph
 from persistence.aurora._worker_graph_rows import DOMAINS, TABLES
 
 
@@ -28,40 +24,6 @@ def empty():
 def execution(eid='root', sid='sid', **changes):
     return dict(execution_id=eid, session_id=sid, kind='kanban', owner_epoch=1,
                 generation=2, status='registered', adoption_digest='opaque digest', last_sequence=0) | changes
-
-
-class Evaluator:
-    """Explicit fixture bridge for the REAL existing SQL closures, not activation.
-
-    setup is internal to graph; no caller setup is executed or missing domains
-    auto-created. The method shape only makes selected existing closures testable.
-    """
-    check_epoch = LocalCoordination.check_epoch
-
-    def __init__(self, remote):
-        self.remote = remote
-        self.path = Path('/test-owned-never-opened/aurora-coordination.db')
-
-    def ensure_open(self):
-        return None
-
-    def store_adapter(self):
-        # Constructor-only slot; selected graph closures never use file-backed
-        # store/holder APIs. Deliberately provides no such methods.
-        return object()
-
-    def write(self, fn, *, setup=None, **kwargs):
-        del setup, kwargs
-        return graph.transition(self.remote, fn, write=True)
-
-    def read(self, fn, **kwargs):
-        del kwargs
-        return graph.transition(self.remote, fn, write=False)
-
-    @contextmanager
-    def transaction(self, *, write=False):
-        raise AssertionError('This fixture is not a general LocalCoordination replacement')
-        yield
 
 
 class Remote:
@@ -235,7 +197,6 @@ def owned_graph(monkeypatch):
     thread.start()
     remote = Remote(f'http://127.0.0.1:{server.server_port}')
     state.remote = remote
-    state.local = Evaluator(remote)
     try:
         yield state
     finally:

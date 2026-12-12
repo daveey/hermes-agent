@@ -246,19 +246,3 @@ def physical_control_plane(control_plane, physical_owner_enabled):
 
     prepare_home(control_plane)
     return control_plane
-
-
-@pytest.fixture
-def legacy_local_store(control_plane):
-    """Explicit retained compatibility adapter, never public backend fallback."""
-    from persistence.aurora import AuroraBackend
-    from tests.persistence.aurora.legacy._local import LocalCoordination
-    from tests.persistence.aurora.legacy_wire import label_store
-
-    backend = AuroraBackend()
-    local = LocalCoordination(control_plane.home, read_only=False)
-    try:
-        yield label_store(backend, control_plane.scope, local=local)
-    finally:
-        local.close()
-        backend.close()

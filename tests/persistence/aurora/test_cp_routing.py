@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import copy
-import inspect
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from tests.persistence.aurora.legacy._routing import AuroraRouting
 from persistence.aurora.coordination_cp.profile_graph import EXTRA_TABLES, PROFILE_DOMAINS, ProfileTransaction
 from persistence.aurora.coordination_cp.routing import CPRouting
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, Owner
@@ -51,14 +49,6 @@ def peer(cp, sid, **changes):
                                                session_key='route', started_at=1.0, **changes))
 
 
-def test_exact_public_api():
-    old = {n for n in vars(AuroraRouting) if not n.startswith('_')}
-    new = {n for n in vars(CPRouting) if not n.startswith('_')}
-    # The existing portable verbs retain exact signatures. Selected replacement
-    # is an additive physical-only verb, qualified separately over real CP TCP.
-    assert old | {'replace_selected_routing_entries'} == new
-    for name in old:
-        assert inspect.signature(getattr(AuroraRouting, name)) == inspect.signature(getattr(CPRouting, name)), name
 
 
 def test_routes_scope_raw_payload_replace_and_sweep(cp):

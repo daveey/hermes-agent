@@ -1,17 +1,14 @@
 """Existing whole worker consumers replayed through the pure implementation."""
 import copy
-import inspect
 import sqlite3
 
 import pytest
 
-from tests.persistence.aurora.legacy._worker_executions import AuroraWorkerExecutions
 from persistence.aurora.coordination_cp.bindings import CPBindings
 from persistence.aurora.coordination_cp.hygiene import CPHygiene
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, GraphTransaction, Owner
 from persistence.aurora.coordination_cp.workers import CPWorkerExecutions
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from persistence.workers.executions import WorkerTurnLease
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import test_worker_graph_callers as callers
 from tests.persistence.aurora import worker_graph_helpers as helpers
@@ -118,77 +115,8 @@ def oracle_outcome(fn):
         return 'refused', exc.reason
 
 
-def compare(cp, monkeypatch, name, *args, **kwargs):
-    transaction = GraphTransaction(CoordinationClient(cp.remote.transport, Owner('a'*32, '/fixture')), read_only=False)
-    pure_repo, old_repo = CPWorkerExecutions(transaction), AuroraWorkerExecutions(cp.local)
-    before = copy.deepcopy(cp.snapshot)
-    with monkeypatch.context() as oracle:
-        oracle.setattr(sqlite3, 'connect', _SQLITE_CONNECT)
-        expected = oracle_outcome(lambda: getattr(old_repo, name)(*args, **kwargs))
-    changed = copy.deepcopy(cp.snapshot)
-    cp.snapshot = before
-    actual = oracle_outcome(lambda: getattr(pure_repo, name)(*args, **kwargs))
-    assert actual == expected, (name, actual, expected)
-    assert cp.snapshot == changed, name
-    return actual[1]
 
 
-@pytest.mark.parametrize('case', ['acquire', 'renew', 'holder', 'cleanup', 'turn-cleanup', 'finish', 'child', 'child-refused',
-    'same-holder', 'other-holder', 'expired', 'foreign-target'])
-def test_worker_pure_effect_receipt_matches_actual_sql_closure(cp, monkeypatch, case):
-    monkeypatch.setattr('persistence.aurora.coordination_cp.workers.time.time', lambda: 42.0)
-    monkeypatch.setattr('tests.persistence.aurora.legacy._worker_executions.holder_process_is_dead', lambda h: False)
-    monkeypatch.setattr('persistence.aurora.coordination_cp.workers.new_session_id', lambda: 'child-sid')
-    monkeypatch.setattr('tests.persistence.aurora.legacy._worker_executions.new_session_id', lambda: 'child-sid')
-    monkeypatch.setattr('persistence.aurora.coordination_cp.workers.secrets.token_hex', lambda n: 'child-id')
-    compare(cp, monkeypatch, 'register', **CLAIM, kind='kanban', adoption_secret=callers.SECRET)
-    if case.startswith('child'):
-        compare(cp, monkeypatch, 'reserve_child', **CLAIM, sequence=1, secret='child-secret-123456', profile_id='p',
-            pid=123, birth=1.0, principal='principal', max_concurrent_children=0 if case == 'child-refused' else 2, max_spawn_depth=2)
-        return
-    operations = {'acquire': ('compression.lock.acquire', {'holder': 'h', 'ttl_seconds': 60}),
-        'renew': ('compression.lock.renew', {'holder': 'h', 'ttl_seconds': 60}),
-        'holder': ('compression.lock.holder', {}), 'cleanup': ('compression.cleanup', {'target': 'sid', 'holder': 'h'}),
-        'turn-cleanup': ('turn.cleanup', {'target': 'sid', 'holder': 'h'}), 'finish': ('execution.finish', {}),
-        'foreign-target': ('turn.cleanup', {'target': 'foreign', 'holder': 'h'})}
-    if case in ('same-holder', 'other-holder', 'expired'):
-        cp.snapshot['workers']['compression_locks'].append(dict(session_id='sid', holder='other' if case == 'other-holder' else 'h',
-            acquired_at=1.0, expires_at=41.0 if case == 'expired' else 100.0))
-        operation, payload = 'compression.lock.acquire', {'holder': 'h', 'ttl_seconds': 60}
-    else:
-        operation, payload = operations[case]
-    compare(cp, monkeypatch, 'persist_operation', **CLAIM, sequence=1, operation=operation, payload=payload)
 
 
-@pytest.mark.parametrize('action', ['dispatch', 'complete', 'child', 'read', 'claim', 'ack', 'drop', 'defer', 'release', 'unscheduled'])
-@pytest.mark.parametrize('owned', [True, False])
-def test_worker_ledger_handlers_exact_owner_and_receipt_rollback(cp, monkeypatch, action, owned):
-    from tests.persistence.aurora.test_cp_delegations import delegation
-    monkeypatch.setattr('persistence.aurora.coordination_cp.workers.time.time', lambda: 42.0)
-    compare(cp, monkeypatch, 'register', **CLAIM, kind='kanban', adoption_secret=callers.SECRET)
-    row = delegation()
-    row.update(parent_session_id='sid', owner_execution_id='root' if owned else 'foreign', delivery_claim='claim')
-    if action in ('complete', 'child'):
-        row['state'] = 'running'
-    if action != 'dispatch':
-        cp.snapshot['ledger']['delegations'].append(row)
-    payload = {'delegation_id': 'd'}
-    if action == 'dispatch':
-        payload.update(task={}, dispatched_at=1.0, session_key='key', parent_session_id='sid', origin_ui_session_id='sid', origin_session_id='sid')
-    if action == 'complete':
-        payload = {'event': dict(type='async_delegation', delegation_id='d', status='completed', completed_at=2.0,
-            session_key='origin', parent_session_id='sid', origin_ui_session_id='ui', origin_session_id=''), 'result': {}}
-    if action == 'child':
-        payload['entry'] = {'task_index': 0, 'answer': 2}
-    if action in ('claim', 'ack', 'drop', 'defer', 'release'):
-        payload['claim_id'] = 'claim'
-    # _ledger is the fixed internal seam the unchanged typed public wrappers use;
-    # no generic SQL/callback or remote transaction abstraction is exposed.
-    compare(cp, monkeypatch, '_ledger', 'delegation.'+action, payload, **CLAIM, sequence=1, worker_pid=100, worker_birth=1.0)
 
-
-def test_existing_worker_public_signatures_are_unchanged():
-    for name, fn in inspect.getmembers(CPWorkerExecutions, inspect.isfunction):
-        if name.startswith('_'):
-            continue
-        assert list(inspect.signature(fn).parameters) == list(inspect.signature(getattr(AuroraWorkerExecutions, name)).parameters), name

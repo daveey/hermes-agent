@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import queue
 from types import SimpleNamespace
@@ -20,7 +19,6 @@ from gateway.config import Platform
 from gateway.session import SessionSource
 from gateway.wake import PERMANENT_REFUSAL_REASONS, WakeNotAccepted
 from persistence.core.errors import AuthorityRefusal
-from persistence.core.identity import SessionId
 
 
 def test_stale_epoch_is_a_permanent_refusal_reason():
@@ -140,62 +138,6 @@ async def test_deliver_completion_notification_retires_stale_epoch_and_defers_du
     assert len(settled) == 1 and settled[0][:2] == ("defer", "del_1")
 
 
-def test_aurora_bindings_quarantine_receipt(tmp_path):
-    from tests.persistence.aurora.legacy._bindings import AuroraBindings, ensure_binding_tables
-    from tests.persistence.aurora.legacy._local import LocalCoordination
-    from tests._fixtures.persistence_sqlite.authority._local import QUARANTINED_POLICY_PREFIX
-    from persistence.authority.metadata_keys import POLICY_PREFIX
-    from persistence.authority.metadata_keys import LEGACY_PREFIX
-    from persistence.authority.metadata_keys import VIEWER_CLOSE_PREFIX
-
-    local_db = LocalCoordination(tmp_path / "aurora-coordination.db", read_only=False)
-    epoch = 2
-    local_db.write(lambda conn: local_db.check_epoch(conn, epoch, write=True))
-    bindings = AuroraBindings(local_db)
-    sid = SessionId("local-orphan-aurora-1")
-    raw_receipt = json.dumps({"session_id": sid, "entry": {"session_id": sid}})
-
-    def _seed(conn):
-        conn.execute(
-            "INSERT INTO state_meta(key, value) VALUES (?, ?)",
-            (POLICY_PREFIX + sid, raw_receipt),
-        )
-        conn.execute(
-            "INSERT INTO state_meta(key, value) VALUES (?, ?)",
-            (LEGACY_PREFIX + sid, sid),
-        )
-        conn.execute(
-            "INSERT INTO state_meta(key, value) VALUES (?, ?)",
-            (VIEWER_CLOSE_PREFIX + sid, "{}"),
-        )
-
-    local_db.write(_seed, setup=ensure_binding_tables)
-    assert sid in bindings.boot_session_ids()
-
-    # Stale epoch refuses without touching state_meta.
-    with pytest.raises(AuthorityRefusal, match="stale_epoch"):
-        bindings.quarantine_receipt(epoch=epoch - 1, session_id=sid, reason="stored identity mismatch")
-    assert sid in bindings.boot_session_ids()
-
-    # Valid epoch quarantines and removes live markers.
-    assert bindings.quarantine_receipt(epoch=epoch, session_id=sid, reason="stored identity mismatch") is True
-    assert sid not in bindings.boot_session_ids()
-    # Second call is a clean no-op.
-    assert bindings.quarantine_receipt(epoch=epoch, session_id=sid, reason="stored identity mismatch") is False
-
-    def _check(conn):
-        q = conn.execute("SELECT value FROM state_meta WHERE key = ?", (QUARANTINED_POLICY_PREFIX + sid,)).fetchone()
-        legacy = conn.execute("SELECT value FROM state_meta WHERE key = ?", (LEGACY_PREFIX + sid,)).fetchone()
-        vc = conn.execute("SELECT value FROM state_meta WHERE key = ?", (VIEWER_CLOSE_PREFIX + sid,)).fetchone()
-        return q, legacy, vc
-
-    q_row, legacy_row, vc_row = local_db.read(_check, default=(None, None, None))
-    assert q_row is not None
-    payload = json.loads(q_row["value"])
-    assert payload["reason"] == "stored identity mismatch"
-    assert payload["receipt"] == raw_receipt
-    assert legacy_row is None
-    assert vc_row is None
 
 
 @pytest.mark.asyncio

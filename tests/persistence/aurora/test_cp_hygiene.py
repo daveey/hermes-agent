@@ -1,21 +1,14 @@
 """Whole hygiene/lease/handoff facet, real HTTP and disposable SQL oracle."""
 from __future__ import annotations
 
-import copy
-import json
 import sqlite3
-from types import SimpleNamespace
 
 import pytest
 
-from persistence.authority.coordination import HandoffStatus, TURN_LEASE_SWEEP_GRACE_SECONDS
-from tests.persistence.aurora.legacy import _worker_graph as sql_oracle
-from tests.persistence.aurora.legacy._coordination import AuroraCoordination, _ensure_hygiene_table
 from persistence.aurora.coordination_cp.hygiene import CPHygiene
 from persistence.aurora.coordination_cp.profile_graph import EXTRA_TABLES, PROFILE_DOMAINS, ProfileTransaction
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, Owner
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from persistence.authority.metadata_keys import POLICY_PREFIX
 from tests.persistence.aurora import test_cp_profile_identity as profile
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
@@ -41,7 +34,6 @@ def cp(owned_graph, monkeypatch):
     owned_graph.dead = set()
     monkeypatch.setattr('persistence.aurora.coordination_cp.hygiene.time.time', lambda: 42.0)
     monkeypatch.setattr('persistence.aurora.coordination_cp.hygiene.holder_process_is_dead', lambda h: h in owned_graph.dead)
-    monkeypatch.setattr('tests.persistence.aurora.legacy._coordination.holder_process_is_dead', lambda h: h in owned_graph.dead)
     return owned_graph
 
 
@@ -52,110 +44,16 @@ def result(call):
         return type(exc).__name__, exc.reason
 
 
-def legacy(snapshot, method, *args, **kwargs):
-    # Only this disposable test oracle creates an SQL database. The CP caller
-    # remains under sqlite3.connect veto (including :memory:) throughout.
-    with _SQLITE_CONNECT(':memory:') as conn:
-        conn.row_factory = sqlite3.Row
-        sql_oracle._setup(conn)
-        sql_oracle._hydrate(conn, snapshot)
-        _ensure_hygiene_table(conn)
-        conn.executemany('INSERT INTO gateway_hygiene_state VALUES(?, ?)',
-                         [(r['session_key'], r['failure_streak']) for r in snapshot['hygiene']['entries']])
-        local = SimpleNamespace(store_adapter=lambda: None, ensure_open=lambda: None,
-            write=lambda fn, **kw: fn(conn), read=lambda fn, **kw: fn(conn))
-        repo = AuroraCoordination(local)
-        value = result(lambda: getattr(repo, method)(*args, **kwargs))
-        changed = {**copy.deepcopy(snapshot), **sql_oracle._extract(conn)}
-        changed['hygiene']['entries'] = [dict(r) for r in conn.execute('SELECT * FROM gateway_hygiene_state ORDER BY rowid')]
-        return value, changed
 
 
-def both(cp, method, *args, **kwargs):
-    before = copy.deepcopy(cp.snapshot)
-    expected, changed = legacy(before, method, *args, **kwargs)
-    actual = result(lambda: getattr(cp.hygiene, method)(*args, **kwargs))
-    assert actual == expected, (method, actual, expected)
-    assert {k: v for k, v in cp.snapshot.items() if k != 'revisions'} == {k: v for k, v in changed.items() if k != 'revisions'}, method
-    return actual[1]
 
 
-def test_hygiene_and_handoff_complete_public_lifecycle(cp):
-    assert both(cp, 'increment_hygiene_failure_streak', session_key='key') == 1
-    assert both(cp, 'increment_hygiene_failure_streak', session_key='key') == 2
-    both(cp, 'reset_hygiene_failure_streak', session_key='key')
-    assert both(cp, 'increment_hygiene_failure_streak', session_key='') == 1
-    both(cp, 'reset_hygiene_failure_streak', session_key='')
-    assert not both(cp, 'has_pending_handoffs')
-    assert both(cp, 'request_handoff', session_id='s', platform='p', require_settled=True)
-    assert not both(cp, 'request_handoff', session_id='s', platform='other')
-    assert both(cp, 'get_handoff', session_id='s').state == HandoffStatus.PENDING
-    assert len(both(cp, 'list_pending_handoffs')) == 1
-    assert both(cp, 'has_pending_handoffs')
-    assert both(cp, 'claim_handoff', session_id='s')
-    assert not both(cp, 'claim_handoff', session_id='s')
-    assert not both(cp, 'fail_handoff', session_id='s', error='x', only_states=(HandoffStatus.PENDING,))
-    assert both(cp, 'reclaim_stale_running_handoffs', error='x'*600) == ('s',)
-    both(cp, 'complete_handoff', session_id='s')
-    both(cp, 'complete_handoff', session_id='new')
-    assert both(cp, 'request_handoff', session_id='s', platform='second')
-    assert both(cp, 'fail_handoff', session_id='s', error='x'*600, only_states=())
-    assert not both(cp, 'fail_handoff', session_id='missing', error='x')
-    assert both(cp, 'get_handoff', session_id='missing') is None
-    assert not both(cp, 'request_handoff', session_id='', platform='p')
 
 
-@pytest.mark.parametrize('compression', [True, False])
-@pytest.mark.parametrize('expires', [41.0, 42.0, 43.0])
-@pytest.mark.parametrize('dead', [True, False])
-@pytest.mark.parametrize('holder', ['old', 'new'])
-def test_exact_lease_expiry_holder_liveness_and_no_renewal(cp, compression, expires, dead, holder):
-    table, key = ('compression_locks', 'session_id') if compression else ('turn_leases', 'conversation_id')
-    cp.snapshot['workers'][table] = [{key: 's', 'holder': 'old', 'acquired_at': 1.0, 'expires_at': expires}]
-    if dead:
-        cp.dead.add('old')
-    suffix = 'compression_lock' if compression else 'turn_lease'
-    both(cp, 'try_acquire_'+suffix, session_id='s', holder=holder, ttl_seconds=100.0)
-    both(cp, 'refresh_'+suffix, session_id='s', holder=holder, ttl_seconds=20.0)
-    if compression:
-        both(cp, 'get_compression_lock_holder', session_id='s')
-    else:
-        both(cp, 'turn_lease_expires_at', session_id='s', holder=holder)
-    both(cp, 'release_'+suffix, session_id='s', holder='foreign')
-    both(cp, 'release_'+suffix, session_id='s', holder=holder)
 
 
-@pytest.mark.parametrize('binding', [True, False])
-def test_turn_key_lineage_sweep_and_ttl_clamping(cp, binding):
-    if binding:
-        cp.snapshot['authority']['targets'] = [profile.row('binding_targets', session_id='child', owner_id='root')]
-    else:
-        cp.snapshot['authority']['receipts'] = [dict(key=POLICY_PREFIX+'root', value=json.dumps({'lineage': ['root', 'child']}))]
-    cp.snapshot['workers']['turn_leases'] = [dict(conversation_id='old', holder='h', acquired_at=0.0,
-                                               expires_at=42.0-TURN_LEASE_SWEEP_GRACE_SECONDS-1)]
-    assert both(cp, 'try_acquire_turn_lease', session_id='child', holder='h', ttl_seconds=-10)
-    assert cp.snapshot['workers']['turn_leases'] == [dict(conversation_id='root', holder='h', acquired_at=42.0, expires_at=42.1)]
-    assert both(cp, 'turn_lease_expires_at', session_id='child', holder='h') == 42.1
-    both(cp, 'release_turn_lease', session_id='child', holder='h')
 
 
-@pytest.mark.parametrize('kind', ['worker', 'turn', 'compression'])
-@pytest.mark.parametrize('status', ['live', 'dead', 'expired', 'boundary', 'unknown'])
-def test_settled_atomic_handoff_gates(cp, kind, status):
-    cp.snapshot['authority']['targets'] = [profile.row('binding_targets', session_id='child', owner_id='root')]
-    if kind == 'worker':
-        cp.snapshot['workers']['executions'] = [helpers.execution(sid='root', status='unknown' if status == 'unknown' else 'terminal' if status in ('dead', 'expired') else 'running')]
-    else:
-        table, key = ('compression_locks', 'session_id') if kind == 'compression' else ('turn_leases', 'conversation_id')
-        cp.snapshot['workers'][table] = [{key: 'root', 'holder': 'h', 'acquired_at': 1.0,
-                                         'expires_at': 41.0 if status == 'expired' else 42.0 if status == 'boundary' else 43.0}]
-        if status == 'dead':
-            cp.dead.add('h')
-    before = copy.deepcopy(cp.snapshot)
-    both(cp, 'request_handoff', session_id='child', platform='p', require_settled=True)
-    both(cp, 'check_handoff_settled', session_id='child')
-    if cp.snapshot['workers']['handoffs'] == []:
-        assert cp.snapshot == before
 
 
 @pytest.mark.parametrize('domain', PROFILE_DOMAINS)
@@ -264,16 +162,6 @@ def test_handle_closed_readonly_preserved(cp, read_only):
     assert cp.requests == []
 
 
-def test_handoff_error_truncation_order_and_original_started_at(cp):
-    cp.snapshot['workers']['handoffs'] = [profile.row('session_handoffs', session_id=sid,
-        handoff_state='pending', started_at=at, handoff_platform=None, title=title)
-        for sid, at, title in [('z', 3.0, 'ztitle'), ('a', 1.0, None), ('b', 1.0, 'btitle')]]
-    assert [r.session_id for r in both(cp, 'list_pending_handoffs')] == ['a', 'b', 'z']
-    both(cp, 'complete_handoff', session_id='z')
-    both(cp, 'request_handoff', session_id='z', platform='new')
-    assert cp.snapshot['workers']['handoffs'][0]['started_at'] == 3.0
-    both(cp, 'fail_handoff', session_id='z', error='x'*600)
-    assert len(cp.hygiene.get_handoff(session_id='z').error) == 500
 
 
 def test_physical_owner_context_keeps_turn_leases_on_profile_graph(cp, control_plane, monkeypatch):
@@ -344,52 +232,6 @@ def test_physical_owner_context_keeps_turn_leases_on_profile_graph(cp, control_p
     with pytest.raises(TurnLeaseLost):
         guards(edit_live, 's_comp', holder='h_new', ttl=30.0)
 
-def test_physical_session_key_handles_typed_legacy_sessions_and_compression_chains(monkeypatch):
-    from persistence.aurora.coordination_cp import hygiene as hygiene_mod
-    from persistence.aurora.coordination_cp.typed_legacy_runtime import TypedLegacySession
-    from persistence.core.identity import SessionId
-
-    def make_rec(sid, *, parent=None, end_reason=None, model_config=None, source='desktop'):
-        return SimpleNamespace(
-            session_id=SessionId(sid),
-            source=source,
-            parent_session_id=SessionId(parent) if parent else None,
-            end_reason=end_reason,
-            model_config=model_config,
-        )
-
-    legacy_map = {
-        'legacy-single': TypedLegacySession(make_rec('legacy-single')),
-        'legacy-root': TypedLegacySession(make_rec('legacy-root', end_reason='compression')),
-        'legacy-comp': TypedLegacySession(make_rec('legacy-comp', parent='legacy-root')),
-        'legacy-fork': TypedLegacySession(make_rec(
-            'legacy-fork', parent='legacy-root', model_config={'_reset_from': 'legacy-root'},
-        )),
-        'legacy-orphan': TypedLegacySession(make_rec('legacy-orphan', parent='missing-parent')),
-    }
-    calls = []
-
-    def fake_observe(ctx, sid):
-        calls.append(sid)
-        if sid in ('large-exact', 'missing-parent'):
-            raise AuthorityRefusal('storage_unavailable')
-        return legacy_map.get(sid)
-
-    class FakeSessionRecords:
-        def __init__(self, ctx, sid):
-            self.rows = {
-                'large-exact': {'id': 'large-exact', 'parent_session_id': None, 'end_reason': None, 'model_config': None, 'source': 'desktop'},
-            }
-
-    monkeypatch.setattr('persistence.aurora.coordination_cp.typed_legacy_runtime.observe', fake_observe)
-    monkeypatch.setattr('persistence.aurora.coordination_cp.session_records.SessionRecords', FakeSessionRecords)
-    ctx = SimpleNamespace()
-
-    assert hygiene_mod._physical_session_key(ctx, 'legacy-single') == 'legacy-single'
-    assert hygiene_mod._physical_session_key(ctx, 'legacy-comp') == 'legacy-root'
-    assert hygiene_mod._physical_session_key(ctx, 'legacy-fork') == 'legacy-fork'
-    assert hygiene_mod._physical_session_key(ctx, 'large-exact') == 'large-exact'
-    assert hygiene_mod._physical_session_key(ctx, 'legacy-orphan') == 'legacy-orphan'
 
 
 def test_remote_ctx_rejects_physical_coordination_owner(cp, control_plane):

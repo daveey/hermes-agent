@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 
 import persistence_assembly as assembly
 from hermes_cli.web_routers import profiles as profiles_router
 from hermes_cli.web_server_sessions import _open_session_db_at_path, _session_rows
 from persistence.conversation.sessions import NewSession
-from persistence.core.identity import SessionId
-from persistence.authority.metadata_keys import POLICY_PREFIX
 
 
 def test_open_session_db_at_path_uses_aurora_without_local_state_db(control_plane, monkeypatch):
@@ -70,45 +67,3 @@ def test_profiles_router_reads_aurora_store_without_local_file(control_plane, mo
     assert errors == []
     assert [row["id"] for row in rows] == ["aurora-profile-1"]
 
-
-def test_bindings_fallback_reads_legacy_coordination_state_meta(legacy_local_store, control_plane):
-    store = legacy_local_store
-    cp = control_plane
-    legacy_payload = json.dumps({
-        "session_id": "legacy-sess-1",
-        "profile_id": "work",
-        "principal_id": "user:legacy",
-        "request_id": "req-1",
-        "route": {"platform": "local", "chat_id": "cli"},
-        "entry": {"session_id": "legacy-sess-1"},
-        "policy": {"source": "cli", "cwd": "/tmp", "model": "m", "toolsets": []},
-        "lineage": ["legacy-sess-1"],
-    })
-    # AuroraStateMeta stores JSON-encoded strings in coordination(namespace='state_meta').
-    store.state_meta.set(POLICY_PREFIX + "legacy-sess-1", legacy_payload)
-
-    assert SessionId("legacy-sess-1") in store.bindings.local_session_ids()
-    receipt = store.bindings.receipt(SessionId("legacy-sess-1"))
-    assert receipt.session_id == SessionId("legacy-sess-1")
-    assert receipt.principal_id == "user:legacy"
-    assert any(lin.owner == SessionId("legacy-sess-1") for lin in store.bindings.list_lineages())
-
-    # A row in state_meta takes precedence over coordination for the same session.
-    modern_payload = json.dumps({
-        "session_id": "legacy-sess-1",
-        "profile_id": "work",
-        "principal_id": "user:modern",
-        "request_id": "req-2",
-        "route": {"platform": "local", "chat_id": "cli"},
-        "entry": {"session_id": "legacy-sess-1"},
-        "policy": {"source": "cli", "cwd": "/tmp", "model": "m", "toolsets": []},
-        "lineage": ["legacy-sess-1"],
-    })
-    with sqlite3.connect(cp.home / "aurora-coordination.db") as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT)")
-        conn.execute(
-            "INSERT OR REPLACE INTO state_meta (key, value) VALUES (?, ?)",
-            (POLICY_PREFIX + "legacy-sess-1", modern_payload),
-        )
-        conn.commit()
-    assert store.bindings.receipt(SessionId("legacy-sess-1")).principal_id == "user:modern"
