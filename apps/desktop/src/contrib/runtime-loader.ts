@@ -43,7 +43,7 @@ import { installPluginSdk, sdkImportMap } from '@/sdk/runtime'
 import { notifyError } from '@/store/notifications'
 import { forgetPluginPreviewAccess } from '@/store/plugin-preview-grants'
 
-import { trackGatewayEventDisposers } from './events'
+import { onGatewayEvent, trackGatewayEventDisposers } from './events'
 import { createPluginContext, declaredCapabilities, type HermesPlugin } from './plugin'
 import {
   $pluginRecords,
@@ -70,6 +70,8 @@ interface LoadOptions {
   packageOrigin?: PackageOrigin
   /** Disk door collects validated graph paths, including reads that fail. */
   onModuleRead?: (file: string) => void
+  /** Called with the text of each sibling module the graph read (disk change detection). */
+  onModuleSource?: (file: string, text: string) => void
   isCurrent?: () => boolean
 }
 
@@ -408,7 +410,11 @@ function runtimePluginGraph(source: string, options: LoadOptions) {
 
           options.onModuleRead?.(file)
 
-          return (await reader(root, file)).text
+          const { text } = await reader(root, file)
+
+          options.onModuleSource?.(file, text)
+
+          return text
         }
       : undefined,
     unsupportedImports,
@@ -723,6 +729,9 @@ interface DiskPlugin {
   /** Watch on `sourceFile` — a save re-syncs the copy, then reloads it. */
   sourceWatchId?: null | string
   moduleFiles: Set<string>
+  /** Content hash of every module file as last loaded ('missing' when unreadable), so a poll,
+   *  focus or reconnect can tell a changed checkout from an untouched one without a watch event. */
+  sourceHashes: Map<string, string>
   watchIds: Map<string, string>
   fallbackWatchIds: Set<string>
   reloadTimer?: ReturnType<typeof setTimeout>
@@ -732,6 +741,18 @@ interface DiskPlugin {
 /** Live disk plugins keyed by ENTRY FILE path — unique across both roots
  *  (folder names alone can collide between them). */
 const disk = new Map<string, DiskPlugin>()
+
+/** 32-bit FNV-1a + length: change detection, not security. */
+function hashSource(text: string): string {
+  let hash = 0x811c9dc5
+
+  for (let i = 0; i < text.length; i += 1) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193)
+  }
+
+  return `${text.length}:${(hash >>> 0).toString(16)}`
+}
+
 let watching = false
 /** The scan in flight, if any. */
 let scanInFlight: null | Promise<void> = null
@@ -785,9 +806,12 @@ async function readPluginSourceText(file: string): Promise<string> {
 async function loadDiskPlugin(entry: DiskPlugin): Promise<boolean> {
   const prevId = entry.id
   const moduleFiles = new Set([entry.file])
+  const sources = new Map<string, string>()
 
   try {
     const text = await readPluginSourceText(entry.file)
+
+    sources.set(entry.file, text)
 
     const id = await loadRuntimePlugin(text, entry.origin, {
       defaultEnabled: entry.defaultEnabled,
@@ -795,6 +819,7 @@ async function loadDiskPlugin(entry: DiskPlugin): Promise<boolean> {
       packageName: entry.packageName,
       packageOrigin: entry.packageOrigin,
       onModuleRead: file => moduleFiles.add(file),
+      onModuleSource: (file, source) => sources.set(file, source),
       isCurrent: () => disk.get(entry.file) === entry
     })
 
@@ -805,6 +830,16 @@ async function loadDiskPlugin(entry: DiskPlugin): Promise<boolean> {
     // A broken edit must keep the old dependencies watched so fixing a sibling
     // (without touching plugin.js) can recover it. Successful graphs prune them.
     entry.moduleFiles = id ? moduleFiles : new Set([...entry.moduleFiles, ...moduleFiles])
+
+    // Files this pass could not read stay 'missing' (or keep the last good hash after a broken edit,
+    // whose graph stops at the failing module), so only a real change makes a later check reload.
+    entry.sourceHashes = new Map(
+      [...entry.moduleFiles].map(file => {
+        const source = sources.get(file)
+
+        return [file, source === undefined ? (entry.sourceHashes.get(file) ?? 'missing') : hashSource(source)]
+      })
+    )
 
     // loadRuntimePlugin only disposes the NEW id, so the previous incarnation
     // is unloaded here when the file no longer yields it: a hot-edit that
@@ -1037,6 +1072,73 @@ async function resyncLinkedDiskPlugins(): Promise<void> {
   }
 }
 
+/** Current hash of one module file, 'missing' when it cannot be read; null when this shell cannot
+ *  read sibling modules (nothing to compare). */
+async function currentSourceHash(
+  desktop: NonNullable<Window['hermesDesktop']>,
+  record: DiskPlugin,
+  file: string
+): Promise<null | string> {
+  try {
+    if (file === record.file) {
+      return hashSource(await readPluginSourceText(file))
+    }
+
+    if (!desktop.readPluginModule) {
+      return null
+    }
+
+    return hashSource((await desktop.readPluginModule(record.file.replace(/[\\/][^\\/]*$/, ''), file)).text)
+  } catch {
+    return 'missing'
+  }
+}
+
+let changeCheckInFlight: null | Promise<void> = null
+
+/** Reload every known disk plugin whose entry or module files differ from what is loaded. The fs
+ *  watch misses a `git pull` that swaps a folder or symlink (and a browser tab has no watch at all),
+ *  so this runs on the slow poll and whenever the app regains focus, power or its gateway link.
+ *  Unchanged plugins are never touched. Each reload re-imports through fresh Blob URLs, so V8's
+ *  module cache cannot serve the old code. */
+export function reloadChangedDiskPlugins(): Promise<void> {
+  const desktop = window.hermesDesktop
+
+  if (!desktop || changeCheckInFlight) {
+    return changeCheckInFlight ?? Promise.resolve()
+  }
+
+  changeCheckInFlight = (async () => {
+    for (const record of [...disk.values()]) {
+      if (record.refresh || disk.get(record.file) !== record) {
+        continue
+      }
+
+      let changed = false
+
+      for (const [file, known] of record.sourceHashes) {
+        const now = await currentSourceHash(desktop, record, file)
+
+        if (now !== null && now !== known) {
+          changed = true
+
+          break
+        }
+      }
+
+      if (changed && disk.get(record.file) === record && !(await refreshDiskPlugin(desktop, record, true))) {
+        void scanDiskPlugins()
+      }
+    }
+  })()
+    .catch(() => undefined)
+    .finally(() => {
+      changeCheckInFlight = null
+    })
+
+  return changeCheckInFlight
+}
+
 /** Reconcile the disk root with the inventory. `reloadKnown` (the manual
  *  "Reload desktop plugins" command) also re-reads every already-known entry
  *  file: an installer that atomically replaces a plugin folder keeps the
@@ -1129,6 +1231,7 @@ async function scanOnce(desktop: NonNullable<Window['hermesDesktop']>, reloadKno
           ...(await readFolderIdentity(desktop, dir.path)),
           sourceWatchId: null,
           moduleFiles: new Set([file]),
+          sourceHashes: new Map(),
           watchIds: new Map(),
           fallbackWatchIds: new Set()
         }
@@ -1311,6 +1414,16 @@ export function watchRuntimePlugins(): void {
     return all
   }
 
+  // A checkout can change without any watch event (folder swap, no watch in a browser tab); look again
+  // when the user returns, the machine wakes or the gateway link comes back.
+  const recheck = () => void reloadChangedDiskPlugins()
+
+  document.addEventListener?.('visibilitychange', () => document.visibilityState === 'visible' && recheck())
+  window.addEventListener?.('focus', recheck)
+  window.addEventListener?.('online', recheck)
+  desktop.onPowerResume?.(recheck)
+  onGatewayEvent('gateway.ready', recheck)
+
   void scanDiskPlugins().then(() => $diskPluginsScanPending.set(false))
   void startDirWatches().then(watched => {
     if (watched) {
@@ -1322,7 +1435,7 @@ export function watchRuntimePlugins(): void {
         return
       }
 
-      void scanDiskPlugins()
+      void scanDiskPlugins().then(recheck)
 
       // A root may have appeared since — upgrade to the watches and retire
       // this poll once every root is covered.

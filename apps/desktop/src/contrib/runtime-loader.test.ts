@@ -9,6 +9,7 @@ import { $pluginRecords, publishPlugin, setPluginEnabled } from './plugins-store
 import {
   discoverRuntimePlugins,
   loadRuntimePlugin,
+  reloadChangedDiskPlugins,
   uninstallDiskPlugin,
   unloadRuntimePlugin,
   watchRuntimePlugins
@@ -1188,6 +1189,82 @@ describe('manual "Reload desktop plugins" (#91503)', () => {
       unloadRuntimePlugin('replaceable')
       delete (globalThis as unknown as { __replaceableV1?: unknown }).__replaceableV1
       delete (globalThis as unknown as { __replaceableV2?: unknown }).__replaceableV2
+    }
+  })
+})
+
+describe('reload on changed disk content (no watch event)', () => {
+  const root = '/local/.hermes/desktop-plugins'
+
+  it('re-imports only the plugin whose entry or sibling module changed, via a fresh module URL', async () => {
+    desktopPluginsRoot.mockResolvedValue(root)
+    readDir.mockImplementation(async dir => {
+      if (dir === root) {
+        return {
+          entries: ['edited', 'steady'].map(name => ({ isDirectory: true, name, path: `${root}/${name}` }))
+        }
+      }
+
+      return {
+        entries: [{ isDirectory: false, name: 'plugin.js', path: `${dir}/plugin.js` }]
+      }
+    })
+
+    const counts = { editedV1: 0, editedV2: 0, steady: 0 }
+    Object.assign(globalThis, { __cb: counts })
+    let edited = 'export default { id: "edited", register() { globalThis.__cb.editedV1++ } }'
+    const steady = 'export default { id: "steady", register() { globalThis.__cb.steady++ } }'
+
+    readFileText.mockImplementation(async file => ({ text: file.includes('/edited/') ? edited : steady }))
+    watchPreviewFile.mockImplementation(async file => ({ id: `w:${file}` }))
+
+    const urls: string[] = []
+
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockImplementation(blob => {
+      const url = `data:text/javascript;base64,${Buffer.from((blob as unknown as { parts: string[] }).parts.join('')).toString('base64')}`
+      urls.push(url)
+
+      return url
+    })
+
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined)
+    const RealBlob = globalThis.Blob
+
+    vi.stubGlobal(
+      'Blob',
+      class {
+        parts: string[]
+        constructor(parts: string[]) {
+          this.parts = parts
+        }
+      }
+    )
+
+    try {
+      await discoverRuntimePlugins()
+      expect(counts).toEqual({ editedV1: 1, editedV2: 0, steady: 1 })
+
+      // Nothing changed: a check (focus, reconnect, poll) must not re-run any plugin.
+      await reloadChangedDiskPlugins()
+      expect(counts).toEqual({ editedV1: 1, editedV2: 0, steady: 1 })
+
+      // A git pull rewrote one plugin.js in place; no fs-watch event ever fired.
+      edited = 'export default { id: "edited", register() { globalThis.__cb.editedV2++ } }'
+      await reloadChangedDiskPlugins()
+
+      expect(counts).toEqual({ editedV1: 1, editedV2: 1, steady: 1 })
+      expect(new Set(urls).size).toBe(urls.length)
+
+      // And settles: the new content is now the baseline.
+      await reloadChangedDiskPlugins()
+      expect(counts).toEqual({ editedV1: 1, editedV2: 1, steady: 1 })
+    } finally {
+      createObjectURL.mockRestore()
+      revokeObjectURL.mockRestore()
+      vi.stubGlobal('Blob', RealBlob)
+      unloadRuntimePlugin('edited')
+      unloadRuntimePlugin('steady')
+      delete (globalThis as unknown as { __cb?: unknown }).__cb
     }
   })
 })

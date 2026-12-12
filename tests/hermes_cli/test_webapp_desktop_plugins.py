@@ -350,3 +350,16 @@ def test_a_plugin_installed_through_the_backend_is_served_to_the_browser(webapp,
     sibling = webapp.get("/api/desktop-plugins/read", params={"path": result["path"] + "/panel.js"})
     assert sibling.status_code == 200
     assert sibling.json()["text"] == "export const x = 1\n"
+
+
+def test_plugin_reads_are_never_cacheable(webapp, hermes_root):
+    # An updated plugin.js must reach the loader on the next read, not from the browser's HTTP cache.
+    folder = _install(hermes_root, "fresh", "export default { id: 'v1' }")
+    path = str(folder.resolve() / "plugin.js")
+
+    first = webapp.get("/api/desktop-plugins/read", params={"path": path})
+    (folder / "plugin.js").write_text("export default { id: 'v2' }", encoding="utf-8")
+    second = webapp.get("/api/desktop-plugins/read", params={"path": path})
+
+    assert first.headers["cache-control"] == second.headers["cache-control"] == "no-store"
+    assert "v2" in second.json()["text"]

@@ -21,7 +21,7 @@ import os
 import stat
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 
 from hermes_cli.desktop_plugin_halves import (
     INSTALL_ORIGIN,
@@ -138,5 +138,7 @@ async def list_desktop_plugins(path: str) -> dict:
 
 
 @router.get("/api/desktop-plugins/read")
-async def read_desktop_plugin_file(path: str) -> dict:
+async def read_desktop_plugin_file(path: str, response: Response) -> dict:
+    # A plugin updated on disk (git pull) must never be answered from the browser's HTTP cache.
+    response.headers["Cache-Control"] = "no-store"
     return await asyncio.to_thread(_read, path)
