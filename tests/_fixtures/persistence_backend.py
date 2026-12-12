@@ -1,4 +1,8 @@
-"""Register the SQLite parity backend only from explicit pytest bootstraps."""
+"""Register the explicitly opted-in legacy fixture during staged Aurora migration.
+
+Unconfigured tests use production Aurora adapters with a disposable in-memory CP.
+The loader remains for the frozen legacy inventory and direct SQLite oracle tests.
+"""
 import importlib
 
 

@@ -57,7 +57,12 @@ def run_fixture(callback: Callable[[], None], *, terminal: bool = True) -> int:
     def invoke():
         token = _ACTIVE_FIXTURE.set(True)
         try:
-            return callback()
+            # This entry point explicitly owns retained SQLite parity programs.
+            # No repository conftest runs in the child (--noconftest).
+            import persistence_assembly
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                monkeypatch.setattr(persistence_assembly, "_test_default_provider", "sqlite")
+                return callback()
         finally:
             _ACTIVE_FIXTURE.reset(token)
 

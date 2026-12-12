@@ -54,6 +54,7 @@ __all__ = [
 
 _KNOWN_PROVIDERS = ("sqlite", "aurora")
 _AURORA = "aurora"
+_test_default_provider = _AURORA
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
@@ -207,7 +208,7 @@ def _provider_for_home(home: Path) -> str:
     section = loaded.get("persistence") if isinstance(loaded, dict) else None
     if section is not None and not isinstance(section, dict):
         raise ValueError(f"persistence configuration must be a mapping for {home}")
-    provider = "sqlite" if _unit_tests() else _AURORA
+    provider = _test_default_provider if _unit_tests() else _AURORA
     if isinstance(section, dict) and section.get("provider"):
         provider = str(section["provider"])
     if provider not in _KNOWN_PROVIDERS:
@@ -418,24 +419,32 @@ def live_stores() -> Iterator[list[Persistence]]:
 def close_stores_under(directory: str | Path) -> int:
     """Force-close every store this process holds under ``directory`` (profile delete); returns how many closed. A
     backend that held one acquires it again on its next touch."""
+    shared = _close_shared_under(Path(directory))
     if not _unit_tests():
-        return _close_shared_under(Path(directory))
+        return shared
     _registry = _sqlite_test_module("._registry")
 
-    return _registry.close_all_under(directory)
+    return shared + _registry.close_all_under(directory)
 
 
 def close_all_stores() -> int:
     """Close every store this process holds, regardless of references (gateway shutdown); returns how many closed."""
+    shared = _close_shared_under(None)
     if not _unit_tests():
-        return _close_shared_under(None)
+        return shared
     _registry = _sqlite_test_module("._registry")
 
-    return _registry.close_all()
+    return shared + _registry.close_all()
 
 def _close_shared_under(directory: Path | None) -> int:
+    from persistence.aurora import AuroraBackend
+
     with _cache_lock:
-        keys = [key for key in _shared if directory is None or Path(key).is_relative_to(directory.resolve())]
+        # Retained SQLite fixtures force-close registry generations, not their
+        # reusable backend wrappers. Preserve their reopen-on-next-touch contract.
+        keys = [key for key, entry in _shared.items()
+                if (entry[0] is None or isinstance(entry[0], AuroraBackend))
+                and (directory is None or Path(key).is_relative_to(directory.resolve()))]
         entries = [_shared.pop(key) for key in keys]
     for backend, _references in entries:
         if backend is not None:

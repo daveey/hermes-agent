@@ -22,6 +22,7 @@ import asyncio
 import atexit
 import importlib
 import ipaddress
+import json
 import os
 import shutil
 import socket
@@ -107,7 +108,7 @@ def _hermes_home_points_at_production(value: str) -> bool:
         # ``%LOCALAPPDATA%\hermes``, and a dev shell exporting that path used to be honored as
         # "custom", pinning import-time paths (``tui_gateway.server._hermes_home``) to the live
         # install so the state.db guard tripped on every store-touching test (#112692).
-        from tests._fixtures.persistence_sqlite._state.guard import _real_platform_state_root
+        from tests._fixtures.state_root import _real_platform_state_root
 
         resolved = Path(value).expanduser().resolve()
         real_root = _real_platform_state_root() or (Path.home() / ".hermes").resolve()
@@ -146,7 +147,7 @@ if _HERMES_EXPORTED_TMP:
             del os.environ[_key]
     del os.environ[SCRATCH_DIR_MARKER_ENV]
 
-from tests._fixtures.persistence_sqlite._state.guard import _real_platform_state_root
+from tests._fixtures.state_root import _real_platform_state_root
 
 _real_test_root = _real_platform_state_root() or (Path.home() / ".hermes").resolve()
 _guarded_tmp_roots = [_real_test_root]
@@ -450,6 +451,39 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
 def _isolate_hermes_home(_hermetic_environment):
     """Alias preserved for any test that yields this name explicitly."""
     return
+
+
+_SQLITE_LEGACY_TESTS = frozenset(json.loads(
+    (PROJECT_ROOT / "tests/_fixtures/sqlite_legacy_tests.json").read_text()
+))
+
+
+@pytest.fixture
+def aurora_test_peer(request):
+    """The disposable in-memory CP. Uses its own MonkeyPatch so a test's own ``monkeypatch.undo()`` cannot
+    revert the shared backend default."""
+    from tests._fixtures.aurora_backend import in_memory_aurora
+
+    with pytest.MonkeyPatch.context() as owned, in_memory_aurora(owned) as peer:
+        yield peer
+
+
+@pytest.fixture(autouse=True)
+def _persistence_test_default(request, _hermetic_environment):
+    """Unlisted tests get in-memory Aurora; the frozen inventory still runs on the retained SQLite fixture."""
+    import persistence_assembly
+
+    try:
+        relative = request.path.relative_to(PROJECT_ROOT / "tests").as_posix()
+    except ValueError:  # a probe file outside the tree (subprocess pytest runs): the default backend
+        relative = ""
+    if relative in _SQLITE_LEGACY_TESTS:
+        with pytest.MonkeyPatch.context() as owned:
+            owned.setattr(persistence_assembly, "_test_default_provider", "sqlite")
+            yield
+    else:
+        request.getfixturevalue("aurora_test_peer")
+        yield
 
 
 @pytest.fixture(autouse=True)

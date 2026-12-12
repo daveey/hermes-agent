@@ -84,9 +84,8 @@ def test_member_cron_refused_before_dispatch_owner_unchanged(monkeypatch):
     assert calls == ["list"]
 
 
-@pytest.fixture(scope="module")
-def history(tmp_path_factory):
-    tmp_path = tmp_path_factory.mktemp("sender-history")
+@pytest.fixture
+def history(tmp_path):
     with open_persistence(profile_scope(home=tmp_path), eager=True) as handle:
         def seed(sid, uid="member-id", **overrides):
             origin = {"platform": "discord", "user_id": uid, "chat_type": "dm"}

@@ -10,6 +10,8 @@ import weakref
 from pathlib import Path
 from typing import Any, Optional
 
+from tests._fixtures.state_root import _real_platform_state_root
+
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
 except ImportError:  # pragma: no cover - stripped/scaffold installs only
@@ -21,22 +23,6 @@ except ImportError:  # pragma: no cover - stripped/scaffold installs only
 #: Env twin of ``_STATE_DB_GUARD_BYPASS`` for child processes (a module global
 #: cannot cross a process boundary, and ancestry arms the guard there).
 _STATE_DB_GUARD_BYPASS_ENV = "HERMES_STATE_DB_GUARD_BYPASS"
-
-
-def _real_platform_state_root() -> Optional[Path]:
-    """The REAL platform-default Hermes root. Avoids ``Path.home()`` /
-    ``hermes_constants`` (tests monkeypatch Path.home to a tempdir); ``expanduser``
-    reads HOME/passwd, which the conftest never rewrites."""
-    try:
-        home = Path(os.path.expanduser("~"))
-        if sys.platform == "win32":
-            base = os.environ.get("LOCALAPPDATA", "").strip()
-            root = Path(base) / "hermes" if base else home / "AppData" / "Local" / "hermes"
-        else:
-            root = home / ".hermes"
-        return root.resolve()
-    except Exception:
-        return None
 
 
 #: Exported by the hermetic conftest alongside the HERMES_HOME redirect. Unlike
