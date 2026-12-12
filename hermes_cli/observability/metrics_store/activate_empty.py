@@ -39,20 +39,24 @@ def empty_snapshot(path: Path) -> dict[str, list]:
 
 def copy_empty_state(path: Path, config) -> None:
     rows = empty_snapshot(path)
+    statements = [
+        ("INSERT INTO telemetry_state VALUES (?,?) ON CONFLICT DO NOTHING", row)
+        for row in rows["telemetry_state"]
+    ]
+    statements.extend(
+        ("INSERT INTO consent_marks(name,stamp) VALUES (?,?) ON CONFLICT(name)"
+         " DO UPDATE SET stamp = MAX(consent_marks.stamp, excluded.stamp)", row)
+        for row in rows["consent_marks"]
+    )
+    statements.append(("SELECT name,stamp FROM consent_marks", ()))
+    # One stateless request: the CP commits the whole batch or none of it.
     connection = Connection(config)
     try:
-        with connection:
-            for row in rows["telemetry_state"]:
-                connection.execute("INSERT INTO telemetry_state VALUES (?,?) ON CONFLICT DO NOTHING", row)
-            for row in rows["consent_marks"]:
-                connection.execute(
-                    "INSERT INTO consent_marks(name,stamp) VALUES (?,?) ON CONFLICT(name)"
-                    " DO UPDATE SET stamp = MAX(consent_marks.stamp, excluded.stamp)", row)
-            marks = dict(connection.execute("SELECT name,stamp FROM consent_marks").fetchall())
-            if any(marks.get(name, "") < stamp for name, stamp in rows["consent_marks"]):
-                raise RuntimeError("consent clock catch-up parity failed")
+        marks = dict(connection.exec_batch(statements)[-1].fetchall())
     finally:
         connection.close()
+    if any(marks.get(name, "") < stamp for name, stamp in rows["consent_marks"]):
+        raise RuntimeError("consent clock catch-up parity failed")
 
 
 def activate(*, quiet_seconds: float = 5.0) -> dict:
