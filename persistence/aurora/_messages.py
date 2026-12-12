@@ -186,6 +186,7 @@ class AuroraMessages(AuroraAddressedMessages, AuroraSubmissionEvents, AuroraNoti
             body={
                 "epoch": epoch,
                 "profile_name": ctx.profile,
+                **ctx.runtime_fields(),
                 "principal_id": "aurora-messages",
                 "request_id": f"cmp_{uuid.uuid4().hex}",
                 "expected_revision": rec.runtime_revision,
