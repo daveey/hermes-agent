@@ -362,17 +362,7 @@ class SharedMetricsStore:
         today = now.date().isoformat()
         key = f"{_DAILY_ONCE_STATE_PREFIX}{metric_name}:" + _compact_json(
             {k: v for k, v in dimensions.items() if k != "surface"})
-        with self._write() as connection:
-            changed = connection.execute(
-                "INSERT INTO telemetry_state(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE"
-                " SET value = excluded.value WHERE telemetry_state.value != excluded.value",
-                (key, today),
-            ).rowcount
-            if not changed:
-                return False
-            self._install_id(connection)
-            self._record_counter_in_transaction(connection, metric_name, dimensions, resource, today)
-        return True
+        return self._record_latched_counter(key, today, metric_name, dimensions, resource, today, daily=True)
     # ---- end v5 signals ----
 
     def _latched(self, prefix: str) -> frozenset[str]:
@@ -387,18 +377,40 @@ class SharedMetricsStore:
     ) -> bool:
         self._validate_counter(metric_name, dimensions, resource)
         now = _utc_now()
-        with self._write() as connection:
-            inserted = connection.execute(
-                "INSERT INTO telemetry_state(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
-                (state_key, _isoformat(now)),
-            ).rowcount
-            if not inserted:
-                return False
-            self._install_id(connection)
-            self._record_counter_in_transaction(
-                connection, metric_name, dimensions, resource, now.date().isoformat()
-            )
-        return True
+        return self._record_latched_counter(
+            state_key, _isoformat(now), metric_name, dimensions, resource, now.date().isoformat()
+        )
+
+    def _record_latched_counter(
+        self, state_key: str, stamp: str, metric_name: str, dimensions: dict[str, str],
+        resource: dict[str, str], period_start: str, *, daily: bool = False,
+    ) -> bool:
+        # All statements run under the batch's per-home writer lock. Test the old latch
+        # before updating it, so only the winning batch creates identity/increments.
+        predicate = "NOT EXISTS (SELECT 1 FROM telemetry_state WHERE key = ?"
+        guard_params = (state_key,)
+        if daily:
+            predicate += " AND value = ?"
+            guard_params += (stamp,)
+        predicate += ")"
+        counter_sql, counter_params = self._counter_statement(
+            metric_name, dimensions, resource, period_start
+        )
+        counter_sql = counter_sql.replace(
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            f"SELECT ?, ?, ?, ?, ?, ?, ?, ?, 0 WHERE {predicate}",
+        )
+        latch_sql = "INSERT INTO telemetry_state(key, value) VALUES (?, ?) ON CONFLICT(key)"
+        latch_sql += (" DO UPDATE SET value = excluded.value WHERE telemetry_state.value != excluded.value"
+                      if daily else " DO NOTHING")
+        with self._connection() as connection:
+            results = connection.exec_batch([
+                ("INSERT INTO telemetry_state(key, value) SELECT 'install_id', ? WHERE " + predicate
+                 + " ON CONFLICT(key) DO NOTHING", (str(uuid.uuid4()), *guard_params)),
+                (counter_sql, (*counter_params, *guard_params)),
+                (latch_sql, (state_key, stamp)),
+            ])
+        return bool(results[-1].rowcount)
 
     @staticmethod
     def _validate_counter(

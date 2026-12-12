@@ -270,3 +270,118 @@ def test_commit_failure_poisoned_connection_is_not_replayed():
     with pytest.raises(PermanentStoreError):
         conn.execute("SELECT 1")
     assert calls.count("/tx/begin") == 1
+
+@pytest.mark.parametrize("daily", [False, True])
+def test_latch_public_operation_is_one_atomic_wire_batch(tmp_path, monkeypatch, daily):
+    from contextlib import contextmanager
+    from datetime import datetime, UTC
+    from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+    oracle = SharedMetricsStore(tmp_path / "oracle.sqlite3", tmp_path / "outbox")
+    store = object.__new__(shared_metrics.SharedMetricsStore)
+    calls = []
+    resource = {"hermes_version": "0.1.0", "os_family": "linux", "architecture": "x86_64",
+                "install_method": "git"}
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    monkeypatch.setattr(shared_metrics, "_utc_now", lambda: now)
+
+    @contextmanager
+    def connection(**kwargs):
+        conn = aurora.Connection(PrimaryConfig("http://127.0.0.1:1", "token", "metrics-home-test"))
+
+        def post(path, payload, **kwargs):
+            assert path == "/exec", "latch must not retain an HTTP transaction"
+            assert not payload["read_only"]
+            calls.append(payload)
+            with oracle._connection() as db:
+                results = []
+                for statement in payload["statements"]:
+                    cursor = db.execute(statement["sql"], statement["params"])
+                    columns = [item[0] for item in cursor.description] if cursor.description else []
+                    results.append({"columns": columns, "rows": [list(row) for row in cursor.fetchall()],
+                                    "rowcount": cursor.rowcount})
+                return {"results": results}
+
+        conn._post = post
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(store, "_connection", connection)
+
+    def record():
+        if daily:
+            return store.record_counter_once_per_day(shared_metrics.CLIENT_ACTIVE_METRIC, {}, resource)
+        return store.record_milestone("first_task_success", "1d_to_7d", resource)
+
+    assert record()
+    assert not record()
+    assert len(calls) == 2
+    assert all(call["statements"][0]["sql"] == "BEGIN IMMEDIATE" for call in calls)
+    assert [row["value"] for row in oracle.counter_snapshot()] == [1]
+    with oracle._connection() as db:
+        identity = db.execute("SELECT value FROM telemetry_state WHERE key='install_id'").fetchone()[0]
+    if daily:
+        now = datetime(2026, 12, 13, tzinfo=UTC)
+        assert record()
+        assert not record()
+        assert len(oracle.counter_snapshot()) == 2
+    with oracle._connection() as db:
+        assert db.execute("SELECT value FROM telemetry_state WHERE key='install_id'").fetchone()[0] == identity
+
+
+@pytest.mark.parametrize("daily", [False, True])
+def test_latch_batch_rolls_back_identity_and_counter_on_final_statement_error(tmp_path, monkeypatch, daily):
+    from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+    store = SharedMetricsStore(tmp_path / "oracle.sqlite3", tmp_path / "outbox")
+    resource = {"hermes_version": "0.1.0", "os_family": "linux", "architecture": "x86_64",
+                "install_method": "git"}
+    with store._connection() as db:
+        db.execute("CREATE TRIGGER fail_latch BEFORE INSERT ON telemetry_state "
+                   "WHEN NEW.key != 'install_id' BEGIN SELECT RAISE(ABORT, 'latch failure'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="latch failure"):
+        store._record_latched_counter("probe", "today", shared_metrics.CLIENT_ACTIVE_METRIC,
+                                      {}, resource, "2026-12-12", daily=daily)
+    assert store.counter_snapshot() == []
+    with store._connection() as db:
+        assert db.execute("SELECT value FROM telemetry_state WHERE key='install_id'").fetchone() is None
+        assert db.execute("SELECT value FROM telemetry_state WHERE key='probe'").fetchone() is None
+
+@pytest.mark.parametrize("daily", [False, True])
+def test_concurrent_latch_batches_have_exactly_one_winner(tmp_path, daily):
+    import concurrent.futures
+    import threading
+    from tests._fixtures.shared_metrics_store import SharedMetricsStore
+
+    stores = [SharedMetricsStore(tmp_path / "metrics.sqlite3", tmp_path / "outbox") for _ in range(8)]
+    barrier = threading.Barrier(len(stores))
+    resource = {"hermes_version": "0.1.0", "os_family": "linux", "architecture": "x86_64",
+                "install_method": "git"}
+
+    def record(store):
+        barrier.wait(timeout=10)
+        return store._record_latched_counter("race", "today", shared_metrics.CLIENT_ACTIVE_METRIC,
+                                             {}, resource, "2026-12-12", daily=daily)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(stores)) as executor:
+        assert sum(executor.map(record, stores)) == 1
+    assert [row["value"] for row in stores[0].counter_snapshot()] == [1]
+
+
+def test_latch_lost_batch_reply_is_not_retried(tmp_path, monkeypatch):
+    store, conn, calls = _batch_store(tmp_path, monkeypatch, [])
+    original = conn._post
+
+    def lost_reply(path, payload, **kwargs):
+        original(path, payload, **kwargs)
+        raise StoreUnavailable("unknown batch outcome")
+
+    conn._post = lost_reply
+    resource = {"hermes_version": "0.1.0", "os_family": "linux", "architecture": "x86_64",
+                "install_method": "git"}
+    with pytest.raises(StoreUnavailable, match="unknown batch outcome"):
+        store.record_counter_once_per_day(shared_metrics.CLIENT_ACTIVE_METRIC, {}, resource)
+    assert len(calls) == 1
