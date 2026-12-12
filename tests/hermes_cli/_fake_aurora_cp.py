@@ -113,7 +113,7 @@ class _FakeControlPlane:
                 meta = row.setdefault("metadata", {})
                 op = body["operation"]
                 if op == "end" and row.get("ended_at") is None:
-                    row["ended_at"] = body["ended_at"]
+                    row["ended_at"] = body["ended_at"] if body.get("ended_at") is not None else time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
                     row["active_turn_state"] = "idle"
                     row["active_turn_started_at"] = None
                     meta["end_reason"] = body["end_reason"]
@@ -153,7 +153,7 @@ class _FakeControlPlane:
         params = request.url.params
         archived = params.get("archived", "exclude")
         prof = params.get("profile_name")
-        min_msgs = int(params.get("min_messages", "0"))
+        min_msgs = int(params.get("min_messages") or "0")
         source_filter = params.get("source")
         sources_filter = {s for s in (params.get("sources") or "").split(",") if s}
         excl = {s for s in (params.get("exclude_sources") or "").split(",") if s}
