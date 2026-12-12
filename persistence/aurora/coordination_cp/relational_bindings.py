@@ -79,13 +79,7 @@ class RelationalBindings(CPBindings):
             record = AuroraSessions(sctx).get(session_id)
             typed = False
         else:
-            projection = observe(self._ctx, session_id)
-            if projection is None:
-                from .._sessions import AuroraSessions
-                record = AuroraSessions(self._ctx).get(session_id)
-                typed = False
-            else:
-                record, typed = projection.record, True
+            record, typed = observe(self._ctx, session_id).record, True
         if record is None or record.end_reason in ('compression', 'session_reset'):
             raise AuthorityRefusal('storage_unavailable')
         return saved, record, raw, typed
@@ -197,12 +191,7 @@ class RelationalBindings(CPBindings):
             from .._sessions import AuroraSessions
             record = AuroraSessions(sctx).get(session_id)
         else:
-            projection = observe(self._ctx, session_id)
-            if projection is None:
-                from .._sessions import AuroraSessions
-                record = AuroraSessions(self._ctx).get(session_id)
-            else:
-                record = projection.record
+            record = observe(self._ctx, session_id).record
         if record is None or not record.chat_id:
             return None
         root = record.chat_id

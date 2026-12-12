@@ -190,8 +190,8 @@ def test_adopted_root_enqueues_claims_and_reads_only_the_physical_fifo(monkeypat
     assert read.call_args.kwargs['session_id'] == 'child'
 
 
-@pytest.mark.parametrize('exact_original', [False, True])
-def test_child_owner_requires_receipt_membership_not_just_a_stamped_chat(monkeypatch, exact_original):
+@pytest.mark.parametrize('physical_owner', [False, True])
+def test_child_owner_requires_receipt_membership_not_just_a_stamped_chat(monkeypatch, physical_owner):
     from persistence.aurora.coordination_cp import relational_bindings
     from persistence.aurora._sessions import AuroraSessions
     _, cut, _, _, bindings = setup()
@@ -199,13 +199,14 @@ def test_child_owner_requires_receipt_membership_not_just_a_stamped_chat(monkeyp
     exact_get = Mock(return_value=record)
     monkeypatch.setattr(AuroraSessions, 'get', exact_get)
     monkeypatch.setattr(RelationalReceipts, 'read_raw', lambda self, sid: cut.proposed if sid == ROOT else None)
-    monkeypatch.setattr(relational_bindings, 'observe', lambda ctx, sid:
-        None if exact_original else SimpleNamespace(record=record))
+    if not physical_owner:
+        monkeypatch.setattr(bindings, '_effective_session_ctx', lambda: SimpleNamespace(coordination_owner=None))
+    monkeypatch.setattr(relational_bindings, 'observe', lambda ctx, sid: SimpleNamespace(record=record))
     assert bindings.lineage_owner('child') == ROOT
     assert bindings.handoff_head('child') == (ROOT, 'child')
     assert bindings.conversation_ids('child') == [ROOT, 'child']
     assert bindings.handoff_head('unrelated-fork') == (None, 'unrelated-fork')
-    if exact_original:
+    if not physical_owner:
         assert [call.args for call in exact_get.call_args_list] == [('child',)] * 3 + [('unrelated-fork',)]
     else:
         exact_get.assert_not_called()
