@@ -9,7 +9,6 @@ installs this request until the managed-owner/daemon continuation path exists.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from sqlite3 import Error as SQLiteError
 from typing import Any
 
 from agent.update_checkpoint.state import capture
@@ -57,7 +56,7 @@ def checkpoint_after_tool(agent: Any, state: Any) -> None:
         return
     try:
         flushed = agent._flush_messages_to_session_db(state.messages, state.conversation_history)
-    except (OSError, RuntimeError, ValueError, SQLiteError, PersistenceError):
+    except Exception:  # health: allow BLE001 -- storage backends raise heterogeneous errors; any flush failure refuses the optional cut
         # An optional checkpoint flush is not another provider attempt. Keep
         # the original loop's budget and completed tool batch unchanged.
         return
