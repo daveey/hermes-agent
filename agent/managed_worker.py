@@ -110,7 +110,7 @@ def encode_frame(frame):
 
 
 def validate_bootstrap(frame):
-    if set(frame) - {'attachments_v1'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
+    if set(frame) - {'attachments_v1', 'update_checkpoint_v1'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
         raise ValueError('invalid_managed_worker_bootstrap')
     scope = frame['scope']
     fields = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret', 'epoch'}
@@ -247,6 +247,11 @@ class WorkerControls:
         self.channel, self.route = channel, route
         self.stream = stream if stream is not None else sys.stdin.buffer
         self.agent = None
+        self.human_pending = set()  # unresolved approval/clarify prompt ids keep the original loop
+        self.checkpoint = None
+        self.checkpoint_disabled = False
+        self.bootstrap = None
+        self.policy = None
         self.stopped = threading.Event()
         self.finish = threading.Event()
         self.clarifications = {}
@@ -269,6 +274,16 @@ class WorkerControls:
         try:
             while True:
                 frame = read_frame(self.stream)
+                if frame == {'type': 'update.disable'}:
+                    with self.lock:
+                        self.checkpoint_disabled = True
+                        checkpoint = self.checkpoint
+                    if checkpoint is not None:
+                        checkpoint.disable()
+                    continue
+                if frame.get('type') == 'update.pause' and set(frame) == {'type', 'spec'}:
+                    self._pause_update(frame['spec'])
+                    continue
                 if frame == {'type': 'stop'}:
                     self.stop()
                     continue
@@ -283,6 +298,7 @@ class WorkerControls:
                     if frame['value'] not in {'once', 'deny', 'session', 'always'}:
                         raise ValueError('invalid_managed_control')
                     resolve_gateway_approval(self.route, frame['value'], request_id=frame['prompt_id'])
+                    self._human_settled(frame['prompt_id'])
                 else:
                     with self.lock:
                         state = self.clarifications.get(frame['prompt_id'])
@@ -299,8 +315,67 @@ class WorkerControls:
             if not isinstance(exc, ValueError):
                 _die_with_owner()
 
+    def install_bootstrap_checkpoint(self, frame):
+        # An original turn (no dispatch_id) treats UPDATE as optional: opt-out or a bad spec
+        # runs the ordinary turn. A replacement must fail closed (it may not run un-fenced).
+        spec = frame.get('update_checkpoint_v1')
+        replacement = isinstance(spec, dict) and spec.get('dispatch_id') is not None
+        try:
+            checkpoint = install_update_checkpoint(self.agent, frame, self.channel, self.policy)
+        except Exception:
+            if replacement:
+                raise
+            logger.warning('Optional update checkpoint not installed', exc_info=True)
+            with self.lock:
+                self.checkpoint_disabled = True
+            return
+        with self.lock:
+            if self.checkpoint_disabled and checkpoint is not None:  # update.disable raced the install
+                checkpoint.disable()
+            self.checkpoint = checkpoint
+
+    def _pause_update(self, spec):
+        # UPDATE is optional: refusal or CP failure must never stop the turn or
+        # kill the reader that owns approval, clarify and Stop controls.
+        if self.checkpoint_disabled or self.agent is None or self.policy is None:
+            return
+        try:
+            if self.policy.config().get('gateway', {}).get('update_checkpoint') is not True:
+                return
+            with self.lock:  # single install: serialize against bootstrap install and update.disable
+                if self.checkpoint_disabled:
+                    return
+                if self.checkpoint is None:
+                    self.checkpoint = install_update_checkpoint(
+                        self.agent, {**self.bootstrap, 'update_checkpoint_v1': spec}, self.channel, self.policy)
+            if self.checkpoint is not None and self.checkpoint.pause():
+                self.channel.send('update.armed')
+        except Exception:
+            self.checkpoint_disabled = True
+            self.agent._update_checkpoint_enabled = False
+            self.agent._update_pause_request = None
+            if self.checkpoint is not None:
+                try:
+                    self.checkpoint.disable()
+                except Exception:
+                    logger.warning('Failed to disable optional update checkpoint', exc_info=True)
+            logger.warning('Optional update checkpoint refused or unavailable', exc_info=True)
+
+    def _human_pending(self, prompt_id):
+        with self.lock:
+            self.human_pending.add(prompt_id)
+            if self.agent is not None:
+                self.agent._update_human_pending = True
+
+    def _human_settled(self, prompt_id):
+        with self.lock:
+            self.human_pending.discard(prompt_id)
+            if self.agent is not None:
+                self.agent._update_human_pending = bool(self.human_pending)
+
     def approval(self, data):
         from approval.gate import ack_gateway_approval
+        self._human_pending(data['request_id'])
         fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
         self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})
         ack_gateway_approval(self.route, data['request_id'])
@@ -336,6 +411,7 @@ class WorkerControls:
             if self.stopped.is_set() or len(self.clarifications) >= 16:
                 return _INTERRUPTED
             self.clarifications[prompt_id] = state
+        self._human_pending(prompt_id)
         try:
             self.channel.send('clarify', prompt_id=prompt_id, question=question,
                               choices=list(choices or []), multi_select=bool(multi_select))
@@ -344,6 +420,7 @@ class WorkerControls:
         finally:
             with self.lock:
                 self.clarifications.pop(prompt_id, None)
+            self._human_settled(prompt_id)
             self.channel.send('prompt_settled', prompt_id=prompt_id)
 
 
@@ -459,7 +536,9 @@ def execute(frame, channel, controls_in=None):
                 tool_start_callback=lambda call_id, name, args: channel.send('tool.start', **tool_frame(call_id, name, args)),
                 tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
                                                                                          **tool_frame(call_id, name, args, result)))
-            controls.agent = agent
+            controls.bootstrap, controls.policy, controls.agent = frame, policy, agent
+            # Controls doubles that predate UPDATE have no installer: the checkpoint is optional.
+            getattr(controls, 'install_bootstrap_checkpoint', lambda _frame: None)(frame)
             interval = activity_frame_interval(frame)
             if interval is not None:
                 from agent.memory_provider import spawn_context_thread
@@ -483,7 +562,7 @@ def execute(frame, channel, controls_in=None):
                       getattr(agent, 'session_completion_tokens', 0) or 0)
             # Most failed results name no provider or model; the owner's error card needs the agent's.
             result = {'provider': getattr(agent, 'provider', None), 'model': getattr(agent, 'model', None),
-                      **run_worker_turns(agent, frame, history)}
+                      **run_checkpoint_turn(getattr(controls, 'checkpoint', None), agent, frame, history)}
             turn_done.set()
             result['_turn_input_tokens'] = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
             result['_turn_output_tokens'] = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
@@ -501,8 +580,13 @@ def execute(frame, channel, controls_in=None):
                 raise ValueError('managed_finish_timeout')
             store.finish()
             channel.send('finished')
+    except _post_tool_ready():
+        # Publication is nonterminal: never finish the execution or emit a result.
+        channel.send('update.paused')
     finally:
         turn_done.set()
+        if getattr(controls, 'checkpoint', None) is not None:
+            controls.checkpoint.close()
         unregister_gateway_notify(frame['route'])
         if agent is not None:
             retire_agent(agent)
@@ -511,6 +595,34 @@ def execute(frame, channel, controls_in=None):
         finally:
             with contextlib.suppress(Exception):  # a failing socket close never replaces the turn's outcome
                 rpc.close()
+
+
+def _post_tool_ready():
+    # Lazy: runtime imports must stay behind bind_worker_policy().
+    from agent.update_checkpoint.cut import PostToolCheckpointReady
+    return PostToolCheckpointReady
+
+
+def install_update_checkpoint(agent, frame, channel, policy):
+    """Production CheckpointOwner install: only for a daemon-supplied spec AND explicit opt-in."""
+    if 'update_checkpoint_v1' not in frame:
+        return None
+    if policy.config().get('gateway', {}).get('update_checkpoint') is not True:
+        raise ValueError('update_checkpoint_disabled')
+    from agent.update_checkpoint.managed import ManagedCheckpoint
+    from persistence.aurora import AuroraTransport
+    return ManagedCheckpoint(agent, frame, channel, AuroraTransport())
+
+
+def run_checkpoint_turn(checkpoint, agent, frame, history):
+    from gateway.session_kanban import _worker_workspace, run_worker_turns
+    from gateway.session_managed_worker import worker_turn_scope
+    if checkpoint is None or checkpoint.spec['dispatch_id'] is None:
+        return run_worker_turns(agent, frame, history)
+    # Replacement: same loop, no new user input or conversation preparation. A duplicate or
+    # denied dispatch is silent: nothing ran, so raise the nonterminal disposition (no result).
+    with worker_turn_scope(frame), _worker_workspace(frame):
+        return agent.run_conversation('', task_id=frame['scope']['session_id'], update_resume=checkpoint)
 
 
 def _construct_agent(frame, factory, policy, **kwargs):

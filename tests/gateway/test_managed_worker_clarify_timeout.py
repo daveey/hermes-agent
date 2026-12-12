@@ -18,6 +18,7 @@ def _controls():
     controls = worker.WorkerControls.__new__(worker.WorkerControls)  # no stdin reader thread
     controls.channel, controls.route, controls.agent = _Channel(), 'route', None
     controls.stopped, controls.lock, controls.clarifications = threading.Event(), threading.Lock(), {}
+    controls.human_pending = set()
     return controls
 
 

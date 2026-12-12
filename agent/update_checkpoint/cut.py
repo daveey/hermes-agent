@@ -3,8 +3,8 @@
 This is NOT a checkpoint publication or a dispatch grant. An owner that installs
 this private request must catch PostToolCheckpointReady outside the whole turn
 facade, verify the canonical original request and FULL completed batch under its
-Postgres admission lock, and publish before swapping. No production control
-installs this request until the managed-owner/daemon continuation path exists.
+Postgres admission lock, and publish before swapping. The opt-in managed-worker
+adapter installs this request only for a daemon-prepared continuation.
 """
 from __future__ import annotations
 
@@ -49,6 +49,8 @@ def checkpoint_after_tool(agent: Any, state: Any) -> None:
         return
     if request.task_id != state.effective_task_id:
         return
+    if getattr(agent, "_update_human_pending", False) is True:
+        return  # a pending human approval/clarification keeps the original loop
     try:
         capture(agent, state)  # Validate eligibility BEFORE any extra write.
     except ValueError:

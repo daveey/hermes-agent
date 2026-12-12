@@ -76,9 +76,14 @@ class CheckpointOwner:
         """Called before unwinding the admitted turn, after its full flush."""
         if request is not self.request:
             raise ValueError("foreign checkpoint request")
-        original, tool_id = self.read_original(payload)
-        if original != self.original_request:
-            raise ValueError("durable original request mismatch")
+        try:
+            original, tool_id = self.read_original(payload)
+            if original != self.original_request:
+                raise ValueError("durable original request mismatch")
+        except Exception:  # health: allow BLE001 -- read_original is caller-supplied; any failure refuses the optional cut
+            # Nothing was sent to CP: the original loop keeps control (UPDATE is optional).
+            agent._update_pause_request = None
+            return False
         try:
             published = self._call("publish", tool_message_id=tool_id, execution_state=payload)["checkpoint"]
         except (AuthorityRefusal, Conflict, NotFound):

@@ -1780,6 +1780,7 @@ def run_conversation(
     turn_author: Optional[dict[str, Any]] = None,
     title_user_message: Optional[str] = None,
     prelude: Optional[Prelude] = None,
+    _resume_loop: Optional[callable] = None,
 ) -> dict[str, Any]:
     """Run one turn (see ``_run_conversation_turn``) and export the current-turn boundary.
 
@@ -1803,23 +1804,27 @@ def run_conversation(
     # Keep native turn images visible to vision_analyze without embedding the pixels twice (#76411).
     with native_turn_images(user_message):
         try:
-            result = _run_conversation_turn(
-                agent,
-                user_message,
-                system_message=system_message,
-                conversation_history=conversation_history,
-                task_id=task_id,
-                stream_callback=stream_callback,
-                persist_user_message=persist_user_message,
-                persist_user_timestamp=persist_user_timestamp,
-                persist_user_display_kind=persist_user_display_kind,
-                persist_user_display_metadata=persist_user_display_metadata,
-                persist_user_platform_id=persist_user_platform_id,
-                moa_config=moa_config,
-                turn_author=turn_author,
-                title_user_message=title_user_message,
-                prelude=prelude,
-            )
+            if _resume_loop is not None:
+                # Resume only the captured loop, but retain the ordinary turn's finalizers.
+                result = _resume_loop()
+            else:
+                result = _run_conversation_turn(
+                    agent,
+                    user_message,
+                    system_message=system_message,
+                    conversation_history=conversation_history,
+                    task_id=task_id,
+                    stream_callback=stream_callback,
+                    persist_user_message=persist_user_message,
+                    persist_user_timestamp=persist_user_timestamp,
+                    persist_user_display_kind=persist_user_display_kind,
+                    persist_user_display_metadata=persist_user_display_metadata,
+                    persist_user_platform_id=persist_user_platform_id,
+                    moa_config=moa_config,
+                    turn_author=turn_author,
+                    title_user_message=title_user_message,
+                    prelude=prelude,
+                )
         except PostToolCheckpointReady:
             update_ready = True
             raise

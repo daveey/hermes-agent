@@ -36,6 +36,22 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
         _FORK_ORIGIN.reset(token)
 
 
+def _run_or_resume(update_resume, ordinary):
+    if update_resume is None:
+        return ordinary()
+    # Replacement skips preparation, not the ordinary result/failure finalizers.
+    from agent.conversation_loop import run_conversation
+    from agent.update_checkpoint.cut import PostToolCheckpointReady
+
+    def resume_loop():
+        result = update_resume.run(lambda: None)
+        if result is None:  # duplicate/denied dispatch is silent: nothing ran
+            raise PostToolCheckpointReady(None, {})
+        return result
+
+    return run_conversation(update_resume.agent, '', _resume_loop=resume_loop)
+
+
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
@@ -50,6 +66,7 @@ class TurnFacadeMixin:
         relay_metadata: Optional[dict[str, Any]] = None,
         title_user_message: Optional[str]=None,
         prelude: Optional[Generator]=None,
+        update_resume: Any=None,
     ) -> dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
         # An agent built before a plugin began running its profile elsewhere (a cached gateway or
@@ -176,7 +193,7 @@ class TurnFacadeMixin:
                 try:
                     if lease is not None:
                         lease.start()
-                    result = run_conversation(
+                    result = _run_or_resume(update_resume, lambda: run_conversation(
                         self, user_message, system_message, conversation_history, effective_task_id,
                         stream_callback, persist_user_message,
                         persist_user_timestamp=persist_user_timestamp,
@@ -186,7 +203,7 @@ class TurnFacadeMixin:
                         turn_author=turn_author,
                         title_user_message=title_user_message,
                         prelude=prelude,
-                    )
+                    ))
                 finally:
                     # Post-loop relay/task finalization must not receive a late refresh interrupt;
                     # the interrupt clear itself waits for the thread join in the outer finally.
