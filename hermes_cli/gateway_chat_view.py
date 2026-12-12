@@ -97,6 +97,8 @@ class GatewayChatView:
         self.usage_file = usage_file
         self.client = client
         self.session_id = snapshot["stored_session_id"]
+        self.subscription_id = snapshot.get("subscription_id")
+        self.resumed = resumed
         self.generation = snapshot.get("execution_generation", 0)
         self.prompts = {p["prompt_id"]: p for p in snapshot.get("prompts", [])}
         self.pending = snapshot.get("pending", [])
@@ -201,6 +203,7 @@ class GatewayChatView:
                 return
             if self.session_id != sid:
                 return  # /new or /branch moved this view meanwhile
+            self.subscription_id = snapshot.get("subscription_id")
             self.generation = snapshot.get("execution_generation", self.generation)
             self.pending, prompts = snapshot.get("pending", self.pending), {p["prompt_id"]: p for p in snapshot.get("prompts", [])}
             for prompt_id in prompts.keys() - self.prompts.keys() if not self.finite else ():
@@ -654,6 +657,12 @@ class GatewayChatView:
                               interrupted=bool(result.get("interrupted")) or outcome == "cancelled")
                 exit_code = (_oneshot_exit_code(text, result) if self.unattended
                              else turn_exit_code(result, kanban_worker=False))
+                # A fresh finite success ends on the owner before its isolated gateway can idle-exit.
+                # Resumed, interrupted, blocked and unconfirmed turns remain resumable.
+                if (not self.resumed and outcome == "completed" and result.get("completed") is True
+                        and not result["failed"] and not result["interrupted"] and self.subscription_id):
+                    await self.client.rpc("session.detach", session_id=self.session_id,
+                                          subscription_id=self.subscription_id, end_reason="oneshot_complete")
                 self._maybe_write_failure_envelope(exit_code, result, terminal, text, outcome)
                 if self.usage_file:
                     self._write_usage_file(result, outcome)
