@@ -39,6 +39,34 @@ class SharedMetricsStore(metrics.SharedMetricsStore):
         finally:
             connection.close()
 
+    @contextmanager
+    def _write(self, *, busy_timeout_ms=metrics._BUSY_TIMEOUT_MS):
+        # Retained-transaction oracle only; production has no such boundary.
+        with self._connection(busy_timeout_ms=busy_timeout_ms) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield connection
+            except BaseException:
+                connection.rollback()
+                raise
+            else:
+                connection.commit()
+
+    @classmethod
+    def _record_counter_in_transaction(cls, connection, metric_name, dimensions, resource, period_start, amount=1):
+        connection.execute(*cls._counter_statement(metric_name, dimensions, resource, period_start, amount))
+
+    def _install_id(self, connection):
+        query = "SELECT value FROM telemetry_state WHERE key = 'install_id'"
+        row = connection.execute(query).fetchone()
+        if row is None:
+            connection.execute(
+                "INSERT OR IGNORE INTO telemetry_state(key, value) VALUES ('install_id', ?)",
+                (str(metrics.uuid.uuid4()),),
+            )
+            row = connection.execute(query).fetchone()
+        return str(row["value"])
+
     def _ensure_schema(self) -> None:
             # Serialize first-run creation and upgrades across Hermes processes.
             with self._write(busy_timeout_ms=metrics._SCHEMA_BUSY_TIMEOUT_MS) as connection:

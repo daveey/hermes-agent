@@ -14,7 +14,6 @@ from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from typing import Any
 
-from hermes_cli.project_store.transactions import write_txn
 from cron.storage.connection import Row
 from persistence.core.errors import StoreUnavailable, PersistenceError
 from hermes_constants import get_hermes_home
@@ -434,18 +433,6 @@ class SharedMetricsStore:
             ),
         )
 
-    @classmethod
-    def _record_counter_in_transaction(
-        cls,
-        connection: AuroraConnection,
-        metric_name: str,
-        dimensions: dict[str, str],
-        resource: dict[str, str],
-        period_start: str,
-        amount: int = 1,
-    ) -> None:
-        connection.execute(*cls._counter_statement(metric_name, dimensions, resource, period_start, amount))
-
     def create_and_export_package(self) -> list[Path]:
         """Commit every pending delta package (one per period), then export the outbox."""
         with self._connection() as connection:
@@ -570,13 +557,6 @@ class SharedMetricsStore:
             finally:
                 connection.close()
 
-    @contextmanager
-    def _write(self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS) -> Iterator[AuroraConnection]:
-        """A connection inside one write transaction."""
-        with self._connection(busy_timeout_ms=busy_timeout_ms) as connection:
-            with write_txn(connection):
-                yield connection
-
     def _ensure_schema(self) -> None:
         # CP migrations own the PostgreSQL tables, indexes and additive columns.
         # Local v1 DDL is only a SQLite import concern, not a live-home upgrade.
@@ -594,19 +574,6 @@ class SharedMetricsStore:
                 raise RuntimeError(
                     f"Unsupported shared-metrics store schema version: {schema_version}"
                 )
-
-    def _install_id(self, connection: AuroraConnection) -> str:
-        query = "SELECT value FROM telemetry_state WHERE key = 'install_id'"
-        row = connection.execute(query).fetchone()
-        if row is None:
-            connection.execute(
-                "INSERT OR IGNORE INTO telemetry_state(key, value) VALUES ('install_id', ?)",
-                (str(uuid.uuid4()),),
-            )
-            row = connection.execute(query).fetchone()
-        if row is None:
-            raise RuntimeError("Unable to create the shared-metrics install identity")
-        return str(row["value"])
 
     @staticmethod
     def _parse_state_timestamp(value: Any) -> datetime | None:
