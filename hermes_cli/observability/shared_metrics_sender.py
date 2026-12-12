@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone, UTC
 
 from agent.retry_utils import parse_retry_after_seconds
 from hermes_cli.project_store.transactions import write_txn
+from persistence.core.errors import StoreUnavailable
 
 from .shared_metrics import _isoformat, _utc_now
 
@@ -244,64 +245,54 @@ class SharedMetricsSender:
         returning None for a seen row would look like an empty queue and abandon everything
         behind it, and rows can legitimately become eligible again mid-pass.
         """
-        with self._write() as connection:
-            stamp = _isoformat(now)
-            lease_until = now + timedelta(seconds=_CLAIM_LEASE_SECONDS)
-
-            placeholders = ",".join("?" for _ in seen)
-            exclusion = f" AND package_id NOT IN ({placeholders})" if seen else ""
-            # Consent is a READ here: the claim must never mutate the window table.
-            row = connection.execute(
-                f"""
-                    SELECT package_id, payload_json, sent_install_id
-                    FROM package_outbox
-                    WHERE exported_at IS NOT NULL
-                      AND (send_state IS NULL OR send_state = 'pending')
-                      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-                      AND {CONSENT_GATE_SQL}
-                      AND send_attempts < ?
-                      {exclusion}
-                    ORDER BY created_at, package_id
-                    LIMIT 1
-                    """,
-                (stamp, MAX_SEND_ATTEMPTS, *sorted(seen)),
-            ).fetchone()
-            if row is None:
-                return None
-
-            package_id = str(row[0])
-            derived = row[2] or self._freeze_identity(connection, package_id, row[1])
-            if derived is None:
-                # Unusable row, already marked rejected. Tell the caller to continue.
-                return {"package_id": package_id, "skip": True}
-            token = str(uuid.uuid4())
-            connection.execute(
-                """
-                    UPDATE package_outbox
-                    SET send_state = 'pending',
-                        send_attempts = send_attempts + 1,
-                        next_attempt_at = ?,
-                        claim_token = ?
-                    WHERE package_id = ?
-                    """,
-                # The token is this claim's identity: a reclaim after expiry mints a new one
-                # and every later write by THIS claimant is compare-and-set against it.
-                (_isoformat(lease_until), token, package_id),
-            )
-            return {
-                "package_id": package_id, "payload_json": str(row[1]), "derived": str(derived),
-                "claim_token": token, "skip": False,
-            }
+        stamp = _isoformat(now)
+        lease_until = _isoformat(now + timedelta(seconds=_CLAIM_LEASE_SECONDS))
+        placeholders = ",".join("?" for _ in seen)
+        exclusion = f" AND package_id NOT IN ({placeholders})" if seen else ""
+        eligible = f"""exported_at IS NOT NULL
+            AND (send_state IS NULL OR send_state = 'pending')
+            AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+            AND {CONSENT_GATE_SQL} AND send_attempts < ? {exclusion}"""
+        eligibility_params = (stamp, MAX_SEND_ATTEMPTS, *sorted(seen))
+        # Observe without a retained HTTP transaction. The single-statement CAS rechecks
+        # consent, eligibility and both observed payload cells under the scope writer lock.
+        # Only an acknowledged CAS miss may reread; an uncertain commit propagates.
+        for _ in range(8):
+            with self._store._connection() as connection:
+                row = connection.read(
+                    "SELECT package_id, payload_json, sent_install_id FROM package_outbox WHERE "
+                    + eligible + " ORDER BY created_at, package_id LIMIT 1", eligibility_params,
+                ).fetchone()
+                if row is None:
+                    return None
+                package_id = str(row[0])
+                derived, reason = (row[2], None) if row[2] else self._payload_identity(row[1])
+                identity_guard = "sent_install_id IS NULL" if row[2] is None else "sent_install_id = ?"
+                predicate = " WHERE package_id = ? AND " + eligible + " AND payload_json = ? AND " + identity_guard
+                guard = (package_id, *eligibility_params, row[1], *((row[2],) if row[2] is not None else ()))
+                if reason is not None:
+                    result = connection.exec_one(
+                        "UPDATE package_outbox SET send_state = 'rejected', last_error = ?"
+                        + predicate, (reason, *guard),
+                    )
+                    if result.rowcount:
+                        logger.warning("Shared-metrics package %s cannot be sent (%s)", package_id, reason)
+                        return {"package_id": package_id, "skip": True}
+                else:
+                    token = str(uuid.uuid4())
+                    result = connection.exec_one(
+                        "UPDATE package_outbox SET send_state = 'pending', send_attempts = send_attempts + 1,"
+                        " next_attempt_at = ?, claim_token = ?, sent_install_id = ?" + predicate,
+                        (lease_until, token, derived, *guard),
+                    )
+                    if result.rowcount:
+                        return {"package_id": package_id, "payload_json": str(row[1]), "derived": str(derived),
+                                "claim_token": token, "skip": False}
+        raise StoreUnavailable("shared metrics claim contention")
 
     @staticmethod
-    def _freeze_identity(
-        connection: AuroraConnection, package_id: str, payload_json
-    ) -> str | None:
-        """Record the transmitted install_id on the row, or reject an unusable one.
-
-        Rejecting rather than raising matters: an exception would roll back the claim
-        transaction and block every healthy package behind this one.
-        """
+    def _payload_identity(payload_json) -> tuple[str | None, str | None]:
+        """Parse an observed payload without writing; rejection is part of the claim CAS."""
         install_id = None
         try:
             payload = json.loads(payload_json)
@@ -317,23 +308,7 @@ class SharedMetricsSender:
             else:
                 reason = None
 
-        if reason is not None:
-            logger.warning("Shared-metrics package %s cannot be sent (%s)", package_id, reason)
-            connection.execute(
-                """
-                UPDATE package_outbox
-                SET send_state = 'rejected', last_error = ?
-                WHERE package_id = ?
-                """,
-                (reason, package_id),
-            )
-            return None
-
-        connection.execute(
-            "UPDATE package_outbox SET sent_install_id = ? WHERE package_id = ?",
-            (install_id, package_id),
-        )
-        return str(install_id)
+        return (None, reason) if reason is not None else (str(install_id), None)
 
     # -- transmission ------------------------------------------------------
 
@@ -358,8 +333,8 @@ class SharedMetricsSender:
         if token is not None:
             predicate += " AND claim_token = ?"
             params.append(token)
-        with self._write() as connection:
-            connection.execute(
+        with self._store._connection() as connection:
+            connection.exec_one(
                 f"UPDATE package_outbox SET {assignments} WHERE package_id = ?{predicate}",
                 params,
             )
@@ -377,8 +352,8 @@ class SharedMetricsSender:
         try:
             now = self._now()
             lease_until = now + timedelta(seconds=_CLAIM_LEASE_SECONDS)
-            with self._write() as connection:
-                cursor = connection.execute(
+            with self._store._connection() as connection:
+                cursor = connection.exec_one(
                     """
                         UPDATE package_outbox
                         SET next_attempt_at = ?
