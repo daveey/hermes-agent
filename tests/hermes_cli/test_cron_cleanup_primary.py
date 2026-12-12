@@ -34,10 +34,11 @@ def test_cleanup_uses_target_home_not_launch_home(tmp_path, monkeypatch):
     target = tmp_path / "target"
     _activate(target)
     seen = []
-    def execute(self, sql, parameters=()):
+    def exec_batch(self, statements, *, read_only=False, timeout=30):
         seen.append(self.config.scope)
-        return Cursor({"columns": [], "rows": [], "rowcount": 0})
-    monkeypatch.setattr(Connection, "execute", execute)
+        assert read_only is True and self._tx_id is None
+        return [Cursor({"columns": [], "rows": [], "rowcount": 0})]
+    monkeypatch.setattr(Connection, "exec_batch", exec_batch)
     _refuse_cron_writers(target)
     assert seen == [primary_config(target).scope]
 
@@ -57,10 +58,10 @@ def test_cleanup_primary_still_refuses_live_execution(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://127.0.0.1:1")
     monkeypatch.setattr(status, "_pid_exists", lambda pid: True)
     monkeypatch.setattr(status, "get_process_start_time", lambda pid: 123)
-    monkeypatch.setattr(Connection, "execute", lambda *a: Cursor({
+    monkeypatch.setattr(Connection, "exec_batch", lambda *a, **k: [Cursor({
         "columns": ["id", "pid", "process_started_at", "handoff_pending"],
         "rows": [["owned", 424242, 123, 0]], "rowcount": 1,
-    }))
+    })])
     _activate(tmp_path)
     with pytest.raises(RuntimeError, match="still owns"):
         _refuse_cron_writers(tmp_path)

@@ -94,8 +94,10 @@ def _cron_owner_rows(home: Path) -> list[dict]:
     from cron.storage import connect_primary
 
     with closing(connect_primary(home / "cron" / "executions.db", home=home)) as conn:
-        return [dict(row) for row in conn.execute(
-            "SELECT * FROM executions WHERE status IN ('claimed','running')"
+        # One stateless read-only request; no retained server transaction.
+        return [dict(row) for row in conn.exec_one(
+            "SELECT * FROM executions WHERE status IN ('claimed','running')",
+            read_only=True,
         ).fetchall()]
 
 
