@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Mapping, Any
 
 from hermes_cli.project_store.aurora import Connection as AuroraConnection, open_primary
-from hermes_cli.project_store.transactions import write_txn
 from persistence.core.errors import PermanentStoreError, StoreUnavailable
 from hermes_constants import get_hermes_home
 
@@ -193,30 +192,18 @@ def create_project(
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)"
     )
     folder_sql = "INSERT INTO project_folders (project_id, path, label, is_primary, added_at) VALUES (?, ?, ?, ?, ?)"
-    if isinstance(conn, AuroraConnection):
-        # One stateless atomic request per attempt (no retained HTTP transaction). The slug is chosen from a fresh
-        # read; a concurrent creator taking it first surfaces as a unique-violation refusal and we re-pick.
-        for attempt in range(_CREATE_SLUG_ATTEMPTS):
-            statements = [(insert_sql, (pid, _unique_slug(conn, slug_candidate), name, description, icon, color,
-                                        normalize_slug(board_slug) if board_slug else None, primary, now))]
-            statements += [(folder_sql, (pid, path, None, 1 if path == primary else 0, now)) for path in folder_paths]
-            try:
-                conn.exec_batch(statements)
-                return pid
-            except PermanentStoreError:
-                if attempt == _CREATE_SLUG_ATTEMPTS - 1:
-                    raise
-    with write_txn(conn):
-        conn.execute(
-            insert_sql,
-            (pid, _unique_slug(conn, slug_candidate), name, description, icon, color,
-             normalize_slug(board_slug) if board_slug else None, primary, now),
-        )
-        conn.executemany(
-            folder_sql,
-            [(pid, path, None, 1 if path == primary else 0, now) for path in folder_paths],
-        )
-    return pid
+    # One stateless atomic request per attempt (no retained HTTP transaction). The slug is chosen from a fresh
+    # read; a concurrent creator taking it first surfaces as a unique-violation refusal and we re-pick.
+    for attempt in range(_CREATE_SLUG_ATTEMPTS):
+        statements = [(insert_sql, (pid, _unique_slug(conn, slug_candidate), name, description, icon, color,
+                                    normalize_slug(board_slug) if board_slug else None, primary, now))]
+        statements += [(folder_sql, (pid, path, None, 1 if path == primary else 0, now)) for path in folder_paths]
+        try:
+            conn.exec_batch(statements)
+            return pid
+        except PermanentStoreError:
+            if attempt == _CREATE_SLUG_ATTEMPTS - 1:
+                raise
 
 
 def list_projects(conn: AuroraConnection, *, include_archived: bool = False) -> list[Project]:
@@ -259,12 +246,8 @@ def update_project(
 
 
 def _execute_rowcount(conn: AuroraConnection, sql: str, params) -> int:
-    """Run one write statement in its own txn and return the affected row count."""
-    if isinstance(conn, AuroraConnection):
-        return conn.exec_one(sql, params).rowcount
-    with write_txn(conn):
-        cur = conn.execute(sql, params)
-    return cur.rowcount
+    """Run one write statement in one stateless request and return the affected row count."""
+    return conn.exec_one(sql, params).rowcount
 
 
 def add_folder(conn: AuroraConnection, project_id: str, path: str, *, label: Optional[str] = None, is_primary: bool = False) -> str:
@@ -272,104 +255,60 @@ def add_folder(conn: AuroraConnection, project_id: str, path: str, *, label: Opt
     norm = _normalize_path(path)
     if not norm:
         raise ValueError("folder path must not be empty")
-    if isinstance(conn, AuroraConnection):
-        results = conn.exec_batch([
-            ("SELECT 1 FROM projects WHERE id = ?", (project_id,)),
-            ("INSERT OR IGNORE INTO project_folders (project_id, path, label, is_primary, added_at) "
-             "SELECT ?, ?, ?, 0, ? WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?)",
-             (project_id, norm, label, _now(), project_id)),
-            *([("UPDATE project_folders SET label = ? WHERE project_id = ? AND path = ?",
-                (label, project_id, norm))] if label is not None else []),
-            ("UPDATE project_folders SET is_primary = CASE WHEN path = ? THEN 1 ELSE 0 END "
-             "WHERE project_id = ? AND (? = 1 OR NOT EXISTS "
-             "(SELECT 1 FROM project_folders WHERE project_id = ? AND is_primary = 1))",
-             (norm, project_id, int(is_primary), project_id)),
-            ("UPDATE projects SET primary_path = ? WHERE id = ? AND EXISTS "
-             "(SELECT 1 FROM project_folders WHERE project_id = ? AND path = ? AND is_primary = 1)",
-             (norm, project_id, project_id, norm)),
-        ])
-        if results[0].fetchone() is None:
-            raise ValueError(f"no such project: {project_id}")
-        return norm
-    if get_project(conn, project_id) is None:
+    results = conn.exec_batch([
+        ("SELECT 1 FROM projects WHERE id = ?", (project_id,)),
+        ("INSERT OR IGNORE INTO project_folders (project_id, path, label, is_primary, added_at) "
+         "SELECT ?, ?, ?, 0, ? WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?)",
+         (project_id, norm, label, _now(), project_id)),
+        *([("UPDATE project_folders SET label = ? WHERE project_id = ? AND path = ?",
+            (label, project_id, norm))] if label is not None else []),
+        ("UPDATE project_folders SET is_primary = CASE WHEN path = ? THEN 1 ELSE 0 END "
+         "WHERE project_id = ? AND (? = 1 OR NOT EXISTS "
+         "(SELECT 1 FROM project_folders WHERE project_id = ? AND is_primary = 1))",
+         (norm, project_id, int(is_primary), project_id)),
+        ("UPDATE projects SET primary_path = ? WHERE id = ? AND EXISTS "
+         "(SELECT 1 FROM project_folders WHERE project_id = ? AND path = ? AND is_primary = 1)",
+         (norm, project_id, project_id, norm)),
+    ])
+    if results[0].fetchone() is None:
         raise ValueError(f"no such project: {project_id}")
-    with write_txn(conn):
-        conn.execute(
-            "INSERT OR IGNORE INTO project_folders (project_id, path, label, is_primary, added_at) VALUES (?, ?, ?, 0, ?)",
-            (project_id, norm, label, _now()),
-        )
-        if label is not None:
-            conn.execute("UPDATE project_folders SET label = ? WHERE project_id = ? AND path = ?", (label, project_id, norm))
-        # An explicit primary, or the first folder of an empty project, becomes primary.
-        if is_primary or conn.execute(
-            "SELECT 1 FROM project_folders WHERE project_id = ? AND is_primary = 1", (project_id,)
-        ).fetchone() is None:
-            _set_primary_locked(conn, project_id, norm)
     return norm
 
 
 def remove_folder(conn: AuroraConnection, project_id: str, path: str) -> bool:
     """Remove a folder from a project. Repoints primary if it was primary."""
     norm = _normalize_path(path)
-    if isinstance(conn, AuroraConnection):
-        results = conn.exec_batch([
-            ("UPDATE project_folders SET is_primary = 1 WHERE project_id = ? AND path = "
-             "(SELECT path FROM project_folders WHERE project_id = ? AND path != ? "
-             "ORDER BY added_at ASC LIMIT 1) AND EXISTS (SELECT 1 FROM project_folders "
-             "WHERE project_id = ? AND path = ? AND is_primary = 1)",
-             (project_id, project_id, norm, project_id, norm)),
-            ("UPDATE projects SET primary_path = (SELECT path FROM project_folders "
-             "WHERE project_id = ? AND path != ? ORDER BY added_at ASC LIMIT 1) "
-             "WHERE id = ? AND EXISTS (SELECT 1 FROM project_folders "
-             "WHERE project_id = ? AND path = ? AND is_primary = 1)",
-             (project_id, norm, project_id, project_id, norm)),
-            ("DELETE FROM project_folders WHERE project_id = ? AND path = ?", (project_id, norm)),
-        ])
-        return results[-1].rowcount > 0
-    with write_txn(conn):
-        was_primary = conn.execute(
-            "SELECT is_primary FROM project_folders WHERE project_id = ? AND path = ?", (project_id, norm)
-        ).fetchone()
-        cur = conn.execute("DELETE FROM project_folders WHERE project_id = ? AND path = ?", (project_id, norm))
-        if was_primary is not None and was_primary["is_primary"]:
-            nxt = conn.execute(
-                "SELECT path FROM project_folders WHERE project_id = ? ORDER BY added_at ASC LIMIT 1", (project_id,)
-            ).fetchone()
-            if nxt and nxt["path"]:
-                _set_primary_locked(conn, project_id, nxt["path"])
-            else:
-                conn.execute("UPDATE projects SET primary_path = NULL WHERE id = ?", (project_id,))
-    return cur.rowcount > 0
-
-
-def _set_primary_locked(conn: AuroraConnection, project_id: str, path: str) -> None:
-    """Set the primary folder (caller already holds a write txn)."""
-    conn.execute("UPDATE project_folders SET is_primary = 0 WHERE project_id = ?", (project_id,))
-    conn.execute("UPDATE project_folders SET is_primary = 1 WHERE project_id = ? AND path = ?", (project_id, path))
-    conn.execute("UPDATE projects SET primary_path = ? WHERE id = ?", (path, project_id))
+    results = conn.exec_batch([
+        ("UPDATE project_folders SET is_primary = 1 WHERE project_id = ? AND path = "
+         "(SELECT path FROM project_folders WHERE project_id = ? AND path != ? "
+         "ORDER BY added_at ASC LIMIT 1) AND EXISTS (SELECT 1 FROM project_folders "
+         "WHERE project_id = ? AND path = ? AND is_primary = 1)",
+         (project_id, project_id, norm, project_id, norm)),
+        ("UPDATE projects SET primary_path = (SELECT path FROM project_folders "
+         "WHERE project_id = ? AND path != ? ORDER BY added_at ASC LIMIT 1) "
+         "WHERE id = ? AND EXISTS (SELECT 1 FROM project_folders "
+         "WHERE project_id = ? AND path = ? AND is_primary = 1)",
+         (project_id, norm, project_id, project_id, norm)),
+        ("DELETE FROM project_folders WHERE project_id = ? AND path = ?", (project_id, norm)),
+    ])
+    return results[-1].rowcount > 0
 
 
 def set_primary(conn: AuroraConnection, project_id: str, path: str) -> bool:
     norm = _normalize_path(path)
-    if isinstance(conn, AuroraConnection):
-        # Keep the existence test inside the same locked batch as every write.
-        # A missing target must not clear the current primary folder.
-        results = conn.exec_batch([
-            ("UPDATE project_folders SET is_primary = 0 WHERE project_id = ? AND EXISTS "
-             "(SELECT 1 FROM project_folders WHERE project_id = ? AND path = ?)",
-             (project_id, project_id, norm)),
-            ("UPDATE project_folders SET is_primary = 1 WHERE project_id = ? AND path = ?",
-             (project_id, norm)),
-            ("UPDATE projects SET primary_path = ? WHERE id = ? AND EXISTS "
-             "(SELECT 1 FROM project_folders WHERE project_id = ? AND path = ?)",
-             (norm, project_id, project_id, norm)),
-        ])
-        return results[-1].rowcount > 0
-    with write_txn(conn):
-        if conn.execute("SELECT 1 FROM project_folders WHERE project_id = ? AND path = ?", (project_id, norm)).fetchone() is None:
-            return False
-        _set_primary_locked(conn, project_id, norm)
-    return True
+    # Keep the existence test inside the same locked batch as every write.
+    # A missing target must not clear the current primary folder.
+    results = conn.exec_batch([
+        ("UPDATE project_folders SET is_primary = 0 WHERE project_id = ? AND EXISTS "
+         "(SELECT 1 FROM project_folders WHERE project_id = ? AND path = ?)",
+         (project_id, project_id, norm)),
+        ("UPDATE project_folders SET is_primary = 1 WHERE project_id = ? AND path = ?",
+         (project_id, norm)),
+        ("UPDATE projects SET primary_path = ? WHERE id = ? AND EXISTS "
+         "(SELECT 1 FROM project_folders WHERE project_id = ? AND path = ?)",
+         (norm, project_id, project_id, norm)),
+    ])
+    return results[-1].rowcount > 0
 
 
 def archive_project(conn: AuroraConnection, project_id: str) -> bool:
@@ -426,12 +365,7 @@ def reconcile_discovered_repos_policy(conn: AuroraConnection, policy_key: str, *
 
 def _repo_cache_batch(conn: AuroraConnection, statements) -> None:
     """Publish an already-planned cache update in one atomic request."""
-    if isinstance(conn, AuroraConnection):
-        conn.exec_batch(statements)
-    else:
-        with write_txn(conn):
-            for sql, params in statements:
-                conn.execute(sql, params)
+    conn.exec_batch(statements)
 
 
 def _repo_policy_statement(policy_key: Optional[str]) -> list:

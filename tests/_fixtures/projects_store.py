@@ -43,10 +43,32 @@ CREATE TABLE IF NOT EXISTS discovered_repos (
 );
 """
 
+class _OracleConnection(sqlite3.Connection):
+    """SQLite stand-in for the stateless atomic batch: one call commits or rolls back."""
+
+    def read(self, sql, parameters=()):
+        return self.execute(sql, parameters)
+
+    def exec_one(self, sql, parameters=()):
+        return self.exec_batch([(sql, parameters)])[0]
+
+    def exec_batch(self, statements, *, read_only=False):
+        if read_only:
+            return [self.execute(sql, parameters) for sql, parameters in statements]
+        self.execute("BEGIN IMMEDIATE")
+        try:
+            results = [self.execute(sql, parameters) for sql, parameters in statements]
+        except BaseException:
+            self.rollback()
+            raise
+        self.commit()
+        return results
+
+
 def connect(db_path):
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, factory=_OracleConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA_SQL)

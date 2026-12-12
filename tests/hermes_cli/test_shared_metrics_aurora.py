@@ -101,20 +101,15 @@ def test_standalone_read_is_one_readonly_batch_without_retained_transaction():
     }]})]
 
 
-def test_standalone_read_refuses_to_escape_existing_write_transaction():
+def test_retained_transaction_control_is_refused_without_wire_traffic():
     conn = aurora.Connection(PrimaryConfig("http://127.0.0.1:1", "token", "metrics-home-test"))
     calls = []
-
-    def post(path, payload, **kwargs):
-        calls.append(path)
-        return {"tx_id": "test-tx"} if path == "/tx/begin" else {"columns": [], "rows": [], "rowcount": 0}
-
-    conn._post = post
-    conn.execute("BEGIN IMMEDIATE")
-    with pytest.raises(PermanentStoreError):
-        conn.read("SELECT 1")
+    conn._post = lambda path, payload, **kwargs: calls.append(path)
+    for sql in ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"):
+        with pytest.raises(PermanentStoreError, match="retained transactions are retired"):
+            conn.execute(sql)
     conn.close()
-    assert "/exec" not in calls
+    assert calls == []
 
 
 def _batch_store(tmp_path, monkeypatch, rows):
@@ -249,26 +244,6 @@ def test_mixed_deferred_plan_keeps_rmw_callback_inside_same_writer(tmp_path):
     with store._connection() as connection:
         assert connection.execute("SELECT value FROM telemetry_state WHERE key='probe'").fetchone() is None
 
-
-def test_commit_failure_poisoned_connection_is_not_replayed():
-    conn = aurora.Connection(PrimaryConfig("http://127.0.0.1:1", "token", "metrics-home-test"))
-    calls = []
-
-    def post(path, payload, **kwargs):
-        calls.append(path)
-        if path == "/tx/begin":
-            return {"tx_id": "test-tx"}
-        if path.endswith("/commit"):
-            raise StoreUnavailable("lost commit reply")
-        return {"columns": [], "rows": [], "rowcount": 0}
-
-    conn._post = post
-    conn.execute("BEGIN IMMEDIATE")
-    with pytest.raises(StoreUnavailable):
-        conn.execute("COMMIT")
-    with pytest.raises(PermanentStoreError):
-        conn.execute("SELECT 1")
-    assert calls.count("/tx/begin") == 1
 
 @pytest.mark.parametrize("daily", [False, True])
 def test_latch_public_operation_is_one_atomic_wire_batch(tmp_path, monkeypatch, daily):

@@ -5,7 +5,6 @@ Only the context-bound live path is supported. Aurora failures never fall back.
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -44,10 +43,9 @@ def open_primary(path: Path):
 
 
 class Connection(ScopedConnection):
-    """Statements and explicit transactions use the restricted pg-schema bridge."""
+    """Statements and atomic batches use the restricted pg-schema bridge."""
 
     _ROOT = "/v1/stores/pg-schema/projects"
-    _BEGIN_CMD = re.compile(r"BEGIN(?: IMMEDIATE| DEFERRED| EXCLUSIVE)?")
 
     def __init__(self, url: str, token: str, profile: str):
         self.url = url.rstrip("/")
@@ -105,50 +103,11 @@ class Connection(ScopedConnection):
         return revision
 
     def execute(self, sql, parameters=()):
-        command = sql.strip().rstrip(";").upper()
-        if self._BEGIN_CMD.fullmatch(command):
-            if self.in_transaction:
-                raise StoreUnavailable("cannot start a transaction within a transaction")
-            self._tx_id = self._post("tx/begin", {"read_only": False})["tx_id"]
-            return Cursor({"columns": (), "rows": (), "rowcount": -1})
-        if command in {"COMMIT", "ROLLBACK"}:
-            self._finish(command.lower())
-            return Cursor({"columns": (), "rows": (), "rowcount": -1})
-        return self._execute({"sql": sql, "params": list(parameters)})
-
-    def _execute(self, statement):
-        if self._tx_id:
-            result = self._post(f"tx/{self._tx_id}/exec", statement)
-        else:
-            result = self._post("exec", {"read_only": False, "statements": [statement]})["results"][0]
-        return Cursor(result)
-
-    def executemany(self, sql, parameters):
-        rows = [list(row) for row in parameters]
-        if not rows:
-            return Cursor({"columns": (), "rows": (), "rowcount": 0})
-        return self._execute({"sql": sql, "params_list": rows})
-
-    def _finish(self, operation):
-        if self._tx_id:
-            # Never replay an uncertain commit. A failed connection must be discarded.
-            tx_id, self._tx_id = self._tx_id, None
-            try:
-                self._post(f"tx/{tx_id}/{operation}", {})
-            except BaseException:
-                # Even cancellation or an unexpected protocol failure leaves the outcome unknown.
-                self._closed = True
-                raise
-
-    def commit(self):
-        self._finish("commit")
-
-    def rollback(self):
-        self._finish("rollback")
+        """One statement in one stateless ``POST /exec``; transactions are batches (``exec_batch``)."""
+        if self._TX_CONTROL.fullmatch(sql):
+            raise PermanentStoreError("retained transactions are retired; use exec_batch")
+        statement = {"sql": sql, "params": list(parameters)}
+        return Cursor(self._post("exec", {"read_only": False, "statements": [statement]})["results"][0])
 
     def close(self):
-        if not self._closed:
-            try:
-                self.rollback()
-            finally:
-                self._closed = True
+        self._closed = True

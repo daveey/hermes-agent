@@ -12,8 +12,6 @@
     "persistence/migrations/retained_coordination.py": "Explicit read-only sealed migration-source inspection; never assembled as a runtime backend",
     "optional-skills/mcp/fastmcp/templates/database_server.py": "Unexecuted example for an external MCP database server",
     "scripts/ci/smoke_aurora_tools.py": "Disposable CP tool smoke/prohibition fixture; not a production backend",
-    "cron/storage/migrate_cron.py": "Explicit one-shot offline retained-source import; no runtime backend assembly",
-    "cron/storage/handoff.py": "Explicit operator-only legacy source fencing/cutover; never runtime fallback",
     "hermes_cli/backup_sqlite.py": "Explicit retained legacy SQLite snapshot/export utility; read-only source, no operational backend assembly",
     "hermes_cli/backup_integrity.py": "Explicit legacy backup artifact integrity inspection; live store administration remains behind Aurora-only assembly",
     "hermes_cli/backup_restore.py": "Explicit legacy backup/restore migration command; runtime store targets require assembly admin and refuse Aurora in-place restore",

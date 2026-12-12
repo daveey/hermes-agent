@@ -129,57 +129,30 @@ def test_config_files_and_scope_bind_active_home(tmp_path, monkeypatch):
     assert primary_config(a) is not None
 
 
-def test_connection_transactions_and_no_replay(monkeypatch):
+def test_connection_is_stateless_and_refuses_retained_transactions(monkeypatch):
     from cron.storage.connection import Connection
 
     calls = []
-    def post(self, path, body):
+    def post(self, path, body, **kwargs):
         calls.append((path, body))
-        if path.endswith("/begin"):
-            return {"tx_id": "test-tx"}
-        if path.endswith("/exec"):
-            return {"columns": ["id", "status"], "rows": [["one", "claimed"]], "rowcount": 1}
-        return {}
+        return {"results": [{"columns": ["id", "status"], "rows": [["one", "claimed"]], "rowcount": 1}] * 2}
     monkeypatch.setattr(Connection, "_post", post)
     conn = executions._connect()
     with conn:
         row = conn.execute("SELECT id, status FROM executions").fetchone()
         assert dict(row) == {"id": "one", "status": "claimed"}
         assert tuple(row) == ("one", "claimed") and row[0] == "one"
-    assert calls[0][0].endswith("/begin")
-    assert calls[1][1]["sql"] == "BEGIN IMMEDIATE"
-    assert calls[-1][0].endswith("/commit")
-    assert not conn.in_transaction
+    assert [path for path, _ in calls] == ["/exec"]
+    for sql in ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"):
+        with pytest.raises(PermanentStoreError, match="retained transactions are retired"):
+            conn.execute(sql)
     with pytest.raises(ValueError):
         with conn:
-            conn.execute("UPDATE executions SET status='failed'")
-            raise ValueError("rollback")
-    assert calls[-1][0].endswith("/rollback")
+            raise ValueError("no server-side state to roll back")
+    assert len(calls) == 1
     conn.close()
     with pytest.raises(PermanentStoreError):
         conn.execute("SELECT 1")
-
-
-def test_commit_uncertainty_poison_connection(monkeypatch):
-    from cron.storage.connection import Connection
-
-    calls = []
-    def post(self, path, body):
-        calls.append(path)
-        if path.endswith("/begin"):
-            return {"tx_id": "test-tx"}
-        if path.endswith("/commit"):
-            raise StoreUnavailable("lost response")
-        return {"columns": [], "rows": [], "rowcount": 1}
-    monkeypatch.setattr(Connection, "_post", post)
-    conn = executions._connect()
-    conn.execute("UPDATE executions SET status='failed'")
-    with pytest.raises(StoreUnavailable, match="lost response"):
-        conn.commit()
-    with pytest.raises(PermanentStoreError):
-        conn.execute("SELECT 1")
-    conn.close()
-    assert sum(path.endswith("/commit") for path in calls) == 1
 
 
 @pytest.mark.parametrize("body", [b"[]", b"not-json"])
@@ -201,7 +174,7 @@ def test_transport_bad_response_is_closed_and_not_retried(monkeypatch, body):
         conn.execute("SELECT 1")
     assert len(requests) == 1
     request = requests[0]
-    assert request.full_url.endswith("/hermes_cron/tx/begin")
+    assert request.full_url.endswith("/hermes_cron/exec")
     assert request.get_header("X-hermes-store-scope") == "home-test"
     assert request.get_header("Authorization") == "Bearer offline-token"
 

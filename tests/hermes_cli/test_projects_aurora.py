@@ -147,7 +147,7 @@ def cp_server():
             conn.close()
 
 
-def test_http_projects_crud_transactions_and_close(home, monkeypatch, cp_server):
+def test_http_projects_crud_stateless_and_close(home, monkeypatch, cp_server):
     monkeypatch.setenv("HERMES_AURORA_PRIMARY", "1")
     monkeypatch.setenv("HERMES_AURORA_CP_URL", cp_server)
     with projects_db.connect_closing() as conn:
@@ -158,10 +158,8 @@ def test_http_projects_crud_transactions_and_close(home, monkeypatch, cp_server)
         assert projects_db.get_active_id(conn) == pid
         projects_db.record_discovered_repos(conn, [(str(home / "repo"), "repo")])
         assert projects_db.list_discovered_repos(conn)[0]["label"] == "repo"
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("UPDATE projects SET name=? WHERE id=?", ["rollback", pid])
-        conn.rollback()
-        assert projects_db.get_project(conn, pid).name == "HTTP"
+        with pytest.raises(PermanentStoreError, match="retained transactions are retired"):
+            conn.execute("BEGIN IMMEDIATE")
         with pytest.raises(PermanentStoreError):
             conn.execute("INSERT INTO projects (id,slug,name,created_at) VALUES (?,?,?,?)", [pid, "dup", "dup", 1])
         assert projects_db.archive_project(conn, pid)

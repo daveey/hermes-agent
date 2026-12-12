@@ -144,16 +144,3 @@ def test_bad_revision_never_reuses_successful_snapshot(bridge, invalid):
     state["revision"] = invalid
     with pytest.raises(ValueError, match="revision"):
         views.payload(conn)
-
-
-def test_transaction_reads_bypass_cached_snapshot(bridge, monkeypatch):
-    db, pid, state = bridge
-    conn = Connection("http://fixture", "fixture", "default")
-    views.payload(conn)
-    pdb.update_project(db, pid, name="Uncommitted writer")
-    fresh = pdb.list_projects(db)
-    monkeypatch.setattr(pdb, "list_projects", lambda *args, **kwargs: fresh)
-    monkeypatch.setattr(pdb, "get_active_id", lambda conn: pid)
-    conn._tx_id = "owned-transaction"
-    assert views.payload(conn)["projects"][0]["name"] == "Uncommitted writer"
-    assert state["exec"] == 1

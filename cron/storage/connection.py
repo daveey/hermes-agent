@@ -64,16 +64,17 @@ class Connection:
     multiple processes cannot race notepad caps, incident dedup or ledger transitions.
     """
     _ROOT = "/v1/stores/pg-schema/hermes_cron"
-    _BEGIN = re.compile(r"^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?\s*;?\s*$", re.IGNORECASE)
+    _TX_CONTROL = re.compile(
+        r"^\s*(?:BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?|COMMIT|END|ROLLBACK)\s*;?\s*$", re.IGNORECASE)
 
     def __init__(self, config: PrimaryConfig):
         self.config = config
-        self._tx_id = None
         self._closed = False
 
     @property
     def in_transaction(self):
-        return self._tx_id is not None
+        """Always False: transactions are single-request atomic batches."""
+        return False
 
     def _check_open(self):
         if self._closed:
@@ -177,8 +178,6 @@ class Connection:
         separate ``tx/begin``, ``tx/exec``, and ``tx/commit`` HTTP round-trips.
         """
         self._check_open()
-        if self._tx_id is not None:
-            raise PermanentStoreError("Cannot run exec_batch while a transaction is open")
         payload_stmts = []
         if not read_only:
             payload_stmts.append({"sql": "BEGIN IMMEDIATE", "params": []})
@@ -204,61 +203,20 @@ class Connection:
         """Run a single statement atomically via POST /exec (1 HTTP round-trip)."""
         return self.exec_batch([(sql, parameters)], read_only=read_only, timeout=timeout)[0]
 
-    def _begin(self):
-        self._check_open()
-        if self._tx_id is not None:
-            return
-        result = self._post("/tx/begin", {"read_only": False})
-        tx_id = result.get("tx_id")
-        if not isinstance(tx_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", tx_id):
-            self._closed = True
-            raise StoreUnavailable("cron control plane omitted transaction id")
-        self._tx_id = tx_id
-        try:
-            self._post(f"/tx/{tx_id}/exec", {"sql": "BEGIN IMMEDIATE", "params": []})
-        except BaseException:
-            self.close()
-            raise
-
     def execute(self, sql, parameters=()):
-        self._begin()
-        if self._BEGIN.fullmatch(sql):
-            return Cursor({"columns": [], "rows": [], "rowcount": -1})
-        try:
-            result = self._post(f"/tx/{self._tx_id}/exec", {"sql": sql, "params": list(parameters)})
-            return Cursor(result)
-        except (KeyError, TypeError):
-            raise StoreUnavailable("invalid cron control plane statement result") from None
-
-    def executemany(self, sql, seq_of_parameters):
-        self._begin()
-        result = self._post(f"/tx/{self._tx_id}/exec",
-                            {"sql": sql, "params_list": [list(p) for p in seq_of_parameters]})
-        return Cursor(result)
+        """One statement in one atomic ``POST /exec``; no server-side state outlives the request."""
+        if self._TX_CONTROL.fullmatch(sql):
+            raise PermanentStoreError("retained transactions are retired; use exec_batch")
+        return self.exec_one(sql, parameters)
 
     def commit(self):
+        """Every request already committed or rolled back server-side."""
         self._check_open()
-        if self._tx_id is None:
-            return
-        tx_id, self._tx_id = self._tx_id, None
-        try:
-            self._post(f"/tx/{tx_id}/commit", {})
-        except BaseException:
-            # A lost commit reply has an unknown outcome. Never start another transaction here.
-            self._closed = True
-            raise
 
     def rollback(self):
-        if self._tx_id is not None:
-            tx_id, self._tx_id = self._tx_id, None
-            try:
-                self._post(f"/tx/{tx_id}/rollback", {})
-            except PersistenceError:
-                # Preserve the original caller error; the CP expires abandoned transactions.
-                self._closed = True
+        """Nothing is retained between requests, so there is nothing to roll back."""
 
     def close(self):
-        self.rollback()
         self._closed = True
 
     def __enter__(self):

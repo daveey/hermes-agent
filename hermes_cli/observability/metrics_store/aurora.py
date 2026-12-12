@@ -5,14 +5,14 @@ A verified-import receipt activates this home; failures never reopen SQLite.
 """
 from __future__ import annotations
 
-from persistence.core.errors import StoreUnavailable, PersistenceError
+from persistence.core.errors import StoreUnavailable
 
 import json
 from dataclasses import replace
 from pathlib import Path
 
 from cron.storage.config import primary_config as _primary_config
-from cron.storage.connection import Connection as ScopedConnection, Cursor
+from cron.storage.connection import Connection as ScopedConnection
 from hermes_constants import get_hermes_home
 
 
@@ -53,10 +53,3 @@ class Connection(ScopedConnection):
     def read(self, sql, parameters=()):
         """Observe once without retaining a server transaction or acquiring a writer lock."""
         return self.exec_one(sql, parameters, read_only=True)
-
-    def execute(self, sql, parameters=()):
-        command = sql.strip().rstrip(";").upper()
-        if command in {"COMMIT", "ROLLBACK"}:
-            (self.commit if command == "COMMIT" else self.rollback)()
-            return Cursor({"columns": [], "rows": [], "rowcount": -1})
-        return super().execute(sql, parameters)

@@ -36,10 +36,10 @@ def _snapshot(conn: Connection) -> tuple[int, dict]:
 def payload(conn, *, include_archived: bool = False) -> dict:
     """Display-only payload, with scope/auth isolation and caller-owned return values.
 
-    SQLite and active transactions retain fresh source reads. Failed observations
+    SQLite retains fresh source reads. Failed observations
     propagate, never silently reuse stale rows or a revoked credential's snapshot.
     """
-    if not isinstance(conn, Connection) or conn.in_transaction:
+    if not isinstance(conn, Connection) :
         return {"projects": [p.to_dict() for p in projects_db.list_projects(
                     conn, include_archived=include_archived)],
                 "active_id": projects_db.get_active_id(conn)}

@@ -36,7 +36,7 @@ def test_cleanup_uses_target_home_not_launch_home(tmp_path, monkeypatch):
     seen = []
     def exec_batch(self, statements, *, read_only=False, timeout=30):
         seen.append(self.config.scope)
-        assert read_only is True and self._tx_id is None
+        assert read_only is True
         return [Cursor({"columns": [], "rows": [], "rowcount": 0})]
     monkeypatch.setattr(Connection, "exec_batch", exec_batch)
     _refuse_cron_writers(target)
