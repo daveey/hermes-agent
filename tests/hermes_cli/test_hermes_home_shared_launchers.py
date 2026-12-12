@@ -160,6 +160,9 @@ def test_ephemeral_worker_home_never_poisons_shared_launcher(tmp_path, monkeypat
     for ephemeral_base in (
         tmp_path / "hermes-work" / "run-42",
         tmp_path / "Library" / "Caches" / "hermes-worker" / "work" / "run-99",
+        tmp_path / ".local" / "state" / "hermes-hub-worker" / "work" / "run-100",
+        tmp_path / ".local" / "state" / "hermes-vetter-controller" / "work" / "run-100",
+        tmp_path / ".local" / "state" / "hermes-worker" / "work" / "run-100",
     ):
         ephemeral_home, ephemeral_python = _make_home(ephemeral_base, ".hermes")
         _isolate(tmp_path / "permanent", monkeypatch, ephemeral_home)
@@ -196,16 +199,30 @@ def test_ephemeral_worker_home_falls_back_to_permanent_parent_store(tmp_path, mo
         assert bound.resolve() != ephemeral_python.resolve()
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("parent", ["hermes-hub-worker", "hermes-worker", "hermes-vetter-controller"])
+def test_state_worker_python_is_scoped_to_its_run(parent):
+    run_root = Path("/home/ubuntu/.local/state") / parent / "work" / "12345678-1234-1234-1234-123456789abc"
+    python = run_root / ".hermes/tools/python-3.14.9/bin/python3"
+    assert _launchers._is_ephemeral_launcher_python(
+        python, Path("/home/launcher-fixture/.hermes/hermes-agent"),
+    ) is True
+    assert _launchers._is_ephemeral_launcher_python(python, run_root / "checkout") is False
+    assert _launchers._is_ephemeral_launcher_python(
+        python, run_root.parent / "other-run" / "checkout",
+    ) is True
+
+
 @pytest.mark.platforms("any")
 def test_ephemeral_tmp_python_rejected_for_non_tmp_repo():
     """Generic /tmp Python paths are rejected when the checkout itself is outside /tmp."""
-    repo = Path("/home/ubuntu/.hermes/hermes-agent")
+    repo = Path("/home/launcher-fixture/.hermes/hermes-agent")
     assert _launchers._is_ephemeral_launcher_python(
         Path("/tmp/scratch-home/.hermes/tools/python-3.14.9/bin/python3"),
         repo,
     ) is True
     assert _launchers._is_ephemeral_launcher_python(
-        Path("/home/ubuntu/.hermes/tools/python-3.14.9/bin/python3"),
+        Path("/home/launcher-fixture/.hermes/tools/python-3.14.9/bin/python3"),
         repo,
     ) is False
 
@@ -217,6 +234,8 @@ def test_pytest_inside_worker_run_root_still_publishes(tmp_path, monkeypatch):
     for worker_run_root in (
         tmp_path / "hermes-work" / "run-101" / "tmp" / "pytest-case",
         tmp_path / "Library" / "Caches" / "hermes-worker" / "work" / "run-102" / "tmp" / "pytest-case",
+        tmp_path / ".local" / "state" / "hermes-hub-worker" / "work" / "run-103" / "tmp" / "pytest-case",
+        tmp_path / ".local" / "state" / "hermes-vetter-controller" / "work" / "run-104" / "tmp" / "pytest-case",
     ):
         home, python_exe = _make_home(worker_run_root, "default")
         repo = _make_repo(worker_run_root)

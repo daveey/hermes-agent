@@ -152,7 +152,8 @@ def _is_ephemeral_launcher_python(python_exe: Path, repo_root: Path) -> bool:
     never be persisted into a shared install launcher.
 
     Prevents a worker run with ``HERMES_HOME=/tmp/hermes-work/<run_id>/.hermes``
-    (or macOS ``~/Library/Caches/hermes-worker/work/<run_id>/...``) from rewriting
+    (or worker/vetter ``<parent>/work/<run_id>`` under caches or Linux state)
+    from rewriting
     the shared ``<repo_root>/.hermes/bin/hermes`` wrapper to an ephemeral Python
     that vanishes after run cleanup.
     """
@@ -171,9 +172,11 @@ def _is_ephemeral_launcher_python(python_exe: Path, repo_root: Path) -> bool:
                 ephemeral_root = Path(*cand.parts[:end])
                 if not _path_is_within(repo_root, ephemeral_root):
                     return True
-        for idx in range(len(parts) - 2):
-            if parts[idx:idx + 3] == ("caches", "hermes-worker", "work"):
-                end = idx + 4 if idx + 3 < len(cand.parts) else idx + 3
+        for idx in range(len(parts) - 1):
+            if (parts[idx + 1] == "work"
+                    and (parts[idx] in {"hermes-worker", "hermes-hub-worker"}
+                         or parts[idx].startswith("hermes-vetter-"))):
+                end = idx + 3 if idx + 2 < len(cand.parts) else idx + 2
                 ephemeral_root = Path(*cand.parts[:end])
                 if not _path_is_within(repo_root, ephemeral_root):
                     return True
