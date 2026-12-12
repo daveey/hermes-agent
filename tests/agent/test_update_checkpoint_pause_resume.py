@@ -129,7 +129,7 @@ def test_recent_input_abort_keeps_original_loop_running():
 
 def test_definite_cp_refusal_leaves_original_in_control_but_unknown_commit_unwinds():
     cp = FakeCP()
-    agent, owner = original_with_owner(cp)
+    agent, _owner = original_with_owner(cp)
     cp.fail_publish = Conflict("session", "update_lease_lost")
     agent.client.chat.completions.create.side_effect = [
         agent.client.chat.completions.create.return_value, driver_tests.response("Original finished.")]
