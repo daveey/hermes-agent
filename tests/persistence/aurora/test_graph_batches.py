@@ -82,14 +82,11 @@ def test_malformed_batch_never_publishes(pages):
     assert not client.calls
 
 
-@pytest.mark.parametrize('status', [404, 403, 503, None])
-def test_real_transport_falls_back_only_for_definitively_absent_route(status):
+@pytest.mark.parametrize('status', [404, 410, 403, 503, None])
+def test_real_transport_never_falls_back_from_batch_route(status):
     class Wire:
         def request(self, method, path, **kwargs):
             raise ControlPlaneError('wire failure', status=status)
     client = CoordinationClient(AuroraTransport(Wire()), Owner('a'*32, '/isolated/profile'))
-    if status == 404:
-        assert client.graph_pages(tables=[dict(table='metadata.entries')]) is None
-    else:
-        with pytest.raises((AuthorityRefusal, TransientStoreError, StoreUnavailable)):
-            client.graph_pages(tables=[dict(table='metadata.entries')])
+    with pytest.raises((AuthorityRefusal, TransientStoreError, StoreUnavailable, PermanentStoreError)):
+        client.graph_pages(tables=[dict(table='metadata.entries')])

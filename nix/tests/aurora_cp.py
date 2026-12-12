@@ -130,12 +130,12 @@ class StartupState:
             state['revision'] = state['clocks']['authority']
             return 200, dict(revisions={name: state['clocks'][name] for name in domains})
         if method == 'POST' and path == '/v1/coordination/worker-graph/pages':
-            return 404, {'detail': 'legacy startup fixture has no batch route'}
-        if method == 'POST' and path == '/v1/coordination/worker-graph/page':
-            domain, table = body['table'].split('.')
+            query = body['tables'][0]
+            domain, table = query['table'].split('.')
             domains = tuple(GRAPH_TABLES) if body['graph'] == 'profile' else tuple(GRAPH_TABLES)[:4]
             clocks = {name: state['clocks'][name] for name in domains}
-            return 200, dict(revisions=clocks, rows=copy.deepcopy(state['graph'][domain][table]), next=None)
+            return 200, dict(revisions=clocks, pages={query['table']: dict(
+                rows=copy.deepcopy(state['graph'][domain][table]), next=None)})
         if method == 'POST' and path == '/v1/coordination/hosted-graph/read':
             return 200, dict(revisions=dict(state['clocks']), **copy.deepcopy(state['graph']))
         if method == 'POST' and path in ('/v1/coordination/hosted/replace',

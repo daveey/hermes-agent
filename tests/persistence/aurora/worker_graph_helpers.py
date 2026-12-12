@@ -166,9 +166,10 @@ def owned_graph(monkeypatch):
                                   if row['key'] == 'gateway.local_policy.v1:'+sid), None)
                     response = (200, {'value': value}) if state.read_reply is None else state.read_reply
                 elif self.path.endswith('/pages'):
-                    response = (404, {'detail': 'batch route not installed in legacy fixture'})
-                elif self.path.endswith('/page'):
-                    response = self._page(body)
+                    query = body['tables'][0]
+                    status, page = self._page({**query, 'expected_revisions': body['expected_revisions']})
+                    response = (status, dict(revisions=page['revisions'], pages={query['table']:
+                        {key: page[key] for key in ('rows', 'next')}})) if status == 200 else (status, page)
                 elif self.path.endswith('/session-facts'):
                     response = (200, dict(revisions=state.snapshot['revisions'], observation=state.snapshot['observation']))
                 elif self.path.endswith('/read'):

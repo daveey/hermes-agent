@@ -46,8 +46,8 @@ def test_batch_retries_same_pinned_request_without_restarting_collection(wire):
     assert sleeps == [0.05, 0.1]
 
 
-@pytest.mark.parametrize('path', ['worker-graph/page', 'worker-graph/session-facts'])
-def test_legacy_and_session_facts_reads_share_bounded_admission_retry(wire, path):
+@pytest.mark.parametrize('path', ['worker-graph/pages', 'worker-graph/session-facts'])
+def test_pages_and_session_facts_reads_share_bounded_admission_retry(wire, path):
     client, outcomes, calls, sleeps = wire
     outcomes.extend([busy(), {'rows': []}])
     assert graph_pages.read_page(lambda **body: client.call(path, **body), 1e30, expected_revisions=None) == {'rows': []}
@@ -55,18 +55,15 @@ def test_legacy_and_session_facts_reads_share_bounded_admission_retry(wire, path
     assert sleeps == [0.05]
 
 
-@pytest.mark.parametrize('batched', [True, False])
-def test_public_collection_retains_page_pin_on_admission_refusal(wire, monkeypatch, batched):
+def test_public_collection_retains_page_pin_on_admission_refusal(wire, monkeypatch):
     client, outcomes, calls, sleeps = wire
     table = SimpleNamespace(domain='authority', label='receipts')
     monkeypatch.setattr(graph_pages, 'tables', lambda transaction: [table])
     revisions = {'authority': 7}
     def page(rows, cursor):
         result = {'rows': rows, 'next': cursor}
-        return dict(revisions=revisions, pages={'authority.receipts': result}) if batched else dict(revisions=revisions, **result)
+        return dict(revisions=revisions, pages={'authority.receipts': result})
     outcomes.extend([page([{'key': 'one'}], 1), busy(), page([{'key': 'two'}], None)])
-    if not batched:
-        monkeypatch.setattr(client, 'graph_pages', None)
     transaction = SimpleNamespace(client=client, path='worker-graph', domains=['authority'], _clocks=lambda value: value)
     result = graph_pages.read(transaction)
     assert result == dict(revisions=revisions, authority={'receipts': [{'key': 'one'}, {'key': 'two'}]})
@@ -96,11 +93,16 @@ def test_only_exact_admission_refusal_retries(wire, error):
     assert len(calls) == 1 and sleeps == []
 
 
-def test_absent_batch_route_still_falls_back_without_retry(wire):
+@pytest.mark.parametrize('status', [404, 410])
+def test_absent_batch_route_never_falls_back_to_sunset_route(wire, status):
     client, outcomes, calls, sleeps = wire
-    outcomes.append(busy(404))
-    assert graph_pages.read_page(client.graph_pages, 1e30) is None
+    outcomes.append(busy(status))
+    transaction = SimpleNamespace(client=client, path='worker-graph',
+                                  domains=['metadata', 'authority', 'ledger', 'workers'])
+    with pytest.raises(PersistenceError):
+        graph_pages.read(transaction)
     assert len(calls) == 1 and sleeps == []
+    assert calls[0][1] == '/v1/coordination/worker-graph/pages'
 
 
 def test_unknown_patch_is_not_retried(wire):

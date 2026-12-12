@@ -30,7 +30,8 @@ def transaction(wire):
 
 
 def page(rows, cursor=None, clock=1):
-    return dict(revisions=dict.fromkeys(('metadata','authority','ledger','workers'), clock), rows=rows, next=cursor)
+    return dict(revisions=dict.fromkeys(('metadata','authority','ledger','workers'), clock),
+                pages={'authority.routing': dict(rows=rows, next=cursor)})
 
 
 def row(key='r', scope=''):
@@ -41,9 +42,11 @@ def test_routing_reads_only_routing_pages_and_retains_literal_entries():
     wire = Wire([page([row(), row('other', 'foreign')], 7), page([row('last')])])
     tx = transaction(wire)
     assert CPRouting(tx).load_routing_entries() == {'r': row()['entry_json'], 'last': row()['entry_json']}
-    assert all(path.endswith('worker-graph/page') and body['table'] == 'authority.routing' for path, body in wire.calls)
+    assert all(path.endswith('worker-graph/pages') and body['tables'] ==
+               [dict(table='authority.routing', after=after, limit=256)]
+               for (path, body), after in zip(wire.calls, (None, 7)))
     assert wire.calls[1][1]['expected_revisions'] == page([])['revisions']
-    assert wire.calls[1][1]['after'] == 7
+    assert wire.calls[1][1]['tables'][0]['after'] == 7
     tx.close()
     with pytest.raises(StoreUnavailable):
         CPRouting(tx).load_routing_entries()
@@ -84,3 +87,21 @@ def test_handoff_uses_one_typed_command_without_pre_read_or_replay(reply):
     with pytest.raises(PermanentStoreError):
         bindings.release_handed_off_receipts(epoch=1, lanes=frozenset())
     assert len(wire.calls) == 1
+
+
+def test_routing_retries_snapshot_admission_with_same_cursor_and_revision(monkeypatch):
+    from hermes_cli.control_plane import ControlPlaneError
+    from persistence.aurora.coordination_cp import graph_pages
+    from persistence.core.errors import TransientStoreError
+    sleeps = []
+    monkeypatch.setattr(graph_pages, 'retry_sleep', sleeps.append)
+    busy = TransientStoreError('busy')
+    busy.__cause__ = ControlPlaneError('refused', status=503, detail={'detail': 'snapshot_read_busy'})
+    wire = Wire([page([row()], 7), busy, page([row('last')])])
+    tx = transaction(wire)
+    assert set(CPRouting(tx).load_routing_entries()) == {'r', 'last'}
+    assert len(wire.calls) == 3 and wire.calls[1] == wire.calls[2]
+    assert wire.calls[2][1]['tables'][0]['after'] == 7
+    assert wire.calls[2][1]['expected_revisions'] == page([])['revisions']
+    assert sleeps == [0.05]
+    tx.close()

@@ -306,19 +306,16 @@ def test_typed_primary_turn_leases_sync_to_cp_existing_and_precreation(
             if path == "/v1/coordination/runtime/latest":
                 return {"epoch": 9, "revision": 1, "instance_id": "gw-hub"}
             if path == "/v1/coordination/worker-graph/pages":
-                from hermes_cli.control_plane import ControlPlaneError
-
-                assert missing is not None
-                raise missing() from ControlPlaneError("not found", status=404)
-            if path == "/v1/coordination/worker-graph/page":
+                query = body["tables"][0]
+                body = {**body, **query}
                 domain, label = body["table"].split(".")
                 start = body["after"] or 0
                 rows = graph_state[domain][label][start : start + body["limit"]]
                 end = start + len(rows)
                 return {
                     "revisions": dict(graph_revisions),
-                    "rows": copy.deepcopy(rows),
-                    "next": end if end < len(graph_state[domain][label]) else None,
+                    "pages": {body["table"]: {"rows": copy.deepcopy(rows),
+                        "next": end if end < len(graph_state[domain][label]) else None}},
                 }
             if path == "/v1/coordination/profile-graph/read":
                 return {"revisions": dict(graph_revisions), **copy.deepcopy(graph_state)}
@@ -1019,19 +1016,16 @@ def test_typed_primary_worker_executions_fence_on_typed_runtime_epoch(
 
         def _handle_coord(self, path: str, body: dict, missing):
             if path == "/v1/coordination/worker-graph/pages":
-                from hermes_cli.control_plane import ControlPlaneError
-
-                assert missing is not None
-                raise missing() from ControlPlaneError("not found", status=404)
-            if path == "/v1/coordination/worker-graph/page":
+                query = body["tables"][0]
+                body = {**body, **query}
                 domain, label = body["table"].split(".")
                 start = body["after"] or 0
                 rows = graph_state[domain][label][start : start + body["limit"]]
                 end = start + len(rows)
                 return {
                     "revisions": dict(graph_revisions),
-                    "rows": copy.deepcopy(rows),
-                    "next": end if end < len(graph_state[domain][label]) else None,
+                    "pages": {body["table"]: {"rows": copy.deepcopy(rows),
+                        "next": end if end < len(graph_state[domain][label]) else None}},
                 }
             if path == "/v1/coordination/worker-graph/patch":
                 self._apply_patch(body.get("changes"))
@@ -1256,19 +1250,16 @@ def test_typed_primary_bind_api_and_hosted_rooms_fence_on_typed_runtime_epoch(
 
         def _handle_worker_coord(self, path: str, body: dict, missing):
             if path == "/v1/coordination/worker-graph/pages":
-                from hermes_cli.control_plane import ControlPlaneError
-
-                assert missing is not None
-                raise missing() from ControlPlaneError("not found", status=404)
-            if path == "/v1/coordination/worker-graph/page":
+                query = body["tables"][0]
+                body = {**body, **query}
                 domain, label = body["table"].split(".")
                 start = body["after"] or 0
                 rows = worker_state[domain][label][start : start + body["limit"]]
                 end = start + len(rows)
                 return {
                     "revisions": dict(worker_revs),
-                    "rows": copy.deepcopy(rows),
-                    "next": end if end < len(worker_state[domain][label]) else None,
+                    "pages": {body["table"]: {"rows": copy.deepcopy(rows),
+                        "next": end if end < len(worker_state[domain][label]) else None}},
                 }
             if path == "/v1/coordination/worker-graph/patch":
                 self._patch_worker_graph(body.get("changes"))

@@ -6,6 +6,7 @@ import time
 
 from ...core.errors import AuthorityRefusal, StoreUnavailable
 from .._worker_graph_rows import TABLES, bad, rows
+from .graph_pages import read_page
 from .transaction import CONFLICT_ATTEMPTS, retry_conflict
 
 
@@ -23,12 +24,17 @@ def load(transaction, scope):
                 while True:
                     if time.monotonic() >= deadline:
                         raise StoreUnavailable('Aurora routing read deadline exceeded')
-                    page = transaction.client.call('worker-graph/page', graph='worker', table='authority.routing',
-                        after=after, expected_revisions=revisions, limit=256)
-                    if page.keys() != {'revisions', 'rows', 'next'}:
+                    reply = read_page(transaction.client.call, deadline, 'worker-graph/pages', graph='worker',
+                        tables=[dict(table='authority.routing', after=after, limit=256)],
+                        expected_revisions=revisions)
+                    if (reply.keys() != {'revisions', 'pages'} or not isinstance(reply['pages'], dict)
+                            or reply['pages'].keys() != {'authority.routing'}):
+                        raise bad()
+                    page = reply['pages']['authority.routing']
+                    if not isinstance(page, dict) or page.keys() != {'rows', 'next'}:
                         raise bad()
                     from .._worker_graph_rows import clocks
-                    current = clocks(page['revisions'])
+                    current = clocks(reply['revisions'])
                     if revisions is not None and revisions != current:
                         raise bad()
                     revisions = current

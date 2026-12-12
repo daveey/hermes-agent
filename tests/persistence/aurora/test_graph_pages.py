@@ -26,19 +26,20 @@ class Client:
 
     def call(self, path, **body):
         self.calls.append((path, copy.deepcopy(body)))
-        if path.endswith('/page'):
+        if path.endswith('/pages'):
             if self.conflict and len(self.calls)==2:
                 self.conflict = False
                 self.revisions['authority'] += 1
                 error = AuthorityRefusal('revision_conflict')
                 raise error from ControlPlaneError('conflict', status=409)
             assert body['expected_revisions'] in (None, self.revisions)
-            domain, label = body['table'].split('.')
-            start = body['after'] or 0
-            rows = self.state[domain][label][start:start+body['limit']]
+            query = body['tables'][0]
+            domain, label = query['table'].split('.')
+            start = query['after'] or 0
+            rows = self.state[domain][label][start:start+query['limit']]
             after = start+len(rows)
-            return dict(revisions=copy.deepcopy(self.revisions), rows=copy.deepcopy(rows),
-                next=after if after < len(self.state[domain][label]) else None)
+            return dict(revisions=copy.deepcopy(self.revisions), pages={query['table']: dict(rows=copy.deepcopy(rows),
+                next=after if after < len(self.state[domain][label]) else None)})
         assert path == 'worker-graph/patch'
         assert body['expected_revisions']==self.revisions
         if self.unknown:
@@ -86,7 +87,7 @@ def test_populated_binding_boot_and_subagent_shutdown_use_bounded_pages_and_delt
     assert len(client.state['authority']['receipts'])==10001
     assert len(client.state['authority']['routing'])==10001
     assert len(client.calls[-1][1]['changes'])==1
-    assert all(path in ('worker-graph/page','worker-graph/patch') for path, _ in client.calls)
+    assert all(path in ('worker-graph/pages','worker-graph/patch') for path, _ in client.calls)
 
 
 def test_cross_page_conflict_restarts_and_unknown_patch_never_replays():
