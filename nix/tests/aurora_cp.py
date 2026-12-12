@@ -33,6 +33,34 @@ def empty_graph():
     return graph
 
 
+def apply_graph_changes(graph, changes):
+    for change in changes:
+        domain, table = change['table'].split('.')
+        rows = graph[domain][table]
+        keys = {
+            'metadata.entries': ('key',), 'authority.receipts': ('key',),
+            'authority.targets': ('session_id',), 'authority.routing': ('scope', 'session_key'),
+            'authority.peers': ('session_id',), 'authority.epochs': ('singleton',),
+            'workers.executions': ('execution_id',),
+            'workers.receipts': ('execution_id', 'sequence'),
+            'workers.turn_leases': ('conversation_id',),
+            'workers.compression_locks': ('session_id',),
+            'workers.handoffs': ('session_id',),
+            'ledger.delegations': ('delegation_id',), 'ledger.subagents': ('subagent_id',),
+        }[change['table']]
+        def identity(row):
+            return tuple(row[key] for key in keys)
+        deleted = {identity(row) for row in change['deletes']}
+        rows[:] = [row for row in rows if identity(row) not in deleted]
+        for row in change['puts']:
+            index = next((i for i, old in enumerate(rows) if identity(old) == identity(row)), len(rows))
+            rows[index:index + 1] = [copy.deepcopy(row)]
+        for moved in change.get('moves', []):
+            row = next(row for row in rows if identity(row) == identity(moved))
+            rows.remove(row)
+            rows.append(row)
+
+
 class StartupState:
     def __init__(self):
         self.owners = {}
@@ -88,6 +116,19 @@ class StartupState:
         return 404, {'detail': 'Unsupported typed startup route: ' + path}
 
     def graph_routes(self, method, path, body, state):
+        if method == 'POST' and path == '/v1/coordination/worker-graph/read':
+            domains = tuple(GRAPH_TABLES)[:4]
+            return 200, dict(revisions={name: state['clocks'][name] for name in domains},
+                             **{name: copy.deepcopy(state['graph'][name]) for name in domains})
+        if method == 'POST' and path == '/v1/coordination/worker-graph/replace':
+            domains = tuple(GRAPH_TABLES)[:4]
+            if body['expected_revisions'] != {name: state['clocks'][name] for name in domains}:
+                return 409, {'detail': {'reason': 'revision_conflict'}}
+            for name in domains:
+                state['graph'][name] = copy.deepcopy(body[name])
+                state['clocks'][name] += 1
+            state['revision'] = state['clocks']['authority']
+            return 200, dict(revisions={name: state['clocks'][name] for name in domains})
         if method == 'POST' and path == '/v1/coordination/worker-graph/pages':
             return 404, {'detail': 'legacy startup fixture has no batch route'}
         if method == 'POST' and path == '/v1/coordination/worker-graph/page':
@@ -97,6 +138,14 @@ class StartupState:
             return 200, dict(revisions=clocks, rows=copy.deepcopy(state['graph'][domain][table]), next=None)
         if method == 'POST' and path == '/v1/coordination/hosted-graph/read':
             return 200, dict(revisions=dict(state['clocks']), **copy.deepcopy(state['graph']))
+        if method == 'POST' and path in ('/v1/coordination/hosted/replace',
+                                         '/v1/coordination/hosted-attachments/replace'):
+            assert not body.get('new_blobs'), 'Fixture does not publish attachment bytes'
+            if body['expected_revision'] != state['clocks']['hosted']:
+                return 409, {'detail': {'reason': 'revision_conflict'}}
+            state['graph']['hosted'] = copy.deepcopy(body['snapshot'])
+            state['clocks']['hosted'] += 1
+            return 200, dict(revision=state['clocks']['hosted'])
         if method == 'POST' and path == '/v1/coordination/hosted/read':
             return 200, dict(revision=state['clocks']['hosted'], snapshot=copy.deepcopy(state['graph']['hosted']))
         if method == 'POST' and path == '/v1/coordination/runtime/sessions/listing/v2/metadata/page':
@@ -112,7 +161,10 @@ class StartupState:
             domains = body['expected_revisions']
             if any(state['clocks'][name] != value for name, value in domains.items()):
                 return 409, {'detail': {'reason': 'revision_conflict'}}
-            assert body['changes'] == [], 'Startup fixture only accepts empty graph patches'
+            graph = copy.deepcopy(state['graph'])
+            assert all(change['table'].split('.')[0] in domains for change in body['changes'])
+            apply_graph_changes(graph, body['changes'])
+            state['graph'] = graph
             for name in domains:
                 state['clocks'][name] += 1
             state['revision'] = state['clocks']['authority']
@@ -127,6 +179,23 @@ class StartupState:
         return None
 
     def runtime_routes(self, method, path, body, state):
+        if method == 'GET' and path == '/v1/coordination/state-meta/prefix':
+            entries = state['graph']['metadata']['entries']
+            return 200, {'entries': [copy.deepcopy(row) for row in entries
+                                     if row['key'].startswith(body['prefix'])]}
+        if method == 'POST' and path == '/v1/coordination/runtime/sessions/generation-row':
+            domains = tuple(GRAPH_TABLES)[:4]
+            if body['expected_revisions'] != {name: state['clocks'][name] for name in domains}:
+                return 409, {'detail': {'reason': 'revision_conflict'}}
+            # This startup fixture has no session-writing route; absent is literal.
+            return 200, dict(session=None)
+        if method == 'POST' and path == '/v1/coordination/subagents/gateway-shutdown':
+            # Empty-home lifecycle fixtures have no subagents to mark.
+            assert state['graph']['ledger']['subagents'] == []
+            assert type(body['owner_pid']) is int and body['owner_pid'] > 0
+            assert body['preserve_epoch'] is True
+            state['clocks']['ledger'] += 1
+            return 200, dict(revision=state['clocks']['ledger'], updated=0)
         if method == 'POST' and path == '/v1/runtime/recover':
             if body['epoch'] != state['epoch']:
                 return 409, {'detail': {'reason': 'stale_epoch'}}
@@ -190,7 +259,7 @@ def startup_cp(home: Path):
                 self.send_error(401)
                 return
             target = urlsplit(self.path)
-            if target.path.startswith(('/v1/runtime/', '/v1/state/')) or target.path == '/v1/sessions':
+            if target.path.startswith(('/v1/coordination/state-meta', '/v1/runtime/', '/v1/state/')) or target.path.startswith(('/v1/sessions', '/v1/admissions/')):
                 body = {key: values[0] for key, values in parse_qs(target.query).items()}
                 with state.lock:
                     status, result = state.dispatch('GET', target.path, body)
@@ -222,7 +291,25 @@ def startup_cp(home: Path):
                 return
             body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
             with state.lock:
-                status, result = state.dispatch('POST', urlsplit(self.path).path, body)
+                status, result = state.dispatch(self.command, urlsplit(self.path).path, body)
+            data = json.dumps(result).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_PUT = do_POST
+        do_PATCH = do_POST
+
+        def do_DELETE(self):
+            if self.headers.get('Authorization') != 'Bearer packaged-startup-test':
+                self.send_error(401)
+                return
+            target = urlsplit(self.path)
+            body = {key: values[0] for key, values in parse_qs(target.query).items()}
+            with state.lock:
+                status, result = state.dispatch('DELETE', target.path, body)
             data = json.dumps(result).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')

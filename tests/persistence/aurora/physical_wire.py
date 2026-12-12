@@ -26,8 +26,9 @@ def prepare_home(cp):
 
 
 class PhysicalWire:
-    def __init__(self, cp):
+    def __init__(self, cp, *, install_id='a' * 32):
         self.cp = cp
+        self.install_id = install_id
         self.rows = {}
         self.messages = []
         self.epochs = {}
@@ -56,7 +57,7 @@ class PhysicalWire:
         from persistence.aurora.coordination_cp.original_cells import scalar
 
         data = body.get('physical_owner', body)
-        assert data['install_id'] == 'a' * 32
+        assert data['install_id'] == self.install_id
         assert Path(data['profile_home']).is_absolute()
         owner = (data['install_id'], data['profile_home'])
         if path.endswith('/runtime/latest'):
@@ -68,7 +69,7 @@ class PhysicalWire:
             self.clocks['authority'] += 1
             return 200, dict(epoch=epoch, revision=self.clocks['authority'], instance_id=body['instance_id'])
         if method == 'PUT':
-            sid = unquote(path[len('/v1/sessions/'):])
+            sid = unquote(path[len('/v1/sessions/'):].removesuffix('/ensure'))
             key = (owner, sid)
             if key not in self.rows:
                 meta = body.get('metadata', {})

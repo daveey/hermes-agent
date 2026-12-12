@@ -336,7 +336,7 @@ def _live_system_guard(request, monkeypatch):
             real_home = Path.home().resolve()
         # The child must not resolve the REAL Hermes root. Comparing HERMES_HOME against the whole
         # account home refused every Windows sandbox: %TEMP% lives under %USERPROFILE%.
-        from tests._fixtures.persistence_sqlite._state.guard import _real_platform_state_root
+        from tests._fixtures.home_safety import real_platform_home as _real_platform_state_root
         real_root = _real_platform_state_root() or real_home / ".hermes"
         try:
             return (Path(home).resolve() != real_home

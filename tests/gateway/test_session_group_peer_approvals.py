@@ -1,7 +1,10 @@
 """A lent bot's real terminal approval travels through both canonical gateways."""
 import asyncio
+from contextlib import contextmanager
 import json
 import shlex
+import subprocess
+import sys
 
 import pytest
 
@@ -38,6 +41,25 @@ class _ApprovalModel(Model):
         self.wfile.write(encoded)
 
 
+@contextmanager
+def _native_daemon(root, home, env):
+    from tests.gateway.fixtures.shell_cp import fixture
+
+    install_id = ('b' if home.name == 'target' else 'a') * 32
+    (home / 'install_id').write_text(install_id + '\n')
+    with fixture(install_id=install_id).startup_cp(home) as cp:
+        env = env | cp.env
+        initialized = subprocess.run([
+            sys.executable, '-m', 'hermes_cli.direct_cutover', 'initialize',
+            '--home', str(home), '--root-home', str(home),
+            '--evidence', str(home / 'cutover-evidence'),
+        ], cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False)
+        assert initialized.returncode == 0, initialized.stdout + initialized.stderr
+        with daemon(root, home, env, barrier=False, entrypoint='gateway.run') as running:
+            yield running
+        assert not cp.unhandled
+
+
 @pytest.mark.platforms('posix')
 def test_lent_bot_approval_survives_reregistration_and_runs_each_command_once(gateways):
     g = gateways(handler=_ApprovalModel)
@@ -59,8 +81,13 @@ def test_lent_bot_approval_survives_reregistration_and_runs_each_command_once(ga
             previous = None
             for turn in range(1, 3):
                 await _send(home_ws, f'ask-{turn}', '@reviewer run the command')
-                actions = await _wait_rpc(home_ws, 'groups.state',
-                    lambda state: state['driver_status']['pending_actions'], timeout=30, room_id='linked')
+                try:
+                    actions = await _wait_rpc(home_ws, 'groups.state',
+                        lambda state: state['driver_status']['pending_actions'], timeout=30, room_id='linked')
+                except AssertionError:
+                    print(await rpc(home_ws, 'groups.log', room_id='linked'))
+                    print(await rpc(home_ws, 'groups.state', room_id='linked'))
+                    raise
                 action, = actions
                 assert action['approval']['command'] == g.target_model.command
                 assert action['approval']['choices'] == ['once', 'deny']
@@ -84,6 +111,6 @@ def test_lent_bot_approval_survives_reregistration_and_runs_each_command_once(ga
                 assert effects.read_text().splitlines() == ['ran'] * turn
                 assert (await rpc(home_ws, 'groups.state', room_id='linked'))['result']['driver_status']['pending_actions'] == []
 
-    with daemon(g.root, g.target, g.target_env, barrier=False) as (_, target_desc):
-        with daemon(g.root, g.home, g.home_env, barrier=False) as (_, home_desc):
+    with _native_daemon(g.root, g.target, g.target_env) as (_, target_desc):
+        with _native_daemon(g.root, g.home, g.home_env) as (_, home_desc):
             asyncio.run(exercise(home_desc, target_desc))

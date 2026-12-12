@@ -31,8 +31,10 @@ async def probe():
             return connect(api.api_origin.replace('http:', 'ws:') + '/api/ws?ticket='
                            + mint_ticket(user_id=actor, provider='fixture'))
         async with socket('owner') as ws:
-            sid = (await rpc(ws, 'session.create', request_id='shell', source='tui', cwd=str(work),
-                             toolsets=[]))['result']['session_id']
+            created = await rpc(ws, 'session.create', request_id='shell', source='tui', cwd=str(work),
+                                toolsets=[])
+            assert 'result' in created, created
+            sid = created['result']['session_id']
             ran = await rpc(ws, 'shell.exec', session_id=sid,
                             command='pwd; printf "key=%s" "${OPENROUTER_API_KEY:-}" >&2; exit 3')
             receipt['ran'] = ran.get('result', ran.get('error'))
@@ -45,9 +47,4 @@ async def probe():
 
 
 if __name__ == '__main__':
-    from tests.fixtures.pytest_process import run_fixture
-
-    status = run_fixture(lambda: asyncio.run(probe()))
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(status)
+    asyncio.run(probe())

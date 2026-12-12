@@ -426,8 +426,8 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
     "e2e": (
         *_PY_TEST_HARNESS,
         "tests/e2e/",
-        # The state.db torture chamber and the compaction/exactly-once
-        # suites are the only tests that run real concurrent writers.
+        # Keep retired fixture paths: compare diffs include deletions, which
+        # must still run the state.db torture/compaction/exactly-once suites.
         "tests/_fixtures/persistence_sqlite/",
         # journal mode, WAL fallback and durability barriers; MOVES folds hermes_state_wal into it, so the
         # guards see it under that oldest name

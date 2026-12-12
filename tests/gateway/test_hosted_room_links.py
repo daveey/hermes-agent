@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import stat
-import pytest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
 
 from gateway.hosted_room_links import (
     load_room_links,
@@ -12,9 +13,17 @@ from gateway.hosted_room_links import (
     save_room_link,
 )
 from gateway.hosted_room_peer import GatewayRoomCatalog, catalog_mapping
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from persistence.aurora.coordination_cp.hosted_peers import CPHostedRoomPeers
+from tests.persistence.aurora import test_cp_hosted_graph as graph
 
+isolated_cp = graph.isolated_cp
+cp = graph.cp
 PLACEMENT = "profile"
+
+
+@pytest.fixture
+def store(cp):
+    return SimpleNamespace(hosted_room_peers=CPHostedRoomPeers(cp.single, cp.shared_tx))
 
 
 def _catalog(installation="install-peer"):
@@ -27,8 +36,7 @@ def _catalog(installation="install-peer"):
     )
 
 
-def test_room_link_store_is_private_transactional_and_upserted(tmp_path):
-    store = storage_handle(tmp_path)
+def test_room_link_store_is_private_transactional_and_upserted(store):
     first = make_stored_link(
         room_id="room-1",
         member_id="member-1",
@@ -56,22 +64,7 @@ def test_room_link_store_is_private_transactional_and_upserted(tmp_path):
     assert load_room_links(store, placement=PLACEMENT) == (replacement,)
 
 
-@pytest.mark.platforms("posix")
-@pytest.mark.parametrize("placement", ["profile", "shared"])
-def test_room_link_store_has_owner_only_mode(tmp_path, placement):
-    home = tmp_path / "profiles" / "default"
-    home.mkdir(parents=True)
-    path = home / "state.db" if placement == "profile" else tmp_path / "shared-state.db"
-    save_room_link(storage_handle(home), make_stored_link(
-        room_id="room", member_id="member", target_url="https://peer.example.test",
-        target_profile="default", grant="grant", catalog=_catalog(),
-        cancellation_scope_id="cancel", trace_id="trace",
-    ), placement=placement)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-
-
-def test_room_link_store_keeps_distinct_room_member_routes(tmp_path):
-    store = storage_handle(tmp_path)
+def test_room_link_store_keeps_distinct_room_member_routes(store):
     for member in ("member-a", "member-b"):
         save_room_link(
             store,
@@ -93,10 +86,10 @@ def test_room_link_store_keeps_distinct_room_member_routes(tmp_path):
     }
 
 
-def test_concurrent_room_link_registrations_do_not_lose_updates(tmp_path):
-    handle = storage_handle(tmp_path)
+def test_concurrent_room_link_registrations_do_not_lose_updates(store):
+    handle = store
 
-    def store(index):
+    def register(index):
         save_room_link(
             handle,
             make_stored_link(
@@ -113,7 +106,7 @@ def test_concurrent_room_link_registrations_do_not_lose_updates(tmp_path):
         )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(store, range(24)))
+        list(pool.map(register, range(24)))
     assert len(load_room_links(handle, placement=PLACEMENT)) == 24
 
 

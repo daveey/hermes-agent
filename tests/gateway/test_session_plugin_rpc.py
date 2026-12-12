@@ -8,8 +8,29 @@ from types import SimpleNamespace
 import pytest
 
 import hermes_yaml as yaml
-from tests.gateway.test_surface_admission import _authority
 from tests.waiting import async_wait_until
+
+
+async def _authority(tmp_path, monkeypatch, answer):
+    """Plugin RPC exercises live authority, not persistence startup or admission.
+
+    No persistence verbs are supplied: an accidental storage dependency fails
+    rather than selecting the retired SQLite test backend.
+    """
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from gateway.session_authority import LiveSession, SessionAuthority
+    from persistence import ProfileScope
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    persistence = SimpleNamespace(scope=ProfileScope(profile_dir=tmp_path, name='default'))
+    runner = SimpleNamespace(_session_db=persistence, _draining=False,
+                             _handle_message=answer, _adapter_for_source=lambda source: None)
+    authority = SessionAuthority(runner, profile_id='p', instance_id='owner', epoch=1,
+                                 persistence=persistence)
+    runner.session_authority = authority
+    authority.sessions['s'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='c'), 's')
+    return authority
 
 _PLUGIN = '''
 import threading

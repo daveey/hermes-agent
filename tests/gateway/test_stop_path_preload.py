@@ -11,10 +11,11 @@ import json
 import os
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 import pytest
+
+from nix.tests.aurora_cp import startup_cp
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -114,12 +115,24 @@ async def test_boot_runs_the_preload_before_the_runner_starts(monkeypatch):
                         lambda runner: (stopped, None, threading.Thread(target=stopped.wait, daemon=True),
                                         threading.Thread(target=stopped.wait, daemon=True)))
     monkeypatch.setattr(run_runtime, "wait_gateway_runtime", serve_until_stop)
-    try:
-        await asyncio.wait_for(run_bootstrap.start_gateway(GatewayConfig()), 30)
-    except SystemExit:
-        pass
-    finally:
-        stopped.set()
+    home = get_hermes_home()
+    with startup_cp(home) as cp:
+        for key, value in cp.env.items():
+            monkeypatch.setenv(key, value)
+        (home / "config.yaml").write_text(json.dumps({
+            "persistence": {"provider": "aurora"}, "gateway": {"multiplex_profiles": False}}))
+        init = await asyncio.to_thread(subprocess.run,
+            [sys.executable, "-m", "hermes_cli.direct_cutover", "initialize", "--home", str(home),
+             "--root-home", str(home), "--evidence", str(home.parent / "evidence")],
+            cwd=REPO, capture_output=True, text=True, timeout=30, check=False)
+        assert init.returncode == 0, init.stdout + init.stderr
+        try:
+            await asyncio.wait_for(run_bootstrap.start_gateway(GatewayConfig()), 30)
+        except SystemExit:
+            pass
+        finally:
+            stopped.set()
+        assert not cp.unhandled, cp.unhandled
     assert order[:2] == ["preload", "runner"]
 
 
@@ -136,21 +149,28 @@ def test_a_stop_path_module_that_no_longer_imports_is_reported_at_boot(monkeypat
 def test_a_stop_imports_no_repo_module_boot_did_not_load(tmp_path, stop):
     home = tmp_path / "home"
     home.mkdir()
-    (home / "config.yaml").write_text("terminal:\n  backend: local\n", encoding="utf-8")
+    (home / "config.yaml").write_text(
+        "terminal:\n  backend: local\ngateway:\n  multiplex_profiles: false\n", encoding="utf-8")
     (tmp_path / "managed").mkdir()
-    env = {key: value for key, value in os.environ.items() if key != "PYTEST_CURRENT_TEST"}
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("HERMES_", "AURORA_", "CONTROL_PLANE_", "PYTEST_"))}
     env.update(HERMES_HOME=str(home), HERMES_MANAGED_DIR=str(tmp_path / "managed"),
-               HERMES_GATEWAY_LOCK_DIR=str(tmp_path / "locks"))
+               HERMES_GATEWAY_LOCK_DIR=str(tmp_path / "locks"), HERMES_DISABLE_LAZY_INSTALLS="1")
     child = tmp_path / "child.py"
-    # This historical lifecycle oracle needs an active child pytest item, not
-    # production Aurora activation or an inherited PYTEST_CURRENT_TEST marker.
-    child.write_text(
-        "import sys\nsys.path.insert(0, sys.argv[1])\n"
-        "from tests.fixtures.pytest_process import call_fixture\n"
-        "def lifecycle_oracle():\n" + textwrap.indent(_CHILD, "    ") +
-        "\ncall_fixture(lifecycle_oracle)\n", encoding="utf-8")
-    proc = subprocess.run([sys.executable, str(child), str(REPO), stop], cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
-                          capture_output=True, encoding="utf-8", errors="replace", timeout=180, check=False)
+    # Exercise the real gateway without activating the retired pytest SQLite backend.
+    # The loopback CP models startup only, not PostgreSQL durability.
+    child.write_text(_CHILD, encoding="utf-8")
+    with startup_cp(home) as cp:
+        env.update(cp.env)
+        init = subprocess.run(
+            [sys.executable, "-m", "hermes_cli.direct_cutover", "initialize", "--home", str(home),
+             "--root-home", str(home), "--evidence", str(tmp_path / "evidence")],
+            cwd=REPO, env=env, capture_output=True, text=True, timeout=30, check=False)
+        assert init.returncode == 0, init.stdout + init.stderr
+        proc = subprocess.run([sys.executable, str(child), str(REPO), stop], cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=180, check=False)
+        assert not cp.unhandled, cp.unhandled
+        assert not list(home.rglob("*.db"))
     assert proc.returncode == 0, proc.stderr[-3000:]
     result = json.loads(proc.stdout.strip().splitlines()[-1])
     assert result["armed"], "the child gateway never finished booting:\n" + proc.stderr[-3000:]

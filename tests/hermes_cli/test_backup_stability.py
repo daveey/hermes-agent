@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import sqlite3
 import stat
 from pathlib import Path
 
@@ -138,7 +137,7 @@ def test_quick_snapshot_is_published_with_manifest(tmp_path, monkeypatch) -> Non
 def test_quick_snapshot_tree_is_owner_only_under_permissive_umask(tmp_path) -> None:
     """Recovery snapshots must never inherit world-readable default modes.
 
-    A normal 0022 umask creates SQLite databases and JSON files as 0644 and
+    A normal 0022 umask creates JSON files as 0644 and
     directories as 0755.  Quick snapshots contain session state, credentials,
     pairing records, and cron data, so every published file must be 0600 and
     every directory 0700 regardless of the caller's umask or source modes.
@@ -146,8 +145,8 @@ def test_quick_snapshot_tree_is_owner_only_under_permissive_umask(tmp_path) -> N
     home = tmp_path / ".hermes"
     home.mkdir()
     (home / "config.yaml").write_text("model: {}\n", encoding="utf-8")
-    with sqlite3.connect(home / "state.db") as conn:
-        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)")
+    (home / "pairing").mkdir()
+    (home / "pairing" / "records.json").write_text('{"records": []}\n', encoding="utf-8")
 
     old_umask = os.umask(0o022)
     try:

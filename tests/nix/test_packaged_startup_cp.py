@@ -35,6 +35,58 @@ def test_unenrolled_owner_and_unknown_routes_are_refused(tmp_path):
     assert state.unhandled == [('POST', '/v1/unsupported', body)]
 
 
+def test_hosted_publication_fixture_uses_one_clock_and_detaches_rows(tmp_path):
+    state = fixture_module().StartupState()
+    owner = dict(install_id='a' * 32, profile_home=str(tmp_path))
+    prefix = '/v1/coordination/'
+    state.dispatch('POST', prefix + 'bootstrap/ensure', owner)
+    def call(route, **params):
+        return state.dispatch('POST', prefix + route, dict(owner, **params))
+    _, before = call('hosted/read')
+    snapshot = before['snapshot']
+    snapshot['hosted_rooms'] = [{'room_id': 'one'}]
+    assert call('hosted/replace', expected_revision=0, snapshot=snapshot) == (200, {'revision': 1})
+    snapshot['hosted_rooms'][0]['room_id'] = 'detached'
+    assert call('hosted/read')[1]['snapshot']['hosted_rooms'] == [{'room_id': 'one'}]
+    assert call('hosted-attachments/replace', expected_revision=0, snapshot=snapshot, new_blobs=[])[0] == 409
+    assert call('hosted-attachments/replace', expected_revision=1, snapshot=snapshot, new_blobs=[]) == (200, {'revision': 2})
+    assert call('hosted/read')[1]['snapshot'] == snapshot
+    assert not state.unhandled
+
+
+def test_worker_graph_fixture_preserves_rows_and_rejects_stale_cuts(tmp_path):
+    state = fixture_module().StartupState()
+    owner = dict(install_id='a' * 32, profile_home=str(tmp_path))
+    prefix = '/v1/coordination/'
+    state.dispatch('POST', prefix + 'bootstrap/ensure', owner)
+    def call(route, **params):
+        return state.dispatch('POST', prefix + route, dict(owner, **params))
+    _, before = call('worker-graph/read')
+    clocks = before['revisions']
+    changes = [dict(table='authority.receipts', deletes=[], puts=[
+        dict(key='a', value='one'), dict(key='b', value=None)])]
+    status, written = call('worker-graph/patch', expected_revisions=clocks, changes=changes)
+    assert status == 200
+    assert written['revisions'] == {key: value + 1 for key, value in clocks.items()}
+    assert call('worker-graph/patch', expected_revisions=clocks, changes=changes)[0] == 409
+    _, current = call('worker-graph/read')
+    assert current['authority']['receipts'] == changes[0]['puts']
+    current['authority']['receipts'][0]['value'] = 'detached'
+    assert call('worker-graph/read')[1]['authority']['receipts'][0]['value'] == 'one'
+    edits = [dict(table='authority.receipts', deletes=[dict(key='a')],
+                  puts=[dict(key='c', value='three')], moves=[dict(key='b')])]
+    assert call('worker-graph/patch', expected_revisions=written['revisions'], changes=edits)[0] == 200
+    _, current = call('worker-graph/read')
+    assert current['authority']['receipts'] == [dict(key='c', value='three'), dict(key='b', value=None)]
+    replacement = {key: current[key] for key in current if key != 'revisions'}
+    assert call('worker-graph/replace', expected_revisions=clocks, **replacement)[0] == 409
+    assert call('worker-graph/replace', expected_revisions=current['revisions'], **replacement)[0] == 200
+    assert call('runtime/sessions/generation-row', expected_revisions=clocks, session_id='absent')[0] == 409
+    clocks = call('worker-graph/read')[1]['revisions']
+    assert call('runtime/sessions/generation-row', expected_revisions=clocks, session_id='absent') == (200, {'session': None})
+    assert not state.unhandled
+
+
 @pytest.mark.platforms('linux')
 def test_real_gateway_reaches_ready_without_sqlite_or_pytest_child(tmp_path):
     home = tmp_path / 'state'

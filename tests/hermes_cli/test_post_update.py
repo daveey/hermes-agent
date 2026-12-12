@@ -204,23 +204,29 @@ def test_state_db_guard_skips_missing_db(tmp_path, monkeypatch):
     assert step_state_db_guard() == {"ok": True, "skipped": "no-state-db"}
 
 
-def test_state_db_guard_flags_corrupt_db(tmp_path, monkeypatch):
+@pytest.mark.parametrize('verification,expected', [
+    ({'valid': False, 'message': 'corrupt retained image'},
+        {'ok': False, 'error': 'corrupt retained image'}),
+    ({'valid': True}, {'ok': True}),
+    ({'valid': None}, {'ok': True, 'skipped': 'integrity-indeterminate'}),
+])
+def test_state_db_guard_propagates_integrity_contract(tmp_path, monkeypatch, verification, expected):
+    # The boot guard consumes the integrity service contract; it must not open
+    # the retired SQLite session backend just to qualify result propagation.
+    from hermes_cli import backup
+
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    (tmp_path / "state.db").write_text("this is not sqlite", encoding="utf-8")
-    result = step_state_db_guard()
-    assert result["ok"] is False
-    assert result.get("error")
+    path = tmp_path / "state.db"
+    path.write_bytes(b"retained image")
+    calls = []
 
+    def verify(target, **kwargs):
+        calls.append((target, kwargs))
+        return verification
 
-def test_state_db_guard_passes_valid_db(tmp_path, monkeypatch):
-    import sqlite3
-
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    conn = sqlite3.connect(tmp_path / "state.db")
-    conn.execute("CREATE TABLE t (x)")
-    conn.commit()
-    conn.close()
-    assert step_state_db_guard() == {"ok": True}
+    monkeypatch.setattr(backup, 'verify_sqlite_integrity', verify)
+    assert step_state_db_guard() == expected
+    assert calls == [(path, {'check_header': True, 'run_pragma': True})]
 
 
 # ── step_drop_live_plugin_catalog ────────────────────────────────────

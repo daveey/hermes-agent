@@ -7,7 +7,11 @@ import sys
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env
+from tests.gateway.fixtures.native_store import native_store as native_store_fixture
+
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+native_store = native_store_fixture
 
 
 @pytest.mark.platforms("posix")
@@ -19,13 +23,25 @@ def test_shell_exec_runs_in_the_session_cwd_behind_the_safety_gates(tmp_path):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir()
+    (home / 'install_id').write_text('a' * 32 + '\n')
     user.mkdir()
     env = child_env()
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                PYTHONPATH=str(root), PYTHONUNBUFFERED='1')
-    result = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/shell_exec_peer.py')],
-                            cwd=root, env=env, capture_output=True, text=True, timeout=90, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
+    from tests.gateway.fixtures.shell_cp import fixture
+
+    with fixture().startup_cp(home) as cp:
+        env.update(cp.env)
+        initialized = subprocess.run([
+            sys.executable, '-m', 'hermes_cli.direct_cutover', 'initialize',
+            '--home', str(home), '--root-home', str(home),
+            '--evidence', str(tmp_path / 'cutover-evidence'),
+        ], cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False)
+        assert initialized.returncode == 0, initialized.stdout + initialized.stderr
+        result = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/shell_exec_peer.py')],
+                                cwd=root, env=env, capture_output=True, text=True, timeout=90, check=False)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not cp.unhandled, cp.unhandled
     receipt = json.loads((home / 'receipt.json').read_text())
     assert receipt['owner_cwd'] != receipt['session_cwd']
     ran = receipt['ran']
@@ -38,7 +54,7 @@ def test_shell_exec_runs_in_the_session_cwd_behind_the_safety_gates(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('backend', ['docker', 'ssh'])
-async def test_shell_exec_refusal_names_a_sandboxed_terminal_backend(tmp_path, monkeypatch, backend):
+async def test_shell_exec_refusal_names_a_sandboxed_terminal_backend(tmp_path, monkeypatch, backend, native_store):
     """``shell.exec`` runs on the gateway host, so a session whose frozen terminal policy is a
     sandbox is refused (#134889 TUI-16) and the refusal names that backend for the client. A local
     session still runs. Monkeypatched: the session's policy lookup and local-source check."""
