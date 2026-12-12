@@ -738,7 +738,7 @@ class SharedMetricsStore:
                 sort_keys=True, mode=0o600,
             )
             with self._connection() as connection:
-                connection.execute(
+                connection.exec_one(
                     "UPDATE package_outbox SET exported_at = ?"
                     " WHERE package_id = ? AND exported_at IS NULL",
                     (_isoformat(_utc_now()), package_id),
@@ -769,28 +769,28 @@ class SharedMetricsStore:
                     "Unable to prune expired shared-metrics package %s", package_id, exc_info=True
                 )
 
-        with self._write() as connection:
-            # A package the ingest accepted or refused is never sent again, and its outbox file is
-            # the local history copy, so the database drops its duplicate of the body.
-            connection.execute(
-                "UPDATE package_outbox SET payload_json = ''"
-                " WHERE exported_at IS NOT NULL AND send_state IN ('sent', 'rejected')"
-                " AND payload_json != ''"
-            )
-            for package_id in removable_package_ids:
-                connection.execute(
-                    "DELETE FROM package_outbox"
-                    " WHERE package_id = ? AND exported_at IS NOT NULL AND exported_at < ?",
-                    (package_id, cutoff_timestamp),
+        # The complete cleanup plan is known before acquiring the database. Execute it
+        # atomically in one request, retaining the scope writer lock but no HTTP tx handle.
+        statements: list[tuple[str, tuple]] = [(
+            "UPDATE package_outbox SET payload_json = ''"
+            " WHERE exported_at IS NOT NULL AND send_state IN ('sent', 'rejected')"
+            " AND payload_json != ''", (),
+        )]
+        statements.extend((
+            "DELETE FROM package_outbox"
+            " WHERE package_id = ? AND exported_at IS NOT NULL AND exported_at < ?",
+            (package_id, cutoff_timestamp),
+        ) for package_id in removable_package_ids)
+        statements.append((
+            """
+                DELETE FROM counter_aggregates
+                WHERE period_start < ? AND value = packaged_value AND NOT EXISTS (
+                    SELECT 1 FROM package_outbox WHERE exported_at IS NULL
+                      AND substr(package_outbox.period_start, 1, 10)
+                          = counter_aggregates.period_start
                 )
-            connection.execute(
-                """
-                    DELETE FROM counter_aggregates
-                    WHERE period_start < ? AND value = packaged_value AND NOT EXISTS (
-                        SELECT 1 FROM package_outbox WHERE exported_at IS NULL
-                          AND substr(package_outbox.period_start, 1, 10)
-                              = counter_aggregates.period_start
-                    )
-                    """,
-                (cutoff.date().isoformat(),),
-            )
+                """,
+            (cutoff.date().isoformat(),),
+        ))
+        with self._connection() as connection:
+            connection.exec_batch(statements)

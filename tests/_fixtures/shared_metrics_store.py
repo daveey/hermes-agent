@@ -14,6 +14,14 @@ class _OracleConnection(sqlite3.Connection):
     def read(self, sql, parameters=()):
         return self.execute(sql, parameters)
 
+    def exec_one(self, sql, parameters=()):
+        return self.exec_batch([(sql, parameters)])[0]
+
+    def exec_batch(self, statements):
+        # Use the original SQLite writer boundary as the atomic-batch oracle.
+        self.execute("BEGIN IMMEDIATE")
+        return [self.execute(sql, parameters) for sql, parameters in statements]
+
 
 class SharedMetricsStore(metrics.SharedMetricsStore):
     @contextmanager

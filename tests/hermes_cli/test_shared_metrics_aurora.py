@@ -118,6 +118,70 @@ def test_standalone_read_refuses_to_escape_existing_write_transaction():
     assert "/exec" not in calls
 
 
+def _batch_store(tmp_path, monkeypatch, rows):
+    from contextlib import contextmanager
+
+    store = object.__new__(shared_metrics.SharedMetricsStore)
+    store.outbox_directory = tmp_path
+    conn = aurora.Connection(PrimaryConfig("http://127.0.0.1:1", "token", "metrics-home-test"))
+    calls = []
+
+    def post(path, payload, **kwargs):
+        assert path == "/exec", "must not retain an HTTP transaction"
+        calls.append(payload)
+        return {"results": [
+            {"columns": list(rows[0]) if rows else ["package_id"],
+             "rows": [list(row.values()) for row in rows], "rowcount": len(rows)}
+            if payload["read_only"] else {"columns": [], "rows": [], "rowcount": 0}
+            for _ in payload["statements"]
+        ]}
+
+    conn._post = post
+
+    @contextmanager
+    def connection(**kwargs):
+        with conn:
+            yield conn
+
+    monkeypatch.setattr(store, "_connection", connection)
+    return store, conn, calls
+
+
+def test_export_acknowledgement_is_one_stateless_write(tmp_path, monkeypatch):
+    store, conn, calls = _batch_store(tmp_path, monkeypatch, [
+        {"package_id": "package", "payload_json": '{"metric": 1}'},
+    ])
+    assert store._export_pending_packages() == [tmp_path / "package.json"]
+    assert json.loads((tmp_path / "package.json").read_text()) == {"metric": 1}
+    assert [call["read_only"] for call in calls] == [True, False]
+    assert calls[1]["statements"][0] == {"sql": "BEGIN IMMEDIATE", "params": []}
+    update = calls[1]["statements"][1]
+    assert "exported_at IS NULL" in update["sql"]
+    assert update["params"][1] == "package"
+    assert not conn.in_transaction
+
+
+def test_retention_cleanup_is_one_atomic_batch_and_keeps_unlink_failures(tmp_path, monkeypatch):
+    store, conn, calls = _batch_store(tmp_path, monkeypatch, [
+        {"package_id": "removed"}, {"package_id": "blocked"},
+    ])
+    (tmp_path / "removed.json").write_text("{}")
+    # A directory cannot be unlinked; its database row must remain retryable.
+    (tmp_path / "blocked.json").mkdir()
+    store._prune_expired_history()
+    assert not (tmp_path / "removed.json").exists()
+    assert (tmp_path / "blocked.json").exists()
+    assert [call["read_only"] for call in calls] == [True, False]
+    statements = calls[1]["statements"]
+    assert len(statements) == 4
+    assert statements[0] == {"sql": "BEGIN IMMEDIATE", "params": []}
+    assert "send_state IN ('sent', 'rejected')" in statements[1]["sql"]
+    assert statements[2]["params"][0] == "removed"
+    assert "exported_at < ?" in statements[2]["sql"]
+    assert "value = packaged_value AND NOT EXISTS" in statements[3]["sql"]
+    assert not conn.in_transaction
+
+
 def test_commit_failure_poisoned_connection_is_not_replayed():
     conn = aurora.Connection(PrimaryConfig("http://127.0.0.1:1", "token", "metrics-home-test"))
     calls = []
