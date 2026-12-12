@@ -617,6 +617,13 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
             requested_provider = provider_override
         resolve_kwargs = {"requested": requested_provider, "target_model": model or None}
         overrides = {}
+    from agent.pool_llm_route import coerce_managed_subscription_target
+    coerced = coerce_managed_subscription_target(model, _load_cfg())
+    if coerced is not None:
+        model = coerced
+        requested_provider = "pool-llm"
+        resolve_kwargs = {"requested": "pool-llm", "target_model": coerced}
+        overrides = {}
     resolution = _resolve_runtime_with_fallback(resolve_kwargs)
     if resolution.used_fallback:
         if not resolution.selected_model:

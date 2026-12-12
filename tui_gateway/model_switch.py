@@ -190,6 +190,9 @@ def _current_model_runtime(agent, explicit_provider: str) -> tuple:
         return tuple(
             getattr(agent, k, "") or "" for k in ("provider", "model", "base_url", "api_key"))
     current_model = _resolve_model()
+    from agent.pool_llm_route import coerce_managed_subscription_target
+    if coerced := coerce_managed_subscription_target(current_model, _load_cfg()):
+        current_model = coerced
     if explicit_provider:
         return explicit_provider.strip(), current_model, "", ""
     from hermes_cli.runtime_provider import resolve_runtime_provider
@@ -386,6 +389,9 @@ def _reset_session_model_override(sid: str, session: dict) -> dict:
         if "composer_override_profile" in session:
             session["composer_override_profile"] = None  # persisted as a removal
         model, provider = _config_model_target()
+        from agent.pool_llm_route import coerce_managed_subscription_target
+        if coerced := coerce_managed_subscription_target(model, _load_cfg()):
+            model, provider = coerced, "pool-llm"
         agent = session.get("agent")
         if model and agent is not None and (
                 model != getattr(agent, "model", "") or (provider and provider != getattr(agent, "provider", ""))):
@@ -472,6 +478,9 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
     target = _config_model_target()
     if not target[0]:
         return
+    from agent.pool_llm_route import coerce_managed_subscription_target
+    if coerced := coerce_managed_subscription_target(target[0], _load_cfg()):
+        target = (coerced, "pool-llm")
     seen = session.get("config_model_seen")
     if target == seen:
         return

@@ -442,6 +442,9 @@ def _(rid, params: dict) -> dict:
         def probe(profile, scoped):
             startup_model, startup_provider = _resolve_startup_runtime()
             if requested:
+                from agent.pool_llm_route import coerce_managed_subscription_target
+                if coerced := coerce_managed_subscription_target(startup_model, _load_cfg()):
+                    startup_model = coerced
                 model, runtime = startup_model, resolve_runtime_provider(
                     requested=requested, target_model=startup_model or None)
             else:

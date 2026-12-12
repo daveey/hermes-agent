@@ -149,6 +149,45 @@ def is_non_pool_explicit_base_url(
     return True
 
 
+_AUTOMATIC_SUBSCRIPTION_CLASSES = frozenset({"auto", "class:fast", "class:standard", "class:deep"})
+
+
+def coerce_managed_subscription_target(model: Any, config: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Map a legacy concrete model pin (e.g. ``claude-opus-5-5`` from an older session row or
+    interactive ``model.default``) to its automatic subscription class when
+    ``model_routing.enforce_subscription_only`` is active.
+
+    Explicit non-automatic ``class:*`` selectors (such as paid ``class:carbon``) and disabled
+    routing policies return ``None`` so ``enforce_subscription_pool_route`` still fails closed.
+    """
+    policy = (config or {}).get("model_routing")
+    if not isinstance(policy, Mapping) or not policy.get("enforce_subscription_only") or not policy.get("enabled"):
+        return None
+    norm = str(model or "").strip().lower()
+    if not norm or norm in _AUTOMATIC_SUBSCRIPTION_CLASSES or norm.startswith("class:"):
+        return None
+    bare = norm.rsplit("/", 1)[-1]
+    routes = policy.get("routes")
+    if isinstance(routes, Mapping):
+        for tier in ("deep", "standard", "fast"):
+            entries = routes.get(tier)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                route_model = str(entry.get("model") or "").strip().lower()
+                if route_model and (route_model == norm or route_model.rsplit("/", 1)[-1] == bare):
+                    return f"class:{tier}"
+    if any(tok in bare for tok in ("opus", "fable", "astra")):
+        return "class:deep"
+    if any(tok in bare for tok in ("haiku", "luna", "mini", "flash")):
+        return "class:fast"
+    if any(tok in bare for tok in ("sonnet", "sol", "grok")):
+        return "class:standard"
+    return "auto"
+
+
 def enforce_subscription_pool_route(
     model: Any,
     explicit_base_url: Optional[str],
@@ -167,7 +206,7 @@ def enforce_subscription_pool_route(
         raise ValueError("Managed subscription routing is disabled")
     if pool_llm_bypass_enabled(env):
         raise ValueError("Managed subscription routing cannot be bypassed")
-    if str(model or "auto").strip().lower() not in {"auto", "class:fast", "class:standard", "class:deep"}:
+    if str(model or "auto").strip().lower() not in _AUTOMATIC_SUBSCRIPTION_CLASSES:
         raise ValueError("Managed subscription routing requires an automatic model class")
     root = _strip_router_root(str(explicit_base_url or ""))
     if root and root != pool_llm_base_url(config, env):
