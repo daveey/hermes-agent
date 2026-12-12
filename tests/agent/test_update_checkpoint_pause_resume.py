@@ -170,3 +170,15 @@ def test_cancellation_during_publication_keeps_nonterminal_disposition():
     cp.fail_publish = KeyboardInterrupt()
     assert run_original(agent) == [1]
     assert cp.phase == "requested"
+
+
+def test_unresolved_approval_in_an_earlier_round_of_the_turn_refuses():
+    import json
+    from agent.update_checkpoint.state import capture
+    from tests.agent.test_update_checkpoint_state import fixture
+    agent, state = fixture()
+    earlier = [{"role": "assistant", "content": "", "tool_calls": [{"id": "ask", "function": {"name": "terminal", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "ask", "content": json.dumps({"output": "", "exit_code": -1, "status": "pending_approval"})}]
+    state.messages[3:3] = earlier
+    with pytest.raises(ValueError, match="approval"):
+        capture(agent, state)

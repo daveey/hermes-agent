@@ -143,7 +143,7 @@ def _check_boundary(agent: Any, state: Any, *, budget: IterationBudget | None = 
         raise ValueError("complete matched tool batch required")
     if any(type(row.get("content")) not in (str, list) for row in results):
         raise ValueError("invalid completed tool content")
-    if any(_approval_pending(row["content"]) for row in results):
+    if any(_approval_pending(row.get("content")) for row in messages[state.current_turn_user_idx + 1:] if row.get("role") == "tool"):
         raise ValueError("pending human approval cannot be checkpointed")
     # execute_code-only rounds deliberately refund their iteration; do not
     # mistake that valid zero for permission to refund an ordinary tool round.
