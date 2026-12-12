@@ -39,10 +39,6 @@ def scalar(value):
     raise bad()
 
 
-class OriginalObservation:
-    def __init__(self, value):
-
-
 def cell(value):
     if value is None:
         return ['null', None]

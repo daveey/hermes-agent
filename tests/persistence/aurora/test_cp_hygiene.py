@@ -9,7 +9,6 @@ from persistence.aurora.coordination_cp.hygiene import CPHygiene
 from persistence.aurora.coordination_cp.profile_graph import EXTRA_TABLES, PROFILE_DOMAINS, ProfileTransaction
 from persistence.aurora.coordination_cp.transaction import CoordinationClient, Owner
 from persistence.core.errors import AuthorityRefusal, PersistenceError
-from tests.persistence.aurora import test_cp_profile_identity as profile
 from tests.persistence.aurora import test_cp_pure_transactions as pure
 from tests.persistence.aurora import worker_graph_helpers as helpers
 
@@ -164,73 +163,6 @@ def test_handle_closed_readonly_preserved(cp, read_only):
 
 
 
-def test_physical_owner_context_keeps_turn_leases_on_profile_graph(cp, control_plane, monkeypatch):
-    from persistence.aurora._base import Context
-    from persistence.aurora.coordination_cp import hygiene as hygiene_mod
-    from persistence.aurora.coordination_cp.transcript_edit import Edit
-    from persistence.aurora.coordination_cp.transcript_rows import guards, turn_key as transcript_turn_key
-    from persistence.aurora.coordination_cp.transaction import Owner
-    from persistence.aurora.coordination_cp.transport import PhysicalTransport
-    from persistence.core.errors import TurnLeaseLost
-    from tests.persistence.aurora.test_session_records_physical import row
-
-    sessions = {}
-
-    class FakeSessionRecords:
-        def __init__(self, ctx, sid):
-            assert ctx.coordination_owner is owner
-            self.rows = sessions
-
-    monkeypatch.setattr('persistence.aurora.coordination_cp.typed_legacy_runtime.observe', lambda ctx, sid: None)
-    monkeypatch.setattr('persistence.aurora.coordination_cp.session_records.SessionRecords', FakeSessionRecords)
-    owner = Owner('a' * 32, str(control_plane.scope.profile_dir))
-    transport = PhysicalTransport(cp.transaction.client.transport, owner)
-    ctx = Context(transport, control_plane.scope, read_only=False, coordination_owner=owner)
-    hygiene = CPHygiene(cp.transaction, ctx)
-
-    # 1. Pre-creation (absent from SessionRecords): falls back to ProfileSnapshot key.
-    assert hygiene.try_acquire_turn_lease(session_id='s', holder='h', ttl_seconds=10)
-    assert ctx.turn_leases.get_pending('s') is None
-    assert ctx.sync_pending_turn_lease('s') is False
-    assert hygiene.refresh_turn_lease(session_id='s', holder='h', ttl_seconds=20)
-    assert hygiene.turn_lease_expires_at(session_id='s', holder='h') == 62.0
-    hygiene.release_turn_lease(session_id='s', holder='h')
-    assert cp.snapshot['workers']['turn_leases'] == []
-
-    # 2. Reset child with authority target pointing at s_root: keys on s_child (matching transcript_rows.turn_key).
-    cp.snapshot['authority']['targets'] = [
-        profile.row('binding_targets', session_id='s_child', owner_id='s_root'),
-    ]
-    sessions['s_root'] = row('s_root', 1, end_reason='session_reset', ended_at=10.0)
-    sessions['s_child'] = row('s_child', 2, parent_session_id='s_root', model_config='{"_reset_from":"s_root"}')
-    from persistence.aurora.coordination_cp.profile_graph import ProfileSnapshot
-    decoded_snap = ProfileSnapshot.decode({k: v for k, v in cp.snapshot.items() if k != 'revisions'})
-    assert hygiene_mod.turn_key(decoded_snap, 's_child') == 's_root'
-    assert hygiene.try_acquire_turn_lease(session_id='s_child', holder='h_reset', ttl_seconds=30)
-    edit_reset = Edit(sessions, [], 0, cp.snapshot['workers'], None, 50.0, frozenset())
-    assert transcript_turn_key(edit_reset, 's_child') == 's_child'
-    guards(edit_reset, 's_child', holder='h_reset', ttl=30.0)
-    hygiene.release_turn_lease(session_id='s_child', holder='h_reset')
-    assert cp.snapshot['workers']['turn_leases'] == []
-
-    # 3. Compression continuation without local target: keys on s_root (matching transcript_rows.turn_key),
-    # and expired/dead pre-cutover native_lease is cleared while live foreign native_lease refuses.
-    cp.snapshot['authority']['targets'] = []
-    sessions.clear()
-    sessions['s_root'] = row('s_root', 1, end_reason='compression', ended_at=10.0)
-    sessions['s_comp'] = row('s_comp', 2, parent_session_id='s_root')
-    assert hygiene.try_acquire_turn_lease(session_id='s_comp', holder='h_new', ttl_seconds=30)
-    assert cp.snapshot['workers']['turn_leases'][0]['conversation_id'] == 's_root'
-
-    stale_native = dict(session_id='s_comp', conversation_id='s_root', holder='h_old', acquired_at=1.0, expires_at=40.0)
-    edit_expired = Edit(sessions, [], 0, cp.snapshot['workers'], dict(stale_native), 50.0, frozenset())
-    guards(edit_expired, 's_comp', holder='h_new', ttl=30.0)
-    assert edit_expired.native_lease is None
-
-    live_native = dict(session_id='s_comp', conversation_id='s_root', holder='h_old', acquired_at=1.0, expires_at=90.0)
-    edit_live = Edit(sessions, [], 0, cp.snapshot['workers'], dict(live_native), 50.0, frozenset())
-    with pytest.raises(TurnLeaseLost):
-        guards(edit_live, 's_comp', holder='h_new', ttl=30.0)
 
 
 

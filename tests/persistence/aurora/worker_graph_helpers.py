@@ -36,7 +36,7 @@ class Remote:
 
 
 def _finished_close_reply(state, body):
-    from persistence.aurora.coordination_cp.session_observation import ObservedGraph, forget_finished
+    from tests.persistence.aurora.observed_graph_oracle import ObservedGraph, forget_finished
     from persistence.core.errors import PersistenceError
 
     state.reads += 1
