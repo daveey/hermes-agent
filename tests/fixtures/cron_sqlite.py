@@ -189,6 +189,9 @@ class OracleConnection:
     def exec_batch(self, statements, *, read_only=False):
         return [self.conn.execute(sql, params) for sql, params in statements]
 
+    def exec_one(self, sql, parameters=(), *, read_only=False, timeout=30):
+        return self.conn.execute(sql, parameters)
+
     def pending_delivery_keys(self):
         return tuple(row[0] for row in self.conn.execute(
             "SELECT execution_id FROM deliveries WHERE status='pending' ORDER BY execution_id"))
