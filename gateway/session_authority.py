@@ -248,9 +248,13 @@ class SessionAuthority:
                 raise AuthorityRefusal('not_found')
             marks = store.bindings.binding_marks(ref.session_id)
             from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
+            from gateway.session_local_migration import legacy_row
+            from session_rules.legacy_local import self_stamped_chat
             if (marks.policy or marks.legacy
                     or (str(row.chat_id or '').startswith('local-')
-                        and row.source in (LEGACY_LOCAL_SOURCES | {'local'}))):
+                        and row.source in (LEGACY_LOCAL_SOURCES | {'local'})
+                        and not (row.source != 'local'
+                                 and self_stamped_chat(legacy_row(row))))):
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)
             else:

@@ -129,6 +129,18 @@ def client_label(source: Any, rule: Optional[OwnerRule]) -> bool:
             and source not in not_client_labels(rule))
 
 
+def self_stamped_chat(row) -> bool:
+    """A pre-authority Desktop chat stamped its own ID as ``chat_id``: that names the row, not a route."""
+    chat_id = row.get('chat_id')
+    return bool(chat_id) and chat_id == row.get('id') and not row.get('session_key') and not row.get('origin_json')
+
+
+def routed_row(row) -> bool:
+    """Whether *row* carries a route, origin or a chat identity other than its own."""
+    return bool(row.get('session_key') or row.get('origin_json')
+                or (row.get('chat_id') and not self_stamped_chat(row)))
+
+
 def client_history_row(row, rule: Optional[OwnerRule]) -> bool:
     """A chat a client app wrote under its own label before ``session.create`` took only surfaces.
 
@@ -136,7 +148,7 @@ def client_history_row(row, rule: Optional[OwnerRule]) -> bool:
     in through the dashboard login left routeless rows labelled ``mobile``, ``ios`` and the like. They
     are the owner's Desktop-style chats: adopted as ``gui``. A routed row is never one, which keeps a
     plugin platform sharing the label on its messaging route."""
-    return client_label(row.get('source'), rule) and not any(row.get(k) for k in ('session_key', 'chat_id', 'origin_json'))
+    return client_label(row.get('source'), rule) and not routed_row(row)
 
 
 def legacy_history_row(row, rule: Optional[OwnerRule]) -> bool:
@@ -178,7 +190,7 @@ def validate_legacy_row(own_profile, row, *, subject=None, rule: Optional[OwnerR
     # ``authorize_history``'s rule, so it adopts like an unstamped row.
     user_id = row.get('user_id')
     if (not legacy_history_row(row, rule)
-            or any(row.get(k) for k in ('session_key', 'chat_id', 'origin_json'))
+            or routed_row(row)
             or (user_id and not legacy_account_label(row) and not login_owned_by(row, subject, rule))
             or row.get('profile_name') not in (None, '', own_profile or 'default')):
         raise AuthorityRefusal('not_found')

@@ -38,7 +38,8 @@ def unbind_native_transport(authority, actor):
 
 def legacy_row(row):
     """The columns of *row* (a ``SessionRecord``) ``validate_legacy_row`` reads, as the stored row holds them."""
-    return {'source': row.source, 'user_id': row.user_id, 'session_key': row.session_key, 'chat_id': row.chat_id,
+    return {'id': row.session_id, 'source': row.source, 'user_id': row.user_id, 'session_key': row.session_key,
+            'chat_id': row.chat_id,
             'origin_json': None if row.origin is None else json.dumps(row.origin), 'profile_name': row.profile_name}
 
 
@@ -53,7 +54,10 @@ def resolve_local_target(authority, actor, sid):
     # A copied chat_id is not evidence that this row belongs to the owner's lineage.
     if bound and row.chat_id and marks.lineage_owner != row.chat_id:
         raise AuthorityRefusal('storage_unavailable')
-    if bound or str(row.chat_id or '').startswith('local-'):
+    from session_rules.legacy_local import self_stamped_chat
+    # An already-served session keeps its route; only a receiptless self-stamped legacy row is adopted.
+    adoptable = (row.source != 'local' and sid not in authority.sessions and self_stamped_chat(legacy_row(row)))
+    if bound or (str(row.chat_id or '').startswith('local-') and not adoptable):
         ref = SessionRef(authority.profile_id, row.chat_id)
         authority.authorize(actor, ref, 'session:read')
         from gateway.session_local_recovery import restore_local_session
