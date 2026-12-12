@@ -47,14 +47,13 @@ def test_selected_store_schema_and_commit_without_sqlite(activated, monkeypatch)
 
     def post(self, path, payload, **kwargs):
         calls.append((path, payload))
-        if path == "/tx/begin":
-            return {"tx_id": "test-tx"}
-        sql = payload.get("sql", "")
-        if "PRAGMA table_info" in sql:
-            return {"columns": ["name"], "rows": [[c] for c, _ in shared_metrics._SEND_COLUMNS], "rowcount": len(shared_metrics._SEND_COLUMNS)}
-        if "SELECT value FROM telemetry_state WHERE key = 'schema_version'" in sql:
-            return {"columns": ["value"], "rows": [["2"]], "rowcount": 1}
-        return {"columns": [], "rows": [], "rowcount": 0}
+        assert path == "/exec", "startup must not retain an HTTP transaction"
+        return {"results": [
+            {"columns": ["value"], "rows": [["2"]], "rowcount": 1}
+            if "SELECT value FROM telemetry_state WHERE key = 'schema_version'" in statement["sql"]
+            else {"columns": [], "rows": [], "rowcount": 0}
+            for statement in payload["statements"]
+        ]}
 
     def forbidden(*args, **kwargs):
         pytest.fail("selected Aurora store attempted SQLite access")
@@ -63,8 +62,8 @@ def test_selected_store_schema_and_commit_without_sqlite(activated, monkeypatch)
     monkeypatch.setattr(sqlite3, "connect", forbidden)
     store = shared_metrics.SharedMetricsStore()
     assert store._primary.scope == "metrics-home-test"
-    assert any(payload.get("sql") == "BEGIN IMMEDIATE" for _, payload in calls)
-    assert any(path.endswith("/commit") for path, _ in calls)
+    assert len(calls) == 1
+    assert calls[0][1]["statements"][0]["sql"] == "BEGIN IMMEDIATE"
     assert not store.database_path.exists()
 
 
