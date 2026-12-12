@@ -42,7 +42,7 @@ jobs:
         # runner image without a populated list can't resolve zsh/libnotify4.
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y zsh xvfb \
+          sudo apt-get install -y zsh xvfb openssh-server \
             libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
             xdg-utils libatspi2.0-0 libdrm2 libgbm1 libasound2t64
 

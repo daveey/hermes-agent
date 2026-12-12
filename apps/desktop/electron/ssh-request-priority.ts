@@ -19,6 +19,12 @@ interface TunnelQueue {
   background: PendingRequest[]
 }
 
+export function isBulkPluginRead(path: string, method?: string): boolean {
+  const verb = (method || 'GET').toUpperCase()
+
+  return (verb === 'GET' || verb === 'HEAD') && path.split('?')[0].startsWith('/api/plugins/')
+}
+
 export class SshRequestPriorityGate {
   private readonly tunnels = new Map<string, TunnelQueue>()
 
@@ -42,8 +48,7 @@ export class SshRequestPriorityGate {
     }
 
     const tunnel = queue
-    const verb = (method || 'GET').toUpperCase()
-    const background = (verb === 'GET' || verb === 'HEAD') && path.split('?')[0].startsWith('/api/plugins/')
+    const background = isBulkPluginRead(path, method)
 
     return new Promise<T>((resolve, reject) => {
       const request: PendingRequest = {

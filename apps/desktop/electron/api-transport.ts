@@ -103,6 +103,10 @@ function parseJsonHttpResponse(
 const HTTP_JSON_AGENT = new http.Agent({ keepAlive: true, maxSockets: 50 })
 const HTTPS_JSON_AGENT = new https.Agent({ keepAlive: true, maxSockets: 50 })
 
+// Bulk JSON gets its own bounded pool; never consume interactive socket slots.
+const HTTP_BULK_AGENT = new http.Agent({ keepAlive: true, maxSockets: 2 })
+const HTTPS_BULK_AGENT = new https.Agent({ keepAlive: true, maxSockets: 2 })
+
 // Download pool: few long-lived streaming bodies. Isolated from the JSON pool
 // so saturating it with large file downloads can't block interactive calls.
 const HTTP_DOWNLOAD_AGENT = new http.Agent({ keepAlive: true, maxSockets: 8 })
@@ -114,11 +118,15 @@ const HTTPS_DOWNLOAD_AGENT = new https.Agent({ keepAlive: true, maxSockets: 8 })
 // (#131765). A liveness confirmation asks for `freshSocket`: a one-shot,
 // un-pooled agent, so the answer cannot come from a stale pool entry and the
 // probe never queues behind bulk JSON traffic. Never use it for bulk calls.
-function jsonAgentFor(protocol, freshSocket = false) {
+function jsonAgentFor(protocol: string, freshSocket = false, bulk = false) {
   if (freshSocket) {
     return protocol === 'https:'
       ? new https.Agent({ keepAlive: false, maxSockets: 1 })
       : new http.Agent({ keepAlive: false, maxSockets: 1 })
+  }
+
+  if (bulk) {
+    return protocol === 'https:' ? HTTPS_BULK_AGENT : HTTP_BULK_AGENT
   }
 
   return protocol === 'https:' ? HTTPS_JSON_AGENT : HTTP_JSON_AGENT
@@ -141,7 +149,14 @@ function downloadAgentFor(protocol) {
 // Close pooled sockets so lingering keep-alive connections can't hold the
 // process open (or leak FDs) across quit. Wired to app 'will-quit' in main.ts.
 function destroyKeepaliveAgents() {
-  for (const agent of [HTTP_JSON_AGENT, HTTPS_JSON_AGENT, HTTP_DOWNLOAD_AGENT, HTTPS_DOWNLOAD_AGENT]) {
+  for (const agent of [
+    HTTP_JSON_AGENT,
+    HTTPS_JSON_AGENT,
+    HTTP_BULK_AGENT,
+    HTTPS_BULK_AGENT,
+    HTTP_DOWNLOAD_AGENT,
+    HTTPS_DOWNLOAD_AGENT
+  ]) {
     agent.destroy()
   }
 }

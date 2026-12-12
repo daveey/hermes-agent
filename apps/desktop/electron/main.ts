@@ -572,6 +572,7 @@ import {
   parseSshGOutput
 } from './ssh-config'
 import { createSshProbeConnection, pickLocalPort, redactSecrets, SshConnection } from './ssh-connection'
+import { fetchSshHttp } from './ssh-http-route'
 import { createSshIsolatedKeepaliveRegistry } from './ssh-isolated-keepalive'
 import { withSshRequestPriority } from './ssh-request-priority'
 import { managedSshConfig, resolveSharedSshProfileBackend } from './ssh-shared-profile-backend'
@@ -5173,7 +5174,7 @@ function fetchJson(url, token, options: any = {}) {
 
         const parsed = new URL(url)
         const client = parsed.protocol === 'https:' ? https : http
-        const agent = jsonAgentFor(parsed.protocol, options.freshSocket)
+        const agent = jsonAgentFor(parsed.protocol, options.freshSocket, options.bulk)
         const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
 
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -14510,15 +14511,9 @@ async function fetchJsonForBackend(descriptor, path, opts: BackendFetchOptions =
     return withRemoteAnswer(descriptor.baseUrl, path, rememberLog, request)
   }
 
-  const request = withSshRequestPriority(descriptor, path, opts.method, () => fetchJson(url, descriptor.token, {
-    method: opts.method,
-    body: opts.body,
-    upload: opts.upload,
-    timeoutMs: opts.timeoutMs,
-    freshSocket: opts.freshSocket,
-    headers: descriptor.headers,
-    gatewayDescriptor: descriptor.gatewayEndpoint ? descriptor : undefined
-  }))
+  const request = withSshRequestPriority(descriptor, path, opts.method, () =>
+    fetchSshHttp(descriptor, path, opts, url, sshConnections.values(), fetchJson)
+  )
 
   return withRemoteAnswer(descriptor.baseUrl, path, rememberLog, request)
 }

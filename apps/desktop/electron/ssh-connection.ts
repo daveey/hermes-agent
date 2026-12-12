@@ -728,6 +728,58 @@ class SshConnection {
   _controlMasters: ControlMasterHolders
   _forwardedSpecs: Set<string>
   _controlKeepaliveTimer: ReturnType<typeof setInterval> | null
+  _bulkOptions: any
+  _bulkForwards = new Map<string, { connection: SshConnection; ready: Promise<string> }>()
+
+  // Separate ControlPath means a separate TCP stream, not another channel on
+  // the interactive master. Lazy: connections without plugin reads pay nothing.
+  bulkBaseUrl(localPort: number, remotePort: number): Promise<string> {
+    const spec = forwardSpec(localPort, remotePort)
+    const existing = this._bulkForwards.get(spec)
+
+    if (existing) {
+      return existing.ready
+    }
+
+    const connection = new SshConnection(this, { ...this._bulkOptions, scope: `${this._bulkOptions.scope}:${spec}` })
+    const entry = { connection, ready: Promise.resolve('') }
+    entry.ready = (async () => {
+      try {
+        const port = await pickLocalPort()
+        await connection.open()
+        await connection.forward(port, remotePort)
+
+        if (this._bulkForwards.get(spec) !== entry) {
+          throw new Error('SSH bulk forward superseded during setup.')
+        }
+
+        return `http://127.0.0.1:${port}`
+      } catch (error) {
+        if (this._bulkForwards.get(spec) === entry) {
+          this._bulkForwards.delete(spec)
+        }
+
+        await connection.close()
+        throw error
+      }
+    })()
+    this._bulkForwards.set(spec, entry)
+
+    return entry.ready
+  }
+
+  async _closeBulkForward(spec: string): Promise<void> {
+    const entry = this._bulkForwards.get(spec)
+
+    if (!entry) {
+      return
+    }
+
+    this._bulkForwards.delete(spec)
+    // Let an in-progress open settle before closing its master.
+    await entry.ready.catch(() => undefined)
+    await entry.connection.close()
+  }
 
   constructor(cfg, opts: any = {}) {
     if (!cfg || !cfg.host) {
@@ -758,6 +810,7 @@ class SshConnection {
           effectiveConfigFingerprint: opts.effectiveConfigFingerprint
         })
       : ''
+    this._bulkOptions = { ...opts, scope: `${opts.scope || ''}:bulk` }
     this._tunnels = new Map()
     this._controlMasters = opts.controlMasterHolders || sharedControlMasterHolders
     this._forwardedSpecs = new Set()
@@ -1294,6 +1347,7 @@ class SshConnection {
   // logged but not thrown (close tears everything down anyway).
   async cancelForward(localPort, remotePort, remoteHost = '127.0.0.1') {
     const spec = forwardSpec(localPort, remotePort, remoteHost)
+    await this._closeBulkForward(spec)
 
     if (!this._mux) {
       const tunnel = this._tunnels.get(spec)
@@ -1336,6 +1390,7 @@ class SshConnection {
   // this connection's claim (#97264). No-mux: kill the tunnel children.
   // Best-effort; never throws.
   async close() {
+    await Promise.all([...this._bulkForwards.keys()].map(spec => this._closeBulkForward(spec)))
     this._stopControlKeepalive()
     this._forwardedSpecs.clear()
     const action = this._mux ? this._controlMasters.release(this.controlPath, this) : 'exit-master'

@@ -122,7 +122,7 @@ test.runIf(process.platform !== 'win32')(
     const listener = net.createServer()
 
     try {
-      const spawnFn = scriptedSpawn(args => (args.includes('check') ? { code: 255 } : { code: 0 }))
+      const spawnFn = scriptedSpawn((args: string[]) => (args.includes('check') ? { code: 255 } : { code: 0 }))
       const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true })
       assert.equal(conn.controlPath, controlSocketPath('me', 'box', 22))
       assert.ok(!conn.controlPath.startsWith(process.env.HOME))
@@ -453,7 +453,7 @@ test('close() removes the control socket when -O exit fails', async () => {
 test('open() creates the control-socket directory if it does not exist', async () => {
   const dir = path.join(os.tmpdir(), `hermes-ssh-test-${process.pid}-${Date.now()}`)
   assert.ok(!fs.existsSync(dir), 'precondition: control dir absent')
-  const spawnFn = scriptedSpawn(args => (args.includes('check') ? { code: 255 } : { code: 0 }))
+  const spawnFn = scriptedSpawn((args: string[]) => (args.includes('check') ? { code: 255 } : { code: 0 }))
   const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: dir })
 
   try {
@@ -548,6 +548,46 @@ test('exec() treats a hung ssh as a timeout (half-open connection)', async () =>
   )
 })
 
+test('bulk forward is lazy, coalesced, compressed, separately owned and closed with its parent', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bulk-unit-'))
+  const spawnFn = scriptedSpawn((args: string[]) => (args.includes('check') ? { code: 255 } : { code: 0 }))
+  const conn = new SshConnection({ host: 'box' }, { spawnFn, controlDir: dir, scope: 'test' })
+
+  try {
+    assert.equal(spawnFn.calls.length, 0)
+    const first = conn.bulkBaseUrl(5000, 6000)
+    assert.equal(first, conn.bulkBaseUrl(5000, 6000))
+    await first
+    const child = [...conn._bulkForwards.values()][0].connection
+    assert.notEqual(child.controlPath, conn.controlPath)
+    assert.ok(spawnFn.calls.every(args => args.includes('Compression=yes')))
+    await conn.close()
+    assert.equal(conn._bulkForwards.size, 0)
+    assert.ok(spawnFn.calls.some(args => args.includes('exit') && args.includes(`ControlPath=${child.controlPath}`)))
+  } finally {
+    await conn.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('closing while bulk setup is pending releases the late master and rejects the stale URL', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bulk-unit-'))
+  const spawnFn = scriptedSpawn((args: string[]) => (args.includes('check') ? { code: 255 } : { code: 0 }))
+  const conn = new SshConnection({ host: 'box' }, { spawnFn, controlDir: dir })
+
+  try {
+    const ready = conn.bulkBaseUrl(5000, 6000)
+    const rejected = assert.rejects(ready, /superseded/)
+    await conn.close()
+    await rejected
+    assert.equal(conn._bulkForwards.size, 0)
+    assert.ok(spawnFn.calls.some(args => args.includes('exit')))
+  } finally {
+    await conn.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('forward() issues -O forward with a loopback-bound -L spec', async () => {
   const spawnFn = scriptedSpawn([{ code: 0 }])
   const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: '/tmp/d' })
@@ -589,7 +629,7 @@ test('mux forward keeps the ControlPersist master alive until the final forward 
 
 test('lifecycle logging passes through redaction', async () => {
   const logs: string[] = []
-  const spawnFn = scriptedSpawn(args => (args.includes('check') ? { code: 255 } : { code: 0 }))
+  const spawnFn = scriptedSpawn((args: string[]) => (args.includes('check') ? { code: 255 } : { code: 0 }))
 
   const conn = new SshConnection(
     { host: 'box', user: 'me' },
@@ -1220,7 +1260,7 @@ test.runIf(process.platform !== 'win32')('open() rejects a control-dir that is a
   const link = path.join(tmp, 'link')
   fs.mkdirSync(real, { mode: 0o700 })
   fs.symlinkSync(real, link)
-  const spawnFn = scriptedSpawn(args => (args.includes('check') ? { code: 255 } : { code: 0 }))
+  const spawnFn = scriptedSpawn((args: string[]) => (args.includes('check') ? { code: 255 } : { code: 0 }))
   const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: link })
   await assert.rejects(conn.open(), /symlink|unsafe/i)
   fs.rmSync(tmp, { recursive: true, force: true })
@@ -1234,7 +1274,7 @@ test('open() enforces 0700 on an existing control dir with lax permissions', asy
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-test-'))
   const dir = path.join(tmp, 'ctrl')
   fs.mkdirSync(dir, { mode: 0o755 })
-  const spawnFn = scriptedSpawn(args => (args.includes('check') ? { code: 255 } : { code: 0 }))
+  const spawnFn = scriptedSpawn((args: string[]) => (args.includes('check') ? { code: 255 } : { code: 0 }))
   const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: dir })
   await conn.open()
   const stat = fs.statSync(dir)
