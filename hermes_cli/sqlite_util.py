@@ -1,7 +1,6 @@
 """Retired raw local SQL capability; transaction utilities are backend-neutral."""
 from contextlib import contextmanager
 
-from hermes_cli.project_store.transactions import write_txn
 from persistence.core.errors import CapabilityUnsupported
 
 
@@ -27,4 +26,4 @@ def transaction(connection, *, immediate=False):
         connection.close()
 
 
-__all__ = ["add_column_if_missing", "open_db", "transaction", "write_txn"]
+__all__ = ["add_column_if_missing", "open_db", "transaction"]
