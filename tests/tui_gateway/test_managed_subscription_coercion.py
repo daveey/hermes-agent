@@ -92,6 +92,40 @@ def test_server_resolve_agent_model_runtime_coerces_persisted_legacy_session(mon
     assert captured[-1] == {"requested": "pool-llm", "target_model": "class:deep"}
 
 
+@pytest.mark.parametrize("provider", ["pool-llm", "hermes-llm", "auto"])
+@pytest.mark.parametrize("enforced", [True, False])
+def test_resumed_pool_runtime_uses_current_host(monkeypatch, provider, enforced):
+    from agent.pool_llm_route import ensure_pool_llm_turn_runtime
+
+    cfg = {
+        "model": {"default": "class:standard", "provider": "pool-llm"},
+        "model_routing": {"enabled": True, "enforce_subscription_only": enforced},
+    }
+    monkeypatch.setattr(server, "_load_cfg", lambda: cfg)
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: cfg)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    monkeypatch.setenv("HERMES_LLM_URL", "http://127.0.0.1:8765")
+    monkeypatch.setenv("HERMES_LLM_TOKEN", "current-host-token")
+    monkeypatch.delenv("HERMES_LLM_BYPASS", raising=False)
+    persisted = {
+        "model": "class:standard", "provider": provider,
+        "base_url": "http://100.104.201.88:8765",
+        "api_key": "previous-host-token", "api_mode": "anthropic_messages",
+    }
+
+    model, runtime = server._resolve_agent_model_runtime(persisted, None)
+
+    assert model == "class:standard"
+    assert runtime["provider"] == "pool-llm"
+    assert runtime["base_url"].removesuffix("/v1") == "http://127.0.0.1:8765"
+    assert runtime["api_key"] == "current-host-token"
+    # Exercise the same managed fence used at agent initialization / each turn.
+    routed_model, routed = ensure_pool_llm_turn_runtime(model, runtime, cfg)
+    assert routed_model == model
+    assert routed["base_url"].removesuffix("/v1") == "http://127.0.0.1:8765"
+    assert persisted["base_url"] == "http://100.104.201.88:8765"
+
+
 def test_server_current_model_runtime_coerces_legacy_default_before_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[tuple[str | None, str | None]] = []
     cfg = {

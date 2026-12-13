@@ -638,8 +638,15 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model)
         return resolution.selected_model, resolution.runtime
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS
     from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
     alias = str(requested_provider or "").strip().lower() in LLAMACPP_ALIASES
+    pool_runtime = str(resolution.runtime.get("provider") or "").strip().lower() in POOL_LLM_PROVIDERS
+    if pool_runtime:
+        # A resumed row may have been stamped on another host; keep this host's
+        # resolved pool endpoint and its matching credentials together.
+        overrides.pop("base_url", None)
+        overrides.pop("api_key", None)
     if alias or resolution.runtime.get("source") == "local-runtime":
         # The alias names the server that serves it now: the live supervisor's, or a configured
         # ``providers.llamacpp`` entry's. A row's loopback URL from an earlier boot never replaces it.
