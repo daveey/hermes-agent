@@ -48,28 +48,37 @@ _SIGNED_PARENT = (
 )
 
 
-def _signed_parent(deadline: float | None) -> Path | None:
-    """Use the already installed fleet helper, never build, re-sign or grant access.
+class SignedParentUnavailable(RuntimeError):
+    """An installed identity could not be verified; do not change privacy identity."""
 
-    A missing/unsealed/ad-hoc app retains the stock Local Network launcher.
+
+def _signed_parent(deadline: float | None) -> Path | None:
+    """Use the installed fleet helper, never build, re-sign or grant access.
+
+    Only a missing app retains the stock launcher. A verification timeout must
+    not silently restore generic osascript responsibility on a managed Mac.
     Checking Apple-generic trust excludes ad-hoc signatures without pinning a
     certificate fingerprint that changes on normal Developer ID renewal.
     """
     app = Path.home() / "Applications" / "Hermes Python.app"
     python = app / "Contents" / "MacOS" / "python3"
-    if not python.is_file() or not os.access(python, os.X_OK):
+    if not app.exists():
         return None
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise SignedParentUnavailable("installed Hermes Python helper is not executable")
     timeout = _budget(deadline, 5)
     if timeout <= 0:
-        return None
+        raise TimeoutError("signed helper verification deadline")
     try:
         result = subprocess.run(
             ["/usr/bin/codesign", "--verify", "--strict",
              '-R=anchor apple generic and identifier "com.daveey.hermes-python"', str(app)],
             capture_output=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return python if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SignedParentUnavailable("installed Hermes Python helper verification unavailable; retry startup") from exc
+    if result.returncode != 0:
+        raise SignedParentUnavailable("installed Hermes Python helper signature verification failed")
+    return python
 
 
 def _budget(deadline: float | None, cap: float) -> float:

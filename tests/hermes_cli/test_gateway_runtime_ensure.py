@@ -371,6 +371,23 @@ def test_unopenable_stdio_log_is_not_a_breakaway_refusal(tmp_path, monkeypatch):
     assert result.detail and not spawned
 
 
+@pytest.mark.platforms("macos")
+def test_signed_helper_refusal_reaches_ensure_without_direct_spawn(tmp_path, monkeypatch):
+    from hermes_cli import gateway_runtime as runtime, gateway_runtime_start as start
+    home = _absent_owner_home(tmp_path, monkeypatch)
+    monkeypatch.setattr(start, "worker_custody", lambda env: None)
+    monkeypatch.setattr(start, "preserve_custody_env", lambda source, target: None)
+
+    def unavailable(*args, **kwargs):
+        raise start.SignedParentUnavailable("verification unavailable; retry startup")
+
+    monkeypatch.setattr(start, "start_gateway_job", unavailable)
+    monkeypatch.setattr(start.subprocess, "Popen", lambda *a, **k: pytest.fail("no direct spawn fallback"))
+    result = runtime.ensure_gateway_runtime(home, timeout=5)
+    assert (result.state, result.reason_code, result.detail) == (
+        "inaccessible", "signed_helper_unavailable", "verification unavailable; retry startup")
+
+
 def test_detached_restart_reports_a_spent_budget(monkeypatch, capsys, tmp_path):
     """`gateway restart --detach` prints the deadline verdict, not a TimeoutError traceback, when its
     budget runs out mid-start (spawn_unmanaged_gateway lets TimeoutError through for ensure)."""

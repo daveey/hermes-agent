@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 from hermes_cli._subprocess_compat import windows_detach_popen_kwargs, _WINDOWS_GATEWAY_BREAKAWAY_ENV
-from hermes_cli.gateway_launchd_runtime import GatewayJob, start_gateway_job
+from hermes_cli.gateway_launchd_runtime import GatewayJob, SignedParentUnavailable, start_gateway_job
 from hermes_cli.gateway_custody.client import CustodyRefusal, preserve_custody_env, worker_custody
 from hermes_cli.gateway_runtime_service import RuntimeStartError, remaining
 from hermes_cli._startup_fast import project_root_str
@@ -137,6 +137,8 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
                 raise CustodyRefusal("worker custody launch returned no job")
         except CustodyRefusal as exc:
             raise RuntimeStartError("worker_custody_refused", detail=str(exc)) from exc
+        except SignedParentUnavailable as exc:
+            raise RuntimeStartError("signed_helper_unavailable", detail=str(exc)) from exc
     try:
         output = (logs / "gateway-stdio.log").open("ab", buffering=0)
     except OSError as exc:

@@ -93,8 +93,33 @@ def test_signed_helper_keeps_private_command_env_and_logs(tmp_path, monkeypatch)
     assert not list(tmp_path.glob(".*.plist"))
 
 
-@pytest.mark.parametrize("returncode", [0, 1])
-def test_only_sealed_trusted_installed_helper_is_selected(tmp_path, monkeypatch, returncode):
+@pytest.mark.parametrize("failure", ["timeout", "os_error", "invalid"])
+def test_installed_helper_verification_failure_never_bootstraps_osascript(tmp_path, monkeypatch, failure):
+    from pathlib import Path
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    helper = tmp_path / "Applications/Hermes Python.app/Contents/MacOS/python3"
+    helper.parent.mkdir(parents=True)
+    helper.touch(mode=0o700)
+    monkeypatch.setattr(launchd_runtime, "worker_custody", lambda env: None)
+    monkeypatch.setattr(launchd_runtime, "_remove_finished_jobs", lambda deadline: None)
+
+    def verify(argv, **kwargs):
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if failure == "os_error":
+            raise OSError("verification unavailable")
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(launchd_runtime.subprocess, "run", verify)
+    monkeypatch.setattr(launchd_runtime, "_launchctl", lambda *a, **k: pytest.fail("must not submit a fallback"))
+    with pytest.raises(launchd_runtime.SignedParentUnavailable):
+        start_gateway_job(["private-python", "-m", "hermes_cli.main"], env={}, cwd=tmp_path,
+                          log_path=tmp_path / "stdio.log")
+    assert not list(tmp_path.glob(".*.plist"))
+
+
+def test_only_sealed_trusted_installed_helper_is_selected(tmp_path, monkeypatch):
+    returncode = 0
     from pathlib import Path
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     helper = tmp_path / "Applications/Hermes Python.app/Contents/MacOS/python3"
@@ -112,9 +137,16 @@ def test_only_sealed_trusted_installed_helper_is_selected(tmp_path, monkeypatch,
     assert calls[0][:4] == ["/usr/bin/codesign", "--verify", "--strict",
                             '-R=anchor apple generic and identifier "com.daveey.hermes-python"']
     calls.clear()
-    assert launchd_runtime._signed_parent(0) is None
+    with pytest.raises(TimeoutError):
+        launchd_runtime._signed_parent(0)
     assert calls == []
+    helper.chmod(0o600)
+    with pytest.raises(launchd_runtime.SignedParentUnavailable):
+        launchd_runtime._signed_parent(None)
     helper.unlink()
+    with pytest.raises(launchd_runtime.SignedParentUnavailable):
+        launchd_runtime._signed_parent(None)
+    (tmp_path / "Applications/Hermes Python.app").rename(tmp_path / "absent-helper")
     calls.clear()
     assert launchd_runtime._signed_parent(None) is None
     assert calls == []
