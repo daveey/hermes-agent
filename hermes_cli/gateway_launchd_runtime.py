@@ -39,7 +39,7 @@ _SIGNED_PARENT = (
     "def forward(n, frame):\n"
     "    if kid: kid[0].send_signal(n)\n"
     "    else: pending.append(n)\n"
-    "for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGUSR1, signal.SIGUSR2):\n"
+    "for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGUSR1, signal.SIGUSR2):\n"  # windows-footgun: ok — macOS launchd parent only
     "    signal.signal(n, forward)\n"
     "kid.append(subprocess.Popen(sys.argv[1:]))\n"
     "for n in pending: kid[0].send_signal(n)\n"
