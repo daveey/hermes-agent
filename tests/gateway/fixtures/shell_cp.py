@@ -14,12 +14,15 @@ def fixture(*, install_id='a' * 32):
             super().__init__()
             self.physical = PhysicalWire(SimpleNamespace(), install_id=install_id)
             self.runtime_wires = {}
+            self.typed_messages = {}
             self.bindings = {}
             self.prompts = []
             self.prompt_revision = 0
             self.session_configs = {}
 
         def dispatch(self, method, path, body):
+            if (method, path) == ('GET', '/v1/sessions'):
+                return self.list_sessions(method, path, body)
             if path.startswith('/v1/state/session-configs/'):
                 return self.session_config_route(method, path, body)
             if path.startswith('/v1/state/bindings'):
@@ -83,10 +86,26 @@ def fixture(*, install_id='a' * 32):
             physical = ('/records/', '/transcript/', '/original-cells/catalog/', '/sessions/listing/')
             if method == 'PUT' or any(part in path for part in physical):
                 return self.physical_route(method, path, body)
+            return self.base_route(method, path, body)
+
+        def base_route(self, method, path, body):
             result = super().dispatch(method, path, body)
             if path.endswith(('/worker-graph/patch', '/worker-graph/replace')) and result[0] == 200:
                 self._materialize_targets(body)
             return result
+
+        def list_sessions(self, method, path, body):
+            import httpx
+            from tests.hermes_cli._fake_aurora_cp import _FakeControlPlane
+
+            wire = _FakeControlPlane()
+            owner = (body.get('install_id'), body.get('profile_home'))
+            wire.sessions = {sid: {**item, 'metadata': {
+                key: item.get(key) for key in ('model_config', 'created_source')
+            }} for (key, sid), item in self.physical.rows.items()
+                if owner == (None, None) or key == owner}
+            response = wire.handler(httpx.Request(method, 'http://fixture' + path, params=body))
+            return response.status_code, response.json()
 
         def session_config_route(self, method, path, body):
             import hashlib
@@ -273,12 +292,16 @@ def fixture(*, install_id='a' * 32):
                 wire.sessions = {sid: {**item, 'metadata': {
                     k: item.get(k) for k in ('model_config', 'session_key', 'chat_id', 'user_id', 'created_source')
                 }} for (key, sid), item in self.physical.rows.items() if key == owner}
+                self._sync_runtime_messages(owner, wire)
                 request = httpx.Request(method, 'http://fixture' + path, json=body)
                 response = wire.handler(request)
                 for sid, item in wire.sessions.items():
                     current = self.physical.rows[(owner, sid)]
                     current['runtime_generation'] = item['runtime_generation']
                     current['runtime_revision'] = item['runtime_revision']
+                    current['message_count'] = item.get('message_count', 0)
+                if method == 'POST' and path.endswith('/messages') and response.status_code == 201:
+                    self._materialize_message(owner, response.json()['message'])
                 return response.status_code, response.json()
             if path in ('/v1/coordination/runtime/admissions/read', '/v1/runtime/admissions'):
                 owner = (body['install_id'], body['profile_home'])
@@ -288,6 +311,47 @@ def fixture(*, install_id='a' * 32):
                     if body.get(key) is not None:
                         rows = [r for r in rows if r.get(key) == body[key]]
                 return 200, dict(admissions=rows, has_more=False, next_after_seq=None)
+
+        def _sync_runtime_messages(self, owner, wire):
+            from datetime import UTC, datetime
+            import json
+
+            typed = self.typed_messages
+            wire.messages = {sid: [] for sid in wire.sessions}
+            wire._msg_seq = self.physical.sequence
+            for key, row in self.physical.messages:
+                if key != owner:
+                    continue
+                message = dict(row, channel='chat', message_uid=f"u_{row['id']}",
+                               created_at=datetime.fromtimestamp(row['timestamp'], UTC).isoformat(),
+                               attachments=[], metadata={'timestamp': row['timestamp']})
+                message['tool_calls'] = json.loads(row['tool_calls']) if row.get('tool_calls') else None
+                if (owner, row['id']) in typed:
+                    message = typed[(owner, row['id'])]
+                wire.messages.setdefault(row['session_id'], []).append(message)
+
+        def _materialize_message(self, owner, message):
+            """Keep typed append and original-record catalogue views on the same row."""
+            from datetime import datetime
+            import json
+
+            metadata = message.get('metadata') or {}
+            timestamp = metadata.get('timestamp')
+            if timestamp is None:
+                timestamp = datetime.fromisoformat(message['created_at']).timestamp()
+            content = message.get('content')
+            calls = message.get('tool_calls')
+            self.typed_messages[(owner, message['id'])] = message
+            self.physical.sequence = message['id']
+            row = dict(id=message['id'], session_id=message['session_id'],
+                       role=message['role'], content=content if isinstance(content, str) else json.dumps(content),
+                       tool_calls=json.dumps(calls) if calls else None,
+                       tool_call_id=message.get('tool_call_id'), tool_name=message.get('tool_name'),
+                       timestamp=timestamp, token_count=message.get('token_count'),
+                       finish_reason=message.get('finish_reason'),
+                       reasoning=metadata.get('reasoning'), reasoning_details=metadata.get('reasoning_details'),
+                       in_active_context=1, api_content=None)
+            self.physical.messages.append((owner, row))
 
         def metadata_route(self, method, path, body):
             if path.startswith('/v1/coordination/state-meta'):

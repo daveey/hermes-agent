@@ -1,0 +1,41 @@
+{
+  "artifact_class": "code",
+  "dependencies": [],
+  "evidence": {
+    "baseline_verdict": null,
+    "blind_command": null,
+    "evidence_hashes": {},
+    "judge_verdict": null,
+    "probes": []
+  },
+  "mechanism": {
+    "summary": "repo origin/main...HEAD:  5 files changed, 66 insertions(+), 7 deletions(-)",
+    "touched_paths": [
+      "tests/_fixtures/sqlite_legacy_tests.json",
+      "tests/acp_adapter/test_gateway_catalog_cwd.py",
+      "tests/acp_adapter/test_gateway_controls.py",
+      "tests/gateway/fixtures/shell_cp.py",
+      "tests/gateway/test_native_store_catalogue.py"
+    ]
+  },
+  "provenance": {
+    "base_sha": "9661d9fd8baf0606e5731fe3576429cc8f7cc12c",
+    "commit_sha": "0e3a28f0bd9eb003116cd11aabaa93734e096c04",
+    "origin": "review-bundle:repo"
+  },
+  "risk": {
+    "blast_radius": 5,
+    "red_tier_flags": [],
+    "tier": "green"
+  },
+  "rollback": {
+    "command": "git revert --no-edit 9661d9fd8baf0606e5731fe3576429cc8f7cc12c..0e3a28f0bd9eb003116cd11aabaa93734e096c04",
+    "prior_blob_shas": {
+      "tests/_fixtures/sqlite_legacy_tests.json": "a4930236faacd49aabed497a4d130ce534e958d8",
+      "tests/acp_adapter/test_gateway_catalog_cwd.py": "bc75227b1c896839f886e030cf10b9cadfdf67e8",
+      "tests/acp_adapter/test_gateway_controls.py": "10e8e4251c94030df63787577d45b194cffe7714",
+      "tests/gateway/fixtures/shell_cp.py": "989c05942cbf8c3aa536d60402411cb17661bbc2"
+    }
+  },
+  "schema_version": 1
+}

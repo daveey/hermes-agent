@@ -45,3 +45,12 @@ not assertions or exit status, so historical ACP JSONL peers retain clean stdout
 Its standalone child controls prove an active test backend, exact argument
 forwarding and nonzero exit preservation. Ordinary production entrypoints remain
 Aurora-only. Source gates and partial suites are not whole-CI acceptance.
+
+ACP catalogue tests test_gateway_controls.py and test_gateway_catalog_cwd.py now
+use the native loopback Aurora store rather than the SQLite inventory. The shared
+shell peer must synchronize original-record message history into its typed wire
+before append, preserving global row IDs and total message counts. A cold review
+found this divergence when typed state was recreated over existing history; the
+regression exercises that transition. Initial CI also hit the known gateway
+profile-management ticket KeyError; it remains a real failure, not a waiver.
+Both SQLite fixture trees and the remaining inventory still require migration.

@@ -5,6 +5,9 @@ from acp_adapter.server import HermesACPAgent
 from hermes_cli.gateway_client import GatewayClientError
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures import native_store as fixtures
+
+native_store = fixtures.native_store
 
 
 @pytest.mark.asyncio
@@ -45,7 +48,7 @@ async def test_cancel_uses_observed_generation_and_mutations_fail_explicitly(tmp
 
 
 @pytest.mark.asyncio
-async def test_gateway_acp_catalog_does_not_boot_a_runtime(tmp_path, monkeypatch):
+async def test_gateway_acp_catalog_does_not_boot_a_runtime(tmp_path, monkeypatch, native_store):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     agent = HermesACPAgent()
     assert (await agent.list_sessions()).sessions == []
