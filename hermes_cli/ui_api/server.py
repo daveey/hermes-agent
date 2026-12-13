@@ -95,8 +95,8 @@ def create_app(*, host: str = "127.0.0.1", session_token: str | None = None) -> 
         with app_scope(app):
             if request.url.path.startswith("/api/plugins/"):
                 from hermes_cli.web_server_dashboard import _plugin_api_name, _plugin_api_request_refused
-                from hermes_cli.web_server_plugin_profiles import forward_secondary_plugin_request, plugin_request_scope
-                with plugin_request_scope(request.scope):
+                from hermes_cli.web_server_plugin_profiles import async_plugin_request_scope, forward_secondary_plugin_request
+                async with async_plugin_request_scope(request.scope):
                     name = _plugin_api_name(request.scope)
                     if await _plugin_api_request_refused(name):
                         return JSONResponse({"detail": "Plugin not found"}, status_code=404)

@@ -2,13 +2,14 @@
 the profile/config scope context managers, skills-hub and tools/analytics catalog helpers.
 """
 
+import asyncio
 import logging
 import hashlib
 import os
 import re
 import sys
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from fastapi import HTTPException
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -220,6 +221,19 @@ def _profile_scope(profile: Optional[str]):
 
 @contextmanager
 def _config_profile_scope(profile: Optional[str]):
+    with _bind_config_profile_scope(_prepare_config_profile_scope(profile)) as scoped:
+        yield scoped
+
+
+@asynccontextmanager
+async def _async_config_profile_scope(profile: Optional[str]):
+    # Resolve/read on a worker, but bind/reset tokens on the requesting task.
+    prepared = await asyncio.to_thread(_prepare_config_profile_scope, profile)
+    with _bind_config_profile_scope(prepared) as scoped:
+        yield scoped
+
+
+def _prepare_config_profile_scope(profile: Optional[str]):
     """Await-safe profile scope: the task-local HERMES_HOME contextvar PLUS the profile's secret
     scope, without the process-wide lock ``_profile_scope`` adds. None/""/"current" = no override.
 
@@ -237,7 +251,7 @@ def _config_profile_scope(profile: Optional[str]):
     profile's native ticket, ``native_profile_scope``) is that profile, so it gets that profile's
     secret scope rather than the launch profile's.
     """
-    from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
+    from agent.secret_scope import build_profile_secret_scope
     from hermes_cli.env_loader import hydrate_profile_secret_sources
     from hermes_constants import get_hermes_home, get_hermes_home_override
     from tui_gateway.launch_profile_policy import activate_multi_profile_hosting, launch_secret_scope
@@ -259,7 +273,15 @@ def _config_profile_scope(profile: Optional[str]):
         # concurrent first ``?profile=B`` request flips ``get_secret`` to fail closed mid-request,
         # and an unscoped launch request would then raise ``UnscopedSecretError`` on its next read.
         secrets = launch_secret_scope(process_home)
+    return profile_dir, scoped, secrets, process_home
+
+
+@contextmanager
+def _bind_config_profile_scope(prepared):
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    profile_dir, scoped, secrets, process_home = prepared
     with (_hermes_home_scope(profile_dir) if profile_dir is not None else nullcontext()):
+        # health: allow HX016 -- existing HTTP scope binding; worker preparation must not bind tokens
         token = set_secret_scope(secrets, profile_home=str(profile_dir or process_home))
         try:
             yield scoped

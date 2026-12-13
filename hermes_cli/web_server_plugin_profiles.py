@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 from urllib.parse import parse_qsl, urlencode
@@ -205,6 +205,21 @@ def plugin_request_scope(scope) -> Iterator[None]:
         yield
 
 
+@asynccontextmanager
+async def async_plugin_request_scope(scope):
+    """As plugin_request_scope, with blocking preparation off the HTTP event loop."""
+    from fastapi import HTTPException
+    from hermes_cli.web_server_profiles import _async_config_profile_scope, _is_current_profile
+    profile = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1"))).get("profile")
+    async with AsyncExitStack() as stack:
+        if not _is_current_profile(profile):
+            try:
+                await stack.enter_async_context(_async_config_profile_scope(profile))
+            except HTTPException as exc:
+                _log.debug("Plugin request for profile %r left unscoped: %s", profile, exc.detail)
+        yield
+
+
 def hosted_response(result: dict[str, Any], home: Path, name: str) -> Response:
     """A plugin host's buffered ``asgi`` answer as a response, without ``Set-Cookie``: the answer is
     served from the gateway's own origin, so a cookie would land on the dashboard's site (#140051)."""
@@ -262,7 +277,8 @@ async def forward_secondary_plugin_request(request, name: str) -> Optional[Respo
     """Serve ``/api/plugins/<name>/`` for a secondary profile through its own plugin host, or None
     when the in-process router answers (the launch profile, or a bundled plugin). Consent has been
     checked in the request's scope already."""
-    plugin, home = _secondary_hosted_plugin(name), secondary_profile_home()
+    plugin = await asyncio.to_thread(_secondary_hosted_plugin, name)
+    home = secondary_profile_home()
     if plugin is None or home is None:
         return None
     if not plugin.get("_api_file"):

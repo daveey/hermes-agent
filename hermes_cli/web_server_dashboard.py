@@ -1076,11 +1076,12 @@ async def _plugin_api_request_refused(name: str) -> bool:
     """
     from hermes_cli.web_server_plugin_profiles import rescanned_plugin, secondary_profile_home
     from hermes_cli.ui_api.runtime import dashboard_plugins as _get_dashboard_plugins
-    plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == name), None)
+    plugins = await asyncio.to_thread(_get_dashboard_plugins)
+    plugin = next((p for p in plugins if p.get("name") == name), None)
     home = secondary_profile_home()
     if plugin is None and home is not None:  # installed since the last scan (rate-limited per name)
         plugin = await asyncio.to_thread(rescanned_plugin, home, name)  # a disk scan: off the event loop
-    return _plugin_consent_withheld(plugin or {"name": name, "source": "user"})
+    return await asyncio.to_thread(_plugin_consent_withheld, plugin or {"name": name, "source": "user"})
 
 
 class PluginApiWebSocketGate:
@@ -1162,12 +1163,12 @@ async def _plugin_route_secret_scope(conn: HTTPConnection, profile: Optional[str
     scope token would be reset in a foreign context; sync handlers still see the scope because
     ``run_in_threadpool`` copies the request context into the worker."""
     from hermes_cli.web_server_plugin_profiles import in_process_router_refused
-    from hermes_cli.web_server_profiles import _config_profile_scope, _is_current_profile
+    from hermes_cli.web_server_profiles import _async_config_profile_scope, _is_current_profile
     name = _plugin_api_name(conn.scope)
-    with _config_profile_scope(profile):
+    async with _async_config_profile_scope(profile):
         # The plugin must not run on a profile that disabled it (#134889), and this router is the
         # launch profile's copy: a secondary profile reaches it only for bundled plugins (PLG-3).
-        if (not _is_current_profile(profile) and await _plugin_api_request_refused(name)) or in_process_router_refused(name):
+        if (not _is_current_profile(profile) and await _plugin_api_request_refused(name)) or await asyncio.to_thread(in_process_router_refused, name):
             if conn.scope["type"] == "websocket":
                 raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
             raise HTTPException(status_code=404, detail="Plugin not found")

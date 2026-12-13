@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import httpx
 from fastapi import Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.requests import ClientDisconnect
 
 from hermes_cli.web_server_boundary import _is_accepted_host, should_require_auth
 
@@ -63,6 +64,10 @@ async def forward_ui_request(request: Request):
     try:
         upstream = await client.send(client.build_request(
             request.method, url, headers=headers, content=request.stream()), stream=True)
+    except ClientDisconnect:
+        # The upload vanished; close its upstream socket without retrying a mutation.
+        await client.aclose()
+        return Response(status_code=499)
     except httpx.HTTPError:
         await client.aclose()
         return JSONResponse({"detail": "UI API unavailable; request was not retried"}, status_code=503)
