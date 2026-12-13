@@ -35,6 +35,30 @@ def client(tmp_path, monkeypatch):
         yield client
 
 
+def test_gzip_negotiation_and_small_response(client):
+    payload = {"rows": ["lane-deck-entry" * 100] * 1000}
+
+    # Install before the lazy catch-all: exercise the real listener middleware
+    # without importing backend storage or plugin implementations.
+    async def large_response():
+        return payload
+
+    app = client.app
+    app.add_api_route("/api/profiles/compression-fixture", large_response)
+    app.router.routes.insert(0, app.router.routes.pop())
+    url = "/api/profiles/compression-fixture"
+    identity = client.get(url, headers={**HEADERS, "Accept-Encoding": "identity"})
+    compressed = client.get(url, headers={**HEADERS, "Accept-Encoding": "gzip, deflate"})
+    assert identity.status_code == compressed.status_code == 200
+    assert "content-encoding" not in identity.headers
+    assert compressed.headers["content-encoding"] == "gzip"
+    assert "Accept-Encoding" in compressed.headers["vary"]
+    assert int(compressed.headers["content-length"]) < len(identity.content) / 5
+    assert compressed.json() == identity.json() == payload
+    health = client.get("/healthz", headers={"Accept-Encoding": "gzip"})
+    assert "content-encoding" not in health.headers
+
+
 def test_private_boundary_and_surface(client):
     assert client.get("/healthz").json() == {"ok": True, "service": "hermes-ui-api"}
     assert client.get("/api/profiles").status_code == 401

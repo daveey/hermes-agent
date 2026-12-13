@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.middleware.gzip import GZipMiddleware
 
 from hermes_cli.ui_api.runtime import app_scope
 from hermes_cli.ui_api.proxy import is_ui_path
@@ -72,6 +73,7 @@ def create_app(*, host: str = "127.0.0.1", session_token: str | None = None) -> 
 
     app = FastAPI(title="Hermes UI API", docs_url=None, redoc_url=None,
                   openapi_url=None, lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
     app.state.bound_host = host
     app.state.auth_required = False
     app.state.ui_session_token = session_token if session_token is not None else resolve_session_token()

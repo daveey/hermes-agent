@@ -132,6 +132,54 @@ function jsonAgentFor(protocol: string, freshSocket = false, bulk = false) {
   return protocol === 'https:' ? HTTPS_JSON_AGENT : HTTP_JSON_AGENT
 }
 
+/** One fetchJson wire attempt; shared here so negotiation is tested on real HTTP. */
+function requestJsonHttp(
+  url: string,
+  options: http.RequestOptions,
+  body: Buffer | undefined,
+  timeoutMs: number,
+  requestState: { bodySent?: boolean }
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url)
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`))
+
+      return
+    }
+
+    const client = parsed.protocol === 'https:' ? https : http
+    const req = client.request(
+      parsed,
+      {
+        ...options,
+        headers: { 'Accept-Encoding': 'gzip, deflate', ...options.headers }
+      },
+      res => {
+        const chunks: Buffer[] = []
+        res.on('error', reject)
+        res.on('data', chunk => chunks.push(chunk))
+        res.on('end', () => {
+          try {
+            resolve(parseJsonHttpResponse(url, res, chunks))
+          } catch (error) {
+            reject(error)
+          }
+        })
+      }
+    )
+    req.on('error', reject)
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
+    })
+    // Preserve retry custody: an ambiguous failure after this point must not
+    // replay a write that the server may already have processed.
+    requestState.bodySent = true
+    req.end(body)
+  })
+}
+
 /** Per-call options of main.ts's fetchJsonForBackend. */
 interface BackendFetchOptions {
   body?: unknown
@@ -382,6 +430,7 @@ export {
   parseJsonHttpResponse,
   readJsonErrorBody,
   readStatusCode,
+  requestJsonHttp,
   shouldRetryRequest,
   withRetry
 }

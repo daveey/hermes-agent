@@ -1,5 +1,5 @@
 /** Admission before HTTP/socket allocation, shared by every profile using one SSH forward.
- * Already-sent requests are never aborted/replayed. Plugin reads get at most two of six
+ * Already-sent requests are never aborted/replayed. Plugin polls get at most two of six
  * slots; the rest stay available to foreground work even when background reads stall.
  */
 interface SshRequestDescriptor {
@@ -22,7 +22,20 @@ interface TunnelQueue {
 export function isBulkPluginRead(path: string, method?: string): boolean {
   const verb = (method || 'GET').toUpperCase()
 
-  return (verb === 'GET' || verb === 'HEAD') && path.split('?')[0].startsWith('/api/plugins/')
+  const url = new URL(path, 'http://backend')
+
+  if ((verb !== 'GET' && verb !== 'HEAD') || !url.pathname.startsWith('/api/plugins/')) {
+    return false
+  }
+
+  // Short plugin reads are foreground too (e.g. opening Lane Deck). Only
+  // polling/refresh work belongs behind the two-slot background limit.
+  return (
+    url.pathname.endsWith('/live/frame') ||
+    url.searchParams.has('poll') ||
+    Number(url.searchParams.get('timeout')) > 0 ||
+    url.searchParams.get('refresh') === '1'
+  )
 }
 
 export class SshRequestPriorityGate {

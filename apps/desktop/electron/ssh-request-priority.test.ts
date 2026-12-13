@@ -2,7 +2,7 @@ import { setImmediate } from 'node:timers'
 
 import { expect, test } from 'vitest'
 
-import { SshRequestPriorityGate } from './ssh-request-priority'
+import { isBulkPluginRead, SshRequestPriorityGate } from './ssh-request-priority'
 
 const ssh = { baseUrl: 'http://127.0.0.1:9000', remoteKind: 'ssh' }
 const tick = () => new Promise<void>(resolve => setImmediate(resolve))
@@ -45,6 +45,33 @@ function heldRequests(gate: SshRequestPriorityGate) {
 
   return { dispatched, finish, peak: () => peak, releases, request }
 }
+
+test('long polls and refreshes cannot hold short interactive plugin reads behind the bulk queue', async () => {
+  const requests = heldRequests(new SshRequestPriorityGate())
+  const polls = [
+    '/api/plugins/browser-focus/live/frame?timeout=1.5',
+    '/api/plugins/inbox/loops?refresh=1',
+    '/api/plugins/inbox/loops?refresh=1&profile=work'
+  ]
+  polls.forEach(path => requests.request(path))
+  await tick()
+  expect(requests.dispatched).toEqual(polls.slice(0, 2))
+
+  const interactive = '/api/plugins/lane-deck/view?lane=craftmax'
+  requests.request(interactive)
+  await tick()
+  expect(requests.dispatched).toEqual([...polls.slice(0, 2), interactive])
+  await requests.finish()
+  expect(requests.dispatched).toHaveLength(4)
+})
+
+test('background classification preserves methods and excludes ordinary plugin reads', () => {
+  expect(isBulkPluginRead('/api/plugins/browser-focus/live/frame')).toBe(true)
+  expect(isBulkPluginRead('/api/plugins/events/changes?timeout=1.5', 'head')).toBe(true)
+  expect(isBulkPluginRead('/api/plugins/inbox/loops?refresh=1', 'POST')).toBe(false)
+  expect(isBulkPluginRead('/api/sessions?poll=1')).toBe(false)
+  expect(isBulkPluginRead('/api/plugins/lane-deck/view?refresh=0')).toBe(false)
+})
 
 test('a reconnect poll burst reserves capacity for session reads and remains bounded until drained', async () => {
   const requests = heldRequests(new SshRequestPriorityGate())
@@ -109,7 +136,7 @@ test('tunnels are independent, profiles share a tunnel, and local/direct-URL req
   const requests = heldRequests(new SshRequestPriorityGate())
 
   for (let index = 0; index < 5; index++) {
-    requests.request(`/api/plugins/inbox/items?profile=p${index}`)
+    requests.request(`/api/plugins/inbox/items?poll=1&profile=p${index}`)
   }
 
   requests.request('/api/profiles', { ...ssh, baseUrl: 'http://127.0.0.1:9001' })
@@ -131,7 +158,7 @@ test('failed sends release both limits without replaying and a subsequent burst 
   let calls = 0
 
   const failed = [0, 1, 2, 3].map(index =>
-    gate.run(ssh, '/api/plugins/inbox/items', 'HEAD', () => {
+    gate.run(ssh, '/api/plugins/inbox/items?poll=1', 'HEAD', () => {
       calls++
 
       if (index % 2 === 0) {
@@ -150,7 +177,7 @@ test('failed sends release both limits without replaying and a subsequent burst 
   const requests = heldRequests(gate)
 
   for (let index = 0; index < 20; index++) {
-    requests.request('/api/plugins/kanban/board')
+    requests.request('/api/plugins/kanban/board?poll=1')
   }
 
   await tick()

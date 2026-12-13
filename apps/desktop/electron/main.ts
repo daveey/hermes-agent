@@ -51,6 +51,7 @@ import {
   parseJsonHttpResponse,
   readJsonErrorBody,
   readStatusCode,
+  requestJsonHttp,
   withRetry
 } from './api-transport'
 import { appIconCandidates, resolveAppIcon, shouldOverrideDockIcon } from './app-icon'
@@ -5154,84 +5155,44 @@ function multipartBody(upload) {
 }
 
 function fetchJson(url, token, options: any = {}) {
-  // Retry policy lives in api-transport.ts: idempotent verbs retry on any
-  // transient transport error; POST/PUT/DELETE only when the request provably
-  // never reached the server (see shouldRetryRequest) — never double-submit.
   return withRetry(
     async (requestState: any) => {
       // Mint inside each retry: a grant authorizes exactly one HTTP request.
       const nativeHeaders = options.gatewayDescriptor
-        ? await nativeGatewayHttpHeaders(options.gatewayDescriptor, url, HERMES_HOME, options.method || 'GET', options.upload ? undefined : options.body)
+        ? await nativeGatewayHttpHeaders(
+            options.gatewayDescriptor,
+            url,
+            HERMES_HOME,
+            options.method || 'GET',
+            options.upload ? undefined : options.body
+          )
         : null
-
-      return new Promise((resolve, reject) => {
-        const { body, contentType } = options.upload
-          ? multipartBody(options.upload)
-          : {
-              body: options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body)),
-              contentType: 'application/json'
-            }
-
-        const parsed = new URL(url)
-        const client = parsed.protocol === 'https:' ? https : http
-        const agent = jsonAgentFor(parsed.protocol, options.freshSocket, options.bulk)
-        const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
-
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`))
-
-          return
-        }
-
-        const req = client.request(
-          parsed,
-          {
-            agent,
-            method: options.method || 'GET',
-            headers: {
-              ...headersForRemoteRequest(url),
-              ...(options.headers || {}),
-              'Content-Type': contentType,
-              ...(nativeHeaders || { 'X-Hermes-Session-Token': token }),
-              // RFC 8252 native flow authenticates the gated gateway with a bearer
-              // token instead of the loopback session-token header. When
-              // ``options.bearer`` is set we send Authorization: Bearer <token>;
-              // the gateway's OAuth gate verifies it via the provider stack with
-              // no cookie involved.
-              ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
-              ...(body ? { 'Content-Length': String(body.length) } : {})
-            }
-          },
-          res => {
-            const chunks = []
-            res.on('error', reject)
-            res.on('data', chunk => chunks.push(chunk))
-            res.on('end', () => {
-              try {
-                resolve(parseJsonHttpResponse(url, res, chunks))
-              } catch (err) {
-                reject(err)
-              }
-            })
+      const { body, contentType } = options.upload
+        ? multipartBody(options.upload)
+        : {
+            body: options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body)),
+            contentType: 'application/json'
           }
-        )
+      const parsed = new URL(url)
 
-        req.on('error', reject)
-        req.setTimeout(timeoutMs, () => {
-          req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
-        })
-
-        // From here the request goes on the wire: a later transport error can no
-        // longer prove the server didn't process it, so non-idempotent verbs must
-        // not be retried past this point.
-        requestState.bodySent = true
-
-        if (body) {
-          req.write(body)
-        }
-
-        req.end()
-      })
+      return requestJsonHttp(
+        url,
+        {
+          agent: jsonAgentFor(parsed.protocol, options.freshSocket, options.bulk),
+          method: options.method || 'GET',
+          headers: {
+            ...headersForRemoteRequest(url),
+            ...(options.headers || {}),
+            'Content-Type': contentType,
+            ...(nativeHeaders || { 'X-Hermes-Session-Token': token }),
+            ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
+            ...(body ? { 'Content-Length': String(body.length) } : {})
+          }
+        },
+        body,
+        resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS),
+        requestState
+      )
     },
     { method: options.method || 'GET' }
   )

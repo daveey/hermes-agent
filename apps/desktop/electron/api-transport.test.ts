@@ -26,6 +26,7 @@ import {
   isTransientTransportError,
   jsonAgentFor,
   parseJsonHttpResponse,
+  requestJsonHttp,
   shouldRetryRequest,
   withRetry
 } from './api-transport'
@@ -455,6 +456,30 @@ describe('htmlResponseError', () => {
     expect(
       htmlResponseError('https://gateway.example.com/api/profiles', 302, 'https://gateway.example.com/login').message
     ).toMatch(/authentication proxy/)
+  })
+})
+
+describe('fetchJson wire negotiation', () => {
+  it.each(['gzip', 'deflate', 'identity'])('round-trips %s JSON from an HTTP server', async encoding => {
+    const payload = { rows: Array(3000).fill('lane-deck-entry') }
+    let accepted: string | undefined
+    const server = http.createServer((req, res) => {
+      accepted = req.headers['accept-encoding']
+      const bytes = Buffer.from(JSON.stringify(payload))
+      res.setHeader('content-type', 'application/json')
+      if (encoding !== 'identity') {
+        res.setHeader('content-encoding', encoding)
+      }
+      res.end(encoding === 'gzip' ? gzipSync(bytes) : encoding === 'deflate' ? deflateSync(bytes) : bytes)
+    })
+    const base = await listen(server)
+    try {
+      await expect(requestJsonHttp(base, { agent: false }, undefined, 2000, {})).resolves.toEqual(payload)
+      expect(accepted).toBe('gzip, deflate')
+    } finally {
+      server.closeAllConnections()
+      server.close()
+    }
   })
 })
 
