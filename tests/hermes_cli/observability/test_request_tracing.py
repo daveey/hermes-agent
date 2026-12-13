@@ -89,7 +89,7 @@ async def test_plugin_template_and_unknown_method_do_not_leak():
         return JSONResponse({}, status_code=503)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         await client.get("/api/plugins/PRIVATE/SECRET?token=HIDDEN")
-    assert captures[0][0]["name"] == "GET /api/plugins/*"
+    assert captures[0][0]["name"] == "GET /api/plugins/{other}"
     assert not any(value in json.dumps(captures) for value in ("PRIVATE", "SECRET", "HIDDEN"))
 
 
