@@ -33,7 +33,7 @@ from agent.error_classifier import (
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
-from agent.chat_completion_headers import _chat_completion_capturing_headers
+from agent.chat_completion_headers import _chat_completion_capturing_headers, attach_pool_billing
 from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
@@ -3260,12 +3260,9 @@ class _StreamingCall(StreamingWaitMonitor):
             message.reasoning_details = reasoning_details
         # The provider's id when the chunks carried one (chatcmpl-/gen-...): it is what a provider needs to
         # look a request up. Fabricated only when the stream never sent one.
-        response = SimpleNamespace(id=response_id or ("stream-" + str(uuid.uuid4())), model=model_name, usage=usage_obj,
-            provider=upstream_provider,
-            choices=[SimpleNamespace(index=0, message=message, finish_reason=effective_finish_reason)])
-        if self.agent.provider == "pool-llm":
-            from agent.served_usage_route import attach_billing_headers
-            attach_billing_headers(response, self._attempt_stream_response)
+        response = attach_pool_billing(self.agent, SimpleNamespace(id=response_id or ("stream-" + str(uuid.uuid4())), model=model_name,
+            usage=usage_obj, provider=upstream_provider,
+            choices=[SimpleNamespace(index=0, message=message, finish_reason=effective_finish_reason)]), self._attempt_stream_response)
         # A held router timeout shim (#68396) is rejected by validate_response and retried;
         # releasing its text here would show the provider failure as assistant output.
         if not is_router_timeout_shim(response):

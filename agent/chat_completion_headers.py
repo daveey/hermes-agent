@@ -42,3 +42,11 @@ def _chat_completion_capturing_headers(agent, client, api_kwargs: dict):
         except Exception:
             logger.debug("non-streaming header capture failed", exc_info=True)
     return raw.parse()
+
+
+def attach_pool_billing(agent, response, raw):
+    """Attach served-route headers to a pool-llm response; other providers pass through."""
+    if getattr(agent, "provider", "") != "pool-llm":
+        return response
+    from agent.served_usage_route import attach_billing_headers
+    return attach_billing_headers(response, raw)
