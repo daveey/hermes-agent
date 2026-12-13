@@ -3262,7 +3262,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # look a request up. Fabricated only when the stream never sent one.
         response = attach_pool_billing(self.agent, SimpleNamespace(id=response_id or ("stream-" + str(uuid.uuid4())), model=model_name,
             usage=usage_obj, provider=upstream_provider,
-            choices=[SimpleNamespace(index=0, message=message, finish_reason=effective_finish_reason)]), self._attempt_stream_response)
+            choices=[SimpleNamespace(index=0, message=message, finish_reason=effective_finish_reason)]), getattr(self, "_attempt_stream_response", None))
         # A held router timeout shim (#68396) is rejected by validate_response and retried;
         # releasing its text here would show the provider failure as assistant output.
         if not is_router_timeout_shim(response):

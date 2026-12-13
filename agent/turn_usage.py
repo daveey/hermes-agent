@@ -291,7 +291,8 @@ def record_response_usage(
     # MoA: agent.model/provider are the virtual preset/"moa" with no pricing entry, silently
     # dropping aggregator spend. Price at the REAL model/provider from the aggregator slot.
     from agent.served_usage_route import response_billing_route
-    _agg_cost_model, _agg_cost_provider, _agg_cost_base_url = response_billing_route(agent, response)
+    _billing_model, _billing_provider, _billing_base_url = response_billing_route(agent, response)
+    _agg_cost_model, _agg_cost_provider, _agg_cost_base_url = _billing_model, _billing_provider, _billing_base_url
     _agg_slot = getattr(_moa_client, "last_aggregator_slot", None) if _moa_client is not None else None
     if _agg_slot and _agg_slot.get("model"):
         _agg_cost_model = _agg_slot["model"]
@@ -344,11 +345,11 @@ def record_response_usage(
                 estimated_cost_usd=_cost_delta,
                 cost_status=cost_result.status,
                 cost_source=cost_result.source,
-                billing_provider=_agg_cost_provider,
-                billing_base_url=_agg_cost_base_url,
+                billing_provider=_billing_provider,
+                billing_base_url=_billing_base_url,
                 billing_mode="subscription_included"
                 if cost_result.status == "included" else None,
-                model=_agg_cost_model,
+                model=_billing_model,
                 api_call_count=1,
                 task=getattr(agent, "_turn_route_task", "") or "",
                 **cache_clock_column(_cache_event),
