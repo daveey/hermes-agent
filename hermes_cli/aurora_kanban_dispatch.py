@@ -578,6 +578,15 @@ def _cli_unlink(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     return 0
 
 
+def _cli_lanes(args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
+    from hermes_cli.lanes.cli import dispatch
+
+    result = dispatch(args, cli, as_json)
+    if result is not None:
+        return result
+    return _cli_governors(args, cli, as_json)
+
+
 def _cli_governors(_args: Any, cli: AuroraKanbanClient, as_json: bool) -> int:
     ak = _ak()
     cfg = ak.get_governors_config(client=cli)
@@ -649,7 +658,7 @@ _CLI_HANDLERS: dict[str, Callable[[Any, AuroraKanbanClient, bool], int]] = {
     "link": _cli_link,
     "unlink": _cli_unlink,
     "governors": _cli_governors,
-    "lanes": _cli_governors,
+    "lanes": _cli_lanes,
     "wait-check": _cli_wait_check,
     "wait-comment": _cli_wait_comment,
 }

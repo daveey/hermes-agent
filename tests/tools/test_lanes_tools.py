@@ -1,0 +1,96 @@
+"""Lane tools preserve CP policy receipts and attribute the actual caller."""
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from hermes_cli import control_plane
+from hermes_cli.lanes import policy
+from tools import lanes_tools
+from tools.registry import invalidate_check_fn_cache, registry
+
+
+@pytest.fixture
+def cp(monkeypatch):
+    fake = Mock(base_url="http://cp.invalid", api_token="test")
+    fake.request.return_value = {"revision": 4, "max_concurrent_runs": None}
+    monkeypatch.setattr(policy, "client", lambda: fake)
+    return fake
+
+
+def call(name, args=None):
+    return json.loads(registry.dispatch(name, args or {}, session_id="session-1", task_id="not-session"))
+
+
+def test_configured_url_gate(monkeypatch):
+    monkeypatch.setattr(control_plane, "configured_url", lambda **kw: "")
+    assert not policy.configured()
+    invalidate_check_fn_cache()
+    assert registry.get_definitions(set(lanes_tools._HANDLERS), quiet=True) == []
+    monkeypatch.setattr(control_plane, "configured_url", lambda **kw: "http://cp.invalid")
+    assert policy.configured()
+    invalidate_check_fn_cache()
+    assert {d["function"]["name"] for d in registry.get_definitions(set(lanes_tools._HANDLERS), quiet=True)} == set(lanes_tools._HANDLERS)
+    assert all(registry.get_entry(name).check_fn is policy.configured for name in lanes_tools._HANDLERS)
+
+
+def test_config_url_and_env(monkeypatch):
+    monkeypatch.setattr(control_plane, "_section", lambda config: {"url": "http://config.invalid"})
+    for key in control_plane.URL_ENVS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(control_plane.aurora_env, "load_aurora_env_file", dict)
+    assert policy.configured()
+    monkeypatch.setenv("HERMES_AURORA_CP_URL", "http://env.invalid")
+    assert policy.client().base_url == "http://env.invalid"
+
+
+def test_describe_cache_version_and_copy(cp):
+    cp.request.return_value = {"schema_version": "test-v1", "switches": [{"key": "roles.preset"}]}
+    first = call("lanes_describe")
+    first["switches"].clear()
+    assert call("lanes_describe")["switches"]
+    cp.request.return_value = {"schema_version": "test-v2", "switches": []}
+    assert call("lanes_describe")["schema_version"] == "test-v2"
+    cp.request.assert_called_with("GET", "/v1/lanes/policy/schema")
+
+
+def test_view_preserves_effective_policy(cp):
+    receipt = {"revision": 3, "max_concurrent_runs": None, "manager": {"cadence_minutes": 60},
+               "switches": {"roles.preset": {"effective": "balanced", "overridden_by": None}}}
+    cp.request.return_value = receipt
+    assert call("lanes_view", {"lane": "one/two"}) == receipt
+    cp.request.assert_called_with("GET", "/v1/lanes/one%2Ftwo/policy")
+    cp.request.side_effect = [{"lanes": [{"name": "a"}, {"name": "b"}]}, receipt, receipt]
+    assert len(call("lanes_view")["lanes"]) == 2
+
+
+def test_set_attribution_and_null(cp, monkeypatch):
+    monkeypatch.setattr(policy, "profile_name_for_home", lambda home: "research")
+    assert call("lanes_set", {"lane": "a", "changes": {"max_concurrent_runs": None}, "reason": "clear",
+                              "dry_run": True, "ttl_seconds": 60, "expected_revision": 3})["revision"] == 4
+    cp.request.assert_called_once_with("PATCH", "/v1/lanes/a/policy", body={
+        "actor": "agent:research:session-1", "changes": {"max_concurrent_runs": None},
+        "reason": "clear", "dry_run": True, "ttl_seconds": 60, "expected_revision": 3})
+
+
+@pytest.mark.parametrize("status", [403, 409, 422])
+def test_full_error_body(cp, status):
+    detail = {"detail": {"error": "cp-error", "policy": "x" * 1200, "max_concurrent_runs": None}}
+    cp.request.side_effect = control_plane.ControlPlaneError("truncated", status=status, detail=detail)
+    result = call("lanes_set", {"lane": "a", "changes": {"roles.preset": None}, "reason": "test"})
+    assert result["status"] == status
+    assert result["detail"] == detail
+
+
+def test_trigger_and_history(cp):
+    call("lanes_trigger_role", {"lane": "a", "role": "scout", "idempotency_key": "one"})
+    cp.request.assert_called_with("POST", "/v1/lanes/a/roles/scout/trigger",
+                                  body={"actor": "agent:default:session-1", "idempotency_key": "one"})
+    call("lanes_history", {"lane": "a", "limit": 7})
+    cp.request.assert_called_with("GET", "/v1/lanes/a/policy/history", query={"limit": 7})
+
+
+@pytest.mark.parametrize("changes,reason", [({"throttle.cap": 3}, "test"), ({"roles.preset": None}, "")])
+def test_invalid_local_input_does_not_write(cp, changes, reason):
+    assert "error" in call("lanes_set", {"lane": "a", "changes": changes, "reason": reason})
+    cp.request.assert_not_called()

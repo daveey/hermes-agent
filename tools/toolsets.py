@@ -52,6 +52,7 @@ _HERMES_CORE_TOOLS = [
     "kanban_comment", "kanban_create", "kanban_link", "kanban_unlink",
     "kanban_unblock",
     "kanban_attach", "kanban_attach_url", "kanban_attachments",
+    "lanes_describe", "lanes_view", "lanes_set", "lanes_trigger_role", "lanes_history",
     "report_harness_problem",
     "computer_use",
     # Service-gated connector account status and authorization links.
@@ -176,6 +177,8 @@ TOOLSETS = {
     "clarify": _ts("Ask the user clarifying questions (multiple-choice or open-ended)", ["clarify"]),
     "code_execution": _ts("Run Python scripts that call tools programmatically (reduces LLM round trips)", ["execute_code"]),
     "delegation": _ts("Spawn subagents with isolated context for complex subtasks", ["delegate_task"]),
+    "lanes": _ts("Aurora lane policy discovery and attributed changes (CP required)",
+                 [t for t in _HERMES_CORE_TOOLS if t.startswith("lanes_")]),
     "kanban": _ts(
         "Kanban multi-agent coordination — only active when the agent is spawned by "
         "the kanban dispatcher (HERMES_KANBAN_TASK env set). The dispatcher runs "
