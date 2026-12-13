@@ -50,4 +50,10 @@ class AuroraCoordination(AuroraSubagents):
                     or record.state == SubagentState.CLAIMED):
                 return self._superseded(record, note, at), 1
             return None, 0
-        return sum(self._change(record.subagent_id, transition) for record in self._records())
+        # Terminal and running rows cannot be superseded by this operation. Do not re-read
+        # every historical child (and its delegation route) over HTTP on each session close.
+        # Candidates still go through _change's fresh observation and full-document CAS.
+        candidates = (record for record in self._records()
+                      if record.state in (SubagentState.RESUMABLE, SubagentState.CLAIMED)
+                      or record.state == SubagentState.EXPIRED and _owed(record))
+        return sum(self._change(record.subagent_id, transition) for record in candidates)
