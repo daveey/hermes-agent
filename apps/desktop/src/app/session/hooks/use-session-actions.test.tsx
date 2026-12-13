@@ -119,6 +119,7 @@ import { pinnedOwnerCount, pinnedStoredSessionIdsForOwner, releaseStoredSessionP
 import { applySessionInfoStatePatch, sessionInfoStatePatch } from './use-message-stream/utils'
 import { captureSteeringSession } from './use-prompt-actions/steering-session'
 import { useSessionActions } from './use-session-actions'
+import { ResumeTimerHarness } from './use-session-actions/resume-timer-harness'
 import {
   createPersistedDisplayTranscriptProvenance,
   suppressTranscriptForView,
@@ -1798,53 +1799,6 @@ function ResumeHarness({
   return null
 }
 
-function ResumeTimerHarness({
-  onReady,
-  requestGateway
-}: {
-  onReady: (resume: (storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) => void
-  requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
-}) {
-  const activeSessionId = useStore($activeSessionId)
-  const busyRef = useRef(false)
-
-  const cache = useSessionStateCache({
-    activeSessionId,
-    busyRef,
-    selectedStoredSessionId: null,
-    setAwaitingResponse,
-    setBusy,
-    setMessages
-  })
-
-  const actions = useSessionActions({
-    activeSessionId,
-    activeSessionIdRef: cache.activeSessionIdRef,
-    busyRef,
-    creatingSessionRef: useRef(false),
-    ensureSessionState: cache.ensureSessionState,
-    getRouteToken: () => 'timer-contract',
-    navigate: vi.fn() as never,
-    requestGateway,
-    resetViewSync: cache.resetViewSync,
-    runtimeIdByStoredSessionIdRef: cache.runtimeIdByStoredSessionIdRef,
-    selectedStoredSessionId: null,
-    selectedStoredSessionIdRef: cache.selectedStoredSessionIdRef,
-    sessionStateByRuntimeIdRef: cache.sessionStateByRuntimeIdRef,
-    holdSessionTranscriptView: cache.holdSessionTranscriptView,
-    syncSessionStateToView: cache.syncSessionStateToView,
-    getRoutedStoredSessionId: () => null,
-    routedSessionId: null,
-    updateSessionState: cache.updateSessionState
-  })
-
-  useEffect(() => {
-    onReady(actions.resumeSession)
-  }, [actions.resumeSession, onReady])
-
-  return null
-}
-
 describe('resumeSession failure recovery', () => {
   afterEach(() => {
     cleanup()
@@ -2334,7 +2288,7 @@ describe('resumeSession failure recovery', () => {
 
     const resumePromise = resume!('stored-1', true)
 
-    await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.resume', expect.anything()))
+    await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.resume', expect.anything(), 6000))
 
     const runtimeState = clientState('stored-1')
     runtimeState.messages = [
@@ -2560,7 +2514,9 @@ describe('resumeSession failure recovery', () => {
     act(() => {
       resumePromise = resume!('stored-1', true)
     })
-    await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.resume', expect.any(Object)))
+    await waitFor(() =>
+      expect(requestGateway).toHaveBeenCalledWith('session.resume', expect.any(Object), RESUME_DEADLINE_MS)
+    )
 
     // The visible timer is anchored before the delayed RPC resolves.
     expect($sessionStartedAt.get()).toBe(resumeStartedAt)
@@ -3960,6 +3916,9 @@ describe('resumeSession drops a redundant tile when the session loads into main'
 // id can resolve to a live-but-DIFFERENT session's cache entry. The fast-path
 // must verify the cached state still BELONGS to the resumed session before it
 // paints, or it shows a totally different thread under the current route.
+const RESUME_DEADLINE_MS = 6000
+const ROUTED_DEADLINE = [RESUME_DEADLINE_MS, undefined] as const
+
 const clientState = (storedSessionId: string | null): ClientSessionState => createClientSessionState(storedSessionId)
 
 describe('resumeSession warm-cache mapping integrity', () => {
@@ -4236,7 +4195,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
       'hermes01',
       'default',
       'session.resume',
-      expect.objectContaining({ session_id: 'remote-stored' })
+      expect.objectContaining({ session_id: 'remote-stored' }),
+      ...ROUTED_DEADLINE
     )
     expect(requestGatewayForProfile).not.toHaveBeenCalled()
     expect(ambientRequest).not.toHaveBeenCalled()
@@ -4349,7 +4309,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
       'source-a',
       'default',
       'session.activate',
-      expect.objectContaining({ session_id: 'runtime-warm' })
+      expect.objectContaining({ session_id: 'runtime-warm' }),
+      ...ROUTED_DEADLINE
     )
     expect(requestGatewayForAgent).toHaveBeenCalledWith('source-a', 'default', 'session.usage', {
       session_id: 'runtime-legacy'
@@ -4358,7 +4319,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
       'source-a',
       'default',
       'session.resume',
-      expect.objectContaining({ session_id: 'stored-cold' })
+      expect.objectContaining({ session_id: 'stored-cold' }),
+      ...ROUTED_DEADLINE
     )
     expect(ambientRequest).not.toHaveBeenCalled()
   })
@@ -4401,7 +4363,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
       'test-amnezia',
       'default',
       'session.resume',
-      expect.objectContaining({ session_id: 'stored-registry' })
+      expect.objectContaining({ session_id: 'stored-registry' }),
+      ...ROUTED_DEADLINE
     )
     expect(ambientRequest).not.toHaveBeenCalled()
   })
@@ -4473,7 +4436,7 @@ describe('resumeSession warm-cache mapping integrity', () => {
 
     const deferredResume = deferred<SessionResumeResult>()
 
-    const requestGatewayMock = vi.fn((method: string, _params?: Record<string, unknown>) => {
+    const requestGatewayMock = vi.fn((method: string, _params?: Record<string, unknown>, _timeout?: number) => {
       if (method === 'session.resume') {
         return deferredResume.promise
       }
@@ -4481,8 +4444,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
       return Promise.resolve({})
     })
 
-    const requestGateway = <T,>(method: string, params?: Record<string, unknown>): Promise<T> =>
-      requestGatewayMock(method, params) as Promise<T>
+    const requestGateway = <T,>(method: string, params?: Record<string, unknown>, timeout?: number): Promise<T> =>
+      requestGatewayMock(method, params, timeout) as Promise<T>
 
     let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
     render(<ResumeHarness onReady={value => (resume = value)} requestGateway={requestGateway} />)
@@ -4499,7 +4462,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
         defer_history: true,
         omit_messages: true,
         session_id: 'stored-A'
-      })
+      }),
+      RESUME_DEADLINE_MS
     )
 
     deferredResume.resolve({
@@ -4564,7 +4528,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
     expect(getLatestSessionMessages).toHaveBeenCalledWith('stored-A', undefined)
     expect(requestGateway).toHaveBeenCalledWith(
       'session.activate',
-      expect.objectContaining({ omit_messages: true, session_id: 'rt-A' })
+      expect.objectContaining({ omit_messages: true, session_id: 'rt-A' }),
+      RESUME_DEADLINE_MS
     )
     expect(runtimeIdByStoredSessionIdRef.current.get('stored-A')).toBe('rt-A')
   })
@@ -5052,7 +5017,9 @@ describe('resumeSession warm-cache mapping integrity', () => {
     )
     await waitFor(() => expect(resume).not.toBeNull())
     const resumePromise = resume!('stored-A', true)
-    await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything()))
+    await waitFor(() =>
+      expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything(), RESUME_DEADLINE_MS)
+    )
 
     setClarifyRequest({
       questions: [{ choices: ['new'], multiSelect: false, qid: 'q0', question: 'New question?' }],
@@ -5834,7 +5801,9 @@ describe('resumeSession warm-cache mapping integrity', () => {
 
     const resumePromise = resume!('stored-A', true)
 
-    await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything()))
+    await waitFor(() =>
+      expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything(), RESUME_DEADLINE_MS)
+    )
 
     const liveState = sessionStateByRuntimeIdRef.current.get('rt-A')!
 
@@ -6061,7 +6030,7 @@ describe('resumeSession warm-cache mapping integrity', () => {
 
     vi.mocked(getLatestSessionMessages).mockReturnValue(persistedAuthority.promise as never)
 
-    const requestGateway = vi.fn(async (method: string, _params?: Record<string, unknown>) => {
+    const requestGateway = vi.fn(async (method: string, _params?: Record<string, unknown>, _timeout?: number) => {
       if (method === 'session.activate') {
         return {
           info: {},
@@ -6096,12 +6065,15 @@ describe('resumeSession warm-cache mapping integrity', () => {
     )
     await waitFor(() => expect(resume).not.toBeNull())
 
-    vi.mocked(requestGatewayForProfile).mockImplementation((_profile, method, params) => requestGateway(method, params))
+    vi.mocked(requestGatewayForProfile).mockImplementation((_profile, method, params, timeout) =>
+      requestGateway(method, params, timeout)
+    )
     const resumePromise = resume!('stored-1', true)
     await waitFor(() =>
       expect(requestGateway).toHaveBeenCalledWith(
         'session.activate',
-        expect.objectContaining({ omit_messages: true, session_id: 'runtime-warm' })
+        expect.objectContaining({ omit_messages: true, session_id: 'runtime-warm' }),
+        RESUME_DEADLINE_MS
       )
     )
 

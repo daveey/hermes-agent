@@ -5,11 +5,13 @@ import { useRef } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { getLatestSessionMessages } from '@/hermes'
+import { toChatMessages } from '@/lib/chat-messages'
 import { resetInFlightTurnJournalStateForTests } from '@/lib/inflight-turn-journal'
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $currentModel,
   $currentProvider,
+  $messages,
   _resetSessionOwnerHintsForTests,
   setActiveSessionId,
   setAwaitingResponse,
@@ -26,6 +28,7 @@ import { deferred } from '../../../test/deferred'
 import { useMessageStream } from './use-message-stream'
 import { useModelControls } from './use-model-controls'
 import { useSessionActions } from './use-session-actions'
+import { $resumeReconnect } from './use-session-actions/resume-latches'
 import { useSessionStateCache } from './use-session-state-cache'
 
 vi.mock('@/hermes', async original => ({
@@ -164,6 +167,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
+  $resumeReconnect.set(null)
   setSessionTileDelegate(null as unknown as SessionTileDelegate)
   clearAllSessionStates()
   resetInFlightTurnJournalStateForTests()
@@ -175,6 +180,50 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('retires the superseded warm transcript hold when retry succeeds after a silent read', async () => {
+  const { hook } = mount(Promise.resolve(activateSnapshot(A, 5)))
+  act(() =>
+    hook.result.current.cache.updateSessionState(
+      runtimeId,
+      state => ({
+        ...state,
+        messages: toChatMessages([{ role: 'assistant', content: 'unproven cached tail', timestamp: 1 }])
+      }),
+      storedId
+    )
+  )
+  const firstRead = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
+  vi.mocked(getLatestSessionMessages).mockReturnValueOnce(firstRead.promise)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  let pending!: Promise<void>
+  await act(async () => {
+    pending = hook.result.current.actions.resumeSession(storedId, true)
+  })
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0)
+  })
+  expect(getLatestSessionMessages).toHaveBeenCalled()
+  expect($messages.get()).toEqual([])
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(6000)
+  })
+  expect($resumeReconnect.get()?.sessionId).toBe(storedId)
+  vi.mocked(getLatestSessionMessages).mockResolvedValue({
+    session_id: storedId,
+    messages: [{ role: 'assistant', content: 'Recovered transcript', timestamp: 2 }]
+  } as never)
+  await act(async () => {
+    await hook.result.current.actions.resumeSession(storedId, true)
+  })
+  expect(JSON.stringify($messages.get())).toContain('Recovered transcript')
+  expect($resumeReconnect.get()).toBeNull()
+  await act(async () => {
+    firstRead.resolve({ session_id: storedId, messages: [] })
+    await pending
+  })
+  expect(JSON.stringify($messages.get())).toContain('Recovered transcript')
+})
+
 it('keeps a newer model revision when the warm activate snapshot that lands after it is older', async () => {
   const activate = deferred<SessionResumeResult>()
   const { hook, requestGateway } = mount(activate.promise)
@@ -183,7 +232,7 @@ it('keeps a newer model revision when the warm activate snapshot that lands afte
   await act(async () => {
     pending = hook.result.current.actions.resumeSession(storedId, true)
   })
-  await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything()))
+  await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything(), 6000))
 
   // Another surface switches the chat to X while activate is in flight.
   act(() => hook.result.current.stream.handleGatewayEvent(sessionInfo(X, 7)))
@@ -212,7 +261,7 @@ it('keeps an in-flight pick painted when the warm activate snapshot is from befo
   await act(async () => {
     pending = hook.result.current.actions.resumeSession(storedId, true)
   })
-  await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything()))
+  await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything(), 6000))
 
   let pick!: Promise<boolean>
   act(() => {
@@ -249,7 +298,7 @@ it('rolls back to the route an accepted activate snapshot reported when every pi
   await act(async () => {
     pending = hook.result.current.actions.resumeSession(storedId, true)
   })
-  await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything()))
+  await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything(), 6000))
 
   let pickB!: Promise<boolean>
   act(() => {
@@ -291,7 +340,7 @@ it('restores policy a held activate snapshot reported for the pre-pick route whe
   await act(async () => {
     pending = hook.result.current.actions.resumeSession(storedId, true)
   })
-  await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything()))
+  await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything(), 6000))
 
   let pickB!: Promise<boolean>
   act(() => {

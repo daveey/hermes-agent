@@ -3,7 +3,13 @@ import { isActivePrimary, openGatewayForAgent, openGatewayForProfile } from '@/s
 import { $showAllProfiles, ensureGatewayAgent, ensureGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import { isKanbanWorkerResumeRefusal, KANBAN_WORKER_RESUME_REFUSED_CODE } from '@/store/read-only-transcript'
 import { $connection, setSessionOwnerHint } from '@/store/session'
-import type { SessionOwnerScope, SessionProfileRoute } from '@/store/session-request-router'
+import {
+  requestForSessionProfile,
+  type SessionOwnerScope,
+  type SessionProfileRoute
+} from '@/store/session-request-router'
+
+import { RESUME_STALL_MS } from './tracked-resume'
 
 export { isKanbanWorkerResumeRefusal, KANBAN_WORKER_RESUME_REFUSED_CODE }
 
@@ -79,6 +85,18 @@ export function rememberResolvedResumeOwner(
   ) {
     setSessionOwnerHint(storedSessionId, sessionOwner)
   }
+}
+
+/** Keep resume/activate deadlines on the exact owning transport, not the ambient socket. */
+export function requestForResumeSession<T>(
+  owner: SessionOwnerScope,
+  request: Parameters<typeof requestForSessionProfile>[1],
+  method: string,
+  params: Record<string, unknown>
+): Promise<T> {
+  const timeout = method === 'session.resume' || method === 'session.activate' ? RESUME_STALL_MS : undefined
+
+  return requestForSessionProfile<T>(owner, request, method, params, timeout)
 }
 
 /**

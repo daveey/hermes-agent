@@ -190,6 +190,7 @@ import {
   openResumeGateway,
   primaryResumeParams,
   rememberResolvedResumeOwner,
+  requestForResumeSession,
   resolveResumeOwner
 } from './resume-owner'
 import {
@@ -279,6 +280,7 @@ export function useSessionActions({
   const { t } = useI18n()
   const copy = t.desktop
   const resumeRequestRef = useRef(0)
+  const heldResumeTranscriptRef = useRef<(() => void) | undefined>(undefined)
   const createIntentRef = useRef<string | null>(null)
   const transcriptHydrationByRuntimeRef = useRef(new Map<string, symbol>())
   const coldDisplayReadsRef = useRef(new Map<string, symbol>())
@@ -1141,14 +1143,11 @@ export function useSessionActions({
       const requestId = resumeRequestRef.current + 1
       const routeToken = getRouteToken()
       resumeRequestRef.current = requestId
+      heldResumeTranscriptRef.current?.()
       const resumedSameSelectedSession = selectedStoredSessionIdRef.current === storedSessionId
       const finishSwitch = resumedSameSelectedSession ? undefined : desktopRum.time('session_switch')
 
-      // A route change is drift only when it leads AWAY from this session. A
-      // caller that navigates and resumes in one tick (branch → child) starts
-      // here on the previous route; the router commits the target route a
-      // render later, and treating that as drift abandoned the child behind a
-      // "Waking up…" overlay that never cleared.
+      // Navigation to this session is not drift; only navigation away is.
       const isCurrentResume = () =>
         resumeRequestRef.current === requestId &&
         selectedStoredSessionIdRef.current === storedSessionId &&
@@ -1313,9 +1312,8 @@ export function useSessionActions({
       // of the session — the backend boots, sits idle, and the renderer burns
       // its bounded retries into the "retries gave up" screen while the bot's
       // own backend is healthy one port over (#89206: local pool AND SSH).
-      // requestForSessionProfile re-resolves the route at each call.
       const requestForSession = <T>(method: string, params: Record<string, unknown> = {}): Promise<T> =>
-        requestForSessionProfile<T>(sessionOwner, requestGateway, method, params)
+        requestForResumeSession<T>(sessionOwner, requestGateway, method, params)
 
       if (!isCurrentResume()) {
         return
@@ -1398,6 +1396,8 @@ export function useSessionActions({
             releaseHeldTranscriptView?.()
             releaseHeldTranscriptView = undefined
           }
+
+          heldResumeTranscriptRef.current = releaseTranscriptView
 
           const publishDegradedWarmCache = () => {
             releaseTranscriptView()

@@ -1,6 +1,10 @@
+import { setResumeReattachSessionId } from '@/store/session'
 import { withForegroundSessionResume } from '@/store/session-tail-prewarm'
 
 import { $resumeReconnect, isTransientResumeError, reconnectResumeFailed } from './resume-latches'
+
+// Bound silent loading independently of the socket's much longer close timeout.
+export const RESUME_STALL_MS = 6_000
 
 /** Keep one incident across attempts; only its own completion may dismiss it. */
 export function trackResumeSession<A extends [string, ...unknown[]], R>(
@@ -17,6 +21,15 @@ export function trackResumeSession<A extends [string, ...unknown[]], R>(
       $resumeReconnect.set(incident)
     }
 
+    let stalledIncident: ReturnType<typeof $resumeReconnect.get> = null
+
+    const stallTimer = setTimeout(() => {
+      if (isCurrent()) {
+        reconnectResumeFailed(sessionId)
+        stalledIncident = $resumeReconnect.get()
+      }
+    }, RESUME_STALL_MS)
+
     try {
       return await resume(...args)
     } catch (error) {
@@ -28,8 +41,14 @@ export function trackResumeSession<A extends [string, ...unknown[]], R>(
         reconnectResumeFailed(sessionId)
       }
     } finally {
-      if (incident && $resumeReconnect.get() === incident) {
+      clearTimeout(stallTimer)
+
+      if (
+        (incident && $resumeReconnect.get() === incident) ||
+        (stalledIncident && isCurrent() && $resumeReconnect.get() === stalledIncident)
+      ) {
         $resumeReconnect.set(null)
+        setResumeReattachSessionId(current => (current === sessionId ? null : current))
       }
     }
   })

@@ -23,7 +23,7 @@ import {
 } from '@/store/session'
 import { clearAllSessionStates } from '@/store/session-states'
 
-import { ResumeReconnectBanner } from '../../chat/resume-reconnect-banner'
+import { ResumeReconnectBanner, useResumeThreadLoading } from '../../chat/resume-reconnect-banner'
 
 import { useResumeReattach } from './use-resume-reattach'
 import { useSessionActions } from './use-session-actions'
@@ -55,6 +55,7 @@ vi.mock('@/api/client', async importOriginal => ({
   hermesApiAs: vi.fn().mockRejectedValue(new Error('503'))
 }))
 const rpc = vi.fn()
+let resolveStalledResume: (value: unknown) => void
 const messages = [{ role: 'assistant', content: 'Your saved conversation', timestamp: 1 }]
 
 function Harness({ onReady }: { onReady: (resume: Resume) => void }) {
@@ -97,18 +98,33 @@ function Harness({ onReady }: { onReady: (resume: Resume) => void }) {
   })
   useEffect(() => onReady(actions.resumeSession), [actions.resumeSession, onReady])
 
+  const loading = useResumeThreadLoading('stored-1', activeSessionId ? undefined : 'session')
+
   return (
     <>
+      {loading && <div data-testid="session-spinner" />}
       <ResumeReconnectBanner onRetryResume={id => void actions.resumeSession(id, true)} sessionId="stored-1" />
       <div data-testid="transcript">{transcript.map(chatMessageText).join('\n')}</div>
     </>
   )
 }
 
-async function start(error: Error = new Error('503 storage_unavailable')) {
+async function start(error: Error | null | 'silent-timeout' = new Error('503 storage_unavailable')) {
   vi.useFakeTimers()
-  rpc.mockImplementation(async (method: string) => {
+  rpc.mockImplementation(async (method: string, _params: unknown, timeoutMs?: number) => {
     if (method === 'session.resume') {
+      if (error === 'silent-timeout') {
+        return new Promise((_resolve, reject) => {
+          setTimeout(() => reject(new Error('session.resume timed out')), timeoutMs)
+        })
+      }
+
+      if (error === null) {
+        return new Promise(resolve => {
+          resolveStalledResume = resolve
+        })
+      }
+
       throw error
     }
 
@@ -123,7 +139,13 @@ async function start(error: Error = new Error('503 storage_unavailable')) {
       }}
     />
   )
-  await act(() => resume('stored-1', true))
+  await act(async () => {
+    const pending = resume('stored-1', true)
+
+    if (error !== null && error !== 'silent-timeout') {
+      await pending
+    }
+  })
 
   return resume
 }
@@ -152,6 +174,56 @@ afterEach(() => {
   setSelectedStoredSessionId(null)
   setMessages([])
   vi.clearAllMocks()
+})
+
+it('surfaces a silent resume stall, suppresses the spinner, and recovers on the existing flight', async () => {
+  await start(null)
+  expect(screen.getByTestId('session-spinner')).toBeTruthy()
+  expect(screen.queryByTestId('resume-reconnect-banner')).toBeNull()
+  await act(() => vi.advanceTimersByTimeAsync(5999))
+  expect(screen.queryByTestId('resume-reconnect-banner')).toBeNull()
+  await act(() => vi.advanceTimersByTimeAsync(1))
+  expect(screen.getByRole('button', { name: 'Retry now' }).hasAttribute('disabled')).toBe(false)
+  expect(screen.queryByTestId('session-spinner')).toBeNull()
+  expect($resumeFailedSessionId.get()).toBeNull()
+  expect(rpc.mock.calls.find(([method]) => method === 'session.resume')?.[2]).toBe(6000)
+  // A late reply before the backoff fires still owns this attempt.
+  await act(async () =>
+    resolveStalledResume({
+      session_id: 'runtime-1',
+      stored_session_id: 'stored-1',
+      messages,
+      running: false,
+      model: 'test'
+    })
+  )
+  expect(screen.getByTestId('transcript').textContent).toBe('Your saved conversation')
+  expect(screen.queryByTestId('resume-reconnect-banner')).toBeNull()
+})
+
+it('retries after the scoped RPC deadline releases a silent flight, then recovers', async () => {
+  await start('silent-timeout')
+  await act(() => vi.advanceTimersByTimeAsync(6000))
+  expect(screen.getByTestId('resume-reconnect-banner')).toBeTruthy()
+  expect(screen.queryByTestId('session-spinner')).toBeNull()
+  expect(resumeCalls()).toBe(1)
+  recover()
+  await act(() => vi.advanceTimersByTimeAsync(2000))
+  expect(resumeCalls()).toBe(2)
+  expect($activeSessionId.get()).toBe('runtime-1')
+  expect(screen.getByTestId('transcript').textContent).toBe('Your saved conversation')
+  expect(screen.queryByTestId('resume-reconnect-banner')).toBeNull()
+  await act(() => vi.advanceTimersByTimeAsync(30_000))
+  expect(resumeCalls()).toBe(2)
+})
+
+it('does not arm a reconnect incident after a fast switch settles', async () => {
+  const resume = await start()
+  recover()
+  await act(() => resume('stored-1', true))
+  await act(() => vi.advanceTimersByTimeAsync(30_000))
+  expect(screen.queryByTestId('resume-reconnect-banner')).toBeNull()
+  expect(resumeCalls()).toBe(2)
 })
 
 it('recovers after RPC and REST both fail twice, keeping the transcript and dismissing the notice', async () => {
@@ -213,13 +285,18 @@ it.each(['gateway', 'online'])('retries immediately when %s recovers', async sig
 
 it('skips capped backoff on storage recovery even while gateway health always reports ok', async () => {
   vi.mocked(hermesApiAs).mockImplementation(async (_owner, request) => {
-    if (request.path === '/v1/health') {return { status: 'ok' }}
+    if (request.path === '/v1/health') {
+      return { status: 'ok' }
+    }
 
     throw new Error('503 storage_unavailable')
   })
   await start()
 
-  for (const delay of [1000, 2000, 4000]) {await act(() => vi.advanceTimersByTimeAsync(delay))}
+  for (const delay of [1000, 2000, 4000]) {
+    await act(() => vi.advanceTimersByTimeAsync(delay))
+  }
+
   recover()
   vi.mocked(hermesApiAs).mockResolvedValue({ status: 'ok' })
   await act(() => vi.advanceTimersByTimeAsync(1000))
@@ -253,7 +330,9 @@ it('retries transient warm activation preserving the transcript', async () => {
   recover()
   await act(() => vi.advanceTimersByTimeAsync(1000))
   rpc.mockImplementation(async (method: string) => {
-    if (method === 'session.activate') {throw new Error('storage_unavailable')}
+    if (method === 'session.activate') {
+      throw new Error('storage_unavailable')
+    }
 
     return {}
   })
@@ -285,8 +364,12 @@ it('keeps retrying warm transcript hydration when activation succeeds but REST f
   await act(() => vi.advanceTimersByTimeAsync(1000))
   vi.mocked(getLatestSessionMessages).mockRejectedValue(new Error('503 storage_unavailable'))
   rpc.mockImplementation(async () => ({
-    session_id: 'runtime-1', session_key: 'stored-1', running: false,
-    messages: [], messages_omitted: true, info: {}
+    session_id: 'runtime-1',
+    session_key: 'stored-1',
+    running: false,
+    messages: [],
+    messages_omitted: true,
+    info: {}
   }))
   await act(() => resume('stored-1', true))
   expect(screen.getByTestId('transcript').textContent).toBe('Your saved conversation')
@@ -297,7 +380,8 @@ it('keeps retrying warm transcript hydration when activation succeeds but REST f
 })
 
 it.each(['Could not connect to Hermes gateway', 'socket is not open'])(
-  'recovers native transport failure: %s', async message => {
+  'recovers native transport failure: %s',
+  async message => {
     await start(new Error(message))
     expect($resumeReconnect.get()).not.toBeNull()
     expect($notifications.get()).toEqual([])
