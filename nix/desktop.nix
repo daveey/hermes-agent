@@ -82,6 +82,7 @@ let
     dirs = [
       "apps/desktop"
       "apps/shared"
+      "hermes_cli/data/http_metric_routes.json"
       "scripts/build/desktop.mjs"
       "scripts/build/freshness.mjs"
       "scripts/build/frontend-common.mjs"
