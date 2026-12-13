@@ -1916,17 +1916,15 @@ def test_lanes_view_held_and_update_support_max_workers() -> None:
             calls.append((method, path, dict(body) if isinstance(body, dict) else body))
             if method == "GET" and path == "/v1/lanes":
                 return {"lanes": [dict(lane_state)]}
-            if method == "PUT" and path == "/v1/lanes/babybear":
-                if (body or {}).get("clear_max_concurrent_runs"):
-                    lane_state["max_concurrent_runs"] = None
-                    lane_state["concurrency_capped"] = False
-                    lane_state["max_concurrent_runs_set_by"] = None
-                    lane_state["max_concurrent_runs_reason"] = None
-                    lane_state["max_concurrent_runs_expires_at"] = None
-                elif "max_concurrent_runs" in (body or {}):
-                    lane_state["max_concurrent_runs"] = int(body["max_concurrent_runs"])
-                    lane_state["concurrency_capped"] = True
-                return {"lane": dict(lane_state)}
+            if method == "GET" and path == "/v1/lanes/babybear/policy":
+                return {"revision": 7}
+            if method == "PATCH" and path == "/v1/lanes/babybear/policy":
+                lane_state["max_concurrent_runs"] = None
+                lane_state["concurrency_capped"] = False
+                lane_state["max_concurrent_runs_set_by"] = None
+                lane_state["max_concurrent_runs_reason"] = None
+                lane_state["max_concurrent_runs_expires_at"] = None
+                return {"revision": 8}
             if method == "GET" and path == "/v1/cards":
                 return {
                     "cards": [
@@ -1961,13 +1959,21 @@ def test_lanes_view_held_and_update_support_max_workers() -> None:
     assert [c["id"] for c in held["cards"]] == ["t_mw_1"]
     assert "max 4w" in (held["cards"][0].get("reason") or "")
 
-    after_clear = ak.update_lane_from_plugin("babybear", {"max_workers": None}, client=fc)
+    after_clear = ak.update_lane_from_plugin(
+        "babybear", {"max_workers": None, "reason": "Retire obsolete cap"}, client=fc,
+    )
     put_calls = [b for m, p, b in calls if m == "PUT" and p == "/v1/lanes/babybear"]
-    assert put_calls == [{"clear_max_concurrent_runs": True, "actor": "lanes-plugin"}]
+    assert put_calls == []
+    patch_calls = [b for m, p, b in calls if m == "PATCH" and p == "/v1/lanes/babybear/policy"]
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["changes"] == {"throttle.cap": None}
+    assert patch_calls[0]["expected_revision"] == 7
+    assert patch_calls[0]["dry_run"] is False
+    assert patch_calls[0]["actor"].startswith("agent:")
     assert after_clear["lanes"]["babybear"]["limits"] == {"max_workers": None}
     assert after_clear["lanes"]["babybear"]["concurrency_capped"] is False
 
-    after_set = ak.update_lane_from_plugin("babybear", {"max_workers": 6}, client=fc)
-    put_calls = [b for m, p, b in calls if m == "PUT" and p == "/v1/lanes/babybear"]
-    assert put_calls[-1] == {"max_concurrent_runs": 6, "actor": "lanes-plugin"}
-    assert after_set["lanes"]["babybear"]["limits"] == {"max_workers": 6}
+    before = list(calls)
+    with pytest.raises(ValueError, match="uncapped"):
+        ak.update_lane_from_plugin("babybear", {"max_workers": 6}, client=fc)
+    assert calls == before

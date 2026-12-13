@@ -770,11 +770,17 @@ def update_lane_from_plugin(
         else:
             payload["daily_card_cap"] = int(body["admit_per_day"])
     if "max_workers" in body:
-        if body["max_workers"] is None:
-            payload["clear_max_concurrent_runs"] = True
-        else:
-            payload["max_concurrent_runs"] = int(body["max_workers"])
-    if body.get("reason"):
+        if body["max_workers"] is not None:
+            raise ValueError("Lanes are uncapped; numeric concurrency caps are not supported")
+        from hermes_cli.lanes import policy
+
+        current = policy.view(cli, lane)
+        policy.set_policy(
+            cli, lane=lane, changes={"throttle.cap": None},
+            reason=str(body.get("reason") or "Clear obsolete lane concurrency cap"),
+            session_id="lanes-plugin", expected_revision=current["revision"], dry_run=False,
+        )
+    if body.get("reason") and payload:
         payload["reason"] = str(body["reason"])
     if payload:
         payload.setdefault("actor", "lanes-plugin")
