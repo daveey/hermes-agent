@@ -1,5 +1,5 @@
 /**
- * Rate breaker for raw fs.watch handles (#118974).
+ * Platform-safe watching with a rate breaker for raw fs.watch handles (#118974).
  *
  * On Windows, ReadDirectoryChangesW can flood a single fs.watch handle with
  * hundreds of thousands of `rename` events per second (observed: 180k/s on
@@ -13,11 +13,16 @@
  * shape as the 5s readdir poll the directory watch replaced. The breaker is
  * armed on win32 only: that is where the storm happens, and elsewhere a
  * legitimate burst would needlessly demote a watch to polling.
+ *
+ * macOS polls from startup: even closing an fs.watch handle can synchronously
+ * wait for a wedged fseventsd in uv__fsevents_close, freezing Electron main.
+ * Never construct a native watcher there, rather than trying to close it later.
  */
 
 export const WATCH_STORM_MAX_EVENTS = 1000
 export const WATCH_STORM_WINDOW_MS = 1000
 export const WATCH_STORM_POLL_MS = 5000
+export const DARWIN_WATCH_POLL_MS = 500
 
 export type WatchListener = (eventType: string, filename: string | Buffer | null) => void
 
@@ -74,7 +79,7 @@ export function guardedWatch(options: GuardedWatchOptions): GuardedWatch {
   const stopInterval = options.clearInterval ?? (handle => clearInterval(handle as ReturnType<typeof setInterval>))
   const maxEvents = options.maxEvents ?? WATCH_STORM_MAX_EVENTS
   const windowMs = options.windowMs ?? WATCH_STORM_WINDOW_MS
-  const pollMs = options.pollMs ?? WATCH_STORM_POLL_MS
+  const pollMs = options.pollMs ?? (options.platform === 'darwin' ? DARWIN_WATCH_POLL_MS : WATCH_STORM_POLL_MS)
   const armed = stormBreakerArmed(options.platform)
 
   let state: 'watch' | 'poll' | 'closed' = 'watch'
@@ -83,12 +88,8 @@ export function guardedWatch(options: GuardedWatchOptions): GuardedWatch {
   let pollHandle: unknown = null
   let watcher: ClosableWatcher | null = null
 
-  const trip = () => {
+  const startPolling = () => {
     state = 'poll'
-    watcher?.close()
-    watcher = null
-    options.onTrip?.({ events: count, windowMs })
-
     let last = safeSnapshot(options.snapshot)
 
     pollHandle = startInterval(() => {
@@ -101,35 +102,47 @@ export function guardedWatch(options: GuardedWatchOptions): GuardedWatch {
     }, pollMs)
   }
 
-  watcher = options.watch((eventType, filename) => {
-    if (state !== 'watch') {
-      return
-    }
+  const trip = () => {
+    state = 'poll'
+    watcher?.close()
+    watcher = null
+    options.onTrip?.({ events: count, windowMs })
+    startPolling()
+  }
 
-    if (armed) {
-      const t = now()
-
-      if (t - windowStart >= windowMs) {
-        windowStart = t
-        count = 0
-      }
-
-      count += 1
-
-      if (count > maxEvents) {
-        // Trip first so the baseline snapshot is taken before the consumer
-        // reacts, then forward this event: it may be the one change the
-        // consumer cares about (a target-file write after 1000 sibling
-        // events), and the poll baseline already includes it.
-        trip()
-        options.onEvent(eventType, filename)
-
+  if (options.platform === 'darwin') {
+    startPolling()
+  } else {
+    watcher = options.watch((eventType, filename) => {
+      if (state !== 'watch') {
         return
       }
-    }
 
-    options.onEvent(eventType, filename)
-  })
+      if (armed) {
+        const t = now()
+
+        if (t - windowStart >= windowMs) {
+          windowStart = t
+          count = 0
+        }
+
+        count += 1
+
+        if (count > maxEvents) {
+          // Trip first so the baseline snapshot is taken before the consumer
+          // reacts, then forward this event: it may be the one change the
+          // consumer cares about (a target-file write after 1000 sibling
+          // events), and the poll baseline already includes it.
+          trip()
+          options.onEvent(eventType, filename)
+
+          return
+        }
+      }
+
+      options.onEvent(eventType, filename)
+    })
+  }
 
   return {
     close() {

@@ -129,8 +129,62 @@ describe('guardedWatch', () => {
     expect(onPollChange).toHaveBeenCalledTimes(1)
   })
 
-  test('the same storm on other platforms is forwarded untouched', () => {
-    const { fw, guard, onEvent, onTrip } = setup('darwin')
+  test('darwin polls from startup without ever constructing or closing a native watcher', () => {
+    const watch = vi.fn(() => {
+      throw new Error('FSEvents must not run on the main thread')
+    })
+
+    const { guard, onPollChange, onTrip, setSnap } = setup('darwin', { watch })
+
+    expect(guard.mode()).toBe('poll')
+    expect(watch).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(500)
+    expect(onPollChange).not.toHaveBeenCalled()
+    setSnap('changed')
+    vi.advanceTimersByTime(500)
+    expect(onPollChange).toHaveBeenCalledTimes(1)
+    expect(onTrip).not.toHaveBeenCalled()
+
+    guard.close()
+    guard.close()
+    setSnap('after close')
+    vi.advanceTimersByTime(5000)
+    expect(onPollChange).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(watch).not.toHaveBeenCalled()
+  })
+
+  test('darwin reports directory entry churn, disappearance and recovery only once per snapshot', () => {
+    let entries: string | null = ''
+    const { guard, onPollChange } = setup('darwin', {
+      snapshot: () => {
+        if (entries === null) {
+          throw new Error('ENOENT')
+        }
+
+        return entries
+      }
+    })
+
+    vi.advanceTimersByTime(500)
+    expect(onPollChange).not.toHaveBeenCalled()
+    entries = 'new-plugin'
+    vi.advanceTimersByTime(1000)
+    expect(onPollChange).toHaveBeenCalledTimes(1)
+    entries = ''
+    vi.advanceTimersByTime(500)
+    expect(onPollChange).toHaveBeenCalledTimes(2)
+    entries = null
+    vi.advanceTimersByTime(1000)
+    expect(onPollChange).toHaveBeenCalledTimes(3)
+    entries = ''
+    vi.advanceTimersByTime(500)
+    expect(onPollChange).toHaveBeenCalledTimes(4)
+    guard.close()
+  })
+
+  test('the same storm on Linux is forwarded untouched', () => {
+    const { fw, guard, onEvent, onTrip } = setup('linux')
 
     fw.emit(WATCH_STORM_MAX_EVENTS * 3)
 

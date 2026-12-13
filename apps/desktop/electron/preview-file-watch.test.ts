@@ -23,7 +23,7 @@ import {
   resolvePreviewFileWatchTarget,
   sendPreviewFileChangedToOwner
 } from './preview-file-watch'
-import { guardedWatch, type WatchListener } from './watch-storm-breaker'
+import { guardedWatch } from './watch-storm-breaker'
 
 function makeOwner(): PreviewWatchOwner & {
   sends: Array<{ channel: string; payload: unknown }>
@@ -174,7 +174,7 @@ describe('resolvePreviewFileWatchTarget and matchesPreviewWatchFilename', () => 
     assert.equal(matchesPreviewWatchFilename('other.js', target.targetNames), false)
   })
 
-  test('watches the real directory on disk for a symlinked plugin folder while emitting the logical IPC path', async () => {
+  test('polls a symlinked plugin file on darwin while emitting the logical IPC path', async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-preview-watch-'))
 
     try {
@@ -197,8 +197,7 @@ describe('resolvePreviewFileWatchTarget and matchesPreviewWatchFilename', () => 
 
       const owner = makeOwner()
       const watchId = 'watch-symlink-plugin'
-      let watchedDir: null | string = null
-      let watchListener: null | WatchListener = null
+      let poll: (() => void) | undefined
 
       const emit = () => {
         sendPreviewFileChangedToOwner(owner, {
@@ -223,25 +222,30 @@ describe('resolvePreviewFileWatchTarget and matchesPreviewWatchFilename', () => 
 
           return `${stat.mtimeMs}:${stat.size}`
         },
-        watch: listener => {
-          watchedDir = target.watchDir
-          watchListener = listener
+        setInterval: listener => {
+          poll = listener
 
-          return { close() {} }
+          return 1
+        },
+        clearInterval: () => {
+          poll = undefined
+        },
+        watch: () => {
+          throw new Error('darwin must not create an FSEvents watcher')
         }
       })
 
       try {
-        assert.equal(watchedDir, fs.realpathSync(realPluginDir))
+        assert.equal(watcher.mode(), 'poll')
 
         // Unrelated sibling writes in the real target folder must be ignored.
         fs.writeFileSync(path.join(realPluginDir, 'other.js'), 'ignore me\n', 'utf8')
-        watchListener?.('change', 'other.js')
+        poll?.()
         assert.deepEqual(owner.sends, [])
 
         // Editing the real target file delivers the logical symlink path + file:// URL to the owner.
         fs.writeFileSync(path.join(realPluginDir, 'plugin.js'), 'export default 22\n', 'utf8')
-        watchListener?.('change', 'plugin.js')
+        poll?.()
 
         assert.deepEqual(owner.sends, [
           {

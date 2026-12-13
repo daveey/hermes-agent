@@ -5647,8 +5647,8 @@ async function watchPreviewFile(owner, rawUrl) {
     )
   }
 
-  // guardedWatch: a win32 event storm closes the raw fs.watch and falls back
-  // to a slow stat poll instead of pinning the main thread (#118974).
+  // macOS polls from startup: creating/closing an FSEvents watch can block
+  // Electron main on fseventsd. Windows retains the event-storm fallback.
   const watcher = guardedWatch({
     platform: process.platform,
     watch: listener => fs.watch(watchDir, listener),
@@ -5747,8 +5747,8 @@ function watchDirectory(owner, rawDir) {
     )
   }
 
-  // A win32 event storm here pinned a core at 100% (#118974): the breaker
-  // closes the raw watch and falls back to the readdir poll it replaced.
+  // macOS uses the readdir poll without opening an FSEvents handle; Windows
+  // falls back to this poll only if the native watcher storms (#118974).
   const watcher = guardedWatch({
     platform: process.platform,
     watch: listener => fs.watch(realWatchDir, listener),
