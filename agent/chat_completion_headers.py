@@ -22,12 +22,16 @@ def _chat_completion_capturing_headers(agent, client, api_kwargs: dict):
     """
     # `is True`: a Mock agent's invented attribute is not a window plan.
     state = getattr(agent, "_credits_state", None)
-    if getattr(agent, "provider", "") != "nous" or getattr(state, "is_usage_window", False) is not True:
+    pool = getattr(agent, "provider", "") == "pool-llm"
+    if not pool and (getattr(agent, "provider", "") != "nous" or getattr(state, "is_usage_window", False) is not True):
         return client.chat.completions.create(**api_kwargs)
     raw_api = getattr(getattr(getattr(client, "chat", None), "completions", None), "with_raw_response", None)
     if raw_api is None:
         return client.chat.completions.create(**api_kwargs)
     raw = raw_api.create(**api_kwargs)
+    if pool:
+        from agent.served_usage_route import attach_billing_headers
+        return attach_billing_headers(raw.parse(), raw)
     from agent.credits_tracker import response_is_usage_window
     if not response_is_usage_window(raw):
         return raw.parse()
