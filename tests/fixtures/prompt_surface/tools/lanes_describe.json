@@ -1,0 +1,9 @@
+{
+  "description": "Discover the current CP lane-policy schema and switch documentation. Lanes are uncapped; do not set numeric concurrency caps.",
+  "name": "lanes_describe",
+  "parameters": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+  }
+}

@@ -34,6 +34,16 @@ def test_configured_url_gate(monkeypatch):
     assert all(registry.get_entry(name).check_fn is policy.configured for name in lanes_tools._HANDLERS)
 
 
+def test_lane_selection_respects_explicit_platform_choices():
+    from tools.toolsets import _get_platform_tools
+
+    # Service-gating must not turn lane policy into an unremovable toolset.
+    for selected in ([], ["web"]):
+        config = {"platform_toolsets": {"cli": selected}}
+        assert "lanes" not in _get_platform_tools(config, "cli")
+    assert "lanes" in _get_platform_tools({"platform_toolsets": {"cli": ["lanes"]}}, "cli")
+
+
 def test_config_url_and_env(monkeypatch):
     monkeypatch.setattr(control_plane, "_section", lambda config: {"url": "http://config.invalid"})
     for key in control_plane.URL_ENVS:

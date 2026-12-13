@@ -1,0 +1,20 @@
+{
+  "description": "Read lane policy change history, including actor, reason and diff.",
+  "name": "lanes_history",
+  "parameters": {
+    "properties": {
+      "lane": {
+        "description": "Lane name.",
+        "type": "string"
+      },
+      "limit": {
+        "default": 50,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "lane"
+    ],
+    "type": "object"
+  }
+}

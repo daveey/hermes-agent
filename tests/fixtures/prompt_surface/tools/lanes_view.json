@@ -1,0 +1,14 @@
+{
+  "description": "Read one lane's policy, or all lanes. Includes revision, effective values, overridden_by and manager cadence; preserve null concurrency values.",
+  "name": "lanes_view",
+  "parameters": {
+    "properties": {
+      "lane": {
+        "description": "Lane name.",
+        "type": "string"
+      }
+    },
+    "required": [],
+    "type": "object"
+  }
+}

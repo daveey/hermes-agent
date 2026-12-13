@@ -1,0 +1,40 @@
+{
+  "description": "Patch lane policy with an attributed reason. Discover switch values from CP; lanes are uncapped (preserve null). Preview with dry_run, then use expected_revision to avoid overwriting concurrent edits. CP 403/409/422 bodies are returned intact.",
+  "name": "lanes_set",
+  "parameters": {
+    "properties": {
+      "changes": {
+        "additionalProperties": true,
+        "description": "Switch key to value; null clears a switch to default. No numeric concurrency caps.",
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "dry_run": {
+        "default": false,
+        "type": "boolean"
+      },
+      "expected_revision": {
+        "type": "integer"
+      },
+      "lane": {
+        "description": "Lane name.",
+        "type": "string"
+      },
+      "reason": {
+        "description": "Required explanation for this change.",
+        "type": "string"
+      },
+      "ttl_seconds": {
+        "description": "Optional duration, validated by CP.",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "lane",
+      "changes",
+      "reason"
+    ],
+    "type": "object"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "description": "Trigger a lane role through CP. Discover roles from the policy schema. Supply an idempotency_key for bounded one-shot roles; CP validates and deduplicates.",
+  "name": "lanes_trigger_role",
+  "parameters": {
+    "properties": {
+      "idempotency_key": {
+        "type": "string"
+      },
+      "lane": {
+        "description": "Lane name.",
+        "type": "string"
+      },
+      "role": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "lane",
+      "role"
+    ],
+    "type": "object"
+  }
+}

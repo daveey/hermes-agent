@@ -728,6 +728,7 @@ CONFIGURABLE_TOOLSETS = [
     ("skills",          "📚 Skills",                    "list, view, manage"),
     ("todo",            "📋 Task Planning",             "todo_list"),
     ("kanban",          "📌 Kanban",                    "opt-in task board tools for this platform"),
+    ("lanes",           "Lane Policy",                  "Aurora lane policy tools (CP required)"),
     ("memory",          "💾 Memory",                    "persistent memory across sessions"),
     ("context_prune",   "✂️ Context Pruning",            "inspect and prune stale conversation ranges"),
     ("context_engine",  "🧩 Context Engine",            "runtime tools from the active context engine"),
