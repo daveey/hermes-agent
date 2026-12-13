@@ -1114,7 +1114,6 @@
  "plugins/test_irc_inbound_identity.py",
  "test_hermes_state_standin.py",
  "test_hermes_state_standin_collected.py",
- "test_search_cjk_prefix_wildcard.py",
  "test_session_spillover_cleanup.py",
  "tools/test_archive_reference_scan.py",
  "tools/test_async_approval_lease.py",
