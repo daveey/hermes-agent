@@ -3632,7 +3632,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # Per-request client so the watchdog aborts its socket, not the shared one.
         request_client = self.clients.set_client(
             self.agent._create_request_anthropic_client(reason="anthropic_stream_request"), kind="anthropic_messages")
-        return self._call_anthropic(request_client)
+        return attach_pool_billing(self.agent, self._call_anthropic(request_client), self._attempt_stream_response)
 
     def _call(self):
         _max_stream_retries = env_int("HERMES_STREAM_RETRIES", 2)

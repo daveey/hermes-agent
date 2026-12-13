@@ -946,7 +946,8 @@ def _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on
         message = stream.get_final_message()
         if stop_details is not None:
             message.stop_details = stop_details
-        return message
+        from agent.served_usage_route import attach_billing_headers
+        return attach_billing_headers(message, getattr(stream, "response", None))
 
 
 def create_anthropic_message(

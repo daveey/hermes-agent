@@ -46,7 +46,7 @@ def _chat_completion_capturing_headers(agent, client, api_kwargs: dict):
 
 def attach_pool_billing(agent, response, raw):
     """Attach served-route headers to a pool-llm response; other providers pass through."""
-    if getattr(agent, "provider", "") != "pool-llm":
+    if response is None or getattr(agent, "provider", "") != "pool-llm":
         return response
     from agent.served_usage_route import attach_billing_headers
     return attach_billing_headers(response, raw)
