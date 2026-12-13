@@ -6,7 +6,7 @@ import json
 
 @lru_cache(maxsize=1)
 def route_vocabulary():
-    return json.loads(files("hermes_cli.data").joinpath("http_metric_routes.json").read_text(encoding="utf-8"))
+    return json.loads(files("hermes_cli.data").joinpath("http_metric_routes.json").read_text(encoding="utf-8-sig"))
 
 
 def normalized_route(path: str) -> str | None:
