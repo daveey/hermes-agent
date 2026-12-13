@@ -34,6 +34,7 @@ def _load_auxiliary_client() -> None:
         extract_content_or_reasoning = extract_content_or_reasoning or _aux.extract_content_or_reasoning
 
 
+from agent.pool_llm_route import POOL_LLM_PROVIDERS
 from hermes_constants import get_hermes_dir
 from tools.debug_helpers import DebugSession
 from tools.website_policy import check_website_access
@@ -547,6 +548,8 @@ def _supports_media_in_tool_results(provider: str, model: str) -> bool:
         return False
     if p in _TOOL_RESULT_MEDIA_PROVIDERS:
         return True
+    if p in POOL_LLM_PROVIDERS and isinstance(model, str) and model.strip().lower().startswith("class:"):
+        return True  # router tiers fan out to vision-capable accounts that take tool-result media
     if p in _GEMINI_PROVIDERS:
         m = model.strip().lower() if isinstance(model, str) else ""
         return any(tag in m for tag in ("gemini-3", "gemini-pro-3", "gemini-flash-3"))

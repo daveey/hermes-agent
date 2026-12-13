@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import pytest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,6 +50,20 @@ class TestCoerceMode:
 
 
 class TestDecideImageInputMode:
+
+    @pytest.mark.parametrize("provider", ["pool-llm", "pool_llm", "poolllm", "hermes-llm", "hermes_llm"])
+    @pytest.mark.parametrize("model", ["class:deep", "class:standard", "class:fast"])
+    def test_pool_class_selectors_route_natively_without_catalog(self, provider, model):
+        with patch("agent.models_dev.get_model_capabilities", return_value=None):
+            assert decide_image_input_mode(provider, model, {}) == "native"
+
+    @pytest.mark.parametrize("cfg", [
+        {"agent": {"image_input_mode": "text"}},
+        {"model": {"supports_vision": False}},
+        {"auxiliary": {"vision": {"provider": "custom", "model": "vision-model"}}},
+    ])
+    def test_pool_class_selectors_preserve_explicit_text_routing(self, cfg):
+        assert decide_image_input_mode("pool-llm", "class:deep", cfg) == "text"
 
 
 

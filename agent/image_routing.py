@@ -282,6 +282,15 @@ def _explicit_aux_vision_override(cfg: Optional[dict[str, Any]]) -> bool:
     )
 
 
+def _probe_pool_llm_class(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> Optional[bool]:
+    """``pool-llm`` ``class:*`` selectors: the router fans out to vision-capable Claude/Codex
+    accounts, and no catalog knows the selector name, so declare it vision-capable here."""
+    from agent.pool_llm_route import POOL_LLM_PROVIDERS
+
+    is_class = _clean_str(model).lower().startswith("class:")
+    return True if is_class and _clean_str(provider).lower() in POOL_LLM_PROVIDERS else None
+
+
 def _probe_managed_runtime(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> Optional[bool]:
     """Managed local runtime verdict: the server receiving the image is the authority
     on whether it can see (its /props reports modalities). Cloud catalogs have never
@@ -349,6 +358,7 @@ def _probe_ollama(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> O
 # Capability probes after the config override, in priority order; each returns
 # True/False or None (unknown → next probe). Exceptions are logged and treated as None.
 _VISION_PROBES: tuple[tuple[str, Callable[..., Optional[bool]]], ...] = (
+    ("pool-llm class selector", _probe_pool_llm_class),
     ("managed-runtime caps lookup", _probe_managed_runtime),
     ("caps lookup", _probe_models_dev),
     ("nous catalog lookup", _probe_nous_catalog),
@@ -366,7 +376,7 @@ def _lookup_supports_vision(
     """Return True/False if vision capability can be resolved, None if unknown.
 
     Order: config ``supports_vision`` override → :data:`_VISION_PROBES`
-    (managed local runtime → models.dev catalog → Nous Portal catalog → Ollama probe). A plugin's
+    (pool-llm ``class:*`` → managed local runtime → models.dev catalog → Nous Portal catalog → Ollama probe). A plugin's
     per-model ``ProviderProfile.model_capabilities`` reaches this through the
     catalog probe. The provider-wide ``ProviderProfile.supports_vision`` flag is
     deliberately NOT consulted: it declares that tool-result messages may carry

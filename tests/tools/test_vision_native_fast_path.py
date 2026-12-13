@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import pytest
 from io import BytesIO
 from unittest.mock import patch
 
@@ -79,6 +80,17 @@ def _track_validated_frame_loads(monkeypatch):
 
 
 class TestSupportsMediaInToolResults:
+    @pytest.mark.parametrize("model", ["class:deep", "class:standard", "class:fast"])
+    def test_pool_selectors_accept_native_tool_images(self, model):
+        from tools.vision_tools import _accepts_tool_result_images, _native_tool_result_images
+
+        with patch("agent.models_dev.get_model_capabilities", return_value=None):
+            assert _accepts_tool_result_images("pool-llm", model, {}) is True
+            assert _native_tool_result_images("pool-llm", model, {}) is True
+            assert _native_tool_result_images(
+                "pool-llm", model, {"agent": {"image_input_mode": "text"}}
+            ) is False
+
     def test_anthropic_native_yes(self):
         assert _supports_media_in_tool_results("anthropic", "claude-opus-4-6") is True
 
