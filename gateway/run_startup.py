@@ -747,6 +747,17 @@ class GatewayStartupMixin:
             resumed = await self.async_session_store.recover_interrupted_turns(max_age_seconds=max_age)
         return resumed, ledgered
 
+    def _marked_active_turns(self) -> list[tuple]:
+        """Loads the routing index if needed (blocking I/O), then snapshots every live marked turn."""
+        with self.session_store._lock:
+            self.session_store._ensure_loaded_locked()
+            return [
+                (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
+                 e.transport_profile)
+                for e in self.session_store._entries.values()
+                if e.active_turn_token and e.active_turn_started_at and e.origin and not e.suspended
+            ]
+
     async def _ledger_crash_left_replies(self, max_age_seconds: int) -> int:
         """Settle every marked turn whose final reply was persisted and clear its marker, so
         auto-resume does not regenerate it: a reply live delivery would have suppressed is owed
@@ -755,14 +766,9 @@ class GatewayStartupMixin:
         from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_crash_left_reply
         ledger_on = await asyncio.to_thread(ledger_enabled)
         cutoff = time.time() - max_age_seconds  # older markers are cleared, never acted on
-        with self.session_store._lock:
-            self.session_store._ensure_loaded_locked()
-            marked = [
-                (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
-                 e.transport_profile)
-                for e in self.session_store._entries.values()
-                if e.active_turn_token and e.active_turn_started_at and e.origin and not e.suspended
-            ]
+        # The first load imports sessions.json and checks retirement fences over Aurora CP HTTP: on
+        # the loop it stalls past the liveness watchdog and the gateway restarts forever.
+        marked = await asyncio.to_thread(self._marked_active_turns)
         ledgered = 0
         for key, session_id, token, started_at, origin, profile in marked:
             started = started_at.timestamp()  # aware UTC marker; a pre-upgrade naive one reads as local

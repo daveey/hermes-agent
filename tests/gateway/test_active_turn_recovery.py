@@ -547,3 +547,32 @@ async def test_turn_marker_start_survives_a_timezone_change_across_the_crash(tmp
     assert _entry_for(store, source).resume_pending is True
     assert sweep_recoverable(deliverable_platforms={"discord"}) == []
     _close_store_handles(store)
+
+
+@pytest.mark.asyncio
+async def test_unclean_restart_loads_the_routing_index_off_the_event_loop(tmp_path, monkeypatch):
+    """The first routing load imports sessions.json and asks Aurora CP over blocking HTTP whether each
+    route is retired; run on the loop it stalled past the liveness watchdog and the gateway restarted
+    forever.  Recovery must do that load on a worker thread and still find the marked turn."""
+    import threading
+
+    runner, store = _db_runner(tmp_path)
+    source = _turn(store, "in-flight", marked=True, reply=None)
+    _close_store_handles(store)
+
+    loop_thread = threading.get_ident()
+    import_threads: list[int] = []
+    original = SessionStore._import_legacy_sessions_json
+
+    def _recording_import(self, db_had_entries):
+        import_threads.append(threading.get_ident())
+        return original(self, db_had_entries)
+
+    monkeypatch.setattr(SessionStore, "_import_legacy_sessions_json", _recording_import)
+    runner.session_store = _make_db_store(tmp_path)  # a restarted process: routing index not yet loaded
+
+    assert await runner._recover_unclean_sessions() == (1, 0)
+
+    assert import_threads and loop_thread not in import_threads
+    assert _entry_for(runner.session_store, source).resume_pending is True
+    _close_store_handles(runner.session_store)
