@@ -1,4 +1,4 @@
-"""An unmanaged macOS gateway runs as a one-off launchd job through osascript, not as its caller's child.
+"""An unmanaged macOS gateway runs below a resident launchd identity, not its caller.
 
 Local Network Privacy attributes a process to its responsible app; a gateway left running after the
 app that started it quits becomes responsible for itself and macOS refuses its LAN connects (a model
@@ -25,7 +25,7 @@ def _command_of(pid: int) -> str:
 
 
 @pytest.mark.platforms("macos")
-def test_gateway_job_is_a_launchd_osascript_child_that_reads_as_unsupervised(tmp_path):
+def test_gateway_job_is_a_launchd_child_that_reads_as_unsupervised(tmp_path):
     report = tmp_path / "report.json"
     release = tmp_path / "release"
     child = (
@@ -34,6 +34,7 @@ def test_gateway_job_is_a_launchd_osascript_child_that_reads_as_unsupervised(tmp
         "'xpc': os.environ.get('XPC_SERVICE_NAME'), 'marker': os.environ.get('PROBE_MARKER')})); "
         f"[time.sleep(0.1) for _ in range(300) if not pathlib.Path({str(release)!r}).exists()]"
     )
+    helper = launchd_runtime._signed_parent(None)
     job = start_gateway_job([sys.executable, "-c", child], env={**os.environ, "PROBE_MARKER": "env-carried"},
                             cwd=tmp_path, log_path=tmp_path / "gateway-stdio.log")
     assert job is not None, "launchd refused the job in this user's GUI domain"
@@ -49,8 +50,9 @@ def test_gateway_job_is_a_launchd_osascript_child_that_reads_as_unsupervised(tmp
                                  f"launchctl print:\n{state[:3000]}")
         seen = json.loads(report.read_text(encoding="utf-8-sig"))
         wrapper = seen["ppid"]
-        # The caller is not an ancestor: launchd (pid 1) spawned osascript, osascript the command.
-        assert _command_of(wrapper).startswith("/usr/bin/osascript"), _command_of(wrapper)
+        # The caller is not an ancestor: launchd spawned the resident identity parent.
+        expected = str(helper) if helper is not None else "/usr/bin/osascript"
+        assert _command_of(wrapper).startswith(expected), _command_of(wrapper)
         assert subprocess.run(["ps", "-o", "ppid=", "-p", str(wrapper)], capture_output=True, text=True, encoding="utf-8",
                               check=False, stdin=subprocess.DEVNULL).stdout.strip() == "1"
         assert seen["marker"] == "env-carried"
@@ -62,6 +64,83 @@ def test_gateway_job_is_a_launchd_osascript_child_that_reads_as_unsupervised(tmp
         release.write_text("", encoding="utf-8")
     assert wait_until(lambda: job.poll() is not None, timeout=30)
     assert job.poll() == 0
+
+
+def test_signed_helper_keeps_private_command_env_and_logs(tmp_path, monkeypatch):
+    import plistlib
+    helper = tmp_path / "Signed Python.app" / "python3"
+    monkeypatch.setattr(launchd_runtime, "_signed_parent", lambda deadline: helper)
+    monkeypatch.setattr(launchd_runtime, "worker_custody", lambda env: None)
+    payloads = []
+
+    def launchctl(*args, timeout):
+        if args[0] == "bootstrap":
+            with open(args[2], "rb") as handle:
+                payloads.append(plistlib.load(handle))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(launchd_runtime, "_launchctl", launchctl)
+    command = ["/private worker/python", "-m", "hermes_cli.main", "gateway", "run", "--idle-exit"]
+    log = tmp_path / "stdio.log"
+    job = start_gateway_job(command, env={"PRIVATE_ENV": "kept"}, cwd=tmp_path, log_path=log)
+    assert job is not None
+    payload = payloads[0]
+    assert payload["ProgramArguments"] == [str(helper), "-I", "-c", launchd_runtime._SIGNED_PARENT,
+                                            "/usr/bin/env", "XPC_SERVICE_NAME=0", *command]
+    assert payload["EnvironmentVariables"] == {"PRIVATE_ENV": "kept"}
+    assert payload["StandardOutPath"] == payload["StandardErrorPath"] == str(log)
+    assert "KeepAlive" not in payload
+    assert not list(tmp_path.glob(".*.plist"))
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_only_sealed_trusted_installed_helper_is_selected(tmp_path, monkeypatch, returncode):
+    from pathlib import Path
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    helper = tmp_path / "Applications/Hermes Python.app/Contents/MacOS/python3"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("fixture")
+    helper.chmod(0o700)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, returncode)
+
+    monkeypatch.setattr(launchd_runtime.subprocess, "run", run)
+    assert launchd_runtime._signed_parent(None) == (helper if returncode == 0 else None)
+    assert calls[0][:4] == ["/usr/bin/codesign", "--verify", "--strict",
+                            '-R=anchor apple generic and identifier "com.daveey.hermes-python"']
+    calls.clear()
+    assert launchd_runtime._signed_parent(0) is None
+    assert calls == []
+    helper.unlink()
+    calls.clear()
+    assert launchd_runtime._signed_parent(None) is None
+    assert calls == []
+
+
+def test_signed_parent_preserves_exit_and_signal_forwarding(tmp_path):
+    import signal
+    ready = tmp_path / "ready"
+    code = ("import pathlib,signal,sys,time; "
+            "signal.signal(signal.SIGTERM,lambda n,f:sys.exit(23)); "
+            f"pathlib.Path({str(ready)!r}).touch(); time.sleep(30)")
+    parent = subprocess.Popen([sys.executable, "-I", "-c", launchd_runtime._SIGNED_PARENT,
+                               sys.executable, "-c", code])
+    try:
+        wait_until(ready.exists, timeout=10)
+        parent.send_signal(signal.SIGTERM)
+        assert parent.wait(timeout=10) == 23
+    finally:
+        if parent.poll() is None:
+            parent.terminate()
+            parent.wait(timeout=10)
+    assert subprocess.run([sys.executable, "-I", "-c", launchd_runtime._SIGNED_PARENT,
+                           sys.executable, "-c", "raise SystemExit(7)"], check=False).returncode == 7
+    assert subprocess.run([sys.executable, "-I", "-c", launchd_runtime._SIGNED_PARENT,
+                           sys.executable, "-c", "import os,signal; os.kill(os.getpid(),signal.SIGTERM)"],
+                          check=False).returncode == 128 + signal.SIGTERM
 
 
 def test_a_job_keeps_reporting_its_exit_past_the_spawn_deadline_once_the_ensure_moves_it(monkeypatch):

@@ -6,6 +6,9 @@ every surviving descendant becomes responsible for itself: a bare venv Python, w
 with ``EHOSTUNREACH`` on any LAN connect (a model server on another machine). A job that launchd
 spawns through ``/usr/bin/osascript`` is attributed to osascript, an exempt Apple platform binary,
 for its whole life, whoever asked for it (#71206; ``gateway_launchd.launchd_program_arguments``).
+Where the fleet's sealed, Developer-ID-signed Hermes Python.app is already installed,
+keep that helper as the resident parent instead: privacy requests then identify
+Hermes rather than the generic osascript binary. No permissions are changed.
 
 Nothing is installed: the plist is loaded once and deleted, it is never in ~/Library/LaunchAgents
 and has no KeepAlive, so the job never starts at login and launchd never restarts the gateway.
@@ -27,6 +30,46 @@ from hermes_cli.gateway_custody.client import CustodyRefusal, WORKER_LABEL_PREFI
 # supervisor declaration and every fleet scan read as "an installed, KeepAlive service".
 LABEL_PREFIX = "com.nousresearch.hermes.runtime."
 _POLL_INTERVAL_S = 0.5
+
+# Keep the signed parent alive: exec'ing the worker's private interpreter would
+# discard its stable TCC identity. Preserve that interpreter and its environment.
+_SIGNED_PARENT = (
+    "import signal, subprocess, sys\n"
+    "kid, pending = [], []\n"
+    "def forward(n, frame):\n"
+    "    if kid: kid[0].send_signal(n)\n"
+    "    else: pending.append(n)\n"
+    "for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGUSR1, signal.SIGUSR2):\n"
+    "    signal.signal(n, forward)\n"
+    "kid.append(subprocess.Popen(sys.argv[1:]))\n"
+    "for n in pending: kid[0].send_signal(n)\n"
+    "rc = kid[0].wait()\n"
+    "sys.exit(128 - rc if rc < 0 else rc)\n"
+)
+
+
+def _signed_parent(deadline: float | None) -> Path | None:
+    """Use the already installed fleet helper, never build, re-sign or grant access.
+
+    A missing/unsealed/ad-hoc app retains the stock Local Network launcher.
+    Checking Apple-generic trust excludes ad-hoc signatures without pinning a
+    certificate fingerprint that changes on normal Developer ID renewal.
+    """
+    app = Path.home() / "Applications" / "Hermes Python.app"
+    python = app / "Contents" / "MacOS" / "python3"
+    if not python.is_file() or not os.access(python, os.X_OK):
+        return None
+    timeout = _budget(deadline, 5)
+    if timeout <= 0:
+        return None
+    try:
+        result = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict",
+             '-R=anchor apple generic and identifier "com.daveey.hermes-python"', str(app)],
+            capture_output=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return python if result.returncode == 0 else None
 
 
 def _budget(deadline: float | None, cap: float) -> float:
@@ -78,7 +121,7 @@ class GatewayJob:
         return self._status
 
     def _record_gateway_pid(self, wrapper_pid: int) -> None:
-        # The job's own process is osascript; the gateway is its only child (the shell execs it).
+        # The job's resident identity parent has one gateway child (env/the shell execs it).
         # Its pid is what gateway_state.json names, so a startup-failure report can match it.
         if self.pid not in (None, wrapper_pid) or not (timeout := _budget(self._deadline, 5)):
             return
@@ -120,13 +163,18 @@ def start_gateway_job(command: list[str], *, env: dict[str, str], cwd: str | Pat
     # launchd stamps XPC_SERVICE_NAME=<label> on the job; the gateway must still read as the
     # unsupervised process it is, or /restart would exit for a respawn no KeepAlive provides.
     wrapped = ["/usr/bin/env", "XPC_SERVICE_NAME=0", *command]
+    helper = _signed_parent(deadline)
+    arguments = ([str(helper), "-I", "-c", _SIGNED_PARENT, *wrapped] if helper is not None
+                 else launchd_program_arguments(wrapped, log_path, log_path))
     plist = log_path.parent / f".{label}.plist"
     fd = os.open(plist, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # holds the launch env
     try:
         with os.fdopen(fd, "wb") as handle:
             plistlib.dump({
                 "Label": label,
-                "ProgramArguments": launchd_program_arguments(wrapped, log_path, log_path),
+                "ProgramArguments": arguments,
+                "StandardOutPath": str(log_path),
+                "StandardErrorPath": str(log_path),
                 "EnvironmentVariables": dict(env),
                 "WorkingDirectory": str(cwd),
                 "RunAtLoad": True,
