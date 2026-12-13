@@ -43,6 +43,7 @@ from ._transport import quote
 from .coordination_cp.chat_picks import ChatPickCommit
 from .coordination_cp.deferred_acceptance import DeferredAcceptance
 from .coordination_cp.runtime_state import RuntimeState
+from .coordination_cp.relational_receipts import RelationalReceipts
 
 __all__ = ["AuroraRuntime"]
 
@@ -169,7 +170,13 @@ class _SessionRuntime(UnsupportedRepository):
             raise AuthorityRefusal("stale_generation", field="expected_generation")
         if live_guard is not None:
             raise live_guard.refusal()
-        return LocalSnapshot(receipt={}, target=session_id, target_revision=record.runtime_revision)
+        owner = self._ctx.coordination_owner or self._ctx.runtime_scope
+        receipt = {}
+        if owner is not None:
+            raw = RelationalReceipts(self._ctx.transport, owner).read(session_id)
+            if raw is not None:
+                receipt = json.loads(raw)
+        return LocalSnapshot(receipt=receipt, target=session_id, target_revision=record.runtime_revision)
 
     def mutate(
         self,
