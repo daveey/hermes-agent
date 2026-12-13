@@ -1,8 +1,11 @@
+import { normalizedMethod, normalizedRoute } from './http-metric-routes'
+
 // Operator-local metrics only: never retain messages, IDs, URLs or error text.
-export type RumAction = 'session_switch' | 'board_load' | 'prompt_submit' | 'cold_boot'
+export type RumAction = 'session_switch' | 'board_load' | 'prompt_submit' | 'cold_boot' | 'lane_deck_load' | 'session_panel_load'
 export type RumReason = 'http_error' | 'missing_body' | 'eof' | 'transport_error'
 export type RumError = 'unhandled_rejection' | 'react_error_boundary' | 'rpc_timeout' | 'ssh_drop'
 export type RumEvent =
+  | { type: 'rpc'; route: string; method: string; duration_seconds: number }
   | { type: 'action'; action: RumAction; duration_seconds: number }
   | { type: 'sse_reconnect'; reason: RumReason }
   | { type: 'ui_error'; kind: RumError }
@@ -17,10 +20,25 @@ export function createRum(send: (events: RumEvent[]) => Promise<unknown>, now = 
 
   return {
     action(action: RumAction, duration_seconds: number) {
-      if (!['session_switch', 'board_load', 'prompt_submit', 'cold_boot'].includes(action)) {return}
+      if (!['session_switch', 'board_load', 'prompt_submit', 'cold_boot', 'lane_deck_load', 'session_panel_load'].includes(action)) {return}
 
       if (!Number.isFinite(duration_seconds) || duration_seconds < 0 || duration_seconds > 3600) {return}
       enqueue({ type: 'action', action, duration_seconds })
+    },
+    rpc(path: string, method: string, duration_seconds: number) {
+      const route = normalizedRoute(path)
+
+      if (!route || !Number.isFinite(duration_seconds) || duration_seconds < 0 || duration_seconds > 3600) {return}
+      enqueue({ type: 'rpc', route, method: normalizedMethod(method), duration_seconds })
+    },
+    async http<T>(path: string, method: string, run: () => Promise<T>): Promise<T> {
+      const start = now()
+
+      try {
+        return await run()
+      } finally {
+        this.rpc(path, method, (now() - start) / 1000)
+      }
     },
     reconnect(reason: RumReason) {
       if (['http_error', 'missing_body', 'eof', 'transport_error'].includes(reason)) {

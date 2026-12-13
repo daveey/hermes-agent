@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
 
+from hermes_cli.observability.http_metrics import HTTPMetricsMiddleware
 from hermes_cli.ui_api.runtime import app_scope
 from hermes_cli.ui_api.proxy import is_ui_path
 from hermes_cli.web_server_boundary import _is_accepted_host, should_require_auth
@@ -106,6 +107,10 @@ def create_app(*, host: str = "127.0.0.1", session_token: str | None = None) -> 
                     if response is not None:
                         return response
             return await call_next(request)
+
+    from hermes_cli.web_routers.http_metrics import router as metrics_router
+    app.include_router(metrics_router)
+    app.add_middleware(HTTPMetricsMiddleware)
 
     lazy = UIHttpRoutes(app)
     app.state.ui_routes = lazy

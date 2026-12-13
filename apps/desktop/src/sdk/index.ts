@@ -47,6 +47,7 @@ import type { PluginWorkspaceOptions, WorkspaceMode } from '@/contrib/types'
 import { deleteProfile, getLogs, getStatus, hermesApi, type HermesGateway } from '@/hermes'
 import { traceIdentityChange } from '@/lib/identity-trace'
 import { completeMcpDesktopOAuth } from '@/lib/mcp-dashboard-oauth'
+import { desktopRum, type RumAction } from '@/lib/rum'
 import {
   $gateway,
   activeGatewayConnectionId,
@@ -571,6 +572,11 @@ async function awaitProfileActivation(
 }
 
 export const host = {
+  /** Operator-local, closed actions only; finish after data decode/render, not at dispatch. */
+  rum: {
+    time: (action: RumAction) => desktopRum.time(action),
+    action: (action: RumAction, seconds: number) => desktopRum.action(action, seconds)
+  },
   state: {
     /** Runtime id of the active chat session (null on a fresh draft). */
     activeSessionId: readonlyAtom<null | string>($activeSessionId),

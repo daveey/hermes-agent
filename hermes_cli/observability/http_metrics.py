@@ -8,27 +8,11 @@ from __future__ import annotations
 from threading import Lock
 from time import monotonic
 
+from hermes_cli.observability.routes import normalized_route
+
 BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
 NAME = "hermes_backend_http_request_duration_seconds"
-_SESSION_SUFFIXES = frozenset(("messages", "timeline", "mutation-snapshot", "latest-descendant"))
 _METHODS = frozenset(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"))
-
-
-def normalized_route(path: str) -> str | None:
-    """Never copy arbitrary route templates, plugin names or IDs into labels."""
-    parts = path.rstrip("/").split("/")
-    if parts[:3] == ["", "api", "plugins"]:
-        return "/api/plugins/*"
-    if parts[:3] != ["", "api", "sessions"]:
-        return None
-    if len(parts) == 3:
-        return "/api/sessions"
-    if len(parts) == 4:
-        return "/api/sessions/{session_id}"
-    if len(parts) == 5 and parts[4] in _SESSION_SUFFIXES:
-        return "/api/sessions/{session_id}/" + parts[4]
-    return "/api/sessions/*"
-
 
 class HTTPMetrics:
     """Bounded cumulative histograms; one small lock per observation/snapshot."""

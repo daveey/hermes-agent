@@ -1,0 +1,44 @@
+{
+  "exact": [
+    "/api/status",
+    "/api/profiles",
+    "/api/profiles/sessions",
+    "/api/sessions",
+    "/api/plugins/inbox/items",
+    "/api/plugins/inbox/loops",
+    "/api/plugins/inbox/loops/view",
+    "/api/plugins/health/snapshot",
+    "/api/plugins/browser-focus/live/frame"
+  ],
+  "templates": [
+    "/api/sessions/{session_id}",
+    "/api/sessions/{session_id}/messages",
+    "/api/sessions/{session_id}/timeline",
+    "/api/sessions/{session_id}/mutation-snapshot",
+    "/api/sessions/{session_id}/latest-descendant",
+    "/api/plugins/inbox/loops/lanes/{lane}/role-policy"
+  ],
+  "plugin_families": [
+    "session-panel",
+    "throughput",
+    "merge-queues",
+    "vetter",
+    "runners",
+    "account-usage",
+    "session-mentions"
+  ],
+  "methods": [
+    "GET",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "HEAD",
+    "OPTIONS",
+    "OTHER"
+  ],
+  "excluded": [
+    "/api/metrics",
+    "/api/metrics/rum"
+  ]
+}

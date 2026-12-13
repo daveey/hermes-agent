@@ -86,3 +86,44 @@ def test_real_app_requires_existing_session_auth(monkeypatch):
         headers = {"Authorization": "Bearer test-operator-token"}
         assert client.post("/api/metrics/rum", json=payload, headers=headers).status_code == 204
         assert f'{ERROR_NAME}{{kind="ssh_drop"}} 1' in client.get("/api/metrics", headers=headers).text
+
+@pytest.mark.parametrize("action", ["lane_deck_load", "session_panel_load"])
+def test_side_panel_actions(client, action):
+    assert client.post("/api/metrics/rum", json={"events": [
+        {"type": "action", "action": action, "duration_seconds": 0.5}
+    ]}).status_code == 204
+    assert f'{ACTION_NAME}_count{{action="{action}"}} 1' in client.get("/api/metrics").text
+
+
+def test_rpc_histogram_is_closed_cumulative_and_method_partitioned(client):
+    from hermes_cli.observability.rum import RPC_NAME
+    events = [{"type": "rpc", "route": "/api/sessions/{session_id}/messages", "method": method,
+               "duration_seconds": duration} for method, duration in [("GET", 0.1), ("GET", 2.5), ("POST", 5.0)]]
+    assert client.post("/api/metrics/rum", json={"events": events}).status_code == 204
+    text = client.get("/api/metrics").text
+    labels = 'route="/api/sessions/{session_id}/messages",method="GET"'
+    assert f'{RPC_NAME}_bucket{{{labels},le="0.05"}} 0' in text
+    assert f'{RPC_NAME}_bucket{{{labels},le="0.1"}} 1' in text
+    assert f'{RPC_NAME}_bucket{{{labels},le="2.5"}} 2' in text
+    assert f'{RPC_NAME}_bucket{{{labels},le="+Inf"}} 2' in text
+    assert f'{RPC_NAME}_sum{{{labels}}} 2.6' in text
+    assert f'{RPC_NAME}_count{{{labels}}} 2' in text
+
+
+@pytest.mark.parametrize("overrides", [
+    {"route": "/api/sessions/private@example.com/messages"},
+    {"route": "/api/plugins/session-panel/private"},
+    {"route": "/api/status?email=private@example.com"},
+    {"route": "/api/metrics/rum"}, {"route": "/api/plugins/arbitrary/{route}"},
+    {"method": "private@example.com"}, {"method": "get"},
+    {"duration_seconds": -1}, {"duration_seconds": 3601}, {"duration_seconds": True},
+    {"duration_seconds": "1"}, {"path": "private@example.com"},
+])
+def test_rpc_invalid_batch_is_atomic_and_does_not_echo(client, overrides):
+    before = client.get("/api/metrics").text
+    event = {"type": "rpc", "route": "/api/status", "method": "GET", "duration_seconds": 1.0, **overrides}
+    response = client.post("/api/metrics/rum", json={"events": [
+        {"type": "action", "action": "lane_deck_load", "duration_seconds": 1.0}, event]})
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Invalid RUM batch"}
+    assert client.get("/api/metrics").text == before

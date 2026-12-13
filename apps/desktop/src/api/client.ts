@@ -882,10 +882,15 @@ const inFlightGetsByTransport = new WeakMap<object, Map<string, Promise<unknown>
 
 function callApiCoalesced<T>(resolved: HermesApiRequest): Promise<T> {
   const transport = window.hermesDesktop.api
+
+  const send = () => window.hermesDesktop.onApiTiming
+    ? transport<T>(resolved)
+    : desktopRum.http(resolved.path, resolved.method ?? 'GET', () => transport<T>(resolved))
+
   const method = (resolved.method ?? 'GET').toUpperCase()
 
   if (method !== 'GET' || resolved.body !== undefined || resolved.upload !== undefined) {
-    return transport<T>(resolved)
+    return send()
   }
 
   let inFlight = inFlightGetsByTransport.get(transport)
@@ -902,7 +907,7 @@ function callApiCoalesced<T>(resolved: HermesApiRequest): Promise<T> {
     return existing as Promise<T>
   }
 
-  const pending = Promise.resolve(transport<T>(resolved)).finally(() => {
+  const pending = Promise.resolve(send()).finally(() => {
     if (inFlight.get(key) === pending) {
       inFlight.delete(key)
     }

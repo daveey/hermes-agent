@@ -1,7 +1,8 @@
+import './rum-test-loader.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { registerHooks } from 'node:module'
-import { createRum, desktopRum, noteDesktopReady, setRumSender } from './rum.ts'
+const { createRum, desktopRum, noteDesktopReady, setRumSender } = await import('./rum.ts')
 
 // Match the bundler's extensionless TS resolution for this dependency-free test.
 registerHooks({ resolve(specifier, context, next) {

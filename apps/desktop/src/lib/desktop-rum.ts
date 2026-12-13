@@ -13,11 +13,13 @@ setRumSender(async events => {
 
 export function installDesktopRum() {
   if (isBrowserHostedDesktop()) {return () => {}}
+  const stopTiming = window.hermesDesktop.onApiTiming?.((path, method, seconds) => desktopRum.rpc(path, method, seconds))
   const rejection = () => desktopRum.error('unhandled_rejection')
   window.addEventListener('unhandledrejection', rejection)
   const timer = window.setInterval(() => { void desktopRum.flush() }, 30_000)
 
   return () => {
+    stopTiming?.()
     window.clearInterval(timer)
     window.removeEventListener('unhandledrejection', rejection)
   }

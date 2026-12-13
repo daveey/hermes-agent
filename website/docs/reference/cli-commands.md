@@ -2024,14 +2024,32 @@ sign-in cookie on a gated listener. This is not a public unauthenticated endpoin
 and does not introduce a second token or remote collector. Never put credentials
 in query strings or shell history.
 
-Histograms cover `/api/sessions` and its bounded detail/messages/timeline
-families, plus `/api/plugins/*`. Labels are fixed route/method/status classes;
+Histograms cover core status/profiles/sessions and a closed plugin vocabulary
+in `hermes_cli/data/http_metric_routes.json`. Plugin families have fixed `{route}`
+labels; unknown paths map to `/api/{other}` or `/api/plugins/{other}`. The
+browser-focus frame long-poll has its own label; exclude it from interactive
+SLAs. Labels are fixed route/method/status classes;
 no session/profile/plugin IDs, query strings or response content are exported.
 Duration runs from backend ingress to final response-body delivery, excluding
 SSH/proxy transit; incomplete transfers are `status_class="error"`. Counts are
 process-local, reset on restart, and require reset-aware rates across blue/green
 rollovers. This operator pull endpoint is independent of shared-metrics consent
 and makes no outbound requests.
+
+Desktop submits bounded local RUM batches to `POST /api/metrics/rum` (not itself
+instrumented). `hermes_desktop_http_request_duration_seconds` measures the
+client-observed HTTP round trip, including IPC/SSH queue wait and body decode,
+with the same closed route vocabulary and `{route, method}` labels. Failed calls
+also count. It is not the JSON-RPC WebSocket latency. Native preload observes
+raw `window.hermesDesktop.api` calls, including plugin calls; coalesced GETs count
+once per transport request. Browser-hosted Desktop does not send RUM batches.
+`hermes_desktop_action_duration_seconds` includes `lane_deck_load` and
+`session_panel_load`; plugins can use `host.rum.time(action)` and call its returned
+finisher after loading/rendering (once, not on every poll). Queues are bounded
+and dropped on offline/older backends without retry. No IDs, URLs or error text
+are sent. The private `hermes-ui-api` listener also observes its own requests and
+exposes an authenticated `/api/metrics` scrape; scrape it separately from the hub
+proxy, never sum both as unique traffic.
 
 ## `hermes dashboard`
 
