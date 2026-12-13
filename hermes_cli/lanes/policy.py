@@ -65,7 +65,11 @@ def view(cp: AuroraKanbanClient, lane: str | None = None) -> dict:
 
 def set_policy(cp: AuroraKanbanClient, *, lane: str, changes: dict, reason: str,
                session_id: str = "", ttl_seconds: int | None = None,
-               dry_run: bool = False, expected_revision: int | None = None) -> dict:
+               dry_run: bool | None = None, expected_revision: int | None = None) -> dict:
+    if type(expected_revision) is not int:
+        raise ValueError("expected_revision must be an explicit integer")
+    if type(dry_run) is not bool:
+        raise ValueError("dry_run must be an explicit boolean")
     if not isinstance(changes, dict) or not changes:
         raise ValueError("changes must be a nonempty object")
     if not reason or not reason.strip():
@@ -78,8 +82,7 @@ def set_policy(cp: AuroraKanbanClient, *, lane: str, changes: dict, reason: str,
     body = {"actor": actor(session_id), "changes": changes, "reason": reason, "dry_run": dry_run}
     if ttl_seconds is not None:
         body["ttl_seconds"] = ttl_seconds
-    if expected_revision is not None:
-        body["expected_revision"] = expected_revision
+    body["expected_revision"] = expected_revision
     return cp.request("PATCH", _path(lane) + "/policy", body=body)
 
 

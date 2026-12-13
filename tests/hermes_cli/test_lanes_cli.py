@@ -43,7 +43,7 @@ def test_cli_full_errors(status, monkeypatch, capsys):
     cp = Mock()
     detail = {"detail": {"error": "test", "policy": "x" * 1500}}
     cp.request.side_effect = control_plane.ControlPlaneError("short", status=status, detail=detail)
-    args = parse(["set", "a", "--changes", '{"roles.preset":null}', "--reason", "test", "--json"])
+    args = parse(["set", "a", "--changes", '{"roles.preset":null}', "--reason", "test", "--expected-revision", "3", "--json"])
     assert aurora_kanban_dispatch.try_cli_dispatch("lanes", args, client=cp) == 1
     assert json.loads(capsys.readouterr().out)["detail"] == detail
 
@@ -51,5 +51,7 @@ def test_cli_full_errors(status, monkeypatch, capsys):
 def test_parser_requires_reason_and_preserves_existing_verbs():
     with pytest.raises(SystemExit):
         parse(["set", "a", "--changes", "{}"])
+    with pytest.raises(SystemExit):
+        parse(["set", "a", "--changes", '{"roles.preset":null}', "--reason", "test"])
     assert parse(["held", "--lane", "a"]).lanes_action == "held"
     assert parse(["show", "--hours", "2"]).hours == 2

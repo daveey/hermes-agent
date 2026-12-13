@@ -9,15 +9,20 @@ Aurora authentication; there is no local policy fallback.
   discovery revalidates the version so a CP deployment is visible immediately.
 - `lanes_view` reads one lane, or all lanes if `lane` is omitted. Read `revision`,
   effective values, `overridden_by` and `manager` before changing policy.
-- `lanes_set` sends `changes`, a required `reason`, and optional `ttl_seconds`,
-  `expected_revision` and `dry_run`. Use a dry run first, then supply the revision
-  from the read to avoid overwriting a concurrent operator change.
+- `lanes_set` requires `changes`, `reason`, `expected_revision` and an explicit
+  boolean `dry_run`; `ttl_seconds` is optional. Preview with `dry_run: true`,
+  then explicitly apply with `dry_run: false` against the read revision. Missing
+  fences or modes are refused before any policy request. The CLI also requires
+  `--expected-revision`; pass `--dry-run` to preview (omitting it applies).
 - `lanes_trigger_role` triggers a role through CP. Use an `idempotency_key` for
   bounded one-shot roles, as required by CP.
 - `lanes_history` reads the policy audit trail.
 
 Tool writes use `agent:<profile>:<session_id>` attribution, not a caller-supplied
-human actor. CP remains the owner of switch validation and authority: agents
+human actor. Agent tool writes require the runtime caller session, never a task-ID
+or CLI fallback. Enable the toolset with `hermes tools enable lanes` for the
+selected profile; existing session prompts remain unchanged until a new session.
+CP remains the owner of switch validation and authority: agents
 cannot change human-only controls. Complete 403, 409 and 422 bodies are preserved
 in the result's `detail` field, including conflict readbacks. Lanes remain
 uncapped: numeric concurrency-cap writes are refused and JSON nulls are never

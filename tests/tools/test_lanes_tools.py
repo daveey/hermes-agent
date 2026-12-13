@@ -87,7 +87,7 @@ def test_set_attribution_and_null(cp, monkeypatch):
 def test_full_error_body(cp, status):
     detail = {"detail": {"error": "cp-error", "policy": "x" * 1200, "max_concurrent_runs": None}}
     cp.request.side_effect = control_plane.ControlPlaneError("truncated", status=status, detail=detail)
-    result = call("lanes_set", {"lane": "a", "changes": {"roles.preset": None}, "reason": "test"})
+    result = call("lanes_set", {"lane": "a", "changes": {"roles.preset": None}, "reason": "test", "expected_revision": 3, "dry_run": True})
     assert result["status"] == status
     assert result["detail"] == detail
 
@@ -102,5 +102,33 @@ def test_trigger_and_history(cp):
 
 @pytest.mark.parametrize("changes,reason", [({"throttle.cap": 3}, "test"), ({"roles.preset": None}, "")])
 def test_invalid_local_input_does_not_write(cp, changes, reason):
-    assert "error" in call("lanes_set", {"lane": "a", "changes": changes, "reason": reason})
+    assert "error" in call("lanes_set", {"lane": "a", "changes": changes, "reason": reason, "expected_revision": 3, "dry_run": True})
     cp.request.assert_not_called()
+
+@pytest.mark.parametrize("missing", ["expected_revision", "dry_run"])
+def test_set_requires_explicit_fence_and_mode(cp, missing):
+    args = {"lane": "a", "changes": {"roles.preset": None}, "reason": "test",
+            "expected_revision": 3, "dry_run": True}
+    args.pop(missing)
+    assert "error" in call("lanes_set", args)
+    cp.request.assert_not_called()
+
+
+@pytest.mark.parametrize("revision,mode", [(None, True), (True, True), (3.5, True),
+                                           (3, None), (3, "false"), (3, 0)])
+def test_set_rejects_invalid_fence_and_mode(cp, revision, mode):
+    assert "error" in call("lanes_set", {"lane": "a", "changes": {"roles.preset": None},
+        "reason": "test", "expected_revision": revision, "dry_run": mode})
+    cp.request.assert_not_called()
+
+
+def test_set_requires_real_session_and_ignores_actor_override(cp):
+    args = {"lane": "a", "changes": {"roles.preset": None}, "reason": "test",
+            "expected_revision": 3, "dry_run": False}
+    result = json.loads(registry.dispatch("lanes_set", args, task_id="not-a-session"))
+    assert "error" in result
+    cp.request.assert_not_called()
+    args["session_id"] = "spoofed"
+    call("lanes_set", args)
+    assert cp.request.call_args.kwargs["body"]["actor"] == "agent:default:session-1"
+    assert cp.request.call_args.kwargs["body"]["dry_run"] is False

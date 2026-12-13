@@ -556,7 +556,7 @@ _SPECS = [
         _cmd("policy", [_arg("lane", nargs="?"), _json_flag()], help="Read one or all lane policies"),
         _cmd("set", [_arg("lane"), _arg("--changes", required=True, help="JSON switch-key/value object; null clears"),
                      _arg("--reason", required=True), _arg("--ttl-seconds", type=int),
-                     _arg("--expected-revision", type=int), _arg("--dry-run", action="store_true"), _json_flag()],
+                     _arg("--expected-revision", type=int, required=True), _arg("--dry-run", action="store_true"), _json_flag()],
              help="Patch CP lane policy (lanes remain uncapped)"),
         _cmd("trigger", [_arg("lane"), _arg("role"), _arg("--idempotency-key"), _json_flag()],
              help="Trigger a role through CP"),
