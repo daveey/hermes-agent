@@ -30,7 +30,7 @@ export function withoutCoveredAssistantPrefix(stored: ChatMessage[], local: Chat
 
   for (let index = liveParts.length - 1; index >= 0; index--) {
     const part = liveParts[index]
-    const anchor = part.type === 'tool-call' ? toolIndex.get(part.toolCallId) : undefined
+    const anchor = part.type === 'tool-call' && part.toolCallId ? toolIndex.get(part.toolCallId) : undefined
 
     if (anchor !== undefined) {
       covered.add(part)

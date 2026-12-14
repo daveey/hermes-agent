@@ -4,7 +4,7 @@ import { withCoveredAssistantTiming, withoutCoveredAssistantPrefix } from './cov
 import type { ChatMessage, ChatMessagePart } from './types'
 
 const text = (value: string): ChatMessagePart => ({ type: 'text', text: value })
-const tool = (id: string): ChatMessagePart => ({
+const tool = (id: string): Extract<ChatMessagePart, { type: 'tool-call' }> => ({
   type: 'tool-call',
   toolCallId: id,
   toolName: 'terminal',

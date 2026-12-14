@@ -190,6 +190,27 @@ function snapshotIntervals(inflight: NonNullable<SessionResumeResult['inflight']
   )
 }
 
+function uncoveredInterval(durable: ChatMessage[], cached: ChatMessage[], projected: ChatMessage[], raw: string) {
+  // A prior snapshot is rebuilt from this tick's raw coverage, not independent output.
+  return withoutCoveredAssistantPrefix(
+    durable,
+    cached.map(message => {
+      if (!projected.some(snapshot => snapshot.id === message.id) || message.parts.some(part => part.type !== 'text')) {
+        return message
+      }
+
+      const newlyCovered = unrepresentedText(raw, message.projectedCoveredText ?? '')
+      const remaining = unrepresentedText(chatMessageText(message), newlyCovered)
+
+      return {
+        ...message,
+        projectedCoveredText: raw,
+        parts: remaining.trim() ? [assistantTextPart(remaining)] : []
+      }
+    })
+  )
+}
+
 /**
  * Reconcile the anchored partial turn before role-ordinal pairing sees it.
  * Missing provenance takes the legacy path without subtracting any snapshot text.
@@ -275,35 +296,9 @@ export function reconcilePersistedLiveTurn(
           ]
         : []
 
-    const cachedInterval = cached.intervals[index] ?? []
-    // Our prior snapshot is rebuilt from this tick's raw coverage. Keeping it
-    // as independent local output repeats commentary as durability advances.
-    const local = pairedLocal
-      ? withoutCoveredAssistantPrefix(
-          durable,
-          cachedInterval.map(message => {
-            if (
-              !projected.some(snapshot => snapshot.id === message.id) ||
-              message.parts.some(part => part.type !== 'text')
-            ) {
-              return message
-            }
-
-            const newlyCovered = unrepresentedText(raw, message.projectedCoveredText ?? '')
-            const remaining = unrepresentedText(chatMessageText(message), newlyCovered)
-
-            return {
-              ...message,
-              projectedCoveredText: raw,
-              parts: remaining.trim() ? [assistantTextPart(remaining)] : []
-            }
-          })
-        )
-      : []
-    result.push(
-      ...withCoveredAssistantTiming(durable, pairedLocal ? (cached.intervals[index] ?? []) : []),
-      ...mergeLiveAssistantRun(projected, local)
-    )
+    const cachedInterval = pairedLocal ? (cached.intervals[index] ?? []) : []
+    const local = uncoveredInterval(durable, cachedInterval, projected, raw)
+    result.push(...withCoveredAssistantTiming(durable, cachedInterval), ...mergeLiveAssistantRun(projected, local))
 
     if (!final) {
       const correction = stored.users[index] ?? {
