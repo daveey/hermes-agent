@@ -13,6 +13,7 @@ const tool = (id: string) => ({
   args: {},
   argsText: '{}'
 })
+
 const assistant = (id: string, text: string): ChatMessage => ({
   id,
   role: 'assistant',
@@ -37,6 +38,7 @@ it('reconciles reordered interim rounds across advancing durable syncs without d
     },
     { id: 5, role: 'tool', content: 'ok', tool_call_id: 'b' }
   ]
+
   const projection: Pick<SessionResumeResult, 'inflight' | 'queued' | 'session_id'> = {
     session_id: 'runtime',
     inflight: {
@@ -45,6 +47,7 @@ it('reconciles reordered interim rounds across advancing durable syncs without d
       streaming: true
     }
   }
+
   let current: ChatMessage[] = [
     toChatMessages(rows)[0],
     {
@@ -53,7 +56,6 @@ it('reconciles reordered interim rounds across advancing durable syncs without d
       parts: [
         { type: 'reasoning', text: 'Thinking' },
         { type: 'text', text: 'Scaler is on.' },
-        { type: 'text', text: 'The scaler logs.' },
         { ...tool('a'), timestamp: 100, completedAt: 125 }
       ]
     },
@@ -79,6 +81,7 @@ it('reconciles reordered interim rounds across advancing durable syncs without d
       timestamp: 100,
       completedAt: 125
     })
+
     if (count === 5) {
       const text = current.map(chatMessageText).join('\n')
       expect(text.match(/Scaler is on\./g)).toHaveLength(1)
@@ -96,7 +99,35 @@ it('does not append the same non-prefix projected occurrence again on each sync'
   let current = [assistant('local', 'Unrelated local commentary')]
   current = mergeLiveAssistantRun(projected, current)
   expect(current).toHaveLength(2)
+
   for (let tick = 0; tick < 4; tick++) {
     expect(mergeLiveAssistantRun(projected, current)).toEqual(current)
   }
+})
+
+it('keeps unchanged live rows and their clocks across repeated syncs of the same snapshot', () => {
+  const rows: SessionMessage[] = [{ id: 1, role: 'user', content: 'Go' }]
+
+  const projection: Pick<SessionResumeResult, 'inflight' | 'queued' | 'session_id'> = {
+    session_id: 'runtime',
+    inflight: { user: 'Go', assistant: 'Working.', streaming: true }
+  }
+
+  const live: ChatMessage = {
+    ...assistant('assistant-stream-runtime', ''),
+    pending: true,
+    parts: [{ type: 'text', text: 'Working.', timestamp: 5, completedAt: 6 }]
+  }
+
+  let current = [toChatMessages(rows)[0], live]
+
+  for (let tick = 0; tick < 3; tick++) {
+    current = reconcilePersistedLiveTurn(toChatMessages(rows), current, rows, projection)!
+    expect(current.map(chatMessageText).join('\n').match(/Working\./g)).toHaveLength(1)
+  }
+
+  expect(current.flatMap(row => row.parts).find(part => part.type === 'text' && part.text === 'Working.')).toMatchObject({
+    timestamp: 5,
+    completedAt: 6
+  })
 })

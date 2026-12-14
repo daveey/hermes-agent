@@ -199,13 +199,28 @@ function uncoveredInterval(durable: ChatMessage[], cached: ChatMessage[], projec
         return message
       }
 
+      // Unchanged coverage leaves the live row, and its clocks, exactly as it was.
+      if (message.projectedCoveredText === raw) {
+        return message
+      }
+
       const newlyCovered = unrepresentedText(raw, message.projectedCoveredText ?? '')
       const remaining = unrepresentedText(chatMessageText(message), newlyCovered)
+
+      if (remaining === chatMessageText(message)) {
+        return { ...message, projectedCoveredText: raw }
+      }
+
+      // Trimming keeps the segment's clocks; only the covered text is dropped.
+      const start = message.parts.find(part => part.timestamp !== undefined)?.timestamp
+      const end = message.parts.findLast(part => part.completedAt !== undefined)?.completedAt
 
       return {
         ...message,
         projectedCoveredText: raw,
-        parts: remaining.trim() ? [assistantTextPart(remaining)] : []
+        parts: remaining.trim()
+          ? [{ ...assistantTextPart(remaining), ...(start !== undefined ? { timestamp: start } : {}), ...(end !== undefined ? { completedAt: end } : {}) }]
+          : []
       }
     })
   )
