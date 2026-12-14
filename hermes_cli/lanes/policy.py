@@ -4,17 +4,11 @@ CP owns switch values, validation and authority. No local lane-policy fallback.
 """
 from __future__ import annotations
 
-import copy
-from collections import OrderedDict
-from threading import Lock
 from urllib.parse import quote
 
 from hermes_constants import get_hermes_home, profile_name_for_home
 from hermes_cli import control_plane
 from hermes_cli.aurora_kanban import AuroraKanbanClient, control_plane_token
-
-_SCHEMA_CACHE: OrderedDict[tuple[str, str, object], dict] = OrderedDict()
-_SCHEMA_LOCK = Lock()
 
 
 def configured() -> bool:
@@ -43,17 +37,7 @@ def _path(lane: str) -> str:
 
 
 def describe(cp: AuroraKanbanClient) -> dict:
-    # Revalidate the version on discovery: a deploy must not leave a long-lived
-    # gateway using obsolete switch definitions. Scope reuse to endpoint + auth.
-    schema = cp.request("GET", "/v1/lanes/policy/schema")
-    key = (cp.base_url, cp.api_token or "", schema.get("schema_version"))
-    with _SCHEMA_LOCK:
-        if key not in _SCHEMA_CACHE:
-            _SCHEMA_CACHE[key] = copy.deepcopy(schema)
-        _SCHEMA_CACHE.move_to_end(key)
-        while len(_SCHEMA_CACHE) > 16:
-            _SCHEMA_CACHE.popitem(last=False)
-        return copy.deepcopy(_SCHEMA_CACHE[key])
+    return cp.request("GET", "/v1/lanes/policy/schema")
 
 
 def view(cp: AuroraKanbanClient, lane: str | None = None) -> dict:

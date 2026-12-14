@@ -54,13 +54,17 @@ def test_config_url_and_env(monkeypatch):
     assert policy.client().base_url == "http://env.invalid"
 
 
-def test_describe_cache_version_and_copy(cp):
-    cp.request.return_value = {"schema_version": "test-v1", "switches": [{"key": "roles.preset"}]}
+def test_describe_returns_each_fresh_schema(cp):
+    cp.request.side_effect = [
+        {"schema_version": "test-v1", "switches": [{"key": "roles.preset"}]},
+        {"schema_version": "test-v1", "switches": [{"key": "roles.enabled"}]},
+        {"schema_version": "test-v2", "switches": []},
+    ]
     first = call("lanes_describe")
     first["switches"].clear()
-    assert call("lanes_describe")["switches"]
-    cp.request.return_value = {"schema_version": "test-v2", "switches": []}
+    assert call("lanes_describe")["switches"] == [{"key": "roles.enabled"}]
     assert call("lanes_describe")["schema_version"] == "test-v2"
+    assert cp.request.call_count == 3
     cp.request.assert_called_with("GET", "/v1/lanes/policy/schema")
 
 
