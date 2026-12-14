@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Query
 
 from hermes_cli import sessions_projection
-from hermes_cli.swr_cache import SWRCache
+from hermes_cli.swr_cache import SWRCache, _retained_size
 from hermes_constants import get_hermes_home
 from hermes_cli.session_listing import (
     INTERACTIVE_SIDEBAR_SOURCES,
@@ -256,6 +256,7 @@ def _corrupt_profile_stores(targets) -> dict[str, str]:
 _SIDEBAR_CACHE_TTL_SECONDS = 5.0
 _SIDEBAR_CACHE_MAX_ENTRIES = 32
 _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES = 256
+_SIDEBAR_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _SIDEBAR_PROFILE_CACHE = OrderedDict()
 _SIDEBAR_PROFILE_CACHE_LOCK = threading.Lock()
 
@@ -315,21 +316,28 @@ def _sidebar_profile_cache_get(key):
         if value is None:
             return None
         _SIDEBAR_PROFILE_CACHE.move_to_end(key)
-        return copy.deepcopy(value)
+        return copy.deepcopy(value[1])
 
 
 def _sidebar_profile_cache_put(key, value):
     db_path, fingerprint = key[:2]
-    snapshot = copy.deepcopy(value)
+    size = _retained_size((key, value), _SIDEBAR_CACHE_MAX_BYTES)
+    snapshot = copy.deepcopy(value) if size <= _SIDEBAR_CACHE_MAX_BYTES else None
+    if snapshot is not None:
+        size = _retained_size((key, snapshot), _SIDEBAR_CACHE_MAX_BYTES)
     with _SIDEBAR_PROFILE_CACHE_LOCK:
         # A changed DB/WAL obsoletes every older parameter variant for that profile; drop
         # them eagerly rather than waiting for LRU pressure.
         for existing in [k for k in _SIDEBAR_PROFILE_CACHE
                          if k[0] == db_path and k[1] != fingerprint]:
             _SIDEBAR_PROFILE_CACHE.pop(existing, None)
-        _SIDEBAR_PROFILE_CACHE[key] = snapshot
+        _SIDEBAR_PROFILE_CACHE.pop(key, None)
+        if size > _SIDEBAR_CACHE_MAX_BYTES:
+            return
+        _SIDEBAR_PROFILE_CACHE[key] = (size, snapshot)
         _SIDEBAR_PROFILE_CACHE.move_to_end(key)
-        while len(_SIDEBAR_PROFILE_CACHE) > _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES:
+        while (len(_SIDEBAR_PROFILE_CACHE) > _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES
+               or sum(item[0] for item in _SIDEBAR_PROFILE_CACHE.values()) > _SIDEBAR_CACHE_MAX_BYTES):
             _SIDEBAR_PROFILE_CACHE.popitem(last=False)
 
 
@@ -414,14 +422,21 @@ def _sidebar_singleflight_cache(func):
             if isinstance(result, dict) and result.get("errors"):
                 return result
             try:
+                size = _retained_size((key, result), _SIDEBAR_CACHE_MAX_BYTES)
+                if size > _SIDEBAR_CACHE_MAX_BYTES:
+                    return result
                 snapshot = copy.deepcopy(result)
+                size = _retained_size((key, snapshot), _SIDEBAR_CACHE_MAX_BYTES)
+                if size > _SIDEBAR_CACHE_MAX_BYTES:
+                    return result
             except Exception:
                 _log.exception("sidebar response could not be cached")
                 return result
             with cache_lock:
-                cache[key] = (time.monotonic() + ttl, snapshot)
+                cache[key] = (time.monotonic() + ttl, snapshot, size)
                 cache.move_to_end(key)
-                while len(cache) > _SIDEBAR_CACHE_MAX_ENTRIES:
+                while (len(cache) > _SIDEBAR_CACHE_MAX_ENTRIES
+                       or sum(item[2] for item in cache.values()) > _SIDEBAR_CACHE_MAX_BYTES):
                     cache.popitem(last=False)
             return result
 

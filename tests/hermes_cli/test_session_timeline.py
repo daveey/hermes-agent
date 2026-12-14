@@ -222,3 +222,29 @@ def test_timeline_sql_never_reads_tool_columns_or_writes(timeline_store, monkeyp
         assert page.entries[0].preview == "multimodal ask"
         assert page.total == 1
         assert accesses
+
+def test_repeated_timeline_and_session_reads_release_allocations(timeline_store):
+    import gc
+    import tracemalloc
+
+    db, client, _ = timeline_store
+    _append_batch(db, "timeline-root", [
+        {"role": "user", "content": "ask " + str(i)} for i in range(200)
+    ])
+    # Warm imports, route dependencies, and connection setup before the cut.
+    paths = ["/api/sessions/timeline-root/timeline?limit=100",
+             "/api/sessions/timeline-root/messages/around?row_id=1&limit=100"]
+    for path in paths:
+        assert client.get(path).status_code == 200
+    tracemalloc.start()
+    try:
+        for _ in range(100):
+            for path in paths:
+                response = client.get(path)
+                assert response.status_code == 200
+        del response
+        gc.collect()
+        retained, peak = tracemalloc.get_traced_memory()
+        assert retained < 4 * 1024 * 1024, (retained, peak)
+    finally:
+        tracemalloc.stop()

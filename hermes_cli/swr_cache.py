@@ -11,7 +11,8 @@ databases or Aurora:
 - ``invalidate()`` bumps a monotonic generation counter and clears entries so any
   in-flight refresh or cold compute started before the mutation is discarded rather
   than overwriting post-mutation state.
-- Memory is bounded via LRU eviction at ``max_entries``.
+- Retained payloads and keys are bounded by ``max_entries`` and ``max_bytes``.
+  Oversized responses are returned normally but never copied into the cache.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import asyncio
 import contextlib
 import copy
 import logging
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -36,6 +38,35 @@ class _CacheEntry:
     value: Any
     stored_at: float
     seq: int = 0
+    size_bytes: int = 0
+
+
+def _retained_size(value: Any, limit: int) -> int:
+    """Account for dashboard container graphs, stopping before an oversized copy.
+
+    Count shared objects once and terminate on cycles. Unknown objects are not
+    cacheable: their shallow size cannot bound an arbitrary retained object graph.
+    """
+    pending = [value]
+    seen = set()
+    size = 0
+    while pending:
+        item = pending.pop()
+        identity = id(item)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        size += sys.getsizeof(item)
+        if size > limit:
+            return size
+        if type(item) is dict:
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif type(item) in (list, tuple, set, frozenset):
+            pending.extend(item)
+        elif type(item) not in (str, bytes, int, float, bool, type(None)):
+            return limit + 1
+    return size
 
 
 class SWRCache:
@@ -47,6 +78,8 @@ class SWRCache:
         stale_ttl_s: float,
         max_entries: int = 64,
         *,
+        max_bytes: int = 16 * 1024 * 1024,
+        max_refreshes: int = 4,
         should_cache: Optional[Callable[[Any], bool]] = None,
         copy_values: bool = True,
         clock: Callable[[], float] = time.monotonic,
@@ -59,6 +92,14 @@ class SWRCache:
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
 
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be >= 1")
+
+        if max_refreshes < 1:
+            raise ValueError("max_refreshes must be >= 1")
+        self.max_refreshes = int(max_refreshes)
+        self.max_bytes = int(max_bytes)
+        self._bytes = 0
         self.fresh_ttl_s = float(fresh_ttl_s)
         self.stale_ttl_s = float(stale_ttl_s)
         self.max_entries = int(max_entries)
@@ -69,7 +110,7 @@ class SWRCache:
 
         self._lock = threading.Lock()
         self._entries: OrderedDict[Hashable, _CacheEntry] = OrderedDict()
-        self._refreshing: set[Hashable] = set()
+        self._refreshing: dict[Hashable, int] = {}
         # key -> [threading.Lock, refcount] so unused locks never accumulate.
         self._key_locks: dict[Hashable, list[Any]] = {}
         self._gen: int = 0
@@ -90,14 +131,24 @@ class SWRCache:
     def _snapshot(self, value: Any) -> Any:
         return copy.deepcopy(value) if self.copy_values else value
 
-    def _store_locked(self, key: Hashable, snapshot: Any, seq: int) -> None:
+    def _drop_locked(self, key: Hashable) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is not None:
+            self._bytes -= entry.size_bytes
+
+    def _store_locked(self, key: Hashable, snapshot: Any, seq: int, size_bytes: int) -> None:
         existing = self._entries.get(key)
         if existing is not None and existing.seq > seq:
             return
-        self._entries[key] = _CacheEntry(value=snapshot, stored_at=self._clock(), seq=seq)
+        self._drop_locked(key)
+        if size_bytes > self.max_bytes:
+            return
+        self._entries[key] = _CacheEntry(
+            value=snapshot, stored_at=self._clock(), seq=seq, size_bytes=size_bytes)
+        self._bytes += size_bytes
         self._entries.move_to_end(key)
-        while len(self._entries) > self.max_entries:
-            self._entries.popitem(last=False)
+        while len(self._entries) > self.max_entries or self._bytes > self.max_bytes:
+            self._drop_locked(next(iter(self._entries)))
 
     def _spawn_refresh(self, key: Hashable, fn: Callable[[], Any], gen: int, seq: int) -> None:
         from agent.memory_provider import spawn_context_thread
@@ -111,17 +162,20 @@ class SWRCache:
             ).start()
         except RuntimeError:
             with self._lock:
-                self._refreshing.discard(key)
+                self._refreshing.pop(key, None)
             _log.warning("SWRCache[%s] failed to start refresh thread", self.name, exc_info=True)
 
     def _refresh_worker(self, key: Hashable, fn: Callable[[], Any], gen: int, seq: int) -> None:
         try:
             value = fn()
             if self.should_cache is None or self.should_cache(value):
-                snapshot = self._snapshot(value)
+                size_bytes = _retained_size((key, value), self.max_bytes)
+                snapshot = self._snapshot(value) if size_bytes <= self.max_bytes else None
+                if snapshot is not None:
+                    size_bytes = _retained_size((key, snapshot), self.max_bytes)
                 with self._lock:
-                    if self._gen == gen:
-                        self._store_locked(key, snapshot, seq)
+                    if self._gen == gen and self._refreshing.get(key) == seq:
+                        self._store_locked(key, snapshot, seq, size_bytes)
         except Exception:  # health: allow BLE001 -- background SWR refresh must never crash daemon thread; stale value stays served
             _log.warning(
                 "SWRCache[%s] background refresh failed for key=%r",
@@ -131,7 +185,7 @@ class SWRCache:
             )
         finally:
             with self._lock:
-                self._refreshing.discard(key)
+                self._refreshing.pop(key, None)
 
     def _try_get_cached(self, key: Hashable, fn: Callable[[], T]) -> tuple[bool, Any]:
         spawn_info: Optional[tuple[int, int]] = None
@@ -150,12 +204,12 @@ class SWRCache:
                     self._entries.move_to_end(key)
                     result = self._snapshot(entry.value)
                     hit = True
-                    if key not in self._refreshing:
-                        self._refreshing.add(key)
+                    if key not in self._refreshing and len(self._refreshing) < self.max_refreshes:
                         self._seq += 1
+                        self._refreshing[key] = self._seq
                         spawn_info = (self._gen, self._seq)
                 else:
-                    self._entries.pop(key, None)
+                    self._drop_locked(key)
 
         if spawn_info is not None:
             self._spawn_refresh(key, fn, spawn_info[0], spawn_info[1])
@@ -198,11 +252,18 @@ class SWRCache:
                 gen = self._gen
                 self._seq += 1
                 seq = self._seq
+                # A newer cold read supersedes an old refresh even if its result
+                # cannot be retained. Keep this marker only while the worker lives.
+                if key in self._refreshing:
+                    self._refreshing[key] = seq
 
             result = fn()
             if self.should_cache is None or self.should_cache(result):
                 try:
-                    snapshot = self._snapshot(result)
+                    size_bytes = _retained_size((key, result), self.max_bytes)
+                    snapshot = self._snapshot(result) if size_bytes <= self.max_bytes else None
+                    if snapshot is not None:
+                        size_bytes = _retained_size((key, snapshot), self.max_bytes)
                 except (TypeError, copy.Error):
                     _log.warning(
                         "SWRCache[%s] could not snapshot result for key=%r",
@@ -213,7 +274,7 @@ class SWRCache:
                     return result
                 with self._lock:
                     if self._gen == gen:
-                        self._store_locked(key, snapshot, seq)
+                        self._store_locked(key, snapshot, seq, size_bytes)
             return result
 
     async def aget_or_compute(self, key: Hashable, fn: Callable[[], T]) -> T:
@@ -238,8 +299,9 @@ class SWRCache:
             self._gen += 1
             if key is None:
                 self._entries.clear()
+                self._bytes = 0
             else:
-                self._entries.pop(key, None)
+                self._drop_locked(key)
             return self._gen
 
     def clear(self) -> int:
@@ -251,7 +313,10 @@ class SWRCache:
             return {
                 "name": self.name,
                 "entries": len(self._entries),
+                "bytes": self._bytes,
+                "max_bytes": self.max_bytes,
                 "refreshing": len(self._refreshing),
+                "max_refreshes": self.max_refreshes,
                 "generation": self._gen,
                 "max_entries": self.max_entries,
                 "fresh_ttl_s": self.fresh_ttl_s,
