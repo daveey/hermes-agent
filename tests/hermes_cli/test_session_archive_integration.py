@@ -31,6 +31,8 @@ async def test_session_archive_unarchive_and_conflict_retry_roundtrip(tmp_path, 
     app = _app(tmp_path, monkeypatch)
     with open_persistence(profile_scope(home=tmp_path)) as store:
         seed_session(store, 'arch-e2e', 'gui')
+        # An owner (gateway) epoch already exists; the direct remote-sidebar path never allocates one.
+        store.runtime.begin_epoch(instance_id='owner')
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url='http://localhost',

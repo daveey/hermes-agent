@@ -44,6 +44,7 @@ class _FakeControlPlane:
             ("GET", "/v1/sessions"): self._handle_list_sessions,
             ("POST", "/v1/sessions/batch"): self._handle_batch_sessions,
             ("POST", "/v1/runtime/epochs"): self._handle_create_epoch,
+            ("GET", "/v1/runtime/epochs/latest"): self._handle_latest_epoch,
             ("POST", "/v1/runtime/recover"): self._handle_recover_runtime,
             ("GET", "/v1/runtime/admissions"): self._handle_list_runtime_admissions,
             ("GET", "/v1/usage/totals"): self._handle_usage_totals,
@@ -223,6 +224,10 @@ class _FakeControlPlane:
         prof = (body or {}).get("profile_name") or "default"
         self.epochs[prof] = self._epoch_seq
         return httpx.Response(201, json={"epoch": self._epoch_seq, "profile_name": prof})
+
+    def _handle_latest_epoch(self, request: httpx.Request, _body: Any) -> httpx.Response:
+        prof = request.url.params.get("profile_name") or "default"
+        return httpx.Response(200, json={"epoch": self.epochs.get(prof), "profile_name": prof})
 
     def _handle_recover_runtime(self, _request: httpx.Request, body: Any) -> httpx.Response:
         ep = int((body or {}).get("epoch") or 0)
