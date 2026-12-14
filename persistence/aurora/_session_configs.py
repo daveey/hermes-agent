@@ -1,10 +1,13 @@
 """Frozen session configuration in the existing content-addressed state API."""
 from __future__ import annotations
 
+from collections import OrderedDict
+from copy import deepcopy
 from decimal import Decimal
 import hashlib
 import json
 import math
+from threading import Lock
 
 from ..core.errors import StoreUnavailable
 from ._transport import quote
@@ -28,6 +31,12 @@ def canonical(value):
 INLINE_LIMIT = 8192
 PART_CHARS = 8192
 
+# Short-lived adapters share immutable, owner-scoped GET hits. Never retain a
+# transport (and its credentials), nor expose the cached mutable JSON to callers.
+_GET_CACHE_LIMIT = 2048
+_GET_CACHE = OrderedDict()
+_GET_CACHE_LOCK = Lock()
+
 
 class SessionConfigs:
     def __init__(self, transport, owner):
@@ -50,8 +59,23 @@ class SessionConfigs:
         return response['config']
 
     def get(self, key):
+        cache_key = (self.owner, key)
+        with _GET_CACHE_LOCK:
+            cached = _GET_CACHE.get(cache_key)
+            if cached is not None:
+                _GET_CACHE.move_to_end(cache_key)
+        if cached is not None:
+            return deepcopy(cached)
+
+        # Do not hold the cache lock over HTTP; misses/errors must remain retryable.
         response = self.transport.request('GET', '/v1/state/session-configs/' + quote(key), query=self.owner.wire())
-        return self._verify(key, response)
+        config = self._verify(key, response)
+        with _GET_CACHE_LOCK:
+            _GET_CACHE[cache_key] = deepcopy(config)
+            _GET_CACHE.move_to_end(cache_key)
+            if len(_GET_CACHE) > _GET_CACHE_LIMIT:
+                _GET_CACHE.popitem(last=False)
+        return config
 
     def encode_receipt(self, raw):
         """Move the policy's large string fields out of the receipt, which the CP caps at 64 KiB.
