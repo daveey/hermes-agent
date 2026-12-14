@@ -25,6 +25,7 @@ import { clearAllSessionStates } from '@/store/session-states'
 
 import { ResumeReconnectBanner, useResumeThreadLoading } from '../../chat/resume-reconnect-banner'
 
+import { watchResumeHealth } from './resume-health-recovery'
 import { useResumeReattach } from './use-resume-reattach'
 import { useSessionActions } from './use-session-actions'
 import { $resumeReconnect, isTransientResumeError } from './use-session-actions/resume-latches'
@@ -283,7 +284,7 @@ it.each(['gateway', 'online'])('retries immediately when %s recovers', async sig
   expect(screen.queryByTestId('resume-reconnect-banner')).toBeNull()
 })
 
-it('skips capped backoff on storage recovery even while gateway health always reports ok', async () => {
+it('recovers through the persisted probe while gateway health alone would report ok', async () => {
   vi.mocked(hermesApiAs).mockImplementation(async (_owner, request) => {
     if (request.path === '/v1/health') {
       return { status: 'ok' }
@@ -303,6 +304,73 @@ it('skips capped backoff on storage recovery even while gateway health always re
   expect($activeSessionId.get()).toBe('runtime-1')
   expect(screen.queryByTestId('resume-reconnect-banner')).toBeNull()
   vi.mocked(hermesApiAs).mockRejectedValue(new Error('503'))
+})
+
+it('allows a slow remote persisted read without overlap or a premature recovery signal', async () => {
+  vi.useFakeTimers()
+  const recovered = vi.fn()
+  const api = vi.mocked(hermesApiAs)
+  api.mockImplementation((_owner, request) => new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('timeout')), request.timeoutMs)
+    setTimeout(() => {
+      clearTimeout(timeout)
+      resolve({ messages: [] })
+    }, 3000)
+  }))
+  const stop = watchResumeHealth('remote/session', recovered)
+
+  try {
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(recovered).not.toHaveBeenCalled()
+    expect(api.mock.calls[0][1]).toEqual({
+      path: '/api/sessions/remote%2Fsession/messages?limit=1&order=latest',
+      timeoutMs: 5000
+    })
+    await vi.advanceTimersByTimeAsync(1001)
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(recovered).not.toHaveBeenCalled()
+    stop()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(recovered).not.toHaveBeenCalled()
+  } finally {
+    stop()
+    api.mockRejectedValue(new Error('503'))
+  }
+})
+
+it('backs off failed persisted probes to 8s and signals recovery only once after a failure', async () => {
+  vi.useFakeTimers()
+  const api = vi.mocked(hermesApiAs)
+  api.mockRejectedValue(new Error('503 storage_unavailable'))
+  const recovered = vi.fn()
+  const stop = watchResumeHealth('stored-1', recovered)
+
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+
+    for (const delay of [1000, 2000, 4000, 8000, 8000]) {
+      const before = api.mock.calls.length
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(api).toHaveBeenCalledTimes(before)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(api).toHaveBeenCalledTimes(before + 1)
+      expect(recovered).not.toHaveBeenCalled()
+    }
+
+    api.mockResolvedValue({ messages: [] })
+    await vi.advanceTimersByTimeAsync(7999)
+    expect(recovered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(recovered).toHaveBeenCalledTimes(1)
+    const calls = api.mock.calls.length
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(api).toHaveBeenCalledTimes(calls)
+  } finally {
+    stop()
+    api.mockRejectedValue(new Error('503'))
+  }
 })
 
 it('retries when omitted transcript REST remains unavailable', async () => {
