@@ -2,7 +2,6 @@
 import asyncio
 import json
 import threading
-from unittest.mock import Mock
 
 import pytest
 
@@ -14,7 +13,7 @@ from tests.gateway.test_aurora_cold_session_mutations import _make_actor, _make_
 
 @pytest.mark.platforms('posix')
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stage', ['owner', 'receipt', 'authorize_row', 'projection_row'])
+@pytest.mark.parametrize('stage', ['authorize_row', 'commit'])
 async def test_identify_while_remote_mutation_is_blocked(tmp_path, stage):
     sid = 'cold-session'
     authority, store, mutated = _make_authority(tmp_path, _make_row(sid))
@@ -30,23 +29,16 @@ async def test_identify_while_remote_mutation_is_blocked(tmp_path, stage):
         assert release.wait(5), 'test did not release persistence call'
         return value
 
-    store.bindings.relational_local_receipt = Mock()
-    store.bindings.handoff_head = Mock(return_value=(None, sid))
-    if stage == 'owner':
-        store.bindings.handoff_head.side_effect = lambda _: blocked((None, sid))
-    elif stage == 'receipt':
-        store.runtime.has_mutation_receipt.side_effect = lambda *args: blocked(False)
+    if stage == 'authorize_row':
+        store.sessions.get.side_effect = lambda _: blocked(_make_row(sid))
     else:
-        calls = 0
+        mutate = store.runtime.mutate
 
-        def get_row(_):
-            nonlocal calls
-            calls += 1
-            if calls == (1 if stage == 'authorize_row' else 2):
-                return blocked(_make_row(sid))
-            return _make_row(sid)
+        def commit(*args, **kwargs):
+            blocked(None)
+            return mutate(*args, **kwargs)
 
-        store.sessions.get.side_effect = get_row
+        store.runtime.mutate = commit
 
     server = GatewayControlServer(tmp_path, verb_handlers={'identify': lambda: {'instance': 'test'}})
     assert await server.start()

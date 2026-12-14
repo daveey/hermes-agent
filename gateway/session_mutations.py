@@ -171,10 +171,17 @@ def _owner_ref(authority, ref, params):
     from gateway.session_contract import SessionRef
     store = authority_persistence(authority)
     if (params.get('operation') in _METADATA
-            and getattr(getattr(store, 'capabilities', None), 'remote', False)
-            and (not authority.sessions or ref.session_id in authority.sessions)):
-        # No mounted owner can need the lineage gate in an empty authority;
-        # an already mounted creation id is its own owner.
+            and getattr(getattr(store, 'capabilities', None), 'remote', False)):
+        # Mounted receipts already hold the lineage needed for local gates. Cold
+        # rows have no local writer to coordinate; authorize their row below.
+        import json
+        from persistence.authority.receipt_codec import binding_record
+        if ref.session_id in authority.sessions:
+            return ref
+        for owner_id, live in authority.sessions.items():
+            stored = getattr(live, 'relational_receipt', None)
+            if stored is not None and ref.session_id in binding_record(json.loads(stored)).lineage:
+                return SessionRef(ref.profile_id, owner_id)
         return ref
     bindings = store.bindings
     if callable(getattr(bindings, 'relational_local_receipt', None)):
