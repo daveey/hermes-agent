@@ -203,19 +203,21 @@ def _mutate_offline_store(profile, actor, params):
 
 
 async def _discover_mutation_owner(home, operation):
-    """Absorb brief restarts before sending a sidebar write, never replay a write.
+    """Absorb brief restarts or control stalls before a sidebar write, never replay a write.
 
     Keep the wait below Desktop's REST deadline: four backoffs total 3.75s,
     with at most five 1.5s discovery calls. All mutations still use the owner's
     original revision/receipt fence; no new snapshot or offline writer is opened
-    while a starting/draining owner holds the home.
+    while a starting/draining or temporarily unresponsive owner holds the home.
     """
     from hermes_cli.gateway_runtime import discover_gateway_endpoint
 
     discovery = await asyncio.to_thread(discover_gateway_endpoint, home, timeout=1.5)
     if operation == 'sidebar':
         for delay in (0.25, 0.5, 1.0, 2.0):
-            if discovery.endpoint is not None or discovery.state not in ('starting', 'draining'):
+            if discovery.endpoint is not None:
+                break
+            if discovery.state not in ('starting', 'draining') and discovery.reason_code != 'control_timeout':
                 break
             await asyncio.sleep(delay)
             discovery = await asyncio.to_thread(discover_gateway_endpoint, home, timeout=1.5)
@@ -232,9 +234,9 @@ async def _mutate_via_gateway_owner(profile, actor, params):
     verb over the control socket. With no endpoint the offline store's reservation
     decides: no endpoint does not prove a live owner (a stale bad-mode socket, a parked
     secondary read ``inaccessible`` with the lock free). When the reservation loses and
-    discovery read anything but ``absent`` (a control timeout, a profile mismatch, one
-    starting or draining), the edit answers 503 with discovery's reason rather than the
-    bare 409 (#144141).
+    discovery read anything but ``absent``, the edit answers 503 with discovery's
+    reason rather than the bare 409 (#144141). Starting/draining owners and control
+    timeouts return a retryable 503 directly, without attempting offline maintenance.
 
     A dial, mint or RPC that dies on an endpoint discovery just identified is
     not owner-less (a slow first dial, or an owner restart between discovery
@@ -258,6 +260,11 @@ async def _mutate_via_gateway_owner(profile, actor, params):
     discovery = await _discover_mutation_owner(home, params['operation'])
     endpoint = discovery.endpoint
     if endpoint is None:
+        if discovery.reason_code == 'control_timeout':
+            raise HTTPException(
+                status_code=503,
+                detail='owner_unavailable: control_timeout: Gateway control socket timed out; retry in a moment.',
+            )
         if discovery.state in ('starting', 'draining'):
             known = ''.join(f', {value}' for value in (discovery.reason_code, discovery.detail) if value)
             _log.warning('session write for %s: gateway owner not reachable (%s%s)', home, discovery.state, known)

@@ -19,7 +19,7 @@ def _request(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['starting', 'draining'])
+@pytest.mark.parametrize('state', ['starting', 'draining', 'inaccessible'])
 @pytest.mark.parametrize('payload', [{'archived': True}, {'archived': False}, {'pinned': True},
                                      {'hidden': True}, {'title': 'renamed'}, {'unread': False}])
 async def test_sidebar_patch_waits_for_owner_then_sends_one_fenced_mutation(tmp_path, monkeypatch, state, payload):
@@ -35,7 +35,7 @@ async def test_sidebar_patch_waits_for_owner_then_sends_one_fenced_mutation(tmp_
         discoveries.append(home)
         # The reason code need not equal the state (draining publishes update_paused).
         if len(discoveries) <= 2:
-            return GatewayDiscovery(state, reason_code='update_paused' if state == 'draining' else None)
+            return GatewayDiscovery(state, reason_code={'draining': 'update_paused', 'inaccessible': 'control_timeout'}.get(state))
         return SimpleNamespace(state='ready', endpoint='owner-endpoint')
 
     @asynccontextmanager
@@ -68,7 +68,7 @@ async def test_sidebar_patch_waits_for_owner_then_sends_one_fenced_mutation(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['starting', 'draining'])
+@pytest.mark.parametrize('state', ['starting', 'draining', 'inaccessible'])
 async def test_sidebar_restart_wait_is_bounded_without_offline_fallback(tmp_path, monkeypatch, state):
     request = _request(monkeypatch, tmp_path)
     discoveries = []
@@ -76,7 +76,7 @@ async def test_sidebar_restart_wait_is_bounded_without_offline_fallback(tmp_path
 
     def discover(home, timeout=2.0):
         discoveries.append(home)
-        return GatewayDiscovery(state)
+        return GatewayDiscovery(state, reason_code='control_timeout' if state == 'inaccessible' else None)
 
     def no_offline(*args, **kwargs):
         pytest.fail('Retry exhaustion must not open an offline writer')
@@ -89,19 +89,29 @@ async def test_sidebar_restart_wait_is_bounded_without_offline_fallback(tmp_path
             request, None, 'session-1', request_id='req-1', expected_revision=7,
             operation='sidebar', payload={'archived': True})
     assert (exc.value.status_code, exc.value.detail) == (
-        503, f'owner_unavailable: {state}: Gateway is {state}; retry in a moment.')
+        503, ('owner_unavailable: control_timeout: Gateway control socket timed out; retry in a moment.'
+              if state == 'inaccessible' else f'owner_unavailable: {state}: Gateway is {state}; retry in a moment.'))
     assert len(discoveries) == 5
     assert [call.args[0] for call in sleep.await_args_list] == [0.25, 0.5, 1.0, 2.0]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('operation,state', [('delete', 'starting'), ('archive', 'draining'),
-                                             ('sidebar', 'inaccessible')])
-async def test_other_operations_and_discovery_failures_do_not_wait(tmp_path, monkeypatch, operation, state):
+@pytest.mark.parametrize('operation,state,reason', [
+    ('delete', 'starting', None), ('archive', 'draining', None),
+    ('delete', 'inaccessible', 'control_timeout'),
+    ('sidebar', 'inaccessible', 'profile_mismatch'),
+    ('sidebar', 'inaccessible', 'authorization'),
+    ('sidebar', 'inaccessible', 'unsafe_control_permissions')])
+async def test_other_operations_and_discovery_failures_do_not_wait(tmp_path, monkeypatch, operation, state, reason):
     request = _request(monkeypatch, tmp_path)
     sleep = AsyncMock()
-    monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint',
-                        lambda home, timeout=2.0: GatewayDiscovery(state, reason_code='control_timeout'))
+    discoveries = []
+
+    def discover(home, timeout=2.0):
+        discoveries.append(home)
+        return GatewayDiscovery(state, reason_code=reason)
+
+    monkeypatch.setattr('hermes_cli.gateway_runtime.discover_gateway_endpoint', discover)
     monkeypatch.setattr(web_server_sessions.asyncio, 'sleep', sleep)
 
     def refuse_offline(*args, **kwargs):
@@ -113,6 +123,7 @@ async def test_other_operations_and_discovery_failures_do_not_wait(tmp_path, mon
             request, None, 'session-1', request_id='req-1', expected_revision=7,
             operation=operation, payload={})
     sleep.assert_not_awaited()
+    assert len(discoveries) == 1
 
 
 @pytest.mark.asyncio
