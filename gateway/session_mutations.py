@@ -52,9 +52,14 @@ def _authorize_aurora_cold_control(authority, store, actor, ref, operation):
     """
     from gateway.session_authorities import require_serving
     require_serving(authority)
-    if operation in {'delete', 'archive', 'sidebar'} and 'session:read' not in actor.capabilities:
+    authorize_aurora_control(store, actor, ref.session_id, operation)
+
+
+def authorize_aurora_control(store, actor, session_id, operation):
+    """Remote row authorization shared by gateway and standalone sidebar writes."""
+    if 'session:control' not in actor.capabilities or 'session:read' not in actor.capabilities:
         raise AuthorityRefusal('permission_denied')
-    row = store.sessions.get(ref.session_id)
+    row = store.sessions.get(session_id)
     if row is None:
         if operation == 'delete':
             # Allow store.runtime.mutate to replay a committed delete receipt (or 404).

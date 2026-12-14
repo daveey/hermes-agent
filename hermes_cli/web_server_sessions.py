@@ -115,6 +115,8 @@ def _session_mutation_context(request, profile):
     if authority is None:
         if getattr(request.app.state, 'gateway_runner', None) is not None:
             raise HTTPException(status_code=503, detail='session_authority_unavailable')
+        if native is not None and native['profile_id'] != str(home.resolve()):
+            raise HTTPException(status_code=403, detail='profile_mismatch')
         # Standalone ``serve``/``dashboard`` (no composed gateway; its owner cutover is a
         # follow-up): the store is the owner. Same principal id form as a gateway authority's
         # (``str(home)``), so import bindings written offline stay valid once one starts.
@@ -200,6 +202,40 @@ def _mutate_offline_store(profile, actor, params):
         finally:
             store.close()
     return _with_session_maintenance(profile, run)
+
+
+def _mutate_remote_sidebar(profile, actor, params):
+    """Use CP's atomic fences, not a host-local gateway's SQLite writer lock."""
+    from gateway.session_mutations import authorize_aurora_control
+    from persistence.authority.runtime import parse_mutation
+    from persistence.core.errors import AuthorityRefusal
+    from persistence_assembly import profile_scope, store_location
+    from session_retention import emit_session_deleted
+
+    home = _session_db_path_for_profile(profile).parent
+    # Do not open a SQLite writer beside the gateway, even to inspect capabilities.
+    if store_location(profile_scope(home=home)) is not None:
+        return None
+    store = _open_session_db_for_profile(profile, read_only=False)
+    try:
+        if not store.capabilities.remote:
+            return None
+        authorize_aurora_control(store, actor, params['session_id'], 'sidebar')
+        epoch = store.runtime.current_epoch()
+        if epoch is None:
+            # Never allocate an epoch here: that would fence the gateway runtime.
+            raise AuthorityRefusal('storage_unavailable')
+        outcome = store.runtime.mutate(
+            epoch, principal_id=actor.subject, session_id=params['session_id'],
+            request_id=params['request_id'], expected_revision=params['expected_revision'],
+            command=parse_mutation('sidebar', params['payload']),
+            expected_generation=params.get('expected_generation'))
+        if outcome.gone is not None:
+            emit_session_deleted(store.scope.profile_dir, outcome.gone.session_ids,
+                                 reason=outcome.gone.reason, primary=params['session_id'])
+        return outcome.result
+    finally:
+        store.close()
 
 
 async def _discover_mutation_owner(home, operation):
@@ -347,9 +383,12 @@ async def _mutate_session_request(request, profile, session_id, *, request_id,
         params['expected_generation'] = expected_generation
     try:
         if authority is None:
-            # A live gateway owner answers first; a home without an endpoint takes
-            # the offline store (whose reservation loses to any owner holding the lock).
-            result = await _mutate_via_gateway_owner(profile, actor, params)
+            # Remote sidebar edits need only CP's fences. All other operations retain
+            # gateway ownership and the offline store's exclusive reservation.
+            result = (await asyncio.to_thread(_mutate_remote_sidebar, profile, actor, params)
+                      if operation == 'sidebar' else None)
+            if result is None:
+                result = await _mutate_via_gateway_owner(profile, actor, params)
         else:
             with _native_history_transport(request, authority, actor):
                 result = await mutate_session(authority, actor, SessionRef(authority.profile_id, session_id), params)
