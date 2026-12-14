@@ -51,6 +51,12 @@ function coverage(stored: ChatMessage[], local: ChatMessage[]): Coverage {
       continue
     }
 
+    if (part.type === 'tool-call') {
+      // Even an unpersisted tool separates occurrences; never match prose
+      // across it against the following shared tool's durable segment.
+      window = undefined
+    }
+
     if (!window) {
       continue
     }

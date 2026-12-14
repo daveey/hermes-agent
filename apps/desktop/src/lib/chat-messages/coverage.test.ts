@@ -48,6 +48,16 @@ it('keeps occurrence multiplicity: one durable prose covers one live occurrence 
   expect(withoutCoveredAssistantPrefix(stored, local)).toEqual([row('live', [text('Checking.')])])
 })
 
+it('does not cover prose or transfer its clocks across an unpersisted live tool', () => {
+  const stored = [row('stored', [text('Checking.'), tool('a')])]
+  const commentary = { ...text('Checking.'), timestamp: 99, completedAt: 100 }
+  const local = [row('live', [commentary, tool('unpersisted'), tool('a')])]
+  expect(withoutCoveredAssistantPrefix(stored, local)).toEqual([
+    row('live', [commentary, tool('unpersisted')])
+  ])
+  expect(withCoveredAssistantTiming(stored, local)).toEqual(stored)
+})
+
 it('does not cover prose from another tool-delimited segment', () => {
   const stored = [row('stored', [text('Checking.'), tool('a'), text('Done.'), tool('b')])]
   // Live "Checking." sits between a and b; durable only has it before a.

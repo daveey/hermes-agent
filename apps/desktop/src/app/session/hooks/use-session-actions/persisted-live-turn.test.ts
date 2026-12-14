@@ -105,6 +105,24 @@ it('does not append the same non-prefix projected occurrence again on each sync'
   }
 })
 
+it('advances one projected occurrence beside unrelated local commentary without accumulating stale versions', () => {
+  const rows: SessionMessage[] = [{ id: 1, role: 'user', content: 'Go' }]
+  let current = [toChatMessages(rows)[0], assistant('local', 'Unrelated local commentary')]
+
+  for (const text of ['Projected commentary', 'Projected commentary grows', 'Projected commentary grows again']) {
+    const projection = {
+      session_id: 'runtime',
+      inflight: { user: 'Go', assistant: text, streaming: true }
+    }
+
+    current = reconcilePersistedLiveTurn(toChatMessages(rows), current, rows, projection)!
+    expect(current.filter(message => message.id === 'assistant-stream-runtime')).toHaveLength(1)
+    expect(current.map(chatMessageText)).toEqual(['Go', 'Unrelated local commentary', text])
+    const stable = reconcilePersistedLiveTurn(current.slice(0, 1), current, rows, projection)!
+    expect(reconcilePersistedLiveTurn(stable.slice(0, 1), stable, rows, projection)).toEqual(stable)
+  }
+})
+
 it('keeps unchanged live rows and their clocks across repeated syncs of the same snapshot', () => {
   const rows: SessionMessage[] = [{ id: 1, role: 'user', content: 'Go' }]
 

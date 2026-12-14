@@ -80,6 +80,18 @@ export function mergeLiveAssistantRun(projected: ChatMessage[], cached: ChatMess
     }
   }
 
+  // A snapshot may coexist with unrelated live commentary. Advance its own
+  // occurrence rather than comparing it against the entire mixed run.
+  const replayIndex = projected.length === 1 ? local.findIndex(message => message.id === terminal.id) : -1
+
+  if (replayIndex >= 0 && local.length > 1) {
+    return [
+      ...local.slice(0, replayIndex),
+      ...mergeLiveAssistantRun(projected, [local[replayIndex]]),
+      ...local.slice(replayIndex + 1)
+    ]
+  }
+
   const live = comparable(textSpans(local).text).text
   const remoteSpans = textSpans(projected)
   const remote = comparable(remoteSpans.text)
