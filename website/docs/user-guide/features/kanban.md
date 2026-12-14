@@ -55,7 +55,8 @@ alone restarted a card or built the requested connector.
 
 When relaying the user's actual reply to a card, `kanban_comment` accepts
 `relays_user_message: true`. Aurora verifies the calling interactive session's
-canonical user row before posting it with human attribution, allowing a
+canonical user row and requires the body to match that reply verbatim before
+posting it with human attribution, allowing a
 `card_comment` wait restricted to human replies to wake. The author remains the
 runtime identity, not a caller-supplied name. Workers, delegates, synthetic prompts,
 and unavailable provenance cannot claim a human relay; ordinary agent notes omit

@@ -407,7 +407,7 @@ def _tool_comment(a: dict[str, Any], *, cli: Any, tid: str, actor: str, **_kw: A
     comment_kw = {}
     if relay:
         from hermes_cli.kanban_relayed_human import verify
-        verify(_kw.get("session_id"), worker_task=_env_task_id(_kw.get("env", os.environ)))
+        verify(_kw.get("session_id"), body=body, worker_task=_env_task_id(_kw.get("env", os.environ)))
         comment_kw["author_kind"] = "human"
     with _COMMENT_POLL_LOCK:
         res = cli.comment(tid, body, author=actor, **comment_kw)

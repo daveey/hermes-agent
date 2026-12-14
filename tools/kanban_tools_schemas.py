@@ -359,7 +359,7 @@ KANBAN_COMMENT_SCHEMA = _schema(
         )),
         "body": _prop("string", "Markdown-supported comment body."),
         "relays_user_message": _prop("boolean", (
-            "True only when passing on the user's actual reply from this interactive chat. "
+            "True only when body is the user's verbatim reply from this interactive chat. "
             "Verified against canonical session history; workers, delegates and synthetic prompts "
             "cannot claim human attribution. Omit for ordinary agent notes."
         )),
