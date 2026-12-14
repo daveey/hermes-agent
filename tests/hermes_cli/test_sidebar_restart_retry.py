@@ -12,6 +12,8 @@ from hermes_cli.gateway_runtime import GatewayDiscovery
 
 def _request(monkeypatch, tmp_path):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    # Restart retry applies to local single-writer stores; Aurora bypasses discovery.
+    monkeypatch.setattr('persistence_assembly.store_location', lambda scope: tmp_path / 'state.db')
     return SimpleNamespace(
         state=SimpleNamespace(native_http_principal=None,
                               session=SimpleNamespace(user_id='user-a', provider='oidc', issuer='https://idp.example')),
