@@ -4,6 +4,28 @@ import hashlib
 import json
 import time
 import uuid
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def _submit_slot():
+    """Queue outside the RPC deadline, across external workers sharing this home.
+
+    Only admission is serialized: polling and the actual agent runs stay parallel.
+    The existing portable file lock is released by the OS if a firer exits.
+    """
+    from hermes_constants import get_hermes_home
+    from pm.filesystem import lock_fd, unlock_fd
+
+    path = get_hermes_home() / 'cron' / '.submit.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as handle:
+        while not lock_fd(handle.fileno(), wait=False):
+            await asyncio.sleep(.1)
+        try:
+            yield
+        finally:
+            unlock_fd(handle.fileno())
 
 
 def _defer_recovery(journal, record, exc):
@@ -110,7 +132,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         attempted = True
         await save()
         try:
-            receipt = await call('submit', params)
+            async with _submit_slot():
+                receipt = await call('submit', params)
         except Exception as exc:
             from hermes_cli.gateway_client import GatewayRPCError
             # A returned owner exception is definite; a transport disconnect is not. Even an
@@ -208,6 +231,7 @@ def reconcile_pending(*, allow_connect=True):
             if row is not None and row['job_id'] == params['job_id'] and row['status'] in FIRER_FINISHED_STATES:
                 # The firer booked this attempt's terminal outcome itself (ownership lost, shutdown
                 # interrupt, a crashed tail): the receipt is not a result to save or deliver again.
+                _lift_pause(params['job_id'], record.get('pause_recorded'))
                 journal.unlink(missing_ok=True)
                 continue
             if 'refusal' in record:
@@ -268,5 +292,6 @@ def reconcile_pending(*, allow_connect=True):
                 fail_empty_response(delivery, answer)
                 if finish_completed_run(delivery, None, params['request_id'], recovered=True):
                     _lift_pause(params['job_id'], record.get('pause_recorded'))
+                    journal.unlink(missing_ok=True)
         except Exception:
             logging.getLogger(__name__).warning('Cron receipt recovery deferred: %s', journal, exc_info=True)
