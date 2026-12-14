@@ -80,7 +80,7 @@ def _authorize_aurora_cold_control(authority, store, actor, ref, operation):
         raise AuthorityRefusal('permission_denied')
 
 
-def _authorize_control(authority, actor, ref, params, owner=None):
+def _control_history(authority, actor, ref, params, owner=None):
     """Control authorization; True when the session is cold history the write must claim. *owner* is
     ``_owner_ref``'s answer when the caller already resolved it (one read per mutation, not two)."""
     if actor.profile_id != authority.profile_id or ref.profile_id != authority.profile_id:
@@ -108,18 +108,39 @@ def _authorize_control(authority, actor, ref, params, owner=None):
                 native_transport=getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor,
                 owner=owner_rule())
         if not cold_history:
-            if operation in {'delete', 'archive', 'sidebar'}:
-                # The read gate mounts a cold row first, so the checks below see what it is.
-                authority.authorize(actor, ref, 'session:read')
-            from gateway.session_history_mount import is_history_mount
-            if operation == 'delete':
-                from gateway.session_history_mount import require_history_leaf
-                require_history_leaf(authority, ref.session_id)
-            if not (operation in {'delete', 'archive', 'sidebar'} and is_history_mount(authority.sessions[ref.session_id])):
-                # Stored history is read-only, but deleting it retires its own lineage only, and
-                # archiving or pinning it flags that lineage's rows only.
-                authority.authorize(actor, ref, 'session:control')
+            return None  # Live authorization can mount sessions: it belongs on the owner loop.
     return cold_history
+
+
+def _authorize_live_control(authority, actor, ref, params):
+    operation = params.get('operation')
+    if operation in {'delete', 'archive', 'sidebar'}:
+        authority.authorize(actor, ref, 'session:read')
+    from gateway.session_history_mount import is_history_mount
+    if not (operation in {'delete', 'archive', 'sidebar'} and is_history_mount(authority.sessions[ref.session_id])):
+        authority.authorize(actor, ref, 'session:control')
+
+
+def _authorize_control(authority, actor, ref, params, owner=None):
+    cold_history = _control_history(authority, actor, ref, params, owner)
+    if cold_history is None:
+        ref = owner or _owner_ref(authority, ref, params)
+        _authorize_live_control(authority, actor, ref, params)
+        if params.get('operation') == 'delete':
+            from gateway.session_history_mount import require_history_leaf
+            require_history_leaf(authority, ref.session_id)
+    return bool(cold_history)
+
+
+async def _authorize_mutation_control(authority, actor, ref, params, owner=None):
+    cold_history = await asyncio.to_thread(_control_history, authority, actor, ref, params, owner)
+    if cold_history is None:
+        ref = owner or await asyncio.to_thread(_owner_ref, authority, ref, params)
+        _authorize_live_control(authority, actor, ref, params)
+        if params.get('operation') == 'delete':
+            from gateway.session_history_mount import require_history_leaf
+            await asyncio.to_thread(require_history_leaf, authority, ref.session_id)
+    return bool(cold_history)
 
 
 def _owner_ref(authority, ref, params):
@@ -170,8 +191,9 @@ async def mutate_session(authority, actor, ref, params):
 async def _owned_mutation(authority, actor, ref, params):
     if (params.get('operation') in {*_POLICY, 'compress', 'reset', 'rewind'}
             and ref.session_id not in authority.sessions and 'request_id' in params):
-        _authorize_control(authority, actor, ref, params)
-    owner = _owner_ref(authority, ref, params)
+        await _authorize_mutation_control(authority, actor, ref, params)
+    # Owner and authorization reads can be remote Aurora round trips, just like the commit.
+    owner = await asyncio.to_thread(_owner_ref, authority, ref, params)
     live = authority.sessions.get(owner.session_id)
     if live is None:
         return await _mutate_session(authority, actor, ref, params, owner=owner)
@@ -214,9 +236,9 @@ async def _mutate_session(authority, actor, ref, params, *, commit_lock=None, ow
     cold_history = False
     imported_ids = None
     if operation == 'import':
-        imported_ids = _authorize_import(authority, actor, ref, params)
+        imported_ids = await asyncio.to_thread(_authorize_import, authority, actor, ref, params)
     else:
-        cold_history = _authorize_control(authority, actor, ref, params, owner)
+        cold_history = await _authorize_mutation_control(authority, actor, ref, params, owner)
     if operation == 'branch' and 'session:create' not in actor.capabilities:
         raise AuthorityRefusal('permission_denied')
     authority._require_admission_open()
@@ -369,7 +391,7 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
     of the committed receipt, so exact retries repeat them (like delete's retirement); only the
     one-shot event is fenced."""
     operation = params['operation']
-    current = authority_persistence(authority).sessions.get(ref.session_id)
+    current = await asyncio.to_thread(authority_persistence(authority).sessions.get, ref.session_id)
     owns_projection = current is not None and (
         current.runtime_generation == result.get('execution_generation', params.get('expected_generation')))
     if operation == 'compress' and applied and owns_projection and live is not None:
