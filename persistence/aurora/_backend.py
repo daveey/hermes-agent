@@ -57,6 +57,7 @@ def _aurora_primary(scope: ProfileScope | None) -> bool | None:
 
 
 CAPABILITIES = PersistenceCapabilities(
+    user_message_content_updates=False,
     full_text_search=True,
     substring_search=False,
     transactional_claims=True,

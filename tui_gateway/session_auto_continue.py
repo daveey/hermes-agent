@@ -394,7 +394,7 @@ def _persist_queued_user_row(session: dict, envelope: dict, display_kind: str | 
     from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
     staged = _write_submit_user_row(
         session, envelope.get("text"), display_kind,
-        accept_metadata={QUEUED_PROMPT_METADATA_KEY: True})
+        accept_metadata={QUEUED_PROMPT_METADATA_KEY: True}, image_paths=envelope.get("image_paths"))
     if staged is not None:
         envelope["_submit_user_row"] = staged
         if display_kind:
@@ -421,11 +421,13 @@ def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatchin
     # still-queued envelopes keep the never-drained marker (#125577) so a restart between drains
     # retires the row rather than gluing the never-run prompt into the previous turn.
     if is_dispatching:
-        _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"))
+        _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"),
+                                 image_paths=queued.get("image_paths"))
     else:
         from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
         _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"),
-                                 accept_metadata={QUEUED_PROMPT_METADATA_KEY: True})
+                                 accept_metadata={QUEUED_PROMPT_METADATA_KEY: True},
+                                 image_paths=queued.get("image_paths"))
     fresh = session.get("_submit_user_row")
     if not (isinstance(fresh, dict) and isinstance(fresh.get("_row_id"), int)):
         return None  # re-append wrote nothing: keep the accept-time row active

@@ -29,6 +29,7 @@ REFERENCE_ROOT = Path("/contract-homes")
 # Structural facts of a single-process in-memory store. Every flag a repository
 # can earn starts False and is flipped by that repository's registration.
 _BASE_CAPABILITIES = PersistenceCapabilities(
+    user_message_content_updates=True,
     full_text_search=False,
     substring_search=False,
     transactional_claims=False,

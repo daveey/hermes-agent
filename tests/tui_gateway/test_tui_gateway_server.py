@@ -6551,7 +6551,7 @@ def test_prompt_submit_refuses_unconfirmed_nonempty_truncation(monkeypatch):
 
 def _route_store(monkeypatch, **repositories):
     """Answer the gateway's storage interface calls through a stand-in handle carrying ``repositories``."""
-    handle = types.SimpleNamespace(**{"runtime": _NO_LEDGER_WORK, **repositories})
+    handle = types.SimpleNamespace(**{"runtime": _NO_LEDGER_WORK, "capabilities": types.SimpleNamespace(user_message_content_updates=True), **repositories})
     monkeypatch.setattr(server, "_persistence_for", lambda _db: contextlib.nullcontext(handle))
     return handle
 

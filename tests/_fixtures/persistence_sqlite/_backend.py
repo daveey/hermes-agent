@@ -80,6 +80,7 @@ CAPABILITY_ATTRIBUTES: tuple[str, ...] = (
 # Facts of a per-file SQLite store, which offers the physical admin capability; every flag a repository earns by its
 # behaviour starts False and is set by that repository's registration.
 _BASE_CAPABILITIES = PersistenceCapabilities(
+    user_message_content_updates=True,
     full_text_search=False,
     substring_search=False,
     transactional_claims=False,

@@ -14,6 +14,8 @@ __all__ = ["PersistenceCapabilities"]
 class PersistenceCapabilities:
     """Declared facts about one assembled backend. No defaults: every assembly states its capabilities explicitly."""
 
+    user_message_content_updates: bool
+    """Row-addressed user content can be rewritten after append."""
     full_text_search: bool
     substring_search: bool
     transactional_claims: bool
