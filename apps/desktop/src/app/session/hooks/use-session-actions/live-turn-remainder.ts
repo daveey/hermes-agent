@@ -80,6 +80,18 @@ export function mergeLiveAssistantRun(projected: ChatMessage[], cached: ChatMess
     }
   }
 
+  // A snapshot may coexist with unrelated live commentary. Advance its own
+  // occurrence rather than comparing it against the entire mixed run.
+  const replayIndex = projected.length === 1 ? local.findIndex(message => message.id === terminal.id) : -1
+
+  if (replayIndex >= 0 && local.length > 1) {
+    return [
+      ...local.slice(0, replayIndex),
+      ...mergeLiveAssistantRun(projected, [local[replayIndex]]),
+      ...local.slice(replayIndex + 1)
+    ]
+  }
+
   const live = comparable(textSpans(local).text).text
   const remoteSpans = textSpans(projected)
   const remote = comparable(remoteSpans.text)
@@ -88,10 +100,15 @@ export function mergeLiveAssistantRun(projected: ChatMessage[], cached: ChatMess
     ...message,
     pending: terminal.pending === true,
     interim: terminal.interim,
+    projectedCoveredText: terminal.projectedCoveredText ?? message.projectedCoveredText,
     ...(terminal.error ? { error: terminal.error, errorSurface: terminal.errorSurface ?? message.errorSurface } : {})
   })
 
-  if (!remote.text || live.startsWith(remote.text)) {
+  if (
+    !remote.text ||
+    live.startsWith(remote.text) ||
+    (terminal.projectedCoveredText !== undefined && live.endsWith(remote.text))
+  ) {
     return local.map((message, index) => (index === local.length - 1 ? settled(message) : message))
   }
 
@@ -117,5 +134,10 @@ export function mergeLiveAssistantRun(projected: ChatMessage[], cached: ChatMess
 
   // No evidence that one is a prefix of the other: retain both. A stale or
   // transformed snapshot is not permission to erase unseen live output.
-  return [...local, ...projected]
+  const unseen = projected.filter(
+    message =>
+      !local.some(candidate => candidate.id === message.id && textSpans([candidate]).text === textSpans([message]).text)
+  )
+
+  return [...local, ...unseen]
 }

@@ -80,6 +80,8 @@ export type ChatMessage = {
   queuedTurnStarted?: boolean
   /** Locally recovered output not yet represented by a durable completed reply. */
   recovered?: boolean
+  /** Durable raw prefix already removed from a resume-projected assistant tail. */
+  projectedCoveredText?: string
   /** Whether hydration reached a final assistant source row, rather than a tool round. */
   durableComplete?: boolean
   /** Exact gateway receipt; whole-turn coverage is never inferred from prose. */

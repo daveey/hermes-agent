@@ -58,7 +58,8 @@ const COMPARED_FIELDS = [
   'durationS'
 ] as const
 
-const IGNORED_FIELDS = ['attachmentRefs', 'parts', 'serverRowSpan', 'submissionId'] as const
+// Reconciliation provenance, not painted content; the text parts are compared separately.
+const IGNORED_FIELDS = ['attachmentRefs', 'parts', 'serverRowSpan', 'submissionId', 'projectedCoveredText'] as const
 
 // Compile-time check: every ChatMessagePart discriminant must be handled by
 // chatPartsEquivalent. If @assistant-ui adds a new part type, this fails tsc.
