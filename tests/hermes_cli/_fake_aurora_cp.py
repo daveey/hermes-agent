@@ -23,6 +23,8 @@ class _FakeControlPlane:
         self._msg_seq = 0
         self._epoch_seq = 0
         self.epochs: dict[str, int] = {}
+        # Opt-in: serving the latest-epoch read switches gateway fixtures onto typed-epoch paths.
+        self.serve_latest_epoch = False
         self.receipts: dict[str, tuple[str, dict[str, Any]]] = {}
         self.admissions: dict[str, dict[str, Any]] = {}
         self.routing: dict[str, dict[str, str]] = {}
@@ -44,7 +46,6 @@ class _FakeControlPlane:
             ("GET", "/v1/sessions"): self._handle_list_sessions,
             ("POST", "/v1/sessions/batch"): self._handle_batch_sessions,
             ("POST", "/v1/runtime/epochs"): self._handle_create_epoch,
-            ("GET", "/v1/runtime/epochs/latest"): self._handle_latest_epoch,
             ("POST", "/v1/runtime/recover"): self._handle_recover_runtime,
             ("GET", "/v1/runtime/admissions"): self._handle_list_runtime_admissions,
             ("GET", "/v1/usage/totals"): self._handle_usage_totals,
@@ -57,7 +58,10 @@ class _FakeControlPlane:
             ("PUT", "/v1/gateway/routing"): self._handle_put_gateway_routing,
             ("POST", "/v1/gateway/routing/replace"): self._handle_replace_gateway_routing,
             ("GET", "/v1/sessions/search"): self._handle_search_sessions,
-        }.get((method, path))
+        }
+        if self.serve_latest_epoch:
+            exact[("GET", "/v1/runtime/epochs/latest")] = self._handle_latest_epoch
+        exact = exact.get((method, path))
         if exact is not None:
             return exact(request, body)
 

@@ -27,7 +27,8 @@ def _app(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_session_archive_unarchive_and_conflict_retry_roundtrip(tmp_path, monkeypatch):
+async def test_session_archive_unarchive_and_conflict_retry_roundtrip(tmp_path, monkeypatch, aurora_test_peer):
+    aurora_test_peer.serve_latest_epoch = True
     app = _app(tmp_path, monkeypatch)
     with open_persistence(profile_scope(home=tmp_path)) as store:
         seed_session(store, 'arch-e2e', 'gui')
