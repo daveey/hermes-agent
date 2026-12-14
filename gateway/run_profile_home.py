@@ -1,6 +1,7 @@
 """Which profile's HERMES_HOME serves an inbound source (``GatewayRunner._resolve_profile_home_for_source``)."""
 
 import logging
+import time
 from pathlib import Path
 
 logger = logging.getLogger("gateway.run")
@@ -9,6 +10,26 @@ logger = logging.getLogger("gateway.run")
 def _served_names(config) -> set:
     from gateway.run import _multiplex_profile_homes
     return {name for name, _home in _multiplex_profile_homes(config)}
+
+
+def _warn_unserved_profile(runner, profile: str, where: tuple) -> None:
+    """Restored sources are checked every poll; warn per profile, not per session or check.
+
+    Keep refusals live (a profile can be served later), but bound warning volume and memory even
+    when a stream names many nonexistent profiles. The first source remains in the diagnostic.
+    """
+    warnings = getattr(runner, "_unserved_profile_warnings", None)
+    if warnings is None:
+        warnings = runner._unserved_profile_warnings = {}
+    now = time.monotonic()
+    previous = warnings.get(profile)
+    if previous is not None and now - previous < 300:
+        return
+    if profile not in warnings and len(warnings) >= 128:
+        warnings.pop(next(iter(warnings)))
+    warnings[profile] = now
+    logger.warning("Refusing source %s/%s: profile %r is not served by this gateway "
+                   "(further warnings for this profile suppressed for 300s)", *where, profile)
 
 
 def resolve_profile_home_for_source(runner, source) -> Path:
@@ -39,9 +60,10 @@ def resolve_profile_home_for_source(runner, source) -> Path:
         profile_dir = get_profile_dir(name)
         if explicit_profile and multiplexed and (
                 not profile_exists(name) or normalize_profile_name(name) not in _served_names(config)):
-            logger.warning("Refusing source %s/%s: profile %r is not served by this gateway",
-                           *where, explicit_profile)
+            _warn_unserved_profile(runner, normalize_profile_name(name), where)
             raise ProfileRouteRejected(explicit_profile, explicit_profile)
+        if explicit_profile:
+            getattr(runner, "_unserved_profile_warnings", {}).pop(normalize_profile_name(name), None)
         if explicit_profile and not profile_exists(name):
             logger.warning(
                 "Profile %r does not exist for source %s/%s (guild_id=%s), "

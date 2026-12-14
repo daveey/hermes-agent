@@ -62,6 +62,42 @@ def test_served_and_unnamed_sources_still_resolve(homes):
     assert Path(runner._resolve_profile_home_for_source(_src())) == default_home
 
 
+def test_repeated_unserved_sources_are_refused_without_log_flood(homes, monkeypatch, caplog):
+    import time
+
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    runner = _runner()
+    for tick in range(60):
+        clock[0] = 1000.0 + tick * 5
+        for platform in (Platform.LOCAL, Platform.SLACK):
+            source = SessionSource(platform=platform, chat_id=str(tick), profile="parked")
+            with pytest.raises(ProfileRouteRejected):
+                runner._resolve_profile_home_for_source(source)
+    warnings = [r for r in caplog.records if "Refusing source" in r.message]
+    assert len(warnings) == 1
+    assert warnings[0].levelname == "WARNING"
+    clock[0] = 1300.0
+    with pytest.raises(ProfileRouteRejected):
+        runner._resolve_profile_home_for_source(_src("parked"))
+    assert sum("Refusing source" in r.message for r in caplog.records) == 2
+
+
+def test_refusal_warning_is_per_profile_and_runner_and_resets_after_recovery(homes, caplog):
+    _default, _served, parked = homes
+    runner = _runner()
+    for owner, name in ((runner, "parked"), (runner, "ghost"), (_runner(), "parked")):
+        with pytest.raises(ProfileRouteRejected):
+            owner._resolve_profile_home_for_source(_src(name))
+    assert sum("Refusing source" in r.message for r in caplog.records) == 3
+    (parked / "gateway.parked").unlink()
+    assert runner._resolve_profile_home_for_source(_src("parked")) == parked
+    (parked / "gateway.parked").touch()
+    with pytest.raises(ProfileRouteRejected):
+        runner._resolve_profile_home_for_source(_src("parked"))
+    assert sum("Refusing source" in r.message for r in caplog.records) == 4
+
+
 def test_routed_profile_missing_from_disk_is_refused(homes, monkeypatch):
     runner = _runner()
     monkeypatch.setattr(runner, "_profile_name_for_source", lambda _s: "ghost", raising=False)
