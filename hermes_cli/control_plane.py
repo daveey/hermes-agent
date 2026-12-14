@@ -449,8 +449,11 @@ class _BaseAuroraClient:
         author: str = "user",
         idempotency_key: Optional[str] = None,
         expected_version: Optional[int] = None,
+        author_kind: Optional[str] = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"author": author, "body": body}
+        if author_kind is not None:
+            payload["author_kind"] = author_kind
         if idempotency_key is not None:
             payload["idempotency_key"] = idempotency_key
         if expected_version is not None:
@@ -459,8 +462,9 @@ class _BaseAuroraClient:
         self._invalidate_cache(card_id)
         return res
 
-    def comment(self, card_id: str, body: str, *, author: str = "user") -> dict[str, Any]:
-        return self.add_comment(card_id, body, author=author)
+    def comment(self, card_id: str, body: str, *, author: str = "user",
+                author_kind: Optional[str] = None) -> dict[str, Any]:
+        return self.add_comment(card_id, body, author=author, author_kind=author_kind)
 
     def add_dependency(self, waiting_card_id: str, prerequisite_card_id: str) -> dict[str, Any]:
         """Record that ``waiting_card_id`` depends on ``prerequisite_card_id`` completing first."""

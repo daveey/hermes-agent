@@ -1040,6 +1040,8 @@ def _handle_heartbeat(args: dict, **kw) -> str:
 def _handle_comment(args: dict, **kw) -> str:
     """Append a comment to a task's thread."""
     _reject_delegated_child_mutation("kanban_comment")
+    _check(not args.get("relays_user_message"),
+           "relays_user_message requires the Aurora canonical transcript and comment writer")
     tid = args.get("task_id")
     if not tid:
         # A comment writes to the board, so a bare call must stay an error — but

@@ -344,7 +344,11 @@ KANBAN_COMMENT_SCHEMA = _schema(
         "Append a comment to a task's thread. Use for durable notes "
         "that should outlive this run (questions for the next worker, "
         "partial findings, rationale). Ephemeral reasoning doesn't "
-        "belong here — use your normal response instead."
+        "belong here — use your normal response instead. A comment does not create work or clear waits. "
+        "When a user redirects lane requirements, rejects a workflow, or overrides a policy, "
+        "materialize the change in the same turn: kanban_create an implementation/spec-update card "
+        "(including OPTIMIZE.md updates, not only a sidecar skill), and clear or replace stale waits "
+        "on affected cards. Preserve unrelated waits and genuine human holds."
     ),
     {
         "task_id": _prop("string", (
@@ -354,6 +358,11 @@ KANBAN_COMMENT_SCHEMA = _schema(
                 "kanban_list to discover ids."
         )),
         "body": _prop("string", "Markdown-supported comment body."),
+        "relays_user_message": _prop("boolean", (
+            "True only when passing on the user's actual reply from this interactive chat. "
+            "Verified against canonical session history; workers, delegates and synthetic prompts "
+            "cannot claim human attribution. Omit for ordinary agent notes."
+        )),
     },
     ["task_id", "body"],
 )
@@ -428,7 +437,10 @@ KANBAN_CREATE_SCHEMA = _schema(
         "Do not spawn orphan standalone cards per code-review round; keep "
         "implementation, review, CI, and landing in one PR-owning card (or attach "
         "bounded review/QA sub-cards to the parent card so parent completion "
-        "cleanly supersedes them)."
+        "cleanly supersedes them). In Lane Chat, a user requirement redirect, workflow rejection, "
+        "or policy override must become work in this same turn: create or coalesce an actionable "
+        "implementation/spec-update card, including OPTIMIZE.md reconciliation, then clear/replace "
+        "obsolete waits on affected cards. A comment or sidecar skill edit alone is not a handoff."
     ),
     {
         "title": _prop("string", "Short task title (required)."),

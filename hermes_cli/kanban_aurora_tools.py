@@ -401,8 +401,16 @@ def _tool_comment(a: dict[str, Any], *, cli: Any, tid: str, actor: str, **_kw: A
         return _err("task_id is required: discover task ids with kanban_list, or pass an explicit task_id.")
     if not body:
         return _err("body is required")
+    relay = a.get("relays_user_message", False)
+    if type(relay) is not bool:
+        return _err("relays_user_message must be a boolean")
+    comment_kw = {}
+    if relay:
+        from hermes_cli.kanban_relayed_human import verify
+        verify(_kw.get("session_id"), worker_task=_env_task_id(_kw.get("env", os.environ)))
+        comment_kw["author_kind"] = "human"
     with _COMMENT_POLL_LOCK:
-        res = cli.comment(tid, body, author=actor)
+        res = cli.comment(tid, body, author=actor, **comment_kw)
         env = _kw.get("env", os.environ)
         run_id, _ = _lease_creds(tid, _env_task_id(env), env)
         if run_id:
@@ -1055,7 +1063,8 @@ def try_tool_dispatch(
                 actor=actor,
                 src_env=src_env,
             )
-        return handler(a, cli=cli, tid=tid, default_tid=default_tid, actor=actor, env=src_env)
+        comment_context = {"session_id": extra_kw.get("session_id")} if tool_name == "kanban_comment" else {}
+        return handler(a, cli=cli, tid=tid, default_tid=default_tid, actor=actor, env=src_env, **comment_context)
     except ControlPlaneError as exc:
         extra: dict[str, Any] = {"status": exc.status, "detail": exc.detail}
         detail = exc.detail.get("detail", exc.detail) if isinstance(exc.detail, Mapping) else exc.detail

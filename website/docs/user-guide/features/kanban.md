@@ -37,6 +37,31 @@ For genuinely different work, use `--confirm-distinct-from CARD_ID[,CARD_ID...]`
 `coalesce_comment`) appends context if CP coalesces an active subject. The receipt
 preserves `created: false` and the existing card ID; plain CLI says “Coalesced into”.
 
+### Lane Chat redirects and human replies
+
+Required invariant: a user's requirement change, rejection of an active workflow,
+or override of a lane policy must change the work graph in the same turn. Narrating
+that work should be routed, posting a comment, or editing only a sidecar skill is
+not a handoff.
+
+Suggested mechanism: inspect affected cards, then use `kanban_create` to create
+(or coalesce into) an actionable implementation/spec-update card with the new
+acceptance criteria. Include reconciliation of `OPTIMIZE.md` through that card so
+the manager stops deriving work from the rejected requirements. Clear or replace
+only the stale waits on affected cards through their lifecycle controls; preserve
+unrelated waits, active work and genuine human holds. Read back the resulting
+card IDs and state before reporting the redirect as routed. Do not claim a comment
+alone restarted a card or built the requested connector.
+
+When relaying the user's actual reply to a card, `kanban_comment` accepts
+`relays_user_message: true`. Aurora verifies the calling interactive session's
+canonical user row before posting it with human attribution, allowing a
+`card_comment` wait restricted to human replies to wake. The author remains the
+runtime identity, not a caller-supplied name. Workers, delegates, synthetic prompts,
+and unavailable provenance cannot claim a human relay; ordinary agent notes omit
+the flag. The session-mentions pre-tool guard also excludes plugin-authored nudges.
+A relay comment does not itself replace stale requirements or clear other waits.
+
 ### Read-only Aurora actionability census
 
 ### Opt-in local worktree retry checkpoint
