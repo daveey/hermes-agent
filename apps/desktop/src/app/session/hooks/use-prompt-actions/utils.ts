@@ -12,6 +12,7 @@ import type { ComposerAttachment } from '@/store/composer'
 import { $gateway, activeGatewayRoute, gatewayRouteState, isActivePrimary } from '@/store/gateway'
 import { $gatewayState } from '@/store/session'
 import type { SessionOwnerScope } from '@/store/session-request-router'
+import { storedSessionIdForRuntimeId } from '@/store/session-states'
 
 import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
 import type { SubmissionDestination } from './submission-destination'
@@ -54,6 +55,20 @@ export function inlineErrorMessage(error: unknown, fallback: string): string {
   const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : fallback
 
   return (raw.match(/Error invoking remote method '[^']+': Error: (.+)$/)?.[1] ?? raw).replace(/^Error:\s*/, '').trim()
+}
+
+/**
+ * The durable session a stale-runtime recovery should resume. The explicit
+ * target wins; when none is published (selection unpublished across an
+ * always-on backend rollover :9148 -> :9149) the runtime's own cached state
+ * still names the stored session it was bound to, so resume THAT instead of
+ * surfacing a generic reply-failed card.
+ */
+export function storedTargetOrRuntimeBinding(
+  targetStoredSessionId: null | string | undefined,
+  runtimeId: string
+): null | string | undefined {
+  return targetStoredSessionId ?? storedSessionIdForRuntimeId(runtimeId)
 }
 
 export function isSessionNotFoundError(error: unknown): boolean {

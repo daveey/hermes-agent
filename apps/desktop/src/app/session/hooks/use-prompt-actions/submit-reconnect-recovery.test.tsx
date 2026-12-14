@@ -3,12 +3,14 @@ import { cleanup } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { TRANSLATIONS } from '@/i18n'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { errorCardActions } from '@/lib/error-surface'
 import { errorCardText } from '@/lib/error-surface-copy'
 import { $gateway, activeGatewayRoute } from '@/store/gateway'
 import { $notifications, clearNotifications } from '@/store/notifications'
 import { $connection, setGatewayState, setMessages } from '@/store/session'
 import { sessionRpcNeedsProfileRoute } from '@/store/session-request-router'
+import { $sessionStates } from '@/store/session-states'
 
 import { actRender, Harness, type HarnessHandle, RUNTIME_SESSION_ID } from './index-test-utils'
 import { clearStoredJournal } from './prepared-submissions-test-utils'
@@ -247,6 +249,73 @@ describe('usePromptActions mid-submit gateway disconnect recovery', () => {
     expect(calls[1]?.submissionId).toBe(calls[0]?.submissionId)
     expect(calls[3]?.submissionId).toBe(calls[0]?.submissionId)
     expect(calls[3]?.sessionId).toBe(RECOVERED_SESSION_ID)
+    expect($notifications.get().filter(n => n.kind === 'error')).toHaveLength(0)
+  })
+})
+
+describe('usePromptActions stale runtime id with no selected stored session', () => {
+  const STORED_SESSION_ID = 'local-rollover-stored'
+  const RECOVERED_SESSION_ID = 'rt-after-rollover'
+
+  beforeEach(() => {
+    clearSingleFlightSessionResumeState()
+    clearStoredJournal()
+    clearNotifications()
+    setMessages([])
+    window.localStorage.removeItem('hermes.desktop.composerQueue.v1')
+  })
+
+  afterEach(() => {
+    cleanup()
+    $sessionStates.set({})
+    vi.restoreAllMocks()
+  })
+
+  // Always-on rollover (:9148 -> :9149): the renderer still holds the old runtime id while the selected
+  // stored id ref is unpublished. The runtime's cached state still names its durable session, so the
+  // 4001 must resume THAT session instead of surfacing a generic reply-failed card.
+  it('resumes the stored session named by the runtime state when no stored target is selected', async () => {
+    $sessionStates.set({
+      [RUNTIME_SESSION_ID]: { ...createClientSessionState(STORED_SESSION_ID), storedSessionId: STORED_SESSION_ID }
+    })
+
+    const calls: Array<{ method: string; sessionId?: string }> = []
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, sessionId: typeof params?.session_id === 'string' ? params.session_id : undefined })
+
+      if (method === 'prompt.submit') {
+        if (params?.session_id === RUNTIME_SESSION_ID) {
+          throw new JsonRpcGatewayError('session not found', { code: 4001 })
+        }
+
+        return { session_id: RECOVERED_SESSION_ID, status: 'started', submission_id: String(params?.submission_id ?? '') } as never
+      }
+
+      if (method === 'session.resume') {
+        return { session_id: RECOVERED_SESSION_ID } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        selectedStoredSessionIdRef={{ current: null }}
+      />
+    )
+
+    const ok = await handle!.submitText('keep going')
+
+    expect(ok).toBe(true)
+    expect(calls.map(c => c.method)).toEqual(['prompt.submit', 'session.resume', 'prompt.submit'])
+    expect(calls[1]).toMatchObject({ sessionId: STORED_SESSION_ID })
+    expect(calls[2]?.sessionId).toBe(RECOVERED_SESSION_ID)
     expect($notifications.get().filter(n => n.kind === 'error')).toHaveLength(0)
   })
 })

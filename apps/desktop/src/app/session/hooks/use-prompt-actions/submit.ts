@@ -72,6 +72,7 @@ import {
   refusalDroppedImages,
   releaseSubmitInFlight,
   SessionRecoveryAborted,
+  storedTargetOrRuntimeBinding,
   type SubmitTextOptions,
   withGatewayReconnectSubmit,
   withSessionBusyRetry,
@@ -1265,16 +1266,16 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // The identity the backend actually accepted: the live runtime id,
         // replaced below when a stale binding was recovered.
         let acceptedRuntimeSessionId = liveSessionId
-        // Hoisted out of the recovery call so the acceptance report can name
-        // the durable session even when no recovery was needed. The explicit
-        // target only: a drain must never recover into the chat on screen.
-        const recoverStoredSessionId = targetStoredSessionId
+        // Hoisted so the acceptance report names the durable session even without recovery. Explicit
+        // target, else the runtime's own binding (rollover); never the chat on screen.
+        const recoverStoredSessionId = storedTargetOrRuntimeBinding(targetStoredSessionId, liveSessionId)
 
         try {
           // A bot's chat is a tile scoped to the `bots` workspace; the primary chat is Sessions mode.
           noteMessageSent($sessionTiles.get().find(tile => tile.runtimeId === sessionId)?.workspaceMode ?? 'sessions')
 
           const submitSessionId = sessionId
+
           const { result, sessionId: receiptSessionId } = await withGatewayReconnectSubmit(
             () =>
               withSessionNotFoundResume<SubmitReceipt>(
