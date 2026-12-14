@@ -1,3 +1,4 @@
+import type { ClientSessionState } from '@/app/types'
 import type { SessionInfo } from '@/hermes'
 import { type ChatMessage, stripPendingClarifyProjectionForCache } from '@/lib/chat-messages'
 import { $messages, setMessages } from '@/store/session'
@@ -8,6 +9,11 @@ import {
   type TranscriptTailScope,
   transcriptTailVersion
 } from '@/store/transcript-tail-cache'
+
+import {
+  createPersistedDisplayTranscriptProvenance,
+  hasPersistedDisplayTranscriptProvenance
+} from './transcript-provenance'
 
 /** A cached tail is display-only, not history to graft onto: authoritative
  * reads must replace it wholesale, while genuinely rendered history survives. */
@@ -78,4 +84,34 @@ export function provisionalTranscriptPaint(storedSessionId: string, isCurrent: (
       }
     }
   }
+}
+
+/** Paint an unbound warm target at entry when its transcript already carries
+ *  matching persisted-display provenance (including unlisted plugin/lane
+ *  sessions that have an explicit ownerRoute without a sidebar row). */
+export function paintWarmEntryIfProven(
+  warmAtEntry: { state: ClientSessionState } | null,
+  foregroundIsTarget: boolean,
+  listedStored: SessionInfo | undefined,
+  ownerRoute: SessionProfileRoute | undefined,
+  ambientConnectionId: string,
+  storedSessionId: string
+): boolean {
+  if (!warmAtEntry || foregroundIsTarget || (!listedStored && !ownerRoute)) {
+    return false
+  }
+
+  const entryProvenance = createPersistedDisplayTranscriptProvenance({
+    lineageRootId: listedStored?._lineage_root_id ?? null,
+    scope: transcriptRestScope(ownerRoute, listedStored, ambientConnectionId),
+    storedSessionId
+  })
+
+  if (!hasPersistedDisplayTranscriptProvenance(warmAtEntry.state, entryProvenance)) {
+    return false
+  }
+
+  setMessages(warmAtEntry.state.messages)
+
+  return true
 }

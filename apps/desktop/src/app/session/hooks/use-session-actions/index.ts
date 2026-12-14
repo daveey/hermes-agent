@@ -155,6 +155,7 @@ import { adoptNewSessionDraft } from './draft-adoption'
 import type { BranchLoadedSessionOptions, SessionActionsOptions } from './options'
 import { reconcilePersistedLiveTurn } from './persisted-live-turn'
 import {
+  paintWarmEntryIfProven,
   provisionalReconcileMessages,
   provisionalTranscriptPaint,
   saveSessionTranscriptTail,
@@ -1266,20 +1267,15 @@ export function useSessionActions({
 
       // An unbound warm target whose transcript is already persisted-display
       // authority paints now, display-only, instead of waiting out the awaits
-      // below; the fast path re-proves it against the resolved owner before
-      // binding. An unproven warm cache can be a compressed runtime tail, so it
-      // keeps the loader (#73646).
-      if (warmAtEntry && !foregroundIsTarget && listedStored) {
-        const entryProvenance = createPersistedDisplayTranscriptProvenance({
-          lineageRootId: listedStored._lineage_root_id ?? null,
-          scope: transcriptRestScope(ownerRoute, listedStored, ambientConnectionId),
-          storedSessionId
-        })
-
-        if (hasPersistedDisplayTranscriptProvenance(warmAtEntry.state, entryProvenance)) {
-          setMessages(warmAtEntry.state.messages)
-        }
-      }
+      // below; unproven warm caches keep the loader (#73646).
+      paintWarmEntryIfProven(
+        warmAtEntry,
+        foregroundIsTarget,
+        listedStored,
+        ownerRoute,
+        ambientConnectionId,
+        storedSessionId
+      )
 
       const storedForProfile = await resolveStoredSession(storedSessionId, ownerRoute)
       const sessionProfile = storedForProfile?.profile
