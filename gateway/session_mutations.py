@@ -91,7 +91,11 @@ def _control_history(authority, actor, ref, params, owner=None):
     # A receipt authorizes only its original principal's exact retry; the
     # transaction still verifies the entire digest and current epoch.
     store = authority_persistence(authority)
-    if not store.runtime.has_mutation_receipt(actor.subject, ref.session_id, params['request_id']):
+    remote_metadata = (params.get('operation') in _METADATA
+                       and getattr(getattr(store, 'capabilities', None), 'remote', False))
+    # Metadata retries are checked atomically by Aurora's mutate endpoint. A
+    # separate receipt probe neither authorizes a new write nor fences a retry.
+    if remote_metadata or not store.runtime.has_mutation_receipt(actor.subject, ref.session_id, params['request_id']):
         ref = owner or _owner_ref(authority, ref, params)
         operation = params.get('operation')
         if (getattr(getattr(store, 'capabilities', None), 'remote', False)
@@ -165,7 +169,14 @@ def _owner_ref(authority, ref, params):
     if params.get('operation') not in _OWNER_AUTHORIZED:
         return ref
     from gateway.session_contract import SessionRef
-    bindings = authority_persistence(authority).bindings
+    store = authority_persistence(authority)
+    if (params.get('operation') in _METADATA
+            and getattr(getattr(store, 'capabilities', None), 'remote', False)
+            and (not authority.sessions or ref.session_id in authority.sessions)):
+        # No mounted owner can need the lineage gate in an empty authority;
+        # an already mounted creation id is its own owner.
+        return ref
+    bindings = store.bindings
     if callable(getattr(bindings, 'relational_local_receipt', None)):
         # Typed relational rows may predate creation receipts. The optional
         # owner observation preserves absence without weakening restore policy.
@@ -391,9 +402,13 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
     of the committed receipt, so exact retries repeat them (like delete's retirement); only the
     one-shot event is fenced."""
     operation = params['operation']
-    current = await asyncio.to_thread(authority_persistence(authority).sessions.get, ref.session_id)
-    owns_projection = current is not None and (
-        current.runtime_generation == result.get('execution_generation', params.get('expected_generation')))
+    # Metadata has no generation-bound policy/engine projection. Its committed
+    # receipt still publishes session.updated below, including on mounted rows.
+    owns_projection = False
+    if operation not in _METADATA:
+        current = await asyncio.to_thread(authority_persistence(authority).sessions.get, ref.session_id)
+        owns_projection = current is not None and (
+            current.runtime_generation == result.get('execution_generation', params.get('expected_generation')))
     if operation == 'compress' and applied and owns_projection and live is not None:
         # Before the boundary evicts the agent whose compressor holds the running count.
         from gateway.session_usage import note_compression
