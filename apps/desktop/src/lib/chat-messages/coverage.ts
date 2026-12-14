@@ -13,43 +13,79 @@ function sameOccurrencePart(stored: ChatMessagePart, local: ChatMessagePart): bo
   return false
 }
 
-/** Subtract an ordered, tool-anchored prefix within an already matched user
- * interval. Hydration can fold several live bubbles into one durable row;
- * bubble ordinals and equal text alone cannot establish that coverage. */
+/** Subtract covered occurrences in an already matched user interval. Tool
+ * identity survives hydration's bubble folding and live event reordering.
+ * Equal prose alone is not an anchor: a repeated paragraph after the last
+ * shared tool is still new output. */
 export function withoutCoveredAssistantPrefix(stored: ChatMessage[], local: ChatMessage[]): ChatMessage[] {
   const parts = stored.flatMap(message => (message.role === 'assistant' ? message.parts : []))
-  let cursor = 0
-  let anchored = false
-  let stopped = false
-  const remaining: ChatMessage[] = []
+  const toolIndex = new Map(
+    parts.flatMap((part, index) =>
+      part.type === 'tool-call' && part.toolCallId ? [[part.toolCallId, index] as const] : []
+    )
+  )
+  const liveParts = local.flatMap(message => message.parts)
+  let nextAnchor = -1
+  const covered = new Set<ChatMessagePart>()
 
-  for (const message of local) {
-    if (stopped || message.role !== 'assistant' || message.error) {
-      stopped = true
-      remaining.push(message)
+  for (let index = liveParts.length - 1; index >= 0; index--) {
+    const part = liveParts[index]
+    const anchor = part.type === 'tool-call' ? toolIndex.get(part.toolCallId) : undefined
 
-      continue
-    }
-
-    let consumed = 0
-
-    for (const part of message.parts) {
-      if (!parts[cursor] || !sameOccurrencePart(parts[cursor], part)) {
-        break
-      }
-
-      anchored ||= part.type === 'tool-call'
-      cursor += 1
-      consumed += 1
-    }
-
-    if (consumed < message.parts.length) {
-      stopped = true
-      remaining.push(consumed ? { ...message, parts: message.parts.slice(consumed) } : message)
+    if (anchor !== undefined) {
+      covered.add(part)
+      nextAnchor = Math.max(nextAnchor, anchor)
+    } else if (nextAnchor >= 0 && parts.slice(0, nextAnchor).some(candidate => sameOccurrencePart(candidate, part))) {
+      covered.add(part)
     }
   }
 
-  // A coincidentally equal paragraph, without the same tool occurrence after
-  // it, is insufficient evidence to remove anything.
-  return anchored ? remaining : local
+  return local.flatMap(message => {
+    if (message.role !== 'assistant' || message.error) {
+      return [message]
+    }
+
+    const remaining = message.parts.filter(part => !covered.has(part))
+
+    return remaining.length === message.parts.length
+      ? [message]
+      : remaining.length
+        ? [{ ...message, parts: remaining }]
+        : []
+  })
+}
+
+/** Transfer segment clocks before removing covered live rows. Durable content
+ * and results remain authoritative; local tool starts must not reopen them. */
+export function withCoveredAssistantTiming(stored: ChatMessage[], local: ChatMessage[]): ChatMessage[] {
+  const live = local.flatMap(message => (message.role === 'assistant' ? message.parts : []))
+
+  return stored.map(message => {
+    if (message.role !== 'assistant') {
+      return message
+    }
+
+    let changed = false
+    const parts = message.parts.map(part => {
+      const matches = live.filter(candidate => sameOccurrencePart(part, candidate))
+      const starts = [part.timestamp, ...matches.map(candidate => candidate.timestamp)].filter(
+        (value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0
+      )
+      const ends = [part.completedAt, ...matches.map(candidate => candidate.completedAt)].filter(
+        (value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0
+      )
+      const timestamp = starts.length ? Math.min(...starts) : undefined
+      const completedAt = ends.length ? Math.max(...ends) : undefined
+
+      if (timestamp === part.timestamp && completedAt === part.completedAt) {
+        return part
+      }
+
+      changed = true
+
+      return { ...part, timestamp, completedAt }
+    })
+
+    return changed ? { ...message, parts } : message
+  })
 }

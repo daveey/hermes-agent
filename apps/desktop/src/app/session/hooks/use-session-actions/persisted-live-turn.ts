@@ -1,6 +1,6 @@
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
 import { assistantTextPart, type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
-import { withoutCoveredAssistantPrefix } from '@/lib/chat-messages/coverage'
+import { withCoveredAssistantTiming, withoutCoveredAssistantPrefix } from '@/lib/chat-messages/coverage'
 import { parseErrorSurface } from '@/lib/error-surface'
 import type { SessionMessage, SessionResumeResult } from '@/types/hermes'
 
@@ -268,14 +268,42 @@ export function reconcilePersistedLiveTurn(
               role: 'assistant',
               parts: text.trim() ? [assistantTextPart(text)] : [],
               pending: final && Boolean(inflight.streaming),
+              projectedCoveredText: raw,
               ...(!final ? { interim: true } : {}),
               ...(error ? { error, errorSurface: parseErrorSurface(inflight.error_surface) ?? undefined } : {})
             }
           ]
         : []
 
-    const local = pairedLocal ? withoutCoveredAssistantPrefix(durable, cached.intervals[index] ?? []) : []
-    result.push(...durable, ...mergeLiveAssistantRun(projected, local))
+    const cachedInterval = cached.intervals[index] ?? []
+    // Our prior snapshot is rebuilt from this tick's raw coverage. Keeping it
+    // as independent local output repeats commentary as durability advances.
+    const local = pairedLocal
+      ? withoutCoveredAssistantPrefix(
+          durable,
+          cachedInterval.map(message => {
+            if (
+              !projected.some(snapshot => snapshot.id === message.id) ||
+              message.parts.some(part => part.type !== 'text')
+            ) {
+              return message
+            }
+
+            const newlyCovered = unrepresentedText(raw, message.projectedCoveredText ?? '')
+            const remaining = unrepresentedText(chatMessageText(message), newlyCovered)
+
+            return {
+              ...message,
+              projectedCoveredText: raw,
+              parts: remaining.trim() ? [assistantTextPart(remaining)] : []
+            }
+          })
+        )
+      : []
+    result.push(
+      ...withCoveredAssistantTiming(durable, pairedLocal ? (cached.intervals[index] ?? []) : []),
+      ...mergeLiveAssistantRun(projected, local)
+    )
 
     if (!final) {
       const correction = stored.users[index] ?? {
