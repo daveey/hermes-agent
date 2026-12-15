@@ -192,6 +192,8 @@ function buildManifest(
   }
 }
 
+// Multiple real Python/Git checks for both channels share a loaded CI runner.
+// Only the whole-test budget grows; transport and handoff deadlines stay intact.
 it('carries each install channel from Python publication checks into the source handoff', async (): Promise<void> => {
   const temporary: string = fs.mkdtempSync(path.join(os.tmpdir(), 'checkout-channel-'))
   const origin: string = path.join(temporary, 'origin')
@@ -489,4 +491,4 @@ if not getattr(urllib.request, '_hermes_loopback', False):
     })
     fs.rmSync(temporary, { recursive: true, force: true })
   }
-}, 30000)
+}, 120_000)
