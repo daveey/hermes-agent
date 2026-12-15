@@ -66,7 +66,7 @@ def _signed_parent(deadline: float | None) -> Path | None:
         return None
     if not python.is_file() or not os.access(python, os.X_OK):
         raise SignedParentUnavailable("installed Hermes Python helper is not executable")
-    timeout = _budget(deadline, 5)
+    timeout = _budget(deadline, 15)
     if timeout <= 0:
         raise TimeoutError("signed helper verification deadline")
     try:

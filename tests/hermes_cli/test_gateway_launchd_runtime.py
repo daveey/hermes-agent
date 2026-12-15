@@ -127,15 +127,18 @@ def test_only_sealed_trusted_installed_helper_is_selected(tmp_path, monkeypatch)
     helper.write_text("fixture")
     helper.chmod(0o700)
     calls = []
+    timeouts = []
 
     def run(argv, **kwargs):
         calls.append(argv)
+        timeouts.append(kwargs.get("timeout"))
         return subprocess.CompletedProcess(argv, returncode)
 
     monkeypatch.setattr(launchd_runtime.subprocess, "run", run)
     assert launchd_runtime._signed_parent(None) == (helper if returncode == 0 else None)
     assert calls[0][:4] == ["/usr/bin/codesign", "--verify", "--strict",
                             '-R=anchor apple generic and identifier "com.daveey.hermes-python"']
+    assert timeouts[0] >= 15
     calls.clear()
     with pytest.raises(TimeoutError):
         launchd_runtime._signed_parent(0)
