@@ -220,11 +220,11 @@ class TestAuroraKanbanContract(unittest.TestCase):
     """Contract & parity suite covering canonical Aurora Kanban scenarios."""
 
     def setUp(self) -> None:
-        ak._OPEN_CARDS_CACHE = None
+        ak.invalidate_kanban_cache()
         ak._WAIT_HIST_CACHE.clear()
 
     def tearDown(self) -> None:
-        ak._OPEN_CARDS_CACHE = None
+        ak.invalidate_kanban_cache()
         ak._WAIT_HIST_CACHE.clear()
 
     # ── a. Running card ────────────────────────────────────────────────────
@@ -1953,12 +1953,14 @@ class TestAuroraKanbanContract(unittest.TestCase):
         self.assertEqual(queries, [{"view": "summary", "order": "id_asc",
                                    "include_terminal": False, "limit": 500, "after": None}])
 
-    def test_cached_annotation_reads_summary_once(self) -> None:
+    def test_sidebar_and_panel_share_isolated_summary_rows(self) -> None:
         cli = FakeAuroraClient(cards=[{"id": "t_running", "status": "running"}])
-        with patch.object(ak, "_OPEN_CARDS_CACHE", None):
-            first = ak._cached_open_cards(cli)
-            self.assertEqual(ak._cached_open_cards(cli), first)
-        self.assertEqual([c["id"] for c in first], ["t_running"])
+        ak.invalidate_kanban_cache()
+        ak.annotate_kanban_activity_aurora([_make_session_row("sess-cache")], client=cli,
+                                           gateway="hub", profile="default")
+        first = ak._cached_open_cards(cli)
+        first[0]["status"] = "done"
+        self.assertEqual(ak._cached_open_cards(cli)[0]["status"], "running")
         queries = [q for method, path, q in cli.calls if path == "/v1/cards"]
         self.assertEqual(queries, [{"view": "summary", "order": "id_asc",
                                    "include_terminal": False, "limit": 500, "after": None}])

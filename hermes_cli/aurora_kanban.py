@@ -150,7 +150,6 @@ def _raise_cached_404(entry: tuple[str, bytes | None]) -> None:
 
 def invalidate_kanban_cache(card_id: str | None = None) -> None:
     """Evict cached Aurora kanban reads immediately after a write."""
-    global _OPEN_CARDS_CACHE
     _CARD_LIST_CACHE.invalidate()
     _BOARD_SNAPSHOT_CACHE.invalidate()
     if card_id:
@@ -177,7 +176,6 @@ def invalidate_kanban_cache(card_id: str | None = None) -> None:
         _WORKERS_LIST_CACHE.invalidate()
         with _ETAG_LOCK:
             _ETAG_CACHE.clear()
-    _OPEN_CARDS_CACHE = None
 
 
 invalidate_card_cache = invalidate_kanban_cache
@@ -209,7 +207,6 @@ _GITHUB_URL_REPO_RE = re.compile(r"github\.com[/:]([\w.-]+/[\w.-]+?)(?:\.git)?(?
 
 _WAIT_HIST_CACHE: dict[str, tuple[float, dict[str, list[float]]]] = {}
 _WAIT_HIST_TTL_S = 300.0
-_OPEN_CARDS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
 _OPEN_CARDS_CACHE_TTL_S = 3.0
 
 
@@ -1705,25 +1702,14 @@ def list_all_open_cards(
     return out
 
 
-def _cached_sidebar_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
+def _cached_open_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
     """Coalesce summary traversals without sharing mutable rows across callers."""
-    key = ("sidebar", cli._cache_scope())
+    key = ("open_summary", cli._cache_scope())
     raw = _CARD_LIST_CACHE.get_or_fetch(
         key, lambda: encode_json_bytes(cli.list_board_cards(include_terminal=False)),
         ttl_s=_OPEN_CARDS_CACHE_TTL_S,
     )
     return decode_json_bytes(raw)
-
-
-def _cached_open_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
-    global _OPEN_CARDS_CACHE
-    now = time.monotonic()
-    if _OPEN_CARDS_CACHE is not None and (now - _OPEN_CARDS_CACHE[0]) < _OPEN_CARDS_CACHE_TTL_S:
-        return _OPEN_CARDS_CACHE[1]
-    # Sidebar annotations need the summary projection, not full card bodies.
-    cards = cli.list_board_cards(include_terminal=False)
-    _OPEN_CARDS_CACHE = (now, cards)
-    return cards
 
 
 # --- Backward-compatible re-exports from topical sibling modules -------------

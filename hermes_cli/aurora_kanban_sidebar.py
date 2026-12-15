@@ -549,7 +549,7 @@ def annotate_kanban_activity_aurora(
     ak = _ak()
     cli = client or ak.AuroraKanbanClient()
     # Summary pages retain status, links and holds without hydrating card bodies.
-    cards = ak._cached_sidebar_cards(cli)
+    cards = ak._cached_open_cards(cli)
     gw, prof = (gateway, profile) if (gateway and profile) else ak._resolve_gateway_profile()
     gw = gateway or gw
     prof = profile or prof
