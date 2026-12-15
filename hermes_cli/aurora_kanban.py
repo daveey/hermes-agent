@@ -1372,16 +1372,22 @@ def create_card_from_fields(
         if value not in (None, "") and key not in payload:
             payload[key] = value
     if card_kind:
-        if (status not in ("ready", "todo") or model_override or provider_override or human_request
-                or assignee or caps or skills or branch_name or block_kind
-                or workspace_kind != "scratch" or reasoning_effort
-                or any(v not in (None, "") for v in (extra_fields or {}).values())):
-            raise ValueError("typed intake does not accept legacy execution/status/approval overrides")
+        overrides = {"status": status if status not in ("ready", "todo") else None,
+                     "model_override": model_override, "provider_override": provider_override,
+                     "human_request": human_request, "assignee": assignee, "skills": skills,
+                     "branch_name": branch_name, "block_kind": block_kind,
+                     "workspace_kind": workspace_kind if workspace_kind != "scratch" else None,
+                     "reasoning_effort": reasoning_effort, **(extra_fields or {})}
+        rejected = sorted(k for k, v in overrides.items() if v not in (None, "", [], {}))
+        if rejected:
+            raise ValueError("typed intake unsupported fields: " + ", ".join(rejected)
+                             + "; remove only these fields; retain --runs-on/--requires mandatory placement")
         resp = cli.schedule_card(
             lane=resolved_lane, card_kind=card_kind, title=title, body=body, repo=repo,
             touch_paths=touch_paths, priority=priority, depends_on=depends_on,
             created_by=created_by, idempotency_key=idempotency_key,
             confirm_distinct_from=confirm_distinct_from, coalesce_comment=coalesce_comment,
+            required_capabilities=caps or None,
         )
     else:
         if repo or touch_paths or confirm_distinct_from or coalesce_comment:

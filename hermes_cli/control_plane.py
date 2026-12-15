@@ -389,6 +389,7 @@ class _BaseAuroraClient:
         created_by: str = "agent", idempotency_key: Optional[str] = None,
         confirm_distinct_from: Optional[list[str]] = None,
         coalesce_comment: Optional[str] = None,
+        required_capabilities: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """Typed intake; preserve the created=False receipt when an active subject coalesces."""
         paths = list(touch_paths or [])
@@ -408,13 +409,15 @@ class _BaseAuroraClient:
                        idempotency_key=idempotency_key,
                        confirm_distinct_from=list(confirm_distinct_from or []),
                        coalesce_comment=coalesce_comment)
+        if required_capabilities is not None:
+            payload["required_capabilities"] = list(required_capabilities)
         try:
             out = self._call("POST", "/v1/intake/cards", body=payload)
         except ControlPlaneError as exc:
             # Only pre-intake loopback fixtures may use the old writer. Never bypass
             # admission on a deployed CP or retry conflicts/validation/unknown outcomes.
             host = urllib.parse.urlsplit(self.base_url).hostname
-            if host not in ("localhost", "127.0.0.1", "::1") or exc.status not in (404, 405):
+            if required_capabilities or host not in ("localhost", "127.0.0.1", "::1") or exc.status not in (404, 405):
                 raise
             out = self._call("POST", "/v1/cards", body=payload)
         self._invalidate_cache()

@@ -118,6 +118,18 @@ def test_typed_cli_refuses_goal_execution_overrides(client, capsys, flags):
     client._call.assert_not_called()
 
 
+def test_typed_cli_keeps_mandatory_placement_on_corrected_retry(client, capsys):
+    flags = ("--kind", "code", "--repo", "o/r", "--touch-path", "a.py", "--runs-on", "macos")
+    with pytest.raises(ValueError, match="model_override"):
+        ak.create_card_from_fields(title="Fix", lane="hermes", card_kind="code", repo="o/r",
+                                  touch_paths=["a.py"], runs_on=["macos"], model_override="legacy", client=client)
+    client._call.assert_not_called()
+    assert dispatch._cli_create(parse(*flags), client, True) == 0
+    sent = client._call.call_args.kwargs["body"]
+    assert sent["required_capabilities"] == ["macos"]
+    assert client._call.call_args.args == ("POST", "/v1/intake/cards")
+
+
 def test_schema_allows_unassigned_intake():
     parameters = KANBAN_CREATE_SCHEMA["parameters"]
     assert "assignee" not in parameters["required"]
