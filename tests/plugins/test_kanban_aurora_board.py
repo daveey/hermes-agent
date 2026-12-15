@@ -348,8 +348,11 @@ def test_translation_filters_sort_and_global_choices(board_env, cp_http, no_sqli
 
 
 @pytest.mark.parametrize("tenant", [None, "hermes", "default", ""])
-def test_bounded_history_choices_and_effective_tenant_match_full_history(board_env, cp_http, no_sqlite, tenant):
+def test_bounded_history_choices_and_effective_tenant_match_full_history(board_env, cp_http, no_sqlite, monkeypatch, tenant):
     client, home = board_env
+    # Compare response semantics, not the wall time between the two requests.
+    monkeypatch.setattr(sys.modules["kanban_board_loopback_test"]._aurora, "time",
+                        SimpleNamespace(time=lambda: 1796083200))
     (home / "profiles" / "idle").mkdir(parents=True)
     (home / "profiles" / "idle" / "config.yaml").write_text("{}")
     cp_http.cards = [
