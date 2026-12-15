@@ -103,6 +103,7 @@ def _write(target: Any, fn) -> Any:
     if target is None:
         return None
     from persistence import ProfileScope
+    from persistence.core.errors import AuthorityRefusal
     from persistence_assembly import open_persistence, profile_scope
     scope = target if isinstance(target, ProfileScope) else profile_scope(home=Path(target).parent)
     try:
@@ -110,6 +111,10 @@ def _write(target: Any, fn) -> Any:
             return fn(store.coordination)
     except FileNotFoundError:  # its profile was removed: a late write must not recreate it
         logger.debug("resumable subagent record skipped: %s is gone", scope.profile_dir)
+        return None
+    except AuthorityRefusal as exc:
+        # CP 4xx is a refused write (oversized metadata, invalid params), not a local crash.
+        logger.warning("resumable subagent record write failed (%s): %s", target, exc)
         return None
     except Exception:
         logger.warning("resumable subagent record write failed (%s)", target, exc_info=True)
