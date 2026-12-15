@@ -55,8 +55,11 @@ def test_bug1_profiles_annotate_kanban_activity_runs_real_aurora_path(monkeypatc
         def do_GET(self) -> None:
             if self.path.startswith("/v1/cards/wait-history"):
                 payload = {"samples": []}
+            elif self.path.startswith("/v1/cards?") and "view=summary" in self.path:
+                payload = {"cards": sorted(cards, key=lambda card: card["id"]),
+                           "has_more": False, "next_cursor": None}
             elif self.path.startswith("/v1/cards"):
-                payload = {"cards": cards}
+                raise AssertionError("Sidebar must use summary board keysets, not full cards")
             else:
                 payload = {}
             raw = json.dumps(payload).encode("utf-8")
