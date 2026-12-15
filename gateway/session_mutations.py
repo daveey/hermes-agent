@@ -414,10 +414,10 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
     of the committed receipt, so exact retries repeat them (like delete's retirement); only the
     one-shot event is fenced."""
     operation = params['operation']
-    # Metadata has no generation-bound policy/engine projection. Its committed
-    # receipt still publishes session.updated below, including on mounted rows.
+    # Only policy/engine projections depend on the source's current generation.
+    generation_bound = operation in {*_POLICY, 'reset', 'compress', 'rewind'}
     owns_projection = False
-    if operation not in _METADATA:
+    if generation_bound:
         current = await asyncio.to_thread(authority_persistence(authority).sessions.get, ref.session_id)
         owns_projection = current is not None and (
             current.runtime_generation == result.get('execution_generation', params.get('expected_generation')))
@@ -436,7 +436,7 @@ async def _project_result(authority, ref, live, params, result, editor_servers, 
             # An empty selection: the old servers must not keep running for a viewer.
             from gateway.session_local_mcp import retire_editor_mcp
             await asyncio.to_thread(retire_editor_mcp, authority, ref.session_id)
-    if operation not in {*_POLICY, 'reset', 'compress', 'rewind'} or owns_projection:
+    if not generation_bound or owns_projection:
         if operation == 'workspace':
             # Main's move drops the terminal environment so the next command starts in the new folder: the
             # route-keyed one a turn built and the cwd its commands recorded, which would win over the move.
