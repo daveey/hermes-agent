@@ -536,9 +536,22 @@ class SessionPersistenceMixin:
         # A hard crash skips graceful shutdown and leaves sessions.json pointing at ended sessions.
         self._prune_stale_sessions_locked()
 
+    def _startup_hydration_allowed(self, entry: SessionEntry) -> bool:
+        """Historical receipt routes and absent profiles need no eager conversation read.
+
+        Keep their routing entries intact. Local/API admission owns receipt validation and
+        reopening; an unresolved named home must never fall back to the launch store.
+        """
+        parts = entry.session_key.split(":")
+        platform = entry.platform.value if entry.platform else (parts[2] if len(parts) > 2 else None)
+        if platform in ("local", "api_server"):
+            return False
+        return (self._named_profile_for_key(entry.session_key) is None
+                or self._profile_home_for_key(entry.session_key) is not None)
+
     def _heal_missing_origins(self, entries) -> None:
         for entry in entries:
-            if entry.origin is None:
+            if entry.origin is None and self._startup_hydration_allowed(entry):
                 entry.origin = self._stored_origin(entry)
 
     def _stored_origin(self, entry: SessionEntry) -> Optional[SessionSource]:
@@ -657,6 +670,8 @@ class SessionPersistenceMixin:
         foreign_sessions: set[str] = set()
         try:
             for key, entry in self._entries.items():
+                if not self._startup_hydration_allowed(entry):
+                    continue
                 selected = getattr(self, '_selected_routing', None)
                 if selected is not None and key in selected.by_key:
                     continue  # retained preparation, not exact hydration, owns this row
