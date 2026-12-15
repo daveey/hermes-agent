@@ -537,21 +537,25 @@ class SessionPersistenceMixin:
         self._prune_stale_sessions_locked()
 
     def _startup_hydration_allowed(self, entry: SessionEntry) -> bool:
-        """Historical receipt routes and absent profiles need no eager conversation read.
+        """Unserved named profiles need no eager conversation read.
 
-        Keep their routing entries intact. Local/API admission owns receipt validation and
-        reopening; an unresolved named home must never fall back to the launch store.
+        Keep their routing entries intact. An unresolved named home must never fall
+        back to the launch store. Served local/API routes still prune/repoint: skipping
+        that pass leaves resume pointing at an ended id (admission_conflict).
         """
-        parts = entry.session_key.split(":")
-        platform = entry.platform.value if entry.platform else (parts[2] if len(parts) > 2 else None)
-        if platform in ("local", "api_server"):
-            return False
         return (self._named_profile_for_key(entry.session_key) is None
                 or self._profile_home_for_key(entry.session_key) is not None)
 
+    def _receipt_owned_startup_platform(self, entry: SessionEntry) -> bool:
+        parts = entry.session_key.split(":")
+        platform = entry.platform.value if entry.platform else (parts[2] if len(parts) > 2 else None)
+        return platform in ("local", "api_server")
+
     def _heal_missing_origins(self, entries) -> None:
         for entry in entries:
-            if entry.origin is None and self._startup_hydration_allowed(entry):
+            if (entry.origin is None
+                    and self._startup_hydration_allowed(entry)
+                    and not self._receipt_owned_startup_platform(entry)):
                 entry.origin = self._stored_origin(entry)
 
     def _stored_origin(self, entry: SessionEntry) -> Optional[SessionSource]:
