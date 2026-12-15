@@ -606,6 +606,9 @@ def test_lanes_view_aurora_translation() -> None:
 def test_lanes_attention_and_session_ask_coverage() -> None:
     """Verify Aurora lanes attention rows + session annotations satisfy Desktop plugin.js uncoveredAsks == 0."""
     class FakeClient(ak.AuroraKanbanClient):
+        def list_board_cards(self, *, include_terminal=True):
+            return self.list_cards(include_terminal=include_terminal)
+
         def __init__(self) -> None:
             super().__init__("http://127.0.0.1:8780")
 

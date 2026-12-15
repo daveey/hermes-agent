@@ -548,7 +548,8 @@ def annotate_kanban_activity_aurora(
         return rows
     ak = _ak()
     cli = client or ak.AuroraKanbanClient()
-    cards = ak._cached_open_cards(cli) if client is None else cli.list_board_cards(include_terminal=False)
+    # Summary pages retain status, links and holds without hydrating card bodies.
+    cards = ak._cached_sidebar_cards(cli)
     gw, prof = (gateway, profile) if (gateway and profile) else ak._resolve_gateway_profile()
     gw = gateway or gw
     prof = profile or prof
@@ -560,12 +561,20 @@ def annotate_kanban_activity_aurora(
         cid = str(c.get("id") or "")
         if cid:
             cards_by_id[cid] = c
-            if c.get("status") == "scheduled":
-                dw = ak._aurora_delivery_wait(c)
-                if dw is not None:
-                    delivery_by_id[cid] = dw
         for sid in ak._card_linked_sessions(c):
             by_sid.setdefault(sid, []).append(c)
+
+    # Only visible waits need history enrichment. Retain all cards above for
+    # producer lookup and ancestor/creator links, not only owning_session_id.
+    observed: set[str] = set()
+    for row in rows:
+        for card in _collect_row_owned_cards(row, by_sid):
+            cid = str(card.get("id") or "")
+            if card.get("status") == "scheduled" and cid not in observed:
+                observed.add(cid)
+                dw = ak._aurora_delivery_wait(card)
+                if dw is not None:
+                    delivery_by_id[cid] = dw
 
     now = time.time()
     for row in rows:

@@ -1699,6 +1699,16 @@ def list_all_open_cards(
     return out
 
 
+def _cached_sidebar_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
+    """Coalesce summary traversals without sharing mutable rows across callers."""
+    key = ("sidebar", cli._cache_scope())
+    raw = _CARD_LIST_CACHE.get_or_fetch(
+        key, lambda: encode_json_bytes(cli.list_board_cards(include_terminal=False)),
+        ttl_s=_OPEN_CARDS_CACHE_TTL_S,
+    )
+    return decode_json_bytes(raw)
+
+
 def _cached_open_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
     global _OPEN_CARDS_CACHE
     now = time.monotonic()
