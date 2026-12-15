@@ -204,6 +204,7 @@ class AuroraStore:
             repositories["coordination"] = AuroraCoordination(ctx, repositories["coordination"])
             repositories["routing"] = AuroraRouting(ctx, repositories["routing"])
             for name in (
+                'state_meta',
                 'bindings',
                 'coordination',
                 'worker_executions',

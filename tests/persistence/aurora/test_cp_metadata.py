@@ -23,6 +23,7 @@ isolated_cp = pure.isolated_cp
 def cp():
     state = SimpleNamespace(entries={}, requests=[], ready=True, reply=None)
     owner = Owner('a'*32, '/fixture')
+    state.owner = owner
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -44,7 +45,7 @@ def cp():
             state.requests.append((self.command, target.path, dict(payload)))
             assert self.headers['Authorization'] == 'Bearer owned-fixture'
             assert target.path.startswith('/v1/coordination/state-meta')
-            if any(payload.pop(k) != v for k, v in owner.wire().items()) or not state.ready:
+            if any(payload.pop(k) != v for k, v in state.owner.wire().items()) or not state.ready:
                 status, response = 409, {'detail': {'reason': 'storage_unavailable'}}
             else:
                 status = 200
@@ -170,6 +171,62 @@ def test_malformed_prefix_reply_refuses(cp, entries):
     cp.reply = 200, {'entries':entries}
     with pytest.raises(PersistenceError):
         cp.meta.list_prefix('x')
+
+
+@pytest.mark.parametrize('kind', ['goal', 'loop', 'heartbeat'])
+def test_assembled_automation_metadata_survives_reopen(cp, tmp_path, monkeypatch, kind):
+    import sqlite3
+
+    from persistence import ProfileScope
+    from persistence.aurora import AuroraBackend
+
+    def veto(*args, **kwargs):
+        pytest.fail('Automation metadata touched SQLite')
+    monkeypatch.setattr(sqlite3, 'connect', veto)
+    monkeypatch.setattr(sqlite3.dbapi2, 'connect', veto)
+
+    # Provision the fixture for an existing install, without mocking owner resolution.
+    (tmp_path / 'install_id').write_text('a'*32, encoding='utf-8')
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_AURORA_PRIMARY', '1')
+    cp.owner = Owner('a'*32, str(tmp_path))
+    scope = ProfileScope(tmp_path, 'default')
+    from gateway.session_viewer_automation import invoke
+    from hermes_cli import goals
+    from hermes_cli.heartbeat import store_has_active_heartbeat
+
+    key = kind + ':standing-session'
+    backend = AuroraBackend(transport=cp.transport)
+    try:
+        store = backend.open(scope)
+        monkeypatch.setattr(goals, '_get_session_db', lambda: store)
+        assert store.state_meta.get(key) is None
+        args = ['standing instruction', 60] if kind == 'heartbeat' else ['standing instruction']
+        result = invoke(SimpleNamespace(), kind, 'standing-session', 'set', args, {})
+        assert 'error' not in result
+        saved = result['state']
+        assert store.state_meta.get(key) == saved
+        assert [(r.key, r.value) for r in store.state_meta.list_prefix(kind + ':')] == [(key, saved)]
+        if kind == 'heartbeat':
+            assert store_has_active_heartbeat(store)
+        # Same label, different physical profile: no inherited authority or empty success.
+        foreign = backend.open(ProfileScope(tmp_path / 'profiles' / 'foreign', 'default'))
+        with pytest.raises(AuthorityRefusal):
+            foreign.state_meta.get(key)
+        with pytest.raises(AuthorityRefusal):
+            foreign.state_meta.set(key, 'foreign')
+        assert store.state_meta.get(key) == saved
+    finally:
+        backend.close()
+    # A fresh repository and manager, not cached state, must recover the saved value.
+    transport = AuroraTransport(client=cp.transport._client)
+    reopened = AuroraBackend(transport=transport)
+    try:
+        recovered = reopened.open(scope)
+        monkeypatch.setattr(goals, '_get_session_db', lambda: recovered)
+        assert invoke(SimpleNamespace(), kind, 'standing-session', 'state', [], {})['state'] == saved
+    finally:
+        reopened.close()
 
 
 def test_dead_cp_no_local_path(tmp_path):
