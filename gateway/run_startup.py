@@ -1586,8 +1586,10 @@ class GatewayStartupMixin:
         # auto-resume stays visible on the next user message.
         self._schedule_resume_pending_sessions()
         await self._finish_startup_restore()
-        from gateway.run_runtime import recover_gateway_native_sessions
-        await recover_gateway_native_sessions(self)
+        # Durable backlog recovery is not a listener-readiness prerequisite. It is
+        # scheduled after READY, with each served authority retaining its work.
+        from gateway.session_hosted_service import ensure_hosted_service
+        await ensure_hosted_service(self)
         # Surface state.db init failures to messaging platforms before the user loses data.
         # See #88235.
         await self._send_session_db_warning_notifications()

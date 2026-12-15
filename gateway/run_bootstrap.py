@@ -1092,6 +1092,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         try:
             await await_session_socket_preload(ws_preload)
             publish_gateway_runtime_ready(runner)
+            from gateway.startup_backlog import start_backlog_recovery
+            start_backlog_recovery(runner)
             _arm_post_ready_runtime(runner, idle_exit=idle_exit, isolated_worker=isolated_worker)
             await wait_gateway_runtime(runner)
         finally:

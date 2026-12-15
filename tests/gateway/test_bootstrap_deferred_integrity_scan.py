@@ -129,6 +129,20 @@ async def test_clean_previous_exit_launches_no_scan(_startup):
     assert not scan_entered.is_set()
 
 
+@pytest.mark.asyncio
+async def test_backlog_is_launched_after_ready_before_runtime_wait(_startup, monkeypatch):
+    from gateway.config import GatewayConfig
+    events, _, _ = _startup
+
+    def launch(runner):
+        assert events[-1] == "ready"
+        events.append("backlog_launched")
+
+    monkeypatch.setattr("gateway.startup_backlog.start_backlog_recovery", launch)
+    assert await run_bootstrap.start_gateway(config=GatewayConfig(), replace=False, verbosity=None) is True
+    assert events == ["runner_started", "ready", "backlog_launched", ("runtime_waited", False)]
+
+
 @pytest.fixture(autouse=True)
 def physical_quota_home(tmp_path, monkeypatch):
     # The quota startup gate uses the physical account HOME, not HERMES_HOME.

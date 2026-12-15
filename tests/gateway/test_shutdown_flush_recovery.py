@@ -492,6 +492,8 @@ def test_boot_recovery_runs_before_resume_turns_and_queued_inbound(monkeypatch):
     async def noop(*_args, **_kwargs):
         return None
 
+    monkeypatch.setattr("gateway.session_hosted_service.ensure_hosted_service", noop)
+
     async def finish_startup_restore():
         order.append("drain inbound")
 
