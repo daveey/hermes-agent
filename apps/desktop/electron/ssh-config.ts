@@ -196,14 +196,35 @@ async function effectiveSshConfigFingerprint(
   try {
     output = await execText(sshBinary, args, { timeout: 10_000 })
   } catch (error) {
-    // `ssh -G` only parses local config, so a failure here is the local client
-    // itself (missing, broken, or a bad ssh_config) and retrying cannot fix
-    // it. Tag it terminal so boot lands on the failure overlay instead of
-    // re-driving the same probe every ~2s (#103288).
+    const failure = error as { killed?: boolean; signal?: string; code?: string | number; message?: string }
+
+    // A probe interrupted across sleep/wake is not evidence of a broken
+    // client. Keep it untagged so the remote boot path can retry on wake.
+    if (
+      failure?.killed === true ||
+      failure?.signal === 'SIGTERM' ||
+      failure?.code === 'ETIMEDOUT' ||
+      /timed out after \d+ms/i.test(failure?.message || '')
+    ) {
+      throw new Error(
+        `SSH connection config probe (${sshBinary}) was interrupted or timed out; retry the connection.`,
+        {
+          cause: error
+        }
+      )
+    }
+
+    // Missing/broken clients and invalid ssh_config remain terminal (#103288).
     throw sshClientFailedError(sshBinary, error)
   }
 
   return crypto.createHash('sha256').update(output).digest('hex')
 }
 
-export { collectSshConfigHosts, effectiveSshConfigFingerprint, parseSshConfigHosts, parseSshConfigIncludes, parseSshGOutput }
+export {
+  collectSshConfigHosts,
+  effectiveSshConfigFingerprint,
+  parseSshConfigHosts,
+  parseSshConfigIncludes,
+  parseSshGOutput
+}

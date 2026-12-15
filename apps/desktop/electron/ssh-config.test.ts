@@ -1,9 +1,75 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
 
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 
-import { collectSshConfigHosts, parseSshConfigHosts, parseSshConfigIncludes, parseSshGOutput } from './ssh-config'
+import { execText } from './backend-claim'
+import {
+  isRetryableRemoteBootFailure,
+  isSshClientFailedBootFailure,
+  shouldLatchSshClientFailure
+} from './backend-start-failure'
+import {
+  collectSshConfigHosts,
+  effectiveSshConfigFingerprint,
+  parseSshConfigHosts,
+  parseSshConfigIncludes,
+  parseSshGOutput
+} from './ssh-config'
+
+vi.mock('./backend-claim', () => ({ execText: vi.fn() }))
+
+test('ssh -G timeouts stay retryable and the next probe can succeed', async () => {
+  for (const cause of [
+    Object.assign(new Error('Command failed: ssh -G -- box'), { killed: true, signal: 'SIGTERM', code: null }),
+    Object.assign(new Error('Command failed: ssh -G -- box'), { killed: true }),
+    Object.assign(new Error('Command failed: ssh -G -- box'), { signal: 'SIGTERM' }),
+    Object.assign(new Error('Command failed: ssh -G -- box'), { code: 'ETIMEDOUT' }),
+    new Error('ssh timed out after 10000ms')
+  ]) {
+    vi.mocked(execText).mockRejectedValueOnce(cause)
+    await assert.rejects(effectiveSshConfigFingerprint({ host: 'box' }, 'ssh'), error => {
+      assert.ok(error instanceof Error)
+
+      const context = {
+        attemptedRemote: true,
+        isReauth: false,
+        isSshClientFailed: isSshClientFailedBootFailure(error)
+      }
+
+      assert.equal(context.isSshClientFailed, false)
+      assert.equal(shouldLatchSshClientFailure(context), false)
+      assert.equal(isRetryableRemoteBootFailure(context), true)
+
+      return true
+    })
+    vi.mocked(execText).mockResolvedValueOnce('hostname box')
+    assert.match(await effectiveSshConfigFingerprint({ host: 'box' }, 'ssh'), /^[a-f0-9]{64}$/)
+  }
+})
+
+test('ssh -G missing/inaccessible clients and invalid config still latch', async () => {
+  for (const cause of [
+    Object.assign(new Error('spawn ssh ENOENT'), { code: 'ENOENT' }),
+    Object.assign(new Error('spawn ssh EACCES'), { code: 'EACCES' }),
+    Object.assign(new Error('Bad configuration option: invalid'), { code: 255, killed: false, signal: null })
+  ]) {
+    vi.mocked(execText).mockRejectedValueOnce(cause)
+    await assert.rejects(effectiveSshConfigFingerprint({ host: 'box' }, 'ssh'), error => {
+      const context = {
+        attemptedRemote: true,
+        isReauth: false,
+        isSshClientFailed: isSshClientFailedBootFailure(error)
+      }
+
+      assert.equal(context.isSshClientFailed, true)
+      assert.equal(shouldLatchSshClientFailure(context), true)
+      assert.equal(isRetryableRemoteBootFailure(context), false)
+
+      return true
+    })
+  }
+})
 
 test('parseSshConfigHosts keeps literal aliases and drops wildcard/negated patterns', () => {
   const cfg = [
