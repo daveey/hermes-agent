@@ -60,7 +60,10 @@ async def forward_ui_request(request: Request):
     path = request.scope.get("raw_path", request.url.path.encode("utf-8"))
     query = request.scope.get("query_string", b"")
     url = httpx.URL(f"http://127.0.0.1:{port}").copy_with(raw_path=path + (b"?" + query if query else b""))
-    client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=30)
+    # This fixed loopback HTTP hop never uses TLS. Building an unused default
+    # SSL context per request loads trust roots synchronously on the gateway loop,
+    # delaying unrelated status/WS traffic during UI polling bursts.
+    client = httpx.AsyncClient(trust_env=False, verify=False, follow_redirects=False, timeout=30)
     try:
         upstream = await client.send(client.build_request(
             request.method, url, headers=headers, content=request.stream()), stream=True)
