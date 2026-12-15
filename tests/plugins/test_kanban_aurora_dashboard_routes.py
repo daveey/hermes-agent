@@ -209,6 +209,24 @@ class _FakeAuroraClient:
         return [{"id": "att_1", "filename": "trace.log", "size": 42}]
 
 
+def test_boards_uses_complete_open_summary_not_full_card_inventory(aurora_client_env, monkeypatch):
+    client, fake, _home = aurora_client_env
+    calls = []
+
+    def summaries(*, include_terminal):
+        calls.append(include_terminal)
+        return [{"id": f"t_{i}", "lane": "hermes", "status": "blocked"} for i in range(501)]
+
+    monkeypatch.setattr(fake, "list_board_cards", summaries)
+    monkeypatch.setattr(fake, "list_cards", lambda **kw: pytest.fail("menu fetched full card bodies"))
+    response = client.get("/api/plugins/kanban/boards")
+    assert response.status_code == 200
+    boards = {b["slug"]: b for b in response.json()["boards"]}
+    assert boards["hermes"]["counts"]["blocked"] == 501
+    assert boards["default"]["total"] == 501
+    assert calls == [False]
+
+
 @pytest.fixture
 def aurora_client_env(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"

@@ -363,7 +363,7 @@ def try_list_boards(current: str) -> Optional[dict[str, Any]]:
     def _run(cli: ak.AuroraKanbanClient) -> dict[str, Any]:
         with poller_reads():
             lanes = cli.list_lanes()
-            open_cards = cli.list_cards(include_terminal=False, limit=500)
+            open_cards = cli.list_board_cards(include_terminal=False)
         return translate_boards(lanes, open_cards, current=current or "default")
 
     if not is_enabled():
