@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from persistence.aurora._backend import AuroraBackend, _PROBE_OK_CACHE
-from persistence.core.errors import CapabilityUnsupported
 from persistence.aurora._transport import AuroraTransport
 from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
 from persistence.core.context import ProfileScope
@@ -26,6 +25,8 @@ class _StubTransport(AuroraTransport):
         self.calls.append((method, path, dict(query) if query else None))
         if method == "GET" and path == "/v1/sessions":
             return {"sessions": []}
+        if method == "GET" and path == "/v1/coordination/state-meta":
+            return {"value": None}
         raise AssertionError(f"Unexpected CP request: {method} {path}")
 
     def close(self) -> None:
@@ -47,8 +48,14 @@ def test_physical_owner_disabled_never_falls_back_to_local_coordination(
         assert backend.coordination_owner(scope) is None
         store = backend.open(scope)
         assert store._owner is None
-        with pytest.raises(CapabilityUnsupported):
-            store.state_meta.get("key")
+        # Metadata is CP-backed even without the retired physical-owner flag.
+        assert store.state_meta.get("key") is None
+        method, path, query = transport.calls.pop()
+        assert (method, path) == ("GET", "/v1/coordination/state-meta")
+        assert query is not None
+        assert query["key"] == "key"
+        assert query["profile_home"] == str(tmp_path.resolve())
+        assert set(query) == {"key", "install_id", "profile_home"}
         assert store.sessions._ctx.coordination_owner is None
 
         store.ready()
@@ -138,8 +145,14 @@ def test_typed_primary_binds_hosted_rooms_repositories(tmp_path, monkeypatch):
         ):
             repo = getattr(store, name)
             assert not isinstance(repo, UnsupportedRepository), f"{name} must be bound in primary rollback mode"
-        with pytest.raises(CapabilityUnsupported):
-            store.state_meta.get("key")
+        # Metadata is CP-backed even without the retired physical-owner flag.
+        assert store.state_meta.get("key") is None
+        method, path, query = transport.calls.pop()
+        assert (method, path) == ("GET", "/v1/coordination/state-meta")
+        assert query is not None
+        assert query["key"] == "key"
+        assert query["profile_home"] == str(tmp_path.resolve())
+        assert set(query) == {"key", "install_id", "profile_home"}
     finally:
         backend.close()
 
