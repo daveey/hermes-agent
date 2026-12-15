@@ -1704,7 +1704,8 @@ def _cached_open_cards(cli: AuroraKanbanClient) -> list[dict[str, Any]]:
     now = time.monotonic()
     if _OPEN_CARDS_CACHE is not None and (now - _OPEN_CARDS_CACHE[0]) < _OPEN_CARDS_CACHE_TTL_S:
         return _OPEN_CARDS_CACHE[1]
-    cards = list_all_open_cards(cli)
+    # Sidebar annotations need the summary projection, not full card bodies.
+    cards = cli.list_board_cards(include_terminal=False)
     _OPEN_CARDS_CACHE = (now, cards)
     return cards
 

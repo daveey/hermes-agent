@@ -94,6 +94,9 @@ class FakeAuroraClient(ak.AuroraKanbanClient):
                 if owning_sid and c.get("owning_session_id") != owning_sid:
                     continue
                 out.append({"unmet_dependency_ids": self._deps.get(c["id"], []), **c})
+            if (q or {}).get("view") == "summary":
+                out.sort(key=lambda c: c["id"])
+                return {"cards": out, "has_more": False, "next_cursor": None}
             return {"cards": out, "has_more": False}
         if method == "GET" and path.startswith("/v1/cards/"):
             cid = path[len("/v1/cards/"):]
@@ -1932,6 +1935,33 @@ class TestAuroraKanbanContract(unittest.TestCase):
         # Partition conservation: Blue + Green + Grey + Red == total open cards (zero double-counting).
         total_painted = row["kanban_running"] + row["kanban_queued"] + row["kanban_parked"] + row["kanban_blocked"]
         self.assertEqual(total_painted, len(open_cards))
+
+    def test_annotation_uses_summary_keyset_not_full_card_pages(self) -> None:
+        cli = FakeAuroraClient(cards=[{
+            "id": "t_ask_0001", "title": "Approve rollout", "status": "blocked",
+            "owning_session_id": "sess-ask", "red": True, "block_kind": "human",
+            "blocking_question": "Approve deployment?", "unmet_dependencies": 0,
+            "metadata": {"board": "default", "linked_sessions": ["sess-linked"]},
+        }])
+        rows = [_make_session_row("sess-ask"), _make_session_row("sess-linked")]
+        with patch.object(ak, "_aurora_wait_history_samples", return_value=[]):
+            ak.annotate_kanban_activity_aurora(rows, client=cli, gateway="hub", profile="default")
+        for row in rows:
+            self.assertEqual(row["kanban_blocked"], 1)
+            self.assertEqual(row["needs_you"][0]["question"], "Approve deployment?")
+        queries = [q for method, path, q in cli.calls if path == "/v1/cards"]
+        self.assertEqual(queries, [{"view": "summary", "order": "id_asc",
+                                   "include_terminal": False, "limit": 500, "after": None}])
+
+    def test_cached_annotation_reads_summary_once(self) -> None:
+        cli = FakeAuroraClient(cards=[{"id": "t_running", "status": "running"}])
+        with patch.object(ak, "_OPEN_CARDS_CACHE", None):
+            first = ak._cached_open_cards(cli)
+            self.assertEqual(ak._cached_open_cards(cli), first)
+        self.assertEqual([c["id"] for c in first], ["t_running"])
+        queries = [q for method, path, q in cli.calls if path == "/v1/cards"]
+        self.assertEqual(queries, [{"view": "summary", "order": "id_asc",
+                                   "include_terminal": False, "limit": 500, "after": None}])
 
     def test_list_all_open_cards_paginates_and_deduplicates(self) -> None:
         """list_all_open_cards fetches all pages past page_size and deduplicates overlapping ids."""

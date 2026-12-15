@@ -616,7 +616,7 @@ def test_lanes_attention_and_session_ask_coverage() -> None:
                 return {"workers": [{"worker_id": "worker-a1", "status": "online", "max_slots": 16, "active_slots": 1}]}
             if path == "/v1/cards":
                 return {
-                    "cards": [
+                    "cards": sorted([
                         {
                             "id": "t_ask_linked",
                             "title": "Needs David approval",
@@ -652,7 +652,9 @@ def test_lanes_attention_and_session_ask_coverage() -> None:
                             "lane": "default",
                             "owning_session_id": "sess_clean",
                         },
-                    ]
+                    ], key=lambda c: c["id"]),
+                    "has_more": False,
+                    "next_cursor": None,
                 }
             return {}
 
