@@ -152,12 +152,15 @@ async def test_batch_qualifies_real_relational_receipts(monkeypatch, damage):
         assert prepared[0]['_relational_receipt'] == raw
         assert prepared[4].model == 'fixture'
         calls.clear()
+    await adoption.adopt_local_compressions(authority)
+    startup_calls = calls.copy()
     if damage == 'unknown':
+        # Boot stays available for recovery, but does not resolve or replay the
+        # admission. The normal restore preparation must still refuse it.
         with pytest.raises(AuthorityRefusal, match='unknown_execution'):
-            await adoption.adopt_local_compressions(authority)
-    else:
-        await adoption.adopt_local_compressions(authority)
+            recovery._relational_preparation(authority, sid)
+        assert admissions.list()[0].status == 'unknown'
     expected = [PREFIX, PREFIX + '/' + sid, PREFIX + '/' + sid + '/adoption/read']
     if damage != 'route':
         expected += [PREFIX + '/' + sid, '/v1/sessions/' + sid]
-    assert [path for _, path, _ in calls] == expected
+    assert [path for _, path, _ in startup_calls] == expected

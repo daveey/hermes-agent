@@ -105,7 +105,20 @@ def _due_receipts(authority):
     # authority can unwind or a published authority can retire. No writes in this pool.
     with ThreadPoolExecutor(max_workers=8, thread_name_prefix='local-adoption') as pool:
         futures = [pool.submit(copy_context().run, _due, authority, sid) for sid in ids]
-        return [(sid, future.result()) for sid, future in zip(ids, futures)]
+        receipts = []
+        for sid, future in zip(ids, futures):
+            try:
+                receipt = future.result()
+            except AuthorityRefusal as exc:
+                if exc.reason != 'unknown_execution':
+                    raise
+                # Keep boot available for supported recovery controls; the restore
+                # still judges this receipt and refuses unknown execution.
+                logger.info('Local session %s: startup compression prepass refused (%s); restore judges it',
+                            sid, exc.reason)
+                continue
+            receipts.append((sid, receipt))
+        return receipts
 
 
 async def adopt_local_compressions(authority, *, tracked=False):
