@@ -124,13 +124,14 @@ def _register_blocking(gw):
 def test_a_slow_idle_task_does_not_delay_the_next_chore_or_the_heartbeat(gw):
     entered, release, _calls = _register_blocking(gw)
 
-    # Tick 60 runs the curator tick, then the state.db tick; tick 61 stamps the heartbeat again.
+    # Maintenance is due-checked each tick; tick 60 starts the curator's idle task,
+    # then tick 61 still runs maintenance and stamps the heartbeat.
     loop = _serve(_Ticks(61))
     try:
         loop.join(10)
         assert entered.is_set()
         assert not loop.is_alive(), "the housekeeping loop waited for the idle task"
-        assert gw.after_curator == [1] and len(gw.heartbeats) == 61
+        assert gw.after_curator == [1] * 61 and len(gw.heartbeats) == 61
     finally:
         release.set()
     wait_until(lambda: not gw.lock.exists(), what="the run's claim released")
