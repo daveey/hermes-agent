@@ -82,6 +82,10 @@ def _run_60_ticks(runner):
     gateway_run._start_gateway_housekeeping(_Ticks(60), interval=0, runner=runner)
 
 
+def _run_first_tick(runner):
+    gateway_run._start_gateway_housekeeping(_Ticks(1), interval=0, runner=runner)
+
+
 def test_multiplexed_credential_chores_run_once_per_profile_in_its_own_scope(two_homes, monkeypatch, caplog):
     """Under multiplex every credential-reading chore visits each served profile inside ITS scope:
     A's tick reads A's override, B's reads B's (B never sees A's), and no fail-closed credential
@@ -102,6 +106,23 @@ def test_multiplexed_credential_chores_run_once_per_profile_in_its_own_scope(two
     assert seen == {"curator": expected}
     assert not [r for r in caplog.records if "no profile secret scope" in r.getMessage()]
     assert get_hermes_home() == a
+
+
+def test_session_db_initialization_does_not_run_retention(monkeypatch):
+    """A slow remote sweep must not hold the constructor before the control socket binds."""
+    from gateway.run_runtime_init import GatewayRuntimeInitMixin
+
+    calls = []
+    runner = SimpleNamespace(
+        _open_session_db_for_active_scope=lambda **kw: calls.append(kw))
+    monkeypatch.setattr(
+        gateway_run, "_housekeeping_state_db_maintenance",
+        lambda *a, **kw: pytest.fail("retention ran before gateway readiness"))
+
+    GatewayRuntimeInitMixin._init_session_db(runner)
+
+    assert calls == [{"raise_on_error": True}]
+    assert runner._session_db_handles == {}
 
 
 def test_multiplexed_auto_archive_tick_sweeps_every_served_profile_store(two_homes, monkeypatch):
@@ -125,7 +146,7 @@ def test_multiplexed_auto_archive_tick_sweeps_every_served_profile_store(two_hom
 
     set_multiplex_active(True)
     try:
-        _run_60_ticks(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True)))
+        _run_first_tick(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True)))
     finally:
         set_multiplex_active(False)
 
@@ -157,7 +178,7 @@ def test_multiplexed_maintenance_tick_prunes_every_served_profile_store(two_home
 
     set_multiplex_active(True)
     try:
-        _run_60_ticks(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True)))
+        _run_first_tick(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True)))
     finally:
         set_multiplex_active(False)
 
@@ -198,7 +219,7 @@ def test_a_failing_profile_does_not_strand_the_profiles_after_it(two_homes, monk
 
     set_multiplex_active(True)
     try:
-        _run_60_ticks(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True)))
+        _run_first_tick(SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True)))
     finally:
         set_multiplex_active(False)
 
@@ -260,7 +281,7 @@ def test_prune_unlinks_transcripts_under_the_configured_sessions_dir(two_homes, 
 
     set_multiplex_active(True)
     try:
-        _run_60_ticks(SimpleNamespace(config=SimpleNamespace(
+        _run_first_tick(SimpleNamespace(config=SimpleNamespace(
             multiplex_profiles=True, sessions_dir=override)))
     finally:
         set_multiplex_active(False)
