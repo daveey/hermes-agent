@@ -3,7 +3,7 @@ import time
 from dataclasses import replace
 
 from ..authority.subagents import SubagentState
-from ._subagents import AuroraSubagents, _edit, _owed
+from ._subagents import AuroraSubagents, _edit, _owed, _record
 
 
 class AuroraCoordination(AuroraSubagents):
@@ -34,7 +34,9 @@ class AuroraCoordination(AuroraSubagents):
             return 0
         at = time.time()
         def transition(record):
-            if record is None:
+            if record is None or not (
+                    record.state in (SubagentState.RESUMABLE, SubagentState.CLAIMED)
+                    or record.state == SubagentState.EXPIRED and _owed(record)):
                 return None, 0
             unit = record.document.get('unit_id')
             if unit is None:
@@ -50,10 +52,13 @@ class AuroraCoordination(AuroraSubagents):
                     or record.state == SubagentState.CLAIMED):
                 return self._superseded(record, note, at), 1
             return None, 0
-        # Terminal and running rows cannot be superseded by this operation. Do not re-read
-        # every historical child (and its delegation route) over HTTP on each session close.
-        # Candidates still go through _change's fresh observation and full-document CAS.
-        candidates = (record for record in self._records()
-                      if record.state in (SubagentState.RESUMABLE, SubagentState.CLAIMED)
-                      or record.state == SubagentState.EXPIRED and _owed(record))
-        return sum(self._change(record.subagent_id, transition) for record in candidates)
+        # Reuse complete list observations, not a second HTTP GET per candidate.
+        # Full-document/status predicates still fence every write; a conflict
+        # re-reads and re-evaluates both the candidate and its route.
+        count = 0
+        for row in self._subagents.list():
+            record = _record(row)
+            if (record.state in (SubagentState.RESUMABLE, SubagentState.CLAIMED)
+                    or record.state == SubagentState.EXPIRED and _owed(record)):
+                count += self._change_observed(record.subagent_id, transition, row)
+        return count

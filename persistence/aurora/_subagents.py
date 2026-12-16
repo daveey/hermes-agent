@@ -80,11 +80,14 @@ class AuroraSubagents:
             raise PermanentStoreError('Invalid typed subagent acknowledgement')
 
     def _change(self, sid, transition):
-        # Only a definitive 409 permits recomputation. An unknown write outcome
-        # propagates without replay. Predicates include the entire document,
-        # state, owner stamp and attempt count, not a locally checked subset.
+        return self._change_observed(sid, transition, self._subagents.get(sid))
+
+    def _change_observed(self, sid, transition, observed):
+        # A list row is already a complete observation. The server predicates
+        # protect it just like a GET row, including owner stamp and attempts.
+        # Only a definitive 409 permits a fresh read and recomputation; unknown
+        # write outcomes propagate without replay.
         for _ in range(8):
-            observed = self._subagents.get(sid)
             record = _record(observed)
             updated, result = transition(record)
             if updated is None or updated == record:
@@ -92,6 +95,7 @@ class AuroraSubagents:
             try:
                 self._publish(updated, observed)
             except Conflict:
+                observed = self._subagents.get(sid)
                 continue
             return result
         raise StoreUnavailable('Subagent changed repeatedly during transition')
