@@ -66,7 +66,9 @@ def _signed_parent(deadline: float | None) -> Path | None:
         return None
     if not python.is_file() or not os.access(python, os.X_OK):
         raise SignedParentUnavailable("installed Hermes Python helper is not executable")
-    timeout = _budget(deadline, 15)
+    # Background launchd QoS can take over 15s to verify the sealed app. Allow
+    # the full startup window without extending the caller's remaining deadline.
+    timeout = _budget(deadline, 30)
     if timeout <= 0:
         raise TimeoutError("signed helper verification deadline")
     try:

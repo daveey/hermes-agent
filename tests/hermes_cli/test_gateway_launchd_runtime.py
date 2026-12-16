@@ -155,6 +155,35 @@ def test_only_sealed_trusted_installed_helper_is_selected(tmp_path, monkeypatch)
     assert calls == []
 
 
+@pytest.mark.parametrize("deadline, expected_timeout", [(None, 30), (140, 30), (118, 18), (0, 0)])
+def test_signed_helper_background_verification_uses_remaining_startup_budget(
+    tmp_path, monkeypatch, deadline, expected_timeout,
+):
+    from pathlib import Path
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    helper = tmp_path / "Applications/Hermes Python.app/Contents/MacOS/python3"
+    helper.parent.mkdir(parents=True)
+    helper.touch(mode=0o700)
+    monkeypatch.setattr(launchd_runtime.time, "monotonic", lambda: 100)
+    calls = []
+
+    def verify(argv, **kwargs):
+        calls.append(kwargs["timeout"])
+        # Background QoS can take longer than the former 15-second cap.
+        if kwargs["timeout"] < 18:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(launchd_runtime.subprocess, "run", verify)
+    if expected_timeout == 0:
+        with pytest.raises(TimeoutError, match="signed helper verification deadline"):
+            launchd_runtime._signed_parent(deadline)
+        assert calls == []
+    else:
+        assert launchd_runtime._signed_parent(deadline) == helper
+        assert calls == [expected_timeout]
+
+
 def test_signed_parent_preserves_exit_and_signal_forwarding(tmp_path):
     import signal
     ready = tmp_path / "ready"
