@@ -147,7 +147,25 @@ def _board_summary(item: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, An
     item["body"] = item["body"][:120]
     if raw.get("body_truncated") or len(str(raw.get("body") or "")) > 120:
         item["body_truncated"] = True
-    for key in ("circuit_breaker", "holds", "waits", "is_deferred",
+    # Attention is derived by translate_card before dropping drawer-only evidence.
+    # Holds/waits and admission receipts can contain entire prompts/checkpoints.
+    for key in ("latest_summary", "queue_reason"):
+        if isinstance(item.get(key), str):
+            item[key] = item[key][:240]
+    request = item.get("human_request")
+    if isinstance(request, Mapping):
+        item["human_request"] = {
+            "kind": request.get("kind"),
+            "question": str(request.get("question") or "")[:240],
+            "choices": [{key: choice[key] for key in ("id", "label") if key in choice}
+                        for choice in request.get("choices", ()) if isinstance(choice, Mapping)],
+        }
+    item.pop("admission_hold", None)
+    for key in ("holds", "waits"):
+        if isinstance(raw.get(key), list):
+            item[key] = [{field: entry[field] for field in ("id", "kind", "title") if field in entry}
+                         for entry in raw[key] if isinstance(entry, Mapping)]
+    for key in ("circuit_breaker", "is_deferred",
                 "effectively_deferred", "transitively_stuck", "stranded_dependency"):
         if key in raw:
             item[key] = raw[key]

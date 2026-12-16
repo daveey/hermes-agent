@@ -230,6 +230,36 @@ def test_default_board_omits_detail_metadata_not_cards(board_env, cp_http, no_sq
     assert cp_http.cards[0]["metadata"] == metadata
 
 
+def test_board_attention_previews_bound_detail_evidence(board_env, cp_http, no_sqlite):
+    client, _ = board_env
+    evidence = "evidence " * 2048
+    cp_http.cards = [card(
+        f"blocked_{i:04d}", status="blocked", red=True, block_kind="human",
+        blocking_question=evidence,
+        blocking_choices=[{"id": "release", "label": "Release", "consequence": evidence}],
+        holds=[{"id": "hold", "kind": "human", "situation": evidence}],
+        waits=[{"kind": "timer", "note": evidence}],
+        admission_hold={"summary": evidence, "evidence": evidence},
+        result=evidence,
+    ) for i in range(650)]
+    response = client.get(URL)
+    rows = columns(response)["blocked"]
+    assert len(rows) == 650
+    assert len(response.content) < 1024 * 1024
+    for row in rows:
+        assert row["needs_you"] is True
+        assert row["red"] is True
+        assert row["human_request"]["question"] == evidence[:240]
+        assert row["human_request"]["choices"] == [{"id": "release", "label": "Release"}]
+        assert row["latest_summary"] == evidence[:200]
+        assert row["queue_reason"] == evidence[:240]
+        assert row["holds"] == [{"id": "hold", "kind": "human"}]
+        assert row["waits"] == [{"kind": "timer"}]
+        assert "admission_hold" not in row
+    assert cp_http.cards[0]["holds"][0]["situation"] == evidence
+    assert cp_http.cards[0]["blocking_choices"][0]["consequence"] == evidence
+
+
 @pytest.mark.parametrize("limit", [80, 650])
 def test_default_queries_bound_terminal_history(board_env, cp_http, no_sqlite, limit):
     client, _ = board_env
