@@ -227,8 +227,9 @@ def _config_profile_scope(profile: Optional[str]):
 
 @asynccontextmanager
 async def _async_config_profile_scope(profile: Optional[str]):
-    # Resolve/read on a worker, but bind/reset tokens on the requesting task.
-    prepared = await asyncio.to_thread(_prepare_config_profile_scope, profile)
+    # Resolve/read on the dedicated gate pool, but bind/reset tokens on the requesting task.
+    from hermes_cli.web_server_plugin_profiles import run_in_plugin_gate
+    prepared = await run_in_plugin_gate(_prepare_config_profile_scope, profile)
     with _bind_config_profile_scope(prepared) as scoped:
         yield scoped
 

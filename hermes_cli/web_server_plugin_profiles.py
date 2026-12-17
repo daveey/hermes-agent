@@ -49,10 +49,12 @@ _profile_plugins_lock = threading.Lock()
 # shared ``asyncio.to_thread`` pool: a slow plugin queues behind its own profile's plugin requests
 # instead of stalling every route that offloads blocking work.
 _HOSTED_REQUEST_THREADS = 4
+_PLUGIN_GATE_THREADS = 8
 # How long a forwarded request may take, queueing included, before it answers 504. The host protocol
 # has no cancel, so the host may still finish the abandoned handler; the gateway's thread is freed.
 HOSTED_REQUEST_TIMEOUT_SECS = 60.0
 _hosted_executors: dict[str, ThreadPoolExecutor] = {}
+_plugin_gate_pool: Optional[ThreadPoolExecutor] = None
 # A name a secondary profile lacks rescans its plugin dirs (it may be newly installed), then not again
 # for this long, so 404 probes can't force a disk scan per request. An explicit rescan clears it.
 _UNKNOWN_PLUGIN_RESCAN_SECS = 10.0
@@ -247,6 +249,24 @@ def _note_dropped_cookie(home: Path, name: str) -> None:
                  "plugins cannot set cookies on the gateway's site", name, home)
 
 
+def _plugin_gate_executor() -> ThreadPoolExecutor:
+    global _plugin_gate_pool
+    if _plugin_gate_pool is not None:
+        return _plugin_gate_pool
+    with _profile_plugins_lock:
+        if _plugin_gate_pool is None:
+            _plugin_gate_pool = ThreadPoolExecutor(
+                _PLUGIN_GATE_THREADS, thread_name_prefix="plugin-api-gate")
+        return _plugin_gate_pool
+
+
+async def run_in_plugin_gate(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run fast plugin consent/routing checks off the shared ``asyncio.to_thread`` pool."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _plugin_gate_executor(), contextvars.copy_context().run, fn, *args)
+
+
 def _hosted_executor(home: Path) -> ThreadPoolExecutor:
     from hermes_constants import hermes_home_key
     key = hermes_home_key(home)
@@ -277,8 +297,8 @@ async def forward_secondary_plugin_request(request, name: str) -> Optional[Respo
     """Serve ``/api/plugins/<name>/`` for a secondary profile through its own plugin host, or None
     when the in-process router answers (the launch profile, or a bundled plugin). Consent has been
     checked in the request's scope already."""
-    plugin = await asyncio.to_thread(_secondary_hosted_plugin, name)
-    home = secondary_profile_home()
+    plugin, home = await run_in_plugin_gate(
+        lambda: (_secondary_hosted_plugin(name), secondary_profile_home()))
     if plugin is None or home is None:
         return None
     if not plugin.get("_api_file"):

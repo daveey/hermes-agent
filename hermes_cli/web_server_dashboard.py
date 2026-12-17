@@ -1067,6 +1067,17 @@ def _plugin_api_name(scope) -> str:
     return parts[3] if path.startswith("/api/plugins/") and len(parts) >= 4 else ""
 
 
+def _check_plugin_api_request_refused(name: str) -> bool:
+    from hermes_cli.web_server_plugin_profiles import rescanned_plugin, secondary_profile_home
+    from hermes_cli.ui_api.runtime import dashboard_plugins as _get_dashboard_plugins
+    plugins = _get_dashboard_plugins()
+    plugin = next((p for p in plugins if p.get("name") == name), None)
+    home = secondary_profile_home()
+    if plugin is None and home is not None:  # installed since the last scan (rate-limited per name)
+        plugin = rescanned_plugin(home, name)
+    return _plugin_consent_withheld(plugin or {"name": name, "source": "user"})
+
+
 async def _plugin_api_request_refused(name: str) -> bool:
     """The runtime gate for one ``/api/plugins/<name>/`` request, HTTP and WebSocket alike.
 
@@ -1074,14 +1085,8 @@ async def _plugin_api_request_refused(name: str) -> bool:
     keeps its router mounted until restart, so every request is checked again. An unknown name
     counts as a user plugin (safe default: refused).
     """
-    from hermes_cli.web_server_plugin_profiles import rescanned_plugin, secondary_profile_home
-    from hermes_cli.ui_api.runtime import dashboard_plugins as _get_dashboard_plugins
-    plugins = await asyncio.to_thread(_get_dashboard_plugins)
-    plugin = next((p for p in plugins if p.get("name") == name), None)
-    home = secondary_profile_home()
-    if plugin is None and home is not None:  # installed since the last scan (rate-limited per name)
-        plugin = await asyncio.to_thread(rescanned_plugin, home, name)  # a disk scan: off the event loop
-    return await asyncio.to_thread(_plugin_consent_withheld, plugin or {"name": name, "source": "user"})
+    from hermes_cli.web_server_plugin_profiles import run_in_plugin_gate
+    return await run_in_plugin_gate(_check_plugin_api_request_refused, name)
 
 
 class PluginApiWebSocketGate:
@@ -1162,13 +1167,13 @@ async def _plugin_route_secret_scope(conn: HTTPConnection, profile: Optional[str
     a sync yield-dependency's setup and teardown run on different threadpool threads, so the
     scope token would be reset in a foreign context; sync handlers still see the scope because
     ``run_in_threadpool`` copies the request context into the worker."""
-    from hermes_cli.web_server_plugin_profiles import in_process_router_refused
+    from hermes_cli.web_server_plugin_profiles import in_process_router_refused, run_in_plugin_gate
     from hermes_cli.web_server_profiles import _async_config_profile_scope, _is_current_profile
     name = _plugin_api_name(conn.scope)
     async with _async_config_profile_scope(profile):
         # The plugin must not run on a profile that disabled it (#134889), and this router is the
         # launch profile's copy: a secondary profile reaches it only for bundled plugins (PLG-3).
-        if (not _is_current_profile(profile) and await _plugin_api_request_refused(name)) or await asyncio.to_thread(in_process_router_refused, name):
+        if (not _is_current_profile(profile) and await _plugin_api_request_refused(name)) or await run_in_plugin_gate(in_process_router_refused, name):
             if conn.scope["type"] == "websocket":
                 raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
             raise HTTPException(status_code=404, detail="Plugin not found")
@@ -1339,10 +1344,10 @@ class _PluginApiHotMount:
     async def __call__(self, scope, receive, send) -> None:
         from hermes_cli.ui_api.runtime import dashboard_app
         app = dashboard_app()
-        from hermes_cli.web_server_plugin_profiles import plugin_request_scope
+        from hermes_cli.web_server_plugin_profiles import plugin_request_scope, run_in_plugin_gate
         name = str(scope.get("path_params", {}).get("name", ""))
         with plugin_request_scope(scope):  # a ``?profile=`` selection decides its own cold mount (PLG-3)
-            mounted = await asyncio.to_thread(_try_hot_mount_plugin_api, name)
+            mounted = await run_in_plugin_gate(_try_hot_mount_plugin_api, name)
         if mounted:
             _log.info("Hot-mounted plugin API routes on first request: /api/plugins/%s/", name)
             await app.router(dict(scope, path_params={}), receive, send)
