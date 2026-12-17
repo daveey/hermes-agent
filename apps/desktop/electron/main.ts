@@ -9758,8 +9758,7 @@ async function forgetLocalGatewayDescriptor(profile, request?: { method?: string
   const route = resolveProfileBackendRoute(key, profileRouteOptions(key, request))
 
   if (route.backend === 'primary') {
-    const attempt = backendConnectionState.startAttempt()
-    attempt.promise = backendConnectionState.getPromise()
+    const attempt = { ...backendConnectionState.startAttempt(), promise: backendConnectionState.getPromise() }
     if (failed && await attempt.promise !== failed) {return}
     if (!backendConnectionState.clearPromiseForAttempt(attempt)) {return}
     rememberLog(`[gateway] forgot stale canonical endpoint for primary "${key}"; re-ensuring`)
