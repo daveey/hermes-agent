@@ -27,6 +27,7 @@ test('a registry request on a retired local gateway re-ensures once and answers 
 
   expect(sent).toEqual({ connection: fresh, requestPath: '/api/profiles?at=new', response: { profiles: [], requestPath: '/api/profiles?at=new' } })
   expect(forget).toHaveBeenCalledTimes(1)
+  expect(forget).toHaveBeenCalledWith(stale)
   expect(ensure).toHaveBeenCalledTimes(2)
   expect(fetch).toHaveBeenCalledTimes(2)
 })

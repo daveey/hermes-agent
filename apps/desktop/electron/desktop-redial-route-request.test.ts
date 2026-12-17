@@ -19,6 +19,6 @@ test('the REST redial re-ensures and forgets the route the failed request used',
   const seam = routingSource.slice(first, routingSource.indexOf('use: send', first))
   expect(first).toBeGreaterThan(0)
   expect(seam).toContain('ensure: () => deps.ensureBackend(routeProfile, ensureOpts)')
-  expect(seam).toContain('forget: () => deps.forgetLocalGatewayDescriptor(routeProfile, ensureOpts.request)')
+  expect(seam).toContain('forget: failed => deps.forgetLocalGatewayDescriptor(routeProfile, ensureOpts.request, failed)')
   expect(mainSource).toContain('resolveProfileBackendRoute(key, profileRouteOptions(key, request))')
 })

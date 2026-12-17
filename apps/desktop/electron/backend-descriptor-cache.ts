@@ -22,6 +22,19 @@ export function forgetFailedDescriptor<TEntry extends BackendDescriptorEntry>(
   }
 }
 
+/** Evict only the descriptor that failed, never a sibling's pending replacement. */
+export async function forgetStaleDescriptor<TEntry extends BackendDescriptorEntry>(
+  cache: Map<string, TEntry>, key: string, failed: unknown
+): Promise<boolean> {
+  const entry = cache.get(key)
+  if (!entry) {return false}
+  // A replacement may itself fail; that failure belongs to its own caller.
+  const current = await entry.connectionPromise?.catch(() => undefined)
+  if (current !== failed || cache.get(key) !== entry) {return false}
+
+  return cache.delete(key)
+}
+
 /** Refuse to complete a dial whose entry is no longer the installed one. */
 export function assertDescriptorStillOwned<TEntry extends BackendDescriptorEntry>(
   cache: Map<string, TEntry>,

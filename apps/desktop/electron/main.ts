@@ -75,7 +75,7 @@ import {
   REAP_PROBE_TIMEOUT_MS
 } from './backend-claim'
 import { createBackendConnectionState } from './backend-connection-state'
-import { assertDescriptorStillOwned, forgetFailedDescriptor } from './backend-descriptor-cache'
+import { assertDescriptorStillOwned, forgetFailedDescriptor, forgetStaleDescriptor } from './backend-descriptor-cache'
 import { BackendDialClaims } from './backend-dial-claim'
 import { buildDesktopBackendEnv, POSIX_SANE_PATH_ENTRIES, profileBackendParentEnv } from './backend-env'
 import { isReauthRequiredError, waitForHermesReady } from './backend-health'
@@ -7356,7 +7356,7 @@ async function freshGatewayWsUrl(profile, webContentsId) {
   const connection = await ensureBackend(profile)
 
   if (connection.gatewayEndpoint) {
-    return localGatewayDial({ ensure: () => ensureBackend(profile), forget: () => forgetLocalGatewayDescriptor(profile), launchHome: HERMES_HOME,
+    return localGatewayDial({ ensure: () => ensureBackend(profile), forget: failed => forgetLocalGatewayDescriptor(profile, undefined, failed), launchHome: HERMES_HOME,
       prepare: (baseUrl, ticket) => localGatewayDials.prepare(baseUrl, ticket, webContentsId), profile: String(profile ?? '') })
   }
 
@@ -9752,7 +9752,7 @@ function profileRouteOptions(
 // so the next ensureBackend() re-runs `gateway ensure` (attach or start) instead
 // of minting tickets against a dead control socket. Nothing is killed: the
 // descriptor never owned the runtime.
-async function forgetLocalGatewayDescriptor(profile, request?: { method?: string; path?: string }) {
+async function forgetLocalGatewayDescriptor(profile, request?: { method?: string; path?: string }, failed?: unknown) {
   const key = profile && String(profile).trim() ? String(profile).trim() : primaryProfileKey()
   // Resolve the route the failed call used (B2-15): an unscopable mutation's stale entry is pooled.
   const route = resolveProfileBackendRoute(key, profileRouteOptions(key, request))
@@ -9760,13 +9760,14 @@ async function forgetLocalGatewayDescriptor(profile, request?: { method?: string
   if (route.backend === 'primary') {
     const attempt = backendConnectionState.startAttempt()
     attempt.promise = backendConnectionState.getPromise()
-    backendConnectionState.clearPromiseForAttempt(attempt)
+    if (failed && await attempt.promise !== failed) {return}
+    if (!backendConnectionState.clearPromiseForAttempt(attempt)) {return}
     rememberLog(`[gateway] forgot stale canonical endpoint for primary "${key}"; re-ensuring`)
 
     return
   }
 
-  if (backendPool.delete(key)) {
+  if (await forgetStaleDescriptor(backendPool, key, failed)) {
     rememberLog(`[gateway] forgot stale canonical endpoint for profile "${key}"; re-ensuring`)
   }
 }
@@ -9775,7 +9776,7 @@ async function forgetLocalGatewayDescriptor(profile, request?: { method?: string
 // either delegates to the v1 profile route or pools a forced-local child under
 // its composite key, so the stale descriptor lives wherever ensureRegistryBackend
 // put it.
-async function forgetRegistryLocalGatewayDescriptor(connectionId, profile) {
+async function forgetRegistryLocalGatewayDescriptor(connectionId, profile, failed?: unknown) {
   const profileKey = String(profile ?? '').trim() || 'default'
 
   const localRoute = resolveRegistryLocalRoute(profileKey, {
@@ -9784,10 +9785,10 @@ async function forgetRegistryLocalGatewayDescriptor(connectionId, profile) {
   })
 
   if (localRoute.delegate) {
-    return forgetLocalGatewayDescriptor(profile)
+    return forgetLocalGatewayDescriptor(profile, undefined, failed)
   }
 
-  if (backendPool.delete(localRoute.poolKey)) {
+  if (await forgetStaleDescriptor(backendPool, localRoute.poolKey, failed)) {
     rememberLog(`[gateway] forgot stale canonical endpoint for connection "${String(connectionId || '').trim() || 'primary'}" profile "${profileKey}"; re-ensuring`)
   }
 }
@@ -14292,7 +14293,7 @@ ipcMain.handle('hermes:gateway:ws-url-for', async (_event, payload) => {
 
     if (connection.gatewayEndpoint) {
       return localGatewayDial({ ensure: () => ensureRegistryBackend(payload?.connectionId, payload?.profile), launchHome: HERMES_HOME,
-        forget: () => forgetRegistryLocalGatewayDescriptor(payload?.connectionId, payload?.profile), profile: String(payload?.profile ?? ''),
+        forget: failed => forgetRegistryLocalGatewayDescriptor(payload?.connectionId, payload?.profile, failed), profile: String(payload?.profile ?? ''),
         prepare: (baseUrl, ticket) => localGatewayDials.prepare(baseUrl, ticket, _event.sender.id) })
     }
 

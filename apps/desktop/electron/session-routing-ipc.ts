@@ -90,8 +90,8 @@ export interface SessionRoutingIpcDeps {
   ) => Promise<any>
   fetchJsonForBackend: (descriptor: any, path: string, opts?: BackendFetchOptions) => Promise<any>
   flushDesktopLogBufferSync: () => void
-  forgetLocalGatewayDescriptor: (profile: any, request: any) => void
-  forgetRegistryLocalGatewayDescriptor: (connectionId: string, profile: any) => void
+  forgetLocalGatewayDescriptor: (profile: any, request: any, failed: any) => void
+  forgetRegistryLocalGatewayDescriptor: (connectionId: string, profile: any, failed: any) => void
   globalRemoteActive: () => boolean
   globalRemoteSessions: {
     aggregateBackend: () => Promise<any>
@@ -514,7 +514,7 @@ export function createSessionRoutingController(deps: SessionRoutingIpcDeps): Ses
           upload: request?.upload,
           timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
         }),
-      forget: () => deps.forgetRegistryLocalGatewayDescriptor(registryConnectionId, routeProfile),
+      forget: failed => deps.forgetRegistryLocalGatewayDescriptor(registryConnectionId, routeProfile, failed),
       pathFor: current =>
         pathForRegistryBackendRequest(request.path, requestProfile, current, request?.method || 'GET')
     })
@@ -577,7 +577,7 @@ export function createSessionRoutingController(deps: SessionRoutingIpcDeps): Ses
       response = connection.gatewayEndpoint
         ? await redialLocalGateway({
             ensure: () => deps.ensureBackend(routeProfile, ensureOpts),
-            forget: () => deps.forgetLocalGatewayDescriptor(routeProfile, ensureOpts.request),
+            forget: failed => deps.forgetLocalGatewayDescriptor(routeProfile, ensureOpts.request, failed),
             use: send
           })
         : await send(connection)
