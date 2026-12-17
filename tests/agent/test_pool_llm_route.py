@@ -957,3 +957,41 @@ def test_aux_session_id_cache_isolation_main_runtime_model_and_moa_auto_sentinel
     assert aux.extract_content_or_reasoning(resp_non_fast) == "routed:gpt-6.1-sol"
     assert seen[-1][0] == "/v1/responses"
     assert seen[-1][3]["x-hermes-session-id"] == "sess-heavy-1"
+
+
+def test_cron_session_emits_x_hermes_workload_cron(monkeypatch):
+    from agent.pool_llm_route import pool_llm_attribution_headers
+    from gateway.session_context import _VAR_MAP
+
+    # Explicit env HERMES_CRON_SESSION=1 tags workload=cron
+    hdrs_env = pool_llm_attribution_headers(env={"HERMES_CRON_SESSION": "1"}, session_id="local-cron-1")
+    assert hdrs_env["X-Hermes-Workload"] == "cron"
+
+    # Normal interactive session (no cron context) omits X-Hermes-Workload so hub-gateway inherits interactive
+    hdrs_interactive = pool_llm_attribution_headers(env={}, session_id="sess-desktop-1")
+    assert "X-Hermes-Workload" not in hdrs_interactive
+
+    # Live ContextVar HERMES_CRON_SESSION="1" (set by _CronRunScope.enter) tags workload=cron without os.environ
+    monkeypatch.delenv("HERMES_WORKLOAD", raising=False)
+    monkeypatch.delenv("HERMES_CARD_ID", raising=False)
+    monkeypatch.delenv("HERMES_CONTROL_PLANE_CARD_ID", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_WORKER_TASK", raising=False)
+    monkeypatch.delenv("HERMES_WORKER_CARD_ROLE", raising=False)
+    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+    tok = _VAR_MAP["HERMES_CRON_SESSION"].set("1")
+    try:
+        hdrs_ctx = pool_llm_attribution_headers(session_id="local-cron-2")
+        assert hdrs_ctx["X-Hermes-Workload"] == "cron"
+    finally:
+        _VAR_MAP["HERMES_CRON_SESSION"].reset(tok)
+    hdrs_after = pool_llm_attribution_headers(session_id="sess-desktop-2")
+    assert "X-Hermes-Workload" not in hdrs_after
+
+    # os.environ HERMES_CRON_SESSION=1 works when ContextVar is _UNSET, and ContextVar="" masks it
+    monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    assert pool_llm_attribution_headers(session_id="local-cron-3")["X-Hermes-Workload"] == "cron"
+    mask_tok = _VAR_MAP["HERMES_CRON_SESSION"].set("")
+    try:
+        assert "X-Hermes-Workload" not in pool_llm_attribution_headers(session_id="sess-desktop-3")
+    finally:
+        _VAR_MAP["HERMES_CRON_SESSION"].reset(mask_tok)

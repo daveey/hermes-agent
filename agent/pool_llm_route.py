@@ -432,6 +432,19 @@ def merge_pool_llm_default_headers(
     return out
 
 
+def _is_cron_session_context(src_env: Mapping[str, str], *, check_ctx: bool) -> bool:
+    """Return True when executing inside a cron job (ContextVar ``HERMES_CRON_SESSION`` or env)."""
+    if check_ctx:
+        try:
+            from gateway.session_context import get_session_env
+            raw = str(get_session_env("HERMES_CRON_SESSION", "") or "").strip().lower()
+            return raw in ("1", "true", "yes")
+        except ImportError:
+            pass
+    raw = str(src_env.get("HERMES_CRON_SESSION") or "").strip().lower()
+    return raw in ("1", "true", "yes")
+
+
 def pool_llm_attribution_headers(
     env: Optional[Mapping[str, str]] = None,
     *,
@@ -457,6 +470,8 @@ def pool_llm_attribution_headers(
             resolved_workload = "vetter"
         elif card_id or worker_task:
             resolved_workload = "worker"
+        elif _is_cron_session_context(src_env, check_ctx=(env is None)):
+            resolved_workload = "cron"
 
     lane = _sanitize_header_value(src_env.get("HERMES_LANE"))
     sid = _sanitize_header_value(session_id) or _sanitize_header_value(src_env.get("HERMES_SESSION_ID"))
