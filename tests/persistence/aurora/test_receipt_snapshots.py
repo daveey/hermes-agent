@@ -209,3 +209,43 @@ def test_opaque_recursion_failures_never_block_unrelated_writes(cp, monkeypatch)
     assert cp.client.receipts.rows(row, write=False) == row
     assert cp.client.receipts.rows(row, write=True) == row
     assert cp.snapshot_calls == []
+
+
+def test_pruned_v1_policy_snapshot_404_stays_opaque_without_bricking_unrelated_bindings(cp, monkeypatch):
+    # Seed 5 distinct 404 hashes (plus a duplicate reference) to prove >=3 HTTP 404s
+    # neither trip AuroraTransport._circuit (threshold=3) nor re-fetch duplicate absent hashes.
+    orphans = {}
+    for idx, ch in enumerate(('a', 'b', 'c', 'd', 'e', 'e')):
+        sid = f'orphan-dec7-{idx}'
+        raw = canonical({
+            'session_id': sid,
+            'policy': {'config_json': {'v': 1, 'config_hash': ch * 64}},
+        }).decode()
+        orphans[sid] = raw
+        cp.snapshot['authority']['receipts'].append({'key': POLICY_PREFIX + sid, 'value': raw})
+
+    # Unrelated session reserve + cold read succeed without crashing or opening _circuit,
+    # and all orphaned raw wire references are preserved byte-for-byte across CAS replace.
+    spec = binding()
+    reserved = cp.bindings.reserve(epoch=1, binding=spec, owner=None)
+    assert reserved.created and reserved.binding.policy == spec.policy
+    cold = client(cp)
+    ctx = Context(cold.transport, ProfileScope(profile_dir=Path('/fixture'), name='p'), False, coordination_owner=cold.owner)
+    repo = CPBindings(GraphTransaction(cold, read_only=False), ctx)
+    before_calls = len(cp.snapshot_calls)
+    # Full graph decode exercises all 5 distinct 404 hashes + duplicate 'e'*64 + valid spec hash in one pass
+    cold.call('worker-graph/read')
+    assert cold.transport._transport._circuit.failures == 0
+    assert len(cp.snapshot_calls) - before_calls == 6
+    assert repo.receipt(spec.session_id).policy == spec.policy
+
+    by_key = {r['key']: r['value'] for r in cp.snapshot['authority']['receipts']}
+    for sid, raw in orphans.items():
+        assert by_key[POLICY_PREFIX + sid] == raw
+
+    # Transport outages (503 / StoreUnavailable) must STILL raise StoreUnavailable, never masquerade as 404.
+    def outage(method, path, **kwargs):
+        raise StoreUnavailable('CP 503')
+    monkeypatch.setattr(cold.receipts.snapshots.transport, 'request', outage)
+    with pytest.raises(StoreUnavailable, match='CP 503'):
+        cold.receipts.policy(orphans['orphan-dec7-0'], write=False)

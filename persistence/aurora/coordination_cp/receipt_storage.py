@@ -70,7 +70,7 @@ class ReceiptStorage:
         self.snapshots = snapshots
         self.results = ResultStorage(snapshots)
 
-    def policy(self, text, *, write):
+    def policy(self, text, *, write, absent=None):
         try:
             value = json.loads(text)
         except (TypeError, ValueError, RecursionError):
@@ -94,16 +94,28 @@ class ReceiptStorage:
             if not (isinstance(config, dict) and config.keys() == {'v', 'config_hash'}
                     and type(config['v']) is int and config['v'] == 1):
                 return text
-            restored = self.snapshots.get(config['config_hash'])
+            h = config['config_hash']
+            if absent is not None and h in absent:
+                return text
+            restored = self.snapshots.get_if_present(h)
+            if restored is None:
+                # An already-pruned historical v1 snapshot (HTTP 404) stays an
+                # opaque reference on the graph wire so unrelated coordination
+                # reads/writes do not brick the gateway; per-session recovery
+                # refuses and quarantines the unresolvable receipt individually.
+                if absent is not None:
+                    absent.add(h)
+                return text
             if not isinstance(restored, str):
                 raise StoreUnavailable('Aurora frozen config snapshot is not a string')
             value['policy']['config_json'] = restored
         return canonical(value).decode('utf-8')
 
-    def rows(self, value, *, write):
+    def rows(self, value, *, write, _absent=None):
         """Visit row envelopes only; never parse arbitrary application strings."""
+        absent = set() if (not write and _absent is None) else _absent
         if isinstance(value, list):
-            return [self.rows(item, write=write) for item in value]
+            return [self.rows(item, write=write, _absent=absent) for item in value]
         if not isinstance(value, dict):
             return value
         if value.get('table') == 'metadata.entries':
@@ -111,12 +123,12 @@ class ReceiptStorage:
         if value.keys() == {'key', 'value'} and isinstance(value['key'], str) and isinstance(value['value'], str):
             key, text = value['key'], value['value']
             if key.startswith((POLICY_PREFIX, AUDIT_PREFIX)):
-                return dict(value, value=self.policy(text, write=write))
+                return dict(value, value=self.policy(text, write=write, absent=absent))
             if key.startswith(RESULT_PREFIX):
                 return dict(value, value=self.results.store(text) if write else self.results.load(text))
             return value
         return {key: item if key == 'metadata' or write and key == 'original'
-                else self.rows(item, write=write) for key, item in value.items()}
+                else self.rows(item, write=write, _absent=absent) for key, item in value.items()}
 
     def request(self, path, body):
         return self.rows(body, write=True)

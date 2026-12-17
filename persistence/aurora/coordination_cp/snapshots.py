@@ -12,7 +12,7 @@ import re
 import threading
 from collections import OrderedDict
 
-from ...core.errors import StoreUnavailable
+from ...core.errors import NotFound, StoreUnavailable
 
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 CACHE_BYTES = 32 * 1024 * 1024
@@ -87,3 +87,27 @@ class Snapshots:
             response = self.transport.request('GET', PATH + key,
                 missing=lambda: StoreUnavailable('Aurora snapshot is unavailable'))
             return self._verified(key, response)
+
+    def get_if_present(self, key):
+        """Return verified payload, or None strictly on HTTP 404 (snapshot absent).
+
+        Transport failures (5xx, timeouts, network errors) and corrupt payloads
+        still raise StoreUnavailable.
+        """
+        if not isinstance(key, str) or HASH.fullmatch(key) is None:
+            raise StoreUnavailable('Invalid Aurora snapshot hash')
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return json.loads(self._cache[key])
+            try:
+                response = self.transport.request('GET', PATH + key,
+                    missing=lambda: _AbsentSnapshot(key))
+            except _AbsentSnapshot:
+                return None
+            return self._verified(key, response)
+
+
+class _AbsentSnapshot(NotFound):
+    def __init__(self, key: str) -> None:
+        super().__init__('config_snapshot', key)
