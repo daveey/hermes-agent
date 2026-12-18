@@ -63,26 +63,48 @@ def remote_path_is_denied(path: str, remote_home: Optional[str]) -> bool:
                for rel in _DENIED_HOME_RELATIVE for i in range(len(parts) - len(rel.parts) + 1))
 
 
-def _active_remote_env():
+def _turn_session_id(session_key: str) -> str:
+    """Session id the turn registered its sandbox under, read from the live session store by route
+    key (the turn's own ``HERMES_SESSION_ID`` is gone by delivery time). ``""`` when unknown."""
+    try:
+        from gateway.run import _gateway_runner_ref
+        store = getattr(_gateway_runner_ref(), "session_store", None)
+        return str(store.peek_session_id(session_key) or "") if store is not None else ""
+    except Exception:
+        logger.debug("session id lookup for media fetch failed", exc_info=True)
+        return ""
+
+
+def _active_remote_env(session_key: str = ""):
     """The live remote BaseEnvironment for the current session, or None (local backend / no env yet).
-    Keyed by the session id the turn registered its sandbox under (falls back to the session key)."""
+    Keyed by the session id the turn registered its sandbox under (falls back to the session key).
+
+    Adapter delivery runs after the turn cleared ``HERMES_SESSION_ID`` / ``HERMES_SESSION_KEY``, which
+    collapsed the lookup onto ``"default"``. A ``session_key`` re-derives the turn identity (session id
+    from the store, route key bound for the lookup), so the container key resolves exactly as the
+    turn's terminal calls did, including the routed-profile qualification of ``_qualify_task_key``:
+    another profile's delivery scope qualifies the same ids to a different (absent) container."""
     from agent.prompt_builder import _REMOTE_TERMINAL_BACKENDS, _plugin_backend_is_remote
     from gateway.platforms.base import _tenv
-    from gateway.session_context import get_session_env
+    from gateway.session_context import get_session_env, scoped_session_key
     from terminal_backends.lifecycle import get_active_env
     backend = _tenv("TERMINAL_ENV", "local").strip().lower()
     if backend not in _REMOTE_TERMINAL_BACKENDS and not _plugin_backend_is_remote(backend):
         return None
-    return get_active_env(get_session_env("HERMES_SESSION_ID") or get_session_env("HERMES_SESSION_KEY") or "default")
+    session_id = get_session_env("HERMES_SESSION_ID")
+    if not session_key:
+        return get_active_env(session_id or get_session_env("HERMES_SESSION_KEY") or "default")
+    with scoped_session_key(session_key):
+        return get_active_env(session_id or _turn_session_id(session_key) or session_key)
 
 
-def fetch_remote_media(path: str) -> Optional[str]:
+def fetch_remote_media(path: str, session_key: str = "") -> Optional[str]:
     """Host path of a validated copy of sandbox file ``path``, or None (never raises). Only fires
     when a remote backend is active; the caller has already failed local validation."""
     from gateway.media_policy import media_delivery_strict
     if media_delivery_strict():
         return None
-    env = _active_remote_env()
+    env = _active_remote_env(session_key)
     if env is None:
         return None
     from gateway.platforms.base import DOCUMENT_CACHE_DIR, _normalize_media_tag_path, validate_media_delivery_path
