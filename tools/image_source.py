@@ -245,8 +245,9 @@ def _permitted_host_read_target(p: Path, ctx: ResolveContext) -> Optional[Path]:
     container-visible cache path is first translated back to its host mount). Hosted scope: none —
     the profile's media caches are not the agent's, so every path is read inside its sandbox.
     """
+    from terminal_backends.config import docker_cache_dirs_unmounted  # health: allow PLC0415 -- avoid terminal_backends <-> tools cycle
     from terminal_backends.hosted_scope import hosted_scope
-    if hosted_scope() is not None:
+    if hosted_scope() is not None or docker_cache_dirs_unmounted():
         return None
     if _is_local_terminal_backend():
         try:

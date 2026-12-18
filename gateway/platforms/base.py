@@ -940,9 +940,9 @@ def _docker_persistent_active() -> bool:
 
 
 def _cache_dir_container_mounts() -> list[tuple[Path, Path]]:
-    """(host, container) pairs for the auto-mounted Hermes cache dirs (``/root/.hermes/...`` in
-    MEDIA tags); longer prefixes than the ``/root`` home mount, so longest-prefix match wins."""
-    if not _docker_env_active():
+    """(host, container) pairs for auto-mounted Hermes cache dirs (``/root/.hermes/...`` in MEDIA tags)."""
+    from terminal_backends.config import docker_cache_dirs_unmounted
+    if not _docker_env_active() or docker_cache_dirs_unmounted():
         return []
     try:
         from terminal_backends.credential_files import get_cache_directory_mounts

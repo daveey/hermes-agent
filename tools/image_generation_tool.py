@@ -307,6 +307,9 @@ def _active_terminal_env(task_id: str | None):
 
 
 def _agent_cache_base_for_env(env: Any) -> str | None:
+    from terminal_backends.config import docker_cache_dirs_unmounted  # health: allow PLC0415 -- avoid terminal_backends <-> tools cycle
+    if docker_cache_dirs_unmounted():
+        return None
     if env is not None:
         # Optional extension hook: an environment may expose its own agent-visible cache root.
         explicit = getattr(env, "agent_visible_cache_base", None)

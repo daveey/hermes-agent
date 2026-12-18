@@ -515,10 +515,11 @@ def _archive_backend() -> str | None:
     (host paths) or a backend that publishes the folder. None keeps every result whole: a plugin or unknown
     backend (nothing says it mounts the folder), a hosted scope (its own sandbox, no host cache), or an
     unresolvable policy (refusal scope). Decided on the backend: the prune holds no environment to probe."""
+    from terminal_backends.config import docker_cache_dirs_unmounted  # health: allow PLC0415 -- avoid tools.results <-> terminal_backends cycle
     from terminal_backends.hosted_scope import hosted_scope
     from terminal_backends.terminal_scope import TerminalPolicyUnavailable, terminal_env
 
-    if hosted_scope() is not None:
+    if hosted_scope() is not None or docker_cache_dirs_unmounted():
         return None
     try:
         backend = terminal_env("TERMINAL_ENV", "local").strip().lower() or "local"
@@ -1004,6 +1005,9 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
 
     if (hosted_path := _persist_hosted(persisted_content, tool_use_id, env)) is not None:
         return _persisted(hosted_path) if hosted_path else _inline_truncated(preview, tool_name, content)
+    from terminal_backends.config import docker_cache_dirs_unmounted  # health: allow PLC0415 -- avoid tools.results <-> terminal_backends cycle
+    if docker_cache_dirs_unmounted():
+        return _inline_truncated(preview, tool_name, content)
     # Always persist host-side first: cache/spillover is the single canonical home.
     host_path = _write_to_spillover(persisted_content, filename)
     host_side = _is_host_side_env(env)

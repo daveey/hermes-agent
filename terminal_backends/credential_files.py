@@ -379,8 +379,9 @@ def map_cache_path_to_container(host_path: str, container_base: str = "/root/.he
 
 
 def from_agent_visible_cache_path(container_path: str, container_base: str = "/root/.hermes") -> str:
-    """Inverse of :func:`to_agent_visible_cache_path`; unchanged unless Docker + cache dir."""
-    if _terminal_backend() != "docker":
+    """Inverse of :func:`to_agent_visible_cache_path`; unchanged unless Docker + mounted cache dirs."""
+    from terminal_backends.config import docker_cache_dirs_unmounted  # health: allow PLC0415 -- avoid terminal_backends <-> tools cycle
+    if _terminal_backend() != "docker" or docker_cache_dirs_unmounted():
         return container_path
     mapped = _remap_cache_path(container_path, container_base, "container_path", "host_path", lambda root, rel: str(Path(root) / rel))
     return mapped if mapped is not None else container_path
@@ -394,8 +395,8 @@ _HOME_RELATIVE_BACKENDS = frozenset({"ssh", "daytona", "vercel_sandbox"})
 def _terminal_backend() -> str:
     """Active ``TERMINAL_ENV`` through the per-turn terminal scope (a routed multiplex profile's
     backend, never the launch profile's process env)."""
-    from terminal_backends.terminal_scope import terminal_env
-    return (terminal_env("TERMINAL_ENV") or "local").strip().lower()
+    from terminal_backends.config import active_terminal_backend  # health: allow PLC0415 -- avoid terminal_backends <-> tools cycle
+    return active_terminal_backend()
 
 
 def to_agent_visible_cache_path(host_path: str, container_base: str = "/root/.hermes") -> str:
@@ -412,6 +413,9 @@ def to_agent_visible_cache_path(host_path: str, container_base: str = "/root/.he
     actual remote home. Previously these backends synced the bytes but still rendered the dangling host path
     (#76577 gap).
     """
+    from terminal_backends.config import docker_cache_dirs_unmounted  # health: allow PLC0415 -- avoid terminal_backends <-> tools cycle
+    if docker_cache_dirs_unmounted():
+        return host_path
     backend = _terminal_backend()
     if backend in _HOME_RELATIVE_BACKENDS:
         container_base = "~/.hermes"

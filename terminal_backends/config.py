@@ -315,3 +315,56 @@ def _tenv(name: str, default: str = "") -> str:
 def _tenv_bool(name: str, default: str) -> bool:
     """Scope-aware boolean ``TERMINAL_*`` read: true/1/yes (case-insensitive)."""
     return _tenv(name, default).lower() in {"true", "1", "yes"}
+
+
+def docker_mount_cache_dirs_enabled() -> bool:
+    """Whether host cache/media dirs (including ``cache/spillover`` and ``cache/pruned``)
+    are mounted/published for the active profile (``terminal.docker_mount_cache_dirs``,
+    default ``True``). Resolves from the bound per-turn terminal scope first (failing
+    closed to ``False`` on a refusal scope), else the active profile's effective
+    ``config.yaml``, else ``TERMINAL_DOCKER_MOUNT_CACHE_DIRS``."""
+    from terminal_backends.terminal_scope import TerminalPolicyUnavailable, get_terminal_scope, terminal_env  # health: allow PLC0415 -- keep terminal_backends.config stdlib-only at module import
+
+    if get_terminal_scope() is not None:
+        try:
+            raw = terminal_env("TERMINAL_DOCKER_MOUNT_CACHE_DIRS", "true")
+        except TerminalPolicyUnavailable:
+            return False
+        return raw.strip().lower() in {"true", "1", "yes"}
+    with _quiet("Could not read terminal.docker_mount_cache_dirs from config"):
+        from hermes_cli.config import cfg_get  # health: allow PLC0415 -- keep terminal_backends.config stdlib-only at module import
+        from hermes_cli.config_effective import load_user_config_effective  # health: allow PLC0415 -- keep terminal_backends.config stdlib-only at module import
+
+        cfg_val = cfg_get(load_user_config_effective(), "terminal", "docker_mount_cache_dirs")
+        if cfg_val is not None:
+            return cfg_val if isinstance(cfg_val, bool) else str(cfg_val).strip().lower() in {"true", "1", "yes"}
+    return os.environ.get("TERMINAL_DOCKER_MOUNT_CACHE_DIRS", "true").strip().lower() in {"true", "1", "yes"}
+
+
+def active_terminal_backend() -> str:
+    """Effective terminal backend name for the active profile/scope (``"local"`` default;
+    ``""`` when the bound terminal policy is in refusal)."""
+    from terminal_backends.terminal_scope import TerminalPolicyUnavailable, get_terminal_scope, terminal_env  # health: allow PLC0415 -- keep terminal_backends.config stdlib-only at module import
+
+    if get_terminal_scope() is not None:
+        try:
+            return (terminal_env("TERMINAL_ENV", "local") or "local").strip().lower()
+        except TerminalPolicyUnavailable:
+            return ""
+    with _quiet("Could not read terminal.backend from config"):
+        from hermes_cli.config_effective import load_user_config_effective  # health: allow PLC0415 -- keep terminal_backends.config stdlib-only at module import
+
+        term = load_user_config_effective().get("terminal")
+        if isinstance(term, dict):
+            cfg_backend = term.get("backend") or term.get("env_type")
+            if cfg_backend is not None and str(cfg_backend).strip():
+                return str(cfg_backend).strip().lower()
+    return (os.environ.get("TERMINAL_ENV", "local") or "local").strip().lower()
+
+
+def docker_cache_dirs_unmounted() -> bool:
+    """True only when the active profile's effective terminal backend is ``docker``
+    and ``terminal.docker_mount_cache_dirs`` is disabled (or the bound terminal
+    policy is in refusal). Non-Docker backends are unaffected."""
+    backend = active_terminal_backend()
+    return backend == "" or (backend == "docker" and not docker_mount_cache_dirs_enabled())

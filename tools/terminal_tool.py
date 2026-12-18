@@ -929,6 +929,7 @@ def _get_env_config() -> dict[str, Any]:
         "cwd": cwd,
         "host_cwd": host_cwd,
         "docker_mount_cwd_to_workspace": mount_docker_cwd,
+        "docker_mount_cache_dirs": _tenv_bool("TERMINAL_DOCKER_MOUNT_CACHE_DIRS", "true"),
         "timeout": _parse_env_var("TERMINAL_TIMEOUT", "180"),
         "lifetime_seconds": _parse_env_var("TERMINAL_LIFETIME_SECONDS", "300"),
         # SSH-specific config

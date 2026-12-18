@@ -350,11 +350,11 @@ DEFAULT_CONFIG = {
         "container_memory": 5120,       # MB (default 5GB)
         "container_disk": 51200,        # MB (default 50GB)
         "container_persistent": True,   # Persist filesystem across sessions
-        # Docker volume mounts, "host_path:container_path" (docker -v syntax), e.g.
-        # ["/home/user/.hermes/cache/documents:/output"]. For gateway MEDIA delivery, write to
-        # /output/... inside Docker and emit the host-visible path in MEDIA:, not the container one.
+        # Docker volume mounts, "host_path:container_path" (docker -v syntax), e.g. ["/host:/output"].
+        # For gateway MEDIA delivery, write to /output/... inside Docker and emit the host-visible path in MEDIA:.
         "docker_volumes": [],
         "docker_mount_cwd_to_workspace": False,  # mount host cwd at /workspace (weakens isolation)
+        "docker_mount_cache_dirs": True,  # false = skip ~/.hermes cache/media ro bind mounts & host spill/prune writes
         "docker_network": True,  # false = --network=none, no network access from commands
         "docker_extra_args": [],        # Extra flags passed verbatim to docker run
         # /dev/shm size for the Docker sandbox. Docker's 64 MB default silently breaks

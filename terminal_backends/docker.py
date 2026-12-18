@@ -545,15 +545,17 @@ _RO_MOUNT_SOURCES = (
     ("get_cache_directory_mounts", False, "cache dir"))
 
 
-def _readonly_skill_mount_args() -> list[str]:
-    """``-v host:container:ro`` args for credential files, skill dirs and cache dirs. Read-only so the
-    container can authenticate/read but never modify host state. Missing or wrong-kind sources are
-    skipped with a warning (Docker-in-Docker auto-creates a missing file source as a directory,
-    which would exit 125)."""
+def _readonly_skill_mount_args(*, mount_cache_dirs: bool = True) -> list[str]:
+    """``-v host:container:ro`` args for credential files, skill dirs and (when *mount_cache_dirs*
+    is true) cache dirs. Read-only so the container can authenticate/read but never modify host state.
+    Missing or wrong-kind sources are skipped with a warning (Docker-in-Docker auto-creates a missing
+    file source as a directory, which would exit 125)."""
     args: list[str] = []
     try:
         import terminal_backends.credential_files as cf
         for getter, expects_file, noun in _RO_MOUNT_SOURCES:
+            if not mount_cache_dirs and getter == "get_cache_directory_mounts":
+                continue
             for entry in getattr(cf, getter)():
                 src = Path(entry["host_path"])
                 if expects_file:
@@ -665,6 +667,7 @@ class DockerEnvironment(BaseEnvironment):
         network: bool = True,
         host_cwd: Optional[str] = None,
         auto_mount_cwd: bool = False,
+        mount_cache_dirs: bool = True,
         run_as_host_user: bool = False,
         extra_args: list | None = None,
         persist_across_processes: bool = True,
@@ -706,7 +709,7 @@ class DockerEnvironment(BaseEnvironment):
                 mount, cwd)
             cwd = mount
             self.cwd = mount
-        volume_args.extend(_readonly_skill_mount_args())
+        volume_args.extend(_readonly_skill_mount_args(mount_cache_dirs=mount_cache_dirs))
         egress_label, egress_volume_args, egress_host_args, env_args, validated_extra = (
             self._egress_and_env_args(extra_args))
         volume_args.extend(egress_volume_args)

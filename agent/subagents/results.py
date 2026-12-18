@@ -175,6 +175,9 @@ def _spill_summary_to_file(task_index: int, summary: str) -> Optional[str]:
     """Write the full summary under ``cache/delegation`` (mounted read-only into remote backends via
     ``credential_files._CACHE_DIRS``, so the parent's terminal/``read_file`` can page it on any backend). Absolute
     path, or None on failure — the trimmed head+tail is still returned regardless."""
+    from terminal_backends.config import docker_cache_dirs_unmounted
+    if docker_cache_dirs_unmounted():
+        return None
     try:
         from hermes_constants import get_hermes_dir
         import datetime as _dt
