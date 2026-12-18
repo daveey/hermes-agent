@@ -599,6 +599,13 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             # The reservation (gateway.lock) is released LAST: a deleter waiting on it may rmtree the
             # home as soon as it goes, so every handle this process holds there must close first.
             try:
+                # Cached handles on this home die with its store: a re-serve in this process must reopen, not
+                # reuse a handle bound to the backend ``close_stores_under`` is about to close.
+                for cache in (getattr(getattr(self, "session_store", None), "_db_handle_cache", None),
+                              getattr(self, "_session_db_handle_cache", None)):
+                    if cache is not None:
+                        with _log_suppressed(logging.DEBUG, "profile handle eviction failed", exc_info=True):
+                            cache.evict(home, lambda handle: handle.close())
                 with _log_suppressed(logging.DEBUG, "profile store release failed", exc_info=True):
                     from persistence_assembly import close_stores_under
                     close_stores_under(home)

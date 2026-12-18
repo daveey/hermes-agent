@@ -100,10 +100,12 @@ class Persistence:
     must not outlive it: the check runs on attribute lookup only. Once the backend's last handle closes, such a view
     refuses too."""
 
-    def __init__(self, scope: ProfileScope, *, read_only: bool, bind: Callable[[], Any], release: Callable[[], None]) -> None:
+    def __init__(self, scope: ProfileScope, *, read_only: bool, bind: Callable[[], Any], release: Callable[[], None],
+                 live: Optional[Callable[[], bool]] = None) -> None:
         self.scope = scope
         self.read_only = read_only
         self._bind = bind
+        self._live = live
         self._release: Optional[Callable[[], None]] = release
         self._store: Any = None
         self._lock = threading.Lock()
@@ -121,6 +123,17 @@ class Persistence:
             if self._store is None:
                 self._store = self._bind()
             return self._store
+
+    def registry_owned(self) -> Optional[bool]:
+        """Whether the process-shared backend generation this handle binds is still the registered one: False once
+        ``close_stores_under`` / ``close_all_stores`` tore it down (profile unserve/delete) or this handle closed, so a
+        cache can discard the handle instead of serving a closed backend. None for a handle that owns its backend."""
+        if self._live is None:
+            return None
+        with self._lock:
+            if self._release is None:
+                return False
+        return bool(self._live())
 
     def serves_same_store(self, other: Persistence) -> bool:
         """``PersistenceStore.serves_same_store`` between the stores the two handles are bound to."""
@@ -283,7 +296,8 @@ def open_persistence(scope: ProfileScope, *, eager: bool = False, physical: bool
         entry = _shared.setdefault(key, [None, 0])
         entry[1] += 1
     persistence = Persistence(scope, read_only=False, bind=lambda: _bind_shared(scope, entry, physical=physical),
-                              release=lambda: _release_shared(key, entry))
+                              release=lambda: _release_shared(key, entry),
+                              live=lambda: _shared.get(key) is entry)
     if eager:
         try:
             persistence.ready()

@@ -48,6 +48,9 @@ def _registry_owned(handle: Any) -> bool:
     """True while the process-wide registry owns *handle*; an ``AsyncSessionDB`` (the only handle
     type with a ``_db``) is judged by the SessionDB it wraps. ``close_all`` / ``close_all_under``
     clear the flag when they tear the generation down."""
+    probe = getattr(type(handle), "registry_owned", None)  # ``Persistence``: its shared backend generation
+    if callable(probe):
+        return probe(handle) is not False
     inner = getattr(handle, "_db", handle)
     return getattr(inner, "_shared_registry_owned", None) is True
 
@@ -157,6 +160,21 @@ class RecoverableHandleCache:
         target = Path(path).resolve()
         with self.lock:
             return next((u.error for key, u in self._unavailable.items() if key.resolve() == target), "")
+
+    def evict(self, path: Path, close: Callable[[Any], None] | None = None) -> bool:
+        """Drop *path*'s cached handle and failure state (profile unserve) so the next ``get`` reopens it;
+        the dropped handle is closed outside the lock when *close* is given. True when a handle was cached."""
+        path = Path(path)
+        with self.lock:
+            handle = self.handles.pop(path, None)
+            self._registry_backed.discard(path)
+            self._unavailable.pop(path, None)
+        if handle is not None and close is not None:
+            with contextlib.suppress(Exception):
+                close(handle)
+        with _health_lock:
+            _health_states.get(self._health_source, {}).pop(path, None)
+        return handle is not None
 
     def close_all(self, close: Callable[[Any], None]) -> None:
         """Drain cached handles under the lock and close them outside it."""
