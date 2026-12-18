@@ -996,7 +996,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     Needs SLACK_BOT_TOKEN (xoxb-, API calls) and SLACK_APP_TOKEN (xapp-, Socket Mode). DMs +
     mention-gated channels, threads, attachments, slash commands, status text."""
 
-    MAX_MESSAGE_LENGTH = 39000  # Slack API allows 40,000 chars; leave margin
+    MAX_MESSAGE_LENGTH = 39000  # chat.postMessage allows 40,000 chars; leave margin
+    MAX_UPDATE_BYTES = 3900  # chat.update's text budget is UTF-8 bytes, not characters
+    REQUIRES_EDIT_FINALIZE = True  # bounded previews still need their overflow published
     supports_code_blocks = True  # Slack mrkdwn renders fenced code blocks
     # Typing indicator is a text status line (assistant.threads.setStatus): fed live phrases.
     supports_status_text = True
@@ -2369,24 +2371,44 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if blocked:
             return blocked
         try:
-            formatted = self.format_message(content)
-            # chat.update has postMessage's ~40k limit but cannot split, so truncate to fit
-            # (an oversized payload fails the whole edit with ``msg_too_long``).
-            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
-            formatted = chunks[0] if chunks else formatted
-            update_kwargs: dict[str, Any] = {
-                "channel": chat_id, "ts": message_id, "text": formatted}
-            # Block Kit only on the FINAL edit: re-deriving a layout on every streaming flush
-            # would be wasteful and jittery. ``text`` is the fallback either way.
             if finalize:
+                content = content.removesuffix("▉")
+            formatted = self.format_message(content)
+            # Unlike postMessage's character limit, chat.update caps UTF-8 bytes.
+            # Keep previews bounded; only publish overflow once the stream is final.
+            encoded = formatted.encode("utf-8")
+            text = encoded[:self.MAX_UPDATE_BYTES].decode("utf-8", errors="ignore")
+            overflow = formatted[len(text):]
+            update_kwargs: dict[str, Any] = {
+                "channel": chat_id, "ts": message_id, "text": text}
+            # A split head must not render the full response in blocks as well as its tail.
+            # Unsplit final edits retain their usual rich layout.
+            if finalize and not overflow:
                 blocks = self._maybe_blocks(content)
                 if blocks:
                     update_kwargs["blocks"] = blocks
             await self._call_with_block_fallback(
                 lambda: self._client_for(chat_id, metadata), "chat_update", update_kwargs, "edit")
+            continuation_ids = []
             if finalize:
+                # The preview may have exceeded the update budget. Post the already-formatted
+                # tail verbatim (no second formatting pass) using postMessage's larger budget.
+                thread_ts = self._resolve_thread_ts(message_id, metadata)
+                for start in range(0, len(overflow), self.MAX_MESSAGE_LENGTH):
+                    kwargs = {
+                        "channel": chat_id,
+                        "text": overflow[start:start + self.MAX_MESSAGE_LENGTH],
+                        "mrkdwn": True, **_slack_unfurl_kwargs(self.config.extra)}
+                    if thread_ts:
+                        kwargs["thread_ts"] = thread_ts
+                    response = await self._call_with_block_fallback(
+                        lambda: self._client_for(chat_id, metadata), "chat_postMessage", kwargs, "edit overflow")
+                    if response.get("ts"):
+                        continuation_ids.append(response["ts"])
                 await self._clear_thread_status_quietly(chat_id, metadata)
-            return SendResult(success=True, message_id=message_id)
+            return SendResult(success=True,
+                              message_id=continuation_ids[-1] if continuation_ids else message_id,
+                              continuation_message_ids=tuple(continuation_ids))
         except Exception as e:  # pragma: no cover - defensive logging
             if finalize:
                 await self._clear_thread_status_quietly(chat_id, metadata)
