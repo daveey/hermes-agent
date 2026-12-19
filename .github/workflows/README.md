@@ -1,6 +1,6 @@
 # GitHub Actions workflows
 
-This directory has 47 workflow files. Most of them are **reusable workflows**
+Most files here are **reusable workflows**
 (`on: workflow_call`). They never start on their own; an entry-point workflow
 calls them. This README covers what starts each workflow, which jobs it skips
 and why, how to run it by hand, and how a regular CI run differs from a
@@ -27,21 +27,13 @@ workflow wins. Fix this file in the same PR.
 
 ```
 pull_request / push main
- ├─ ci.yaml  (CI)  ── detect ──┬─ tests.yml ─────────────── (e2e jobs: release/dispatch only)
- │                             ├─ tests-os.yml (macOS only)
- │                             ├─ lint.yml, js-tests.yml, rust-tests.yml, catalog-tests.yml
- │                             ├─ remote-backends.yml, bootstrap-installer.yml, docs-site-checks.yml
- │                             ├─ e2e-desktop-core.yml, e2e-desktop-update.yml (release/dispatch only)
- │                             ├─ e2e-desktop.yml (disabled: `if: false`)
- │                             ├─ repo-guards.yml (one job: every cheap guard as a lane-gated step)
- │                             └─ all-checks-pass  ← the ONLY required branch-protection check
- │                                                   (+ the CI timing report steps)
- ├─ docker.yml   (own run; build/test, push :main on main)
- ├─ nix.yml      (own run; nix flake check)
- └─ path-filtered: pm-bundle, termux-verify, plugin-catalog-ci, sandbox-image
+ ├─ ci.yaml (CI) → macOS state required (v1) → Repository guards → All required checks pass (v2)
+ └─ path-filtered checks for Termux and catalog changes
 
-workflow_run CI started  → ci-review-comment.yml (live PR comment)
-PR labeled run-e2e       → label-rerun.yml (reruns CI, Docker, Nix)
+manual CI / release
+ └─ ci.yaml → detect → Python, native macOS, JS, Rust, install, docs and E2E suites
+                    → Repository guards
+                    → all-checks-pass
 
 schedule daily 06:41 UTC → canary-release.yml → (release.py dispatches) stable-release.yml
                                                  └─ track-canary-red job → one `install-e2e-red` tracker issue
@@ -69,7 +61,7 @@ Stable Release completed (failed) → stable-release-publication.yml (rerun fail
 
 A reusable workflow does not show up as its own run in the Actions tab. Its
 jobs appear inside the caller's run, under the caller's job name (for example
-`Python tests / Run tests (1/2)`).
+`Python tests / Run tests (1/3)`).
 
 ### The `commit` input
 
@@ -165,14 +157,23 @@ GET and the commit 404s.
 
 ## Regular CI: `ci.yaml`
 
-**Name:** `CI`. **Required check:** `All required checks pass (v2)`.
+The fork requires **macOS state required (v1)** and **All required checks pass (v2)**.
+The first checks the persistence layout on Linux and classifies the diff.
+The second requires the repository guards and core tests to succeed. These three
+jobs run on GitHub-hosted Ubuntu. Native macOS runs during full qualification on
+Blacksmith. The legacy status name refers only to the persistence check.
+
+Before pushing, run `just check` and `just test <paths>`. For JS changes run
+`just check-js` and `just test-js`. Use `just docs-check`, `just lint-docker` or
+`just check-nix` for changes to those areas. Run `just test-all` for full Python
+coverage, or [dispatch full CI](#triggering-ci-by-hand) for native and integration tests.
 
 ### Triggers
 
 | Event | Behaviour |
 |---|---|
-| `pull_request` (any branch, any path) | The classifier selects lanes from the PR diff. E2E lanes are forced **off**. |
-| `push` to `main` | Every lane is on (a push has no PR diff, so the classifier fails open). E2E lanes are forced **off**. PR-only jobs skip. |
+| `pull_request` (any branch, any path) | Core smoke tests, repository guards and code health against the base. |
+| `push` to `main` | Core smoke tests and repository guards. PR-only steps skip. |
 | `workflow_dispatch` | Every lane is on, **E2E included**. Inputs: `release` (strict gate), `strict_acceptance`. |
 | `workflow_call` from `stable-release.yml` or `canary-e2e.yml` | `release: true` and `commit: <claim or canary commit>`. Every lane is forced on, E2E included, with the strict gate. |
 
@@ -190,11 +191,10 @@ The classifier fails **open**:
 - `python` is a denylist. It is off only when every changed file is provably
   prose, frontend-only, Docker meta, Nix-only, or catalog entry data.
 
-Then a gate step in `ci.yaml` rewrites the result:
-
-- The `e2e*` lanes are forced **false** unless the run is a release or a
-  `workflow_dispatch`. A diff or a label cannot turn them on for a PR or a push.
-- With `release: true`, every lane is forced **true**.
+On PRs and main pushes, `ci.yaml` selects the core suite and uses the raw
+classifier output for contributor, prompt, supply chain, lockfile and Docker guards.
+A diff or label cannot enable a full suite. Dispatch runs every suite and release
+mode forces all lanes on. The table describes the classifier before this gate.
 
 | Lane | Selected on a PR when the diff touches… (summary; see `classify_changes.py`) |
 |---|---|
@@ -202,7 +202,7 @@ Then a gate step in `ci.yaml` rewrites the result:
 | `python_prod` | as `python`, excluding `tests/` |
 | `frontend` | `ui-tui/`, `web/`, `apps/`, `tests-js/`, root pnpm manifests (`package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`), the WhatsApp bridge, JS under `scripts/build/` |
 | `rust` | `.rs`, Cargo files, bootstrap-installer crate paths |
-| `catalog` | `plugin-catalog/*.yaml`, `contributors/emails/` (a diff with only these runs catalog tests **instead of** the Python suite) |
+| `catalog` | `plugin-catalog/*.yaml`, `contributors/emails/` |
 | `site` | the Docusaurus site |
 | `bootstrap` | `install.sh` and its pin fragments and stamp |
 | `remote_backends` | the SSH/Docker terminal backends, the terminal tool, their real-backend tests |
@@ -221,27 +221,15 @@ of every suite that reads it.
 
 | Job (check name) | Workflow | Runs when | Skipped when |
 |---|---|---|---|
-| Detect affected areas | inline | always | never |
-| Python tests | `tests.yml` | `python` or `e2e` or `e2e_upgrade` | none of those lanes |
-| ↳ `Run tests (1/2, 2/2)` | | always inside `tests.yml` | |
-| ↳ `e2e` | | `e2e` lane (release or dispatch) | every PR and every push to `main` |
-| ↳ `e2e-upgrade-plan`, `e2e-upgrade (shard)` | | `e2e_upgrade` lane (release or dispatch) | every PR and every push |
-| OS-specific tests | `tests-os.yml` | `python` or `e2e` or `e2e_upgrade` | none of those |
-| ↳ macOS (2 slices) | | always inside `tests-os.yml` | |
-| Python lints | `lint.yml` (one job) | `python` or `frontend`; the job itself skips a frontend-only push | neither |
-| ↳ Windows footguns + sibling guards, `ruff check .` (steps) | | `python` | frontend-only |
-| ↳ code health ratchet (step) | | PR (Python and TS) | push / dispatch / release |
-| ↳ ruff + ty diff (advisory steps) | | PR and `python` | push, or frontend-only |
-| JS & TS checks | `js-tests.yml` | `frontend` | no frontend change |
-| Rust tests | `rust-tests.yml` | `rust` | no Rust change |
-| Catalog tests | `catalog-tests.yml` | `catalog` | no catalog data change |
-| Remote terminal backends | `remote-backends.yml` | `remote_backends` | no backend change |
-| Bootstrap installer | `bootstrap-installer.yml` | `bootstrap` | no installer change |
-| Desktop E2E | `e2e-desktop.yml` | **never** (`if: false`, deferred as flaky) | always |
-| Desktop core E2E | `e2e-desktop-core.yml` | `e2e_desktop_core` (release or dispatch) | PRs and pushes |
-| Desktop update E2E | `e2e-desktop-update.yml` | `e2e_desktop_update` (release or dispatch) | PRs and pushes |
-| Docs Site | `docs-site-checks.yml` | `site` | no site change |
+| macOS state required (v1) | inline | always | never |
+| Full Python suite (3 slices), E2E, upgrades | `tests.yml` | dispatch or release | PR and main |
+| Native macOS tests | `tests-os.yml` | dispatch or release | PR and main |
+| Full Python lint, JS/TS, Rust, catalog, remote backends, bootstrap, docs | corresponding reusable workflows | dispatch or release | PR and main |
+| Desktop core and update E2E | `e2e-desktop-core.yml`, `e2e-desktop-update.yml` | dispatch or release | PR and main |
+| Desktop E2E | `e2e-desktop.yml` | disabled | always |
 | Repository guards | `repo-guards.yml` (one job) | **always** | never |
+| ↳ Routing, gateway heartbeat, session recovery, prompt snapshot, plugin and production SQLite boundaries | | PR and main | full runs cover these in `tests.yml` |
+| ↳ Code health, Windows footguns and backend imports | | PR | all other events |
 | ↳ No committed infographics / profile archives / case collisions / large blobs / lazy_deps imports / stale icons (steps) | | always | never |
 | ↳ Deny unrelated histories (step) | | `pull_request` only | push, dispatch, release |
 | ↳ Check contributors (step) | | `python` or `catalog` | neither |
@@ -251,7 +239,7 @@ of every suite that reads it.
 | ↳ Lint Docker scripts (steps) | | `docker_meta` | no Docker meta change |
 | ↳ Supply-chain scan / PyPI upper bounds (steps) | | PR and `scan` / `deps` | push, or neither lane |
 | All required checks pass (v2) | inline | `always()` | never |
-| ↳ CI timing report (advisory steps of the gate job) | | `always()`. Saves a baseline on `main`; makes a diff report on PRs | never |
+| ↳ CI timing report (advisory steps of the gate job) | | dispatch or release | PR and main |
 
 Steps inside one job keep what told the old jobs apart: the lane gate is the step's
 `if:`, each guard runs whether or not an earlier one failed (`!cancelled()`), any red
@@ -271,7 +259,7 @@ ones. OSV runs on a weekly schedule.
 
 - **Regular mode (PR / push / dispatch without `release`):** any non-success
   that is not an allowed skip fails the gate. Skips are allowed, except for
-  the lane-bound consumers `tests`, `tests-os`, `e2e-desktop-update`,
+  the lane-bound consumers `repo-guards`, `tests`, `tests-os`, `e2e-desktop-update`,
   `remote-backends` and `catalog-tests`: when `detect` selected their lane,
   they must succeed.
 - **Cancelled duplicate (PR runs, `--allow-superseded`):** GitHub can deliver
@@ -293,7 +281,7 @@ ones. OSV runs on a weekly schedule.
   `e2e-desktop` may skip. The PR-only checks are steps of `repo-guards`, which
   runs on every event, so they never reach the gate as a skip.
 
-Branch protection requires only this check. The `(v2)` suffix is deliberate.
+The `(v2)` suffix is deliberate.
 When a new job joins the required set, bump the version here and in the
 `protect-main` ruleset together, so old greens on open PRs stop counting.
 
@@ -301,7 +289,7 @@ When a new job joins the required set, bump the version here and in the
 
 | | Regular PR | Push to `main` | Manual dispatch | Release (`stable-release.yml`) |
 |---|---|---|---|---|
-| Lanes | diff-selected | all except E2E | all incl. E2E | all incl. E2E (forced) |
+| Lanes | core | core | all incl. E2E | all incl. E2E (forced) |
 | E2E suites | off | off | on | on |
 | PR-only jobs | on | skip | skip | skip |
 | Gate | lenient | lenient | lenient (strict with `-f release=true`) | strict |
@@ -321,9 +309,9 @@ gh workflow run ci.yaml --ref my-branch -f release=true
 gh workflow run ci.yaml --ref my-branch -f strict_acceptance=upd-txn
 ```
 
-To get the Docker and Nix slow lanes on a PR without a dispatch, add the
-`run-e2e` label (see [`label-rerun.yml`](#pr-helpers)). The label does **not**
-turn on the E2E suites. Only a release or a dispatch runs them.
+Use `gh workflow run nix.yml --ref my-branch` for Nix and
+`gh workflow run pm-bundle.yml --ref my-branch` for native bundle smoke tests.
+The fork leaves the live review poller and `run-e2e` label helper to upstream.
 
 ---
 
@@ -334,9 +322,9 @@ branch protection.
 
 | Workflow | Triggers | Runs / skips | Manual trigger |
 |---|---|---|---|
-| `docker.yml`, **Docker Build, Test, and Publish** | `pull_request`, `push: main`, `workflow_call` (stable) | **PR:** `mode` (phase + classification, one job) → `build` only when the `docker` slow lane is on (Docker meta, dependency manifests, `pm/`, `tests/docker/`, webapp build recipe, or the `run-e2e` label). Builds slim+desktop × amd64+arm64 and runs the docker integration tests. Never pushes. **Push to `main` on the upstream repo:** always builds, then `publish` (env `container-publish`) and `merge` push `:main` / `:main-desktop` only (never `:latest`). **Stable `release-phase: test`:** builds the claim commit, tests it (unless the claim has no `docker-tests` lane), and archives the exact image. **`release-phase: publish`:** pushes the archived bytes under the attempt ref and returns the manifest digest. No `release: published` trigger, on purpose. | none (`gh run rerun`) |
-| `nix.yml`, **Nix flake check** | `pull_request`, `push: main`, `workflow_call` | `flake-check` runs when the `nix` lane is on (`nix/`, `flake.*`, dependency/npm manifests, `.github/`, `run-e2e` label). Every push to `main` turns it on. `release: true` forces it. | none |
-| `pm-bundle.yml`, **PM Bundle** | `pull_request` on `pm/**` (not `*.md`), `scripts/bundles/**`, the Windows build deps, `uv.lock`, `pyproject.toml`, itself; `workflow_dispatch`; `workflow_call` (stable) | Stages and smoke-tests `hermes pm bundle` on linux-x64, linux-arm64, darwin-arm64. There is no Intel macOS leg. | `gh workflow run pm-bundle.yml [-f ref=<sha>]` |
+| `docker.yml`, **Docker Build, Test, and Publish** | PR and main on upstream only, release calls here | The release test phase archives tested images. The publish phase pushes those images and returns the manifest digest. | `just lint-docker` locally |
+| `nix.yml`, **Nix flake check** | PR and main on upstream only, dispatch, release calls | Checks the pnpm dependency hash and flake. | `gh workflow run nix.yml` |
+| `pm-bundle.yml`, **PM Bundle** | dispatch, release calls | Stages and smoke-tests Linux x64, Linux arm64 and macOS arm64 bundles. | `gh workflow run pm-bundle.yml [-f ref=<sha>]` |
 | `termux-verify.yml`, **Termux verification** | `push: main` / `pull_request` on `scripts/termux/**`, `pm/**` (not `*.md`), `tests/scripts/test_termux*`, itself; `workflow_dispatch`; `workflow_call` (stable) | `contracts` and `tui` always run. `r2-provisioned` is skipped on PRs. `native-runtime` (arm64) runs only when R2 secrets exist or `release: true`. A release run fails loudly without R2. | `gh workflow run termux-verify.yml` |
 | `plugin-catalog-ci.yml`, **Plugin Catalog CI** | `pull_request` on `plugin-catalog/**` | `structural` (schema) and `pinned-source-validate` (the pinned SHA is reachable and the plugin passes `hermes plugins validate`; inner steps skip when no entry file changed). | none |
 | `sandbox-image.yml`, **Sandbox desktop image** | `pull_request` on its Dockerfile and smoke script; `workflow_run` of a successful Stable Release; weekly `schedule`; `workflow_dispatch` (`publish`) | `build`+smoke on the upstream repo only. `publish`/`merge` (push `nousresearch/hermes-sandbox:desktop`, plus `:v<version>-desktop` after a stable release) on those three, a dispatch only with `publish=true`; publishing builds skip the layer cache to pick up base and apt fixes. The weekly run rolls `:desktop` from main's Dockerfile, so a Dockerfile change reaches users within a week. Never on `main` pushes. | `gh workflow run sandbox-image.yml -f publish=true` |
@@ -345,6 +333,8 @@ branch protection.
 ---
 
 ## PR helpers
+
+These helpers run only in `NousResearch/hermes-agent`.
 
 | Workflow | Trigger | What it does / skip conditions |
 |---|---|---|
@@ -561,7 +551,7 @@ Their definitions remain dispatch-only for historical diagnostics, but every job
 is explicitly disabled, including on dispatch. Iteration-branch pushes do not run
 Windows tests. The reusable Windows install/update workflow is deleted.
 
-`tests-os.yml` retains both required macOS slices. Windows-marked pytest tests
+`tests-os.yml` runs all required macOS tests in one job. Windows-marked pytest tests
 remain in source and skip on Linux/macOS; CI does not emulate Windows to run them.
 PM Bundle selects Linux/macOS on every trigger. Windows release builders, universal
 bundle assembly, bootstrap-installer builds and Microsoft Store submission have been
@@ -587,7 +577,7 @@ Historical Windows application source remains in the repository.
 | `deploy-site.yml` | Deploy Site | main (paths), release published, dispatch | skills-index (dispatch) |
 | `desktop-bundled-release.yml` | Desktop Bundled Release | dispatch, call | stable; commit/channel builds (dispatch) |
 | `desktop-bundle-smoke.yml` | Desktop bundle smoke | dispatch, call | desktop-bundled-release |
-| `docker.yml` | Docker Build, Test, and Publish | PR, main, call | stable |
+| `docker.yml` | Docker Build, Test, and Publish | PR/main upstream, call | stable |
 | `docs-search-monitor.yml` | Docs Search Monitor | cron 6 h, workflow_run(Deploy Site), dispatch | none |
 | `docs-site-checks.yml` | Docs Site Checks | R | ci |
 | `e2e-desktop-core.yml` | E2E Desktop core | R | ci |
@@ -602,10 +592,10 @@ Historical Windows application source remains in the repository.
 | `label-rerun.yml` | Label rerun | PR labeled | none |
 | `lint.yml` | Lint (ruff + ty) | R | ci |
 | `live-providers.yml` | Live provider canaries | tags `v*`, dispatch | none |
-| `nix.yml` | Nix flake check | PR, main, call | stable |
+| `nix.yml` | Nix flake check | PR/main upstream, dispatch, call | stable |
 | `osv-scanner.yml` | OSV-Scanner | cron Mon 09:00, dispatch | none |
 | `plugin-catalog-ci.yml` | Plugin Catalog CI | PR (paths) | none |
-| `pm-bundle.yml` | PM Bundle | PR (paths), dispatch, call | stable |
+| `pm-bundle.yml` | PM Bundle | dispatch, call | stable |
 | `remote-backends.yml` | Remote terminal backends | R | ci |
 | `repo-guards.yml` | Repository guards | R | ci |
 | `rust-tests.yml` | Rust tests | R | ci |

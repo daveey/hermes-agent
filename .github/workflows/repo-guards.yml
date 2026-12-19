@@ -26,6 +26,10 @@ on:
         description: Commit to test and build. Empty keeps the triggering commit.
         type: string
         default: ''
+      core:
+        description: Run the core smoke suite alongside the guards on ordinary PRs and pushes.
+        type: boolean
+        required: true
       event_name:
         description: The event name from the calling orchestrator (pull_request, push, ...).
         type: string
@@ -65,12 +69,13 @@ permissions:
 jobs:
   guards:
     name: Repository guards
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
-      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8  # v1
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          persist-credentials: false
           # Full history: merge bases (history, contributors, prompt surface, lockfile diff,
           # supply chain) and the base branch tip (blob size compares against HEAD^1).
           fetch-depth: 0
@@ -387,6 +392,7 @@ jobs:
         with:
           toolchain: all
           extras: '[]'
+          test-environment: ${{ inputs.core }}
           cache-python: true
           prune-python-cache: true
 
@@ -456,3 +462,19 @@ jobs:
       - name: Regenerate every icon target, verify structure, diff against committed
         if: ${{ !cancelled() && steps.setup-pm.outcome == 'success' }}
         run: just check-icons
+
+      - name: Check Python and TypeScript changes against the base branch
+        if: ${{ !cancelled() && inputs.core && inputs.event_name == 'pull_request' && steps.setup-pm.outcome == 'success' }}
+        run: python scripts/check --only health,footguns,backend-imports --base HEAD^1
+
+      - name: Check model routing, session recovery, prompt stability and storage boundaries
+        if: ${{ !cancelled() && inputs.core && steps.setup-pm.outcome == 'success' }}
+        run: |
+          scripts/run_tests.sh -j 2 \
+            tests/agent/test_pool_llm_route.py \
+            tests/tui_gateway/test_startup_resume.py \
+            tests/gateway/test_plugin_idle_task_housekeeping.py \
+            tests/gateway/test_aurora_cold_session_mutations.py \
+            tests/ci/test_prompt_surface.py \
+            tests/scripts/test_boundary_lint.py \
+            tests/scripts/test_sqlite_guard.py

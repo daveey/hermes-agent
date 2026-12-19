@@ -4,7 +4,7 @@
 Behavior tests: tests/ci/test_required_results.py
 
 Input: the JSON ``toJSON(needs)`` of the all-checks-pass job on stdin.
-Failures always fail the gate. A skipped or missing update/E2E consumer also
+Failures always fail the gate. A skipped or missing core or update/E2E consumer also
 fails whenever ``detect.outputs`` selects its lane. Other skips additionally
 fail in release mode unless the job is in :data:`EXCLUDED_JOBS` (the deferred
 Desktop E2E). The PR-only checks are steps of ``repo-guards``, a job that runs
@@ -52,6 +52,7 @@ NEEDS_JSON_OUTPUT = "needs-json"
 # toJSON(needs); a selected consumer cannot skip merely because this is a PR
 # rather than a release.
 _UPDATE_CONSUMER_LANES = {
+    "repo-guards": ("core",),
     "tests": ("python", "e2e", "e2e_upgrade"),
     "tests-os": ("python",),
     "e2e-desktop-update": ("e2e_desktop_update",),

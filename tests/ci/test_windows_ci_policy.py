@@ -114,10 +114,12 @@ def test_commit_page_expects_no_retired_windows_receipt():
     assert "macOS Apple Silicon" in summary
 
 
-def test_macos_os_test_slices_remain_native_and_required():
+def test_macos_tests_remain_native_and_required():
     jobs = load("tests-os.yml")["jobs"]
     assert set(jobs) == {"os-tests"}
-    cells = jobs["os-tests"]["strategy"]["matrix"]["include"]
-    assert {cell["slice"] for cell in cells} == {"1/2", "2/2"}
-    assert all(cell["marker"] == "macos" and "macos" in cell["runner"] for cell in cells)
+    job = jobs["os-tests"]
+    assert "macos" in job["runs-on"]
+    assert any("list_os_marked_tests.py" in step.get("run", "") and '"macos"' in step["run"]
+               for step in job["steps"])
+    assert all("HERMES_TEST_SLICE" not in step.get("env", {}) for step in job["steps"])
     assert "tests-os" in load("ci.yaml")["jobs"]["all-checks-pass"]["needs"]

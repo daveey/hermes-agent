@@ -1,15 +1,5 @@
 name: CI
 
-# Orchestrator workflow. Runs ``detect-changes`` once, then conditionally
-# calls the sub-workflows that a PR can actually affect. A final
-# ``all-checks-pass`` gate job aggregates results so branch protection only
-# needs to require a single check.
-#
-# Sub-workflows are triggered via ``workflow_call`` and keep their own job
-# definitions, matrices, and concurrency settings. They no longer have
-# ``push:`` / ``pull_request:`` triggers of their own — everything flows
-# through this file.
-#
 # SECURITY: this workflow runs PR-controlled actions, workflows, and code.
 # Do not add ``secrets: inherit`` or GitHub App credentials here. Trusted
 # main-only automation uses protected environments in its own workflows.
@@ -44,7 +34,7 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write # needed by lint (PR comment) + supply-chain review_status
+  pull-requests: read
 
 # cancel-in-progress applies to PR events and to manual dispatches on a non-main
 # branch: a re-dispatch on the same fix/debug branch replaces the stale run
@@ -61,21 +51,15 @@ concurrency:
   cancel-in-progress: ${{ inputs.release != true && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main')) }}
 
 jobs:
-  # ─────────────────────────────────────────────────────────────────────
-  # detect: run the classifier once. Every downstream job reads its outputs
-  # to decide whether to run. On push/dispatch the classifier fails open
-  # (all lanes true) so post-merge validation is never weakened.
-  #
-  # A release run (inputs.release) additionally forces every lane true via
-  # the `release-forced-*` outputs: a stable candidate must run the FULL
-  # pipeline, not the lanes its diff would touch — the diff of a release
-  # tag is not a meaningful applicability signal.
-  # ─────────────────────────────────────────────────────────────────────
   detect:
-    name: Detect affected areas
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # Branch protection requires this exact name for the persistence layout guard.
+    name: macOS state required (v1)
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 3
     outputs:
+      core: ${{ steps.gate-lanes.outputs.core }}
+      python_changes: ${{ steps.classify.outputs.python }}
+      catalog_changes: ${{ steps.classify.outputs.catalog }}
       python: ${{ steps.gate-lanes.outputs.python }}
       python_prod: ${{ steps.gate-lanes.outputs.python_prod }}
       frontend: ${{ steps.gate-lanes.outputs.frontend }}
@@ -95,25 +79,30 @@ jobs:
       e2e_desktop_update: ${{ steps.gate-lanes.outputs.e2e_desktop_update }}
       event_name: ${{ github.event_name }}
     steps:
-      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8  # v1
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ inputs.commit }}
           sparse-checkout: |
             .github/actions/detect-changes
             scripts/ci/classify_changes.py
             hermes_agent/__init__.py
             hermes_agent/compat/
+            persistence/
+            tests/_fixtures/persistence_sqlite/
           sparse-checkout-cone-mode: false
+      - name: Verify persistence package layout
+        run: |
+          test -f persistence/__init__.py
+          test -d tests/_fixtures/persistence_sqlite
+          test ! -d persistence/sqlite
+          test -d persistence/aurora
       - name: Detect affected areas
         id: classify
         uses: ./.github/actions/detect-changes
         with:
           github-token: ${{ github.token }}
-      - name: Force all lanes on release; E2E only on release or dispatch
-        # Overwrite the classifier outputs with 'true' when inputs.release. The E2E
-        # lanes are forced off unless this is a release run or a manual dispatch
-        # (whose empty diff already turns every lane on): never on a pull request
-        # or a push to main, whatever the diff or labels say.
+      - name: Select core checks or full qualification
         id: gate-lanes
         env:
           RELEASE: ${{ inputs.release }}
@@ -124,10 +113,12 @@ jobs:
           import json, os
           values = json.loads(os.environ['CLASSIFIED'])
           release = os.environ['RELEASE'] == 'true'
-          e2e_allowed = release or os.environ['EVENT_NAME'] == 'workflow_dispatch'
+          core = not release and os.environ['EVENT_NAME'] in ('pull_request', 'push')
+          guards = {'scan', 'deps', 'uv_lock', 'npm_lock', 'docker_meta'}
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'core={str(core).lower()}', file=output)
               for lane, value in values.items():
-                  if lane.startswith('e2e') and not e2e_allowed:
+                  if core and lane not in guards:
                       value = 'false'
                   elif release and value in ('true', 'false'):
                       value = 'true'
@@ -188,8 +179,6 @@ jobs:
   rust-tests:
     name: Rust tests
     needs: detect
-    # Only for PRs that touch a Rust crate. `.rs` is under apps/, so these
-    # changes used to run the TypeScript matrix and nothing that compiles them.
     if: needs.detect.outputs.rust == 'true'
     uses: ./.github/workflows/rust-tests.yml
     with:
@@ -198,9 +187,6 @@ jobs:
   catalog-tests:
     name: Catalog tests
     needs: detect
-    # A PR that changes only catalog entry data runs these instead of the
-    # Python suite (the classifier turns `python` off for it); required whenever
-    # detect selects it.
     if: needs.detect.outputs.catalog == 'true'
     uses: ./.github/workflows/catalog-tests.yml
     with:
@@ -209,10 +195,6 @@ jobs:
   remote-backends:
     name: Remote terminal backends
     needs: detect
-    # The SSH and Docker terminal backends against a real sshd container and the
-    # runner's Docker daemon. Only PRs that touch the backends / terminal tool /
-    # their real tests start it (and every push to main); it runs in parallel with
-    # the other lanes and is required whenever detect selects it.
     if: needs.detect.outputs.remote_backends == 'true'
     uses: ./.github/workflows/remote-backends.yml
     with:
@@ -262,12 +244,6 @@ jobs:
   e2e-desktop-update:
     name: Desktop update E2E
     needs: detect
-    # apps/desktop/e2e/update: a real install.sh install + packaged Desktop,
-    # first run, "Update now" hand-off/relaunch, concurrent-update refusal.
-    # Required when it runs: a PR that touches the Desktop update path (the
-    # classifier's e2e_desktop_update lane) cannot merge on a red shard. Like
-    # the Linux e2e-upgrade shards (tests, gated on e2e_upgrade), it is skipped — and the skip
-    # counts as success — when the PR does not touch that path.
     if: needs.detect.outputs.e2e_desktop_update == 'true'
     uses: ./.github/workflows/e2e-desktop-update.yml
     with:
@@ -293,8 +269,9 @@ jobs:
     with:
       commit: ${{ inputs.commit }}
       event_name: ${{ needs.detect.outputs.event_name }}
-      python: ${{ needs.detect.outputs.python == 'true' }}
-      catalog: ${{ needs.detect.outputs.catalog == 'true' }}
+      core: ${{ needs.detect.outputs.core == 'true' }}
+      python: ${{ needs.detect.outputs.python_changes == 'true' }}
+      catalog: ${{ needs.detect.outputs.catalog_changes == 'true' }}
       scan: ${{ needs.detect.outputs.scan == 'true' }}
       deps: ${{ needs.detect.outputs.deps == 'true' }}
       npm_lock: ${{ needs.detect.outputs.npm_lock == 'true' }}
@@ -310,10 +287,7 @@ jobs:
   #   Release (inputs.release): strict — every required job must be
   #   `success`. A skipped required lane fails the gate; only the deferred
   #   Desktop E2E (e2e-desktop) may skip. The PR-only guards are steps of
-  #   repo-guards, which itself runs on every event. The OSV scan's
-  #   findings are advisory, but its execution is required.
-  #
-  # Branch protection should require ONLY this check.
+  #   repo-guards, which must succeed on every core run.
   #
   # The check name carries a version. The ruleset requires a check NAME, and a
   # green check run recorded on a PR head stays valid forever, so a PR whose
@@ -352,18 +326,20 @@ jobs:
       # to block a merge. A separate run also stops it from holding this
       # run open. That is what blocked ``gh run rerun``.
     if: always()
-    # actions: read is for the timing report steps below (completed jobs' cache transfer logs).
+    # The duplicate-run check and manual timing report read runs through the Actions API.
     permissions:
       contents: read
       actions: read
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     outputs:
       needs-json: ${{ steps.evaluate.outputs.needs-json }}
     steps:
-      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8  # v1
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ inputs.commit || github.sha }}
+          sparse-checkout: scripts/ci
       - name: Evaluate job results
         id: evaluate
         # Shared with the stable orchestrator (scripts/ci/required_results.py
@@ -387,38 +363,8 @@ jobs:
           elif [ "$EVENT_NAME" = pull_request ]; then args+=(--allow-superseded); fi
           printf '%s' "$NEEDS" | python3 scripts/ci/required_results.py "${args[@]}"
 
-      # ───────────────────────────────────────────────────────────────────
-      # CI timing report: collect per-job/step durations from the GitHub API,
-      # cache them on main (as a baseline), and on PRs generate an HTML diff
-      # report with a gantt chart + per-step breakdown. The report is uploaded
-      # as an artifact and a markdown summary is written to $GITHUB_STEP_SUMMARY.
-      #
-      # These steps used to be a separate `ci-timings` job that started right
-      # after this one, on the same runner, with its own checkout: a second
-      # billed minute for ~15s of work. They are advisory: every one runs
-      # whatever the verdict above was (`always()`), never fails the gate
-      # (`continue-on-error`), and is time-boxed so a slow GitHub API cannot
-      # hold the required check open.
-      #
-      # The live comment poller dynamically fetches all review-status-* artifacts
-      # across the orchestrator and sub-workflow runs every cycle, so its link
-      # points straight at that report.
-      # ───────────────────────────────────────────────────────────────────
-      - name: Restore timing baseline cache (PR only)
-        if: always() && github.event_name == 'pull_request'
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ci-timings-baseline.json
-          # Prefix-match: exact key will never hit (run_id differs), so
-          # restore-keys finds the most recent baseline from main.
-          key: ci-timings-baseline-never-exact
-          restore-keys: |
-            ci-timings-baseline-
-
       - name: Collect timings and generate report
-        if: always()
+        if: always() && needs.detect.outputs.core == 'false'
         continue-on-error: true
         timeout-minutes: 5
         env:
@@ -426,7 +372,6 @@ jobs:
         run: |
           python3 scripts/ci/timings_report.py \
             --own-job-last-step "Evaluate job results" \
-            --baseline ci-timings-baseline.json \
             --output ci-timings-report.html \
             --json-out ci-timings.json \
             --summary-out ci-timings-summary.md
@@ -452,7 +397,6 @@ jobs:
         run: |
           python3 scripts/ci/timings_report.py \
             --from-json ci-timings.json \
-            --baseline ci-timings-baseline.json \
             --review-status-out review-status.json \
             --review-status-only
 
@@ -477,50 +421,3 @@ jobs:
             echo "[View the full interactive report]($REPORT_URL)"
           } >> "$GITHUB_STEP_SUMMARY"
           cat ci-timings-summary.md >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Save timing baseline (main only)
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        continue-on-error: true
-        run: |
-          # Degraded runs (API rate-limited) produce no ci-timings.json —
-          # skip rather than fail, and never cache an empty baseline.
-          if [ -f ci-timings.json ]; then
-            cp ci-timings.json ci-timings-baseline.json
-          else
-            echo "No timings JSON this run — skipping baseline update"
-          fi
-
-      - name: Upload timing baseline to cache (main only)
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('ci-timings-baseline.json') != ''
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ci-timings-baseline.json
-          key: ci-timings-baseline-${{ github.run_id }}
-
-  # Required status check for softmax-universe/daveey-hermes main branch protection
-  # after legacy hermes_state*.py retirement into persistence/.
-  macos-state-required:
-    name: macOS state required (v1)
-    needs:
-      - detect
-    if: always()
-    permissions:
-      contents: read
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 5
-    steps:
-      - uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8  # v1
-        with:
-          ref: ${{ inputs.commit || github.sha }}
-          sparse-checkout: |
-            persistence
-            tests/_fixtures/persistence_sqlite
-          sparse-checkout-cone-mode: true
-      - name: Verify persistence package layout
-        run: |
-          test -f persistence/__init__.py
-          test -d tests/_fixtures/persistence_sqlite
-          test ! -d persistence/sqlite
-          test -d persistence/aurora

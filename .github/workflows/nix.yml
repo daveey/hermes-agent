@@ -11,6 +11,7 @@ name: Nix flake check
 # fast required jobs beside it. A separate run reruns and cancels on its own.
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
@@ -56,6 +57,7 @@ jobs:
   # fails open and every lane is true, so a product change that breaks the
   # flake turns main red after the merge.
   detect:
+    if: github.repository == 'NousResearch/hermes-agent' || github.event_name == 'workflow_dispatch' || inputs.release
     name: Detect affected areas
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10

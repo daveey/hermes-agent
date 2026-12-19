@@ -1,9 +1,12 @@
 # Hermes Agent - Development Guide
 
-This root file is a hub: what applies everywhere, then a routing table. Each area's `AGENTS.md`
-loads automatically when you work in that directory; read it before editing there.
-`python scripts/check` caps this file at 12k chars and every root-to-area chain at 30k: long form
-goes in `website/docs/developer-guide/`.
+Read the nearest area guide below. Keep this file under 12k characters and each chain under
+30k. Put longer guidance in `website/docs/developer-guide/`.
+
+**Local first.** Before pushing, run `just check`, `just test <paths>` and affected workspace checks.
+PR and main CI cover core failures. Use [manual CI](.github/workflows/README.md#triggering-ci-by-hand)
+for full suites. Follow [convention-factory CI](https://github.com/softmax-universe/convention-factory/tree/main/ci)
+when changing workflows.
 
 **Never give up on the right solution.**
 
@@ -64,16 +67,13 @@ otherwise).
 
 `source ./activate` (`activate.fish`, `activate.ps1`) provisions and activates the PM environment; pick an isolated `HERMES_HOME`/`HERMES_RUNTIME_DIR` first
 (`website/docs/reference/package-management.md#developer-workflow`). Tests need the separate test
-environment in `CONTRIBUTING.md`. **`python scripts/check`** (`just check`) runs every blocking
-lint check CI runs, with CI's pinned tools; `--install-hook pre-push` runs it on every push (re-run
-after pulling to refresh the hook). `just` lists every developer command (lefthook calls the same
-recipes); a new command is a `scripts/` file plus a recipe. The `HX0xx`/`PS-P0x` rules and their
+environment in `CONTRIBUTING.md`. `python scripts/check --install-hook pre-push` installs the pinned lint
+checks. Refresh the hook after pulling. Run `just` to list recipes. Add commands as `scripts/`
+files plus recipes. The `HX0xx`/`PS-P0x` rules and their
 fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
 `# health: allow <RULE> -- <why>` does.
 
 ## Project Structure
-
-The filesystem is canonical. Load-bearing entry points:
 
 ```
 hermes-agent/

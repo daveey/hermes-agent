@@ -1,8 +1,8 @@
 name: OS-specific tests
 
-# Runs native macOS marked tests in two slices. Linux runs the main suite.
+# Runs native macOS marked tests. Linux runs the main suite.
 # Windows tests are intentionally disabled by repository policy; their platform
-# markers still skip them on Linux/macOS. Each slice retains the canonical
+# markers still skip them on Linux/macOS. The job retains the canonical
 # per-file runner and zero-tests guard.
 
 on:
@@ -22,23 +22,9 @@ concurrency:
 
 jobs:
   os-tests:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout || 30 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Two slices: on the old free standard runner (3 cores, 3 workers) one lane ran
-          # ~7.5 min and became the slowest required job once the Linux suite split.
-          - name: macOS-only tests (1/2)
-            runner: blacksmith-12vcpu-macos-latest
-            marker: macos
-            slice: 1/2
-          - name: macOS-only tests (2/2)
-            runner: blacksmith-12vcpu-macos-latest
-            marker: macos
-            slice: 2/2
+    name: macOS-only tests
+    runs-on: blacksmith-12vcpu-macos-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8  # v1
@@ -59,7 +45,7 @@ jobs:
           test-environment: 'true'
           prune-python-cache: true
 
-      - name: Run ${{ matrix.marker }} tests
+      - name: Run macos tests
         # scripts/run_tests.sh — the canonical runner, same as every other
         # lane: per-file subprocess isolation (run_tests_parallel.py). It
         # natively tolerates per-file empty collections (a platform-gated
@@ -90,16 +76,16 @@ jobs:
           # Process substitution would hide the helper's exit status, so write
           # to a file and check it explicitly.
           if ! python scripts/ci/list_os_marked_tests.py \
-                 "${{ matrix.marker }}" > "$LIST"; then
-            echo "::error::could not enumerate ${{ matrix.marker }} test files"
+                 "macos" > "$LIST"; then
+            echo "::error::could not enumerate macos test files"
             exit 1
           fi
           if [ ! -s "$LIST" ]; then
-            echo "::error::empty ${{ matrix.marker }} file list"
+            echo "::error::empty macos file list"
             exit 1
           fi
 
-          echo "selected file(s) for ${{ matrix.marker }}:"
+          echo "selected file(s) for macos:"
           cat "$LIST"
 
           # ``tr -d '\r'``: on Windows the helper's redirected stdout gains
@@ -115,7 +101,6 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          HERMES_TEST_SLICE: ${{ matrix.slice || '' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
           OPENROUTER_API_KEY: ''

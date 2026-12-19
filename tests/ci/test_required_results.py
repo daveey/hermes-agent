@@ -37,6 +37,7 @@ def test_status_policy(job, result, ordinary, excluded, release):
 
 
 @pytest.mark.parametrize("lane,jobs", [
+    ("core", ("repo-guards",)),
     ("python", ("tests", "tests-os")),
     ("e2e", ("tests",)),
     ("e2e_upgrade", ("tests",)),

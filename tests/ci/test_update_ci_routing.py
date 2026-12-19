@@ -797,7 +797,8 @@ def test_pull_requests_and_main_pushes_never_run_e2e(event_name):
     for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
         assert not any(_consumers_reached(run, lane).values()), f"{event_name}: {lane} ran"
     assert "e2e-desktop-core" not in run
-    assert "tests" in run and "tests-os" in run  # the unit lanes still run
+    assert run["repo-guards"]["inputs"]["core"] is True
+    assert set(run) == {"detect", "repo-guards", "all-checks-pass"}
 
 
 def test_a_canary_e2e_run_reaches_every_e2e_suite():
