@@ -3,6 +3,59 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 const { createRum } = await import('./rum.ts')
 
+test('phase labels and delivery are bounded, private and compatible with older gateways', async () => {
+  const batches = []
+  const rum = createRum(async events => {
+    batches.push(events)
+    if (events[0].type === 'rpc_phase') throw Error('older runtime rejects new event')
+  })
+  rum.phase('private.host', 1)
+  for (const value of [NaN, Infinity, -1, 3601]) rum.phase('admission', value)
+  for (let i = 0; i < 101; i++) rum.phase('admission', 0.25)
+  rum.rpc('/api/plugins/throughput/private?token=secret', 'GET', 0.5)
+  await rum.flush()
+  assert.deepEqual(batches[0], [{ type: 'rpc', route: '/api/plugins/throughput/{route}', method: 'GET', duration_seconds: 0.5 }])
+  assert.equal(batches[1].length, 100)
+  assert.ok(batches[1].every(event => event.phase === 'admission'))
+  rum.rpc('/api/status', 'GET', 0.1)
+  await rum.flush()
+  assert.equal(batches[2][0].route, '/api/status')
+})
+
+test('a pending diagnostic batch never blocks established RPC sample delivery', async () => {
+  const batches = []
+  let releaseDiagnostics
+  let diagnosticsStarted
+  const started = new Promise(resolve => { diagnosticsStarted = resolve })
+  const rum = createRum(async events => {
+    batches.push(events)
+    if (events[0].type === 'rpc_phase') {
+      diagnosticsStarted()
+      await new Promise(resolve => { releaseDiagnostics = resolve })
+    }
+  })
+  rum.rpc('/api/plugins/throughput/kanban', 'GET', 0.5)
+  const pending = rum.flush()
+  await started
+  try {
+    rum.rpc('/api/status', 'GET', 0.1)
+    rum.phase('admission', 0.2)
+    await rum.flush()
+    assert.deepEqual(batches[2], [{ type: 'rpc', route: '/api/status', method: 'GET', duration_seconds: 0.1 }])
+    assert.equal(batches.filter(batch => batch[0].type === 'rpc_phase').length, 1)
+  } finally {
+    releaseDiagnostics()
+    await pending
+  }
+  rum.phase('admission', 0.3)
+  // Later diagnostic sends must still work after the first one settles.
+  const next = rum.flush()
+  await Promise.resolve()
+  releaseDiagnostics()
+  await next
+  assert.equal(batches.filter(batch => batch[0].type === 'rpc_phase').length, 2)
+})
+
 test('bounded batches, enum validation and finite duration bounds', async () => {
   const batches = []
   const rum = createRum(async events => batches.push(events))

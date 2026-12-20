@@ -30,6 +30,33 @@ import {
   shouldRetryRequest,
   withRetry
 } from './api-transport'
+import { withRpcPhases, withRpcTransport } from './rpc-phases'
+
+it('attributes real delayed HTTP body and decode separately', async () => {
+  const server = http.createServer((_req, res) => {
+    res.setHeader('Content-Type', 'application/json')
+    res.write('{"ok":')
+    setTimeout(() => res.end('true}'), 30)
+  })
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const phases: Array<[string, number]> = []
+
+  try {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/plugins/throughput/kanban`
+
+    const result = await withRpcPhases((phase, seconds) => phases.push([phase, seconds]), () =>
+      withRpcTransport(true, () => requestJsonHttp(url, { agent: false }, undefined, 2000, {})))
+
+    expect(result).toEqual({ ok: true })
+    expect(phases.map(([phase]) => phase)).toEqual(['ssh_transport', 'response_decode'])
+    expect(phases[0][1]).toBeGreaterThanOrEqual(0.025)
+    expect(phases[1][1]).toBeGreaterThanOrEqual(0)
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
 
 function errWithCode(code: string, message = code): NodeJS.ErrnoException {
   const e: NodeJS.ErrnoException = new Error(message)
@@ -463,16 +490,21 @@ describe('fetchJson wire negotiation', () => {
   it.each(['gzip', 'deflate', 'identity'])('round-trips %s JSON from an HTTP server', async encoding => {
     const payload = { rows: Array(3000).fill('lane-deck-entry') }
     let accepted: string | undefined
+
     const server = http.createServer((req, res) => {
       accepted = req.headers['accept-encoding']
       const bytes = Buffer.from(JSON.stringify(payload))
       res.setHeader('content-type', 'application/json')
+
       if (encoding !== 'identity') {
         res.setHeader('content-encoding', encoding)
       }
+
       res.end(encoding === 'gzip' ? gzipSync(bytes) : encoding === 'deflate' ? deflateSync(bytes) : bytes)
     })
+
     const base = await listen(server)
+
     try {
       await expect(requestJsonHttp(base, { agent: false }, undefined, 2000, {})).resolves.toEqual(payload)
       expect(accepted).toBe('gzip, deflate')

@@ -2,6 +2,10 @@
  * Already-sent requests are never aborted/replayed. Plugin polls get at most two of six
  * slots; the rest stay available to foreground work even when background reads stall.
  */
+import { AsyncResource } from 'node:async_hooks'
+
+import { rpcPhaseTimer, withRpcTransport } from './rpc-phases'
+
 interface SshRequestDescriptor {
   baseUrl: string
   remoteKind?: string
@@ -60,6 +64,8 @@ export class SshRequestPriorityGate {
       this.tunnels.set(key, queue)
     }
 
+    const sendInContext = AsyncResource.bind(() => withRpcTransport(true, send))
+    const stopAdmission = rpcPhaseTimer('admission')
     const tunnel = queue
     const background = isBulkPluginRead(path, method)
 
@@ -67,9 +73,10 @@ export class SshRequestPriorityGate {
       const request: PendingRequest = {
         background,
         start: () => {
+          stopAdmission()
           // Promise assimilation also releases admission after a synchronous throw.
           void Promise.resolve()
-            .then(send)
+            .then(sendInContext)
             .then(resolve, reject)
             .finally(() => {
               tunnel.active--

@@ -307,6 +307,7 @@ declare global {
         // clear the preference.
         set: (name: string | null) => Promise<DesktopActiveProfile>
       }
+      onApiPhase?: (callback: (phase: string, seconds: number) => void) => () => void
       onApiTiming?: (callback: (path: string, method: string, seconds: number) => void) => () => void
       api: <T>(request: HermesApiRequest) => Promise<T>
       notify: (payload: HermesNotification) => Promise<boolean>

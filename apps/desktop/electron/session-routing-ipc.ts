@@ -1,11 +1,3 @@
-/**
- * Session and profile-aggregate routing + `hermes:api` IPC orchestration.
- *
- * Extracted from `main.ts` so remote-profile session interception, registry
- * source assembly, per-profile gateway aggregation (`/api/profiles/sessions*`,
- * `/api/profiles/projects/tree`), and `hermes:api` dispatch are testable in
- * isolation without Electron runtime coupling.
- */
 import { HERMES_API_EXPECTED_404 } from './api-expected-404'
 import type { BackendFetchOptions } from './api-transport'
 import {
@@ -63,6 +55,15 @@ import {
 import { fetchSidebarSessionSlicesWithExclusions } from './registry-session-filter'
 import { collectRegistrySessionSources } from './registry-session-sources'
 import { createRemoteOwnerCache } from './remote-owner-cache'
+/**
+ * Session and profile-aggregate routing + `hermes:api` IPC orchestration.
+ *
+ * Extracted from `main.ts` so remote-profile session interception, registry
+ * source assembly, per-profile gateway aggregation (`/api/profiles/sessions*`,
+ * `/api/profiles/projects/tree`), and `hermes:api` dispatch are testable in
+ * isolation without Electron runtime coupling.
+ */
+import { withRpcPhases } from './rpc-phases'
 import { sharedSshProfiles } from './ssh-shared-profile-backend'
 import type { SshTeardownReason } from './ssh-teardown-policy'
 
@@ -675,7 +676,12 @@ export function registerSessionRoutingIpc(
     await Promise.all([deps.stopPoolBackend(key), deps.teardownSshScope(key, 'profile-teardown')])
   }
 
-  ipc.handle('hermes:api', async (_event, request) => {
+  ipc.handle('hermes:api', (_event, request) => withRpcPhases((phase, seconds) => {
+    // Fixed route and phase domains only; no payloads or connection identifiers.
+    if (String(request?.path || '').split('?')[0].startsWith('/api/plugins/throughput/')) {
+      (_event as { sender?: { send: (channel: string, phase: string, seconds: number) => void } }).sender?.send('hermes:apiPhase', phase, seconds)
+    }
+  }, async () => {
     const deletingProfile = profileNameFromDeleteRequest(request)
     const mutatingProfile = deletingProfile || profileRenameFromRequest(request)?.oldName || null
     const registryConnectionId = apiRequestRegistryConnectionId(request)
@@ -711,7 +717,7 @@ export function registerSessionRoutingIpc(
 
       throw error
     }
-  })
+  }))
 
   return controller
 }

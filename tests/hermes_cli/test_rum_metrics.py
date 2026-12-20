@@ -95,6 +95,38 @@ def test_side_panel_actions(client, action):
     assert f'{ACTION_NAME}_count{{action="{action}"}} 1' in client.get("/api/metrics").text
 
 
+@pytest.mark.parametrize("phase", ["admission", "ssh_transport", "http_transport", "response_decode", "ipc_roundtrip"])
+def test_throughput_phases_are_closed_and_do_not_change_rpc_samples(client, phase):
+    from hermes_cli.observability.rum import PHASE_NAME, RPC_NAME
+    before = [line for line in client.get("/api/metrics").text.splitlines() if line.startswith(RPC_NAME)]
+    assert client.post("/api/metrics/rum", json={"events": [
+        {"type": "rpc_phase", "phase": phase, "duration_seconds": 0.25},
+        {"type": "rpc_phase", "phase": phase, "duration_seconds": 2.5},
+    ]}).status_code == 204
+    text = client.get("/api/metrics").text
+    assert f'{PHASE_NAME}_bucket{{phase="{phase}",le="0.1"}} 0' in text
+    assert f'{PHASE_NAME}_bucket{{phase="{phase}",le="2.5"}} 2' in text
+    assert f'{PHASE_NAME}_bucket{{phase="{phase}",le="+Inf"}} 2' in text
+    assert f'{PHASE_NAME}_sum{{phase="{phase}"}} 2.75' in text
+    assert [line for line in text.splitlines() if line.startswith(RPC_NAME)] == before
+
+
+@pytest.mark.parametrize("overrides", [
+    {"phase": "private@example.com"}, {"route": "/private"},
+    {"duration_seconds": -1}, {"duration_seconds": 3601},
+    {"duration_seconds": True}, {"duration_seconds": "1"},
+])
+def test_phase_invalid_batch_is_atomic(client, overrides):
+    before = client.get("/api/metrics").text
+    response = client.post("/api/metrics/rum", json={"events": [
+        {"type": "rpc_phase", "phase": "admission", "duration_seconds": 1.0},
+        {"type": "rpc_phase", "phase": "ssh_transport", "duration_seconds": 1.0, **overrides},
+    ]})
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Invalid RUM batch"}
+    assert client.get("/api/metrics").text == before
+
+
 def test_rpc_histogram_is_closed_cumulative_and_method_partitioned(client):
     from hermes_cli.observability.rum import RPC_NAME
     events = [{"type": "rpc", "route": "/api/sessions/{session_id}/messages", "method": method,

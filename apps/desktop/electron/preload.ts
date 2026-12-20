@@ -35,6 +35,12 @@ const apiTiming = createApiTiming()
 
 contextBridge.exposeInMainWorld('hermesDesktop', {
   onApiTiming: apiTiming.subscribe,
+  onApiPhase: (callback: (phase: string, seconds: number) => void) => {
+    const listener = (_event: unknown, phase: string, seconds: number) => callback(phase, seconds)
+    ipcRenderer.on('hermes:apiPhase', listener)
+
+    return () => { ipcRenderer.removeListener('hermes:apiPhase', listener) }
+  },
   glassSupported: translucencySupport?.glass === true,
   translucencySupported: translucencySupport?.translucency === true,
   // Launch-flag fact: the app was started with --local, so the renderer may

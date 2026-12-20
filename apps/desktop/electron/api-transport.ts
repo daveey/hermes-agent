@@ -37,6 +37,8 @@ import http from 'node:http'
 import https from 'node:https'
 import { gunzipSync, inflateSync } from 'node:zlib'
 
+import { rpcPhaseTimer, rpcTransportTimer } from './rpc-phases'
+
 const MAX_DECOMPRESSED_HTTP_BODY_BYTES = 16 * 1024 * 1024
 
 /** Decode an HTTP response buffer to UTF-8, decompressing bounded gzip/deflate bodies. */
@@ -150,6 +152,8 @@ function requestJsonHttp(
     }
 
     const client = parsed.protocol === 'https:' ? https : http
+    const stopTransport = rpcTransportTimer()
+
     const req = client.request(
       parsed,
       {
@@ -158,18 +162,24 @@ function requestJsonHttp(
       },
       res => {
         const chunks: Buffer[] = []
-        res.on('error', reject)
+        res.on('error', (error: Error) => { stopTransport(); reject(error) })
         res.on('data', chunk => chunks.push(chunk))
         res.on('end', () => {
+          stopTransport()
+          const stopDecode = rpcPhaseTimer('response_decode')
+
           try {
             resolve(parseJsonHttpResponse(url, res, chunks))
           } catch (error) {
             reject(error)
+          } finally {
+            stopDecode()
           }
         })
       }
     )
-    req.on('error', reject)
+
+    req.on('error', (error: Error) => { stopTransport(); reject(error) })
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
     })

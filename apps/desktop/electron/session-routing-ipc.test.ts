@@ -3,7 +3,36 @@ import assert from 'node:assert/strict'
 import { expect, test, vi } from 'vitest'
 
 import { HERMES_API_EXPECTED_404 } from './api-expected-404'
+import { rpcPhaseTimer } from './rpc-phases'
 import { createSessionRoutingController, registerSessionRoutingIpc, type SessionRoutingIpcDeps } from './session-routing-ipc'
+
+test('throughput diagnostics reach only the invoking renderer and never change request results', async () => {
+  const handlers = new Map<string, (...args: any[]) => unknown>()
+  registerSessionRoutingIpc({ handle: (channel, listener) => { handlers.set(channel, listener) } }, makeDeps({
+    fetchJsonForBackend: async () => {
+      const stop = rpcPhaseTimer('response_decode')
+      stop()
+
+      return { ok: true }
+    }
+  }))
+  const api = handlers.get('hermes:api')!
+  const send = vi.fn()
+  await api({ sender: { send } }, { connectionId: 'hermes-hub', path: '/api/plugins/throughput/kanban?private=value' })
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(send.mock.calls[0][0]).toBe('hermes:apiPhase')
+  expect(send.mock.calls[0][1]).toBe('response_decode')
+  expect(send.mock.calls[0]).toHaveLength(3)
+  send.mockClear()
+  await api({ sender: { send } }, { connectionId: 'hermes-hub', path: '/api/status' })
+  expect(send).not.toHaveBeenCalled()
+
+  const result = await api({ sender: { send: () => { throw Error('destroyed renderer') } } }, {
+    connectionId: 'hermes-hub', path: '/api/plugins/throughput/kanban'
+  })
+
+  expect(result).toEqual({ ok: true })
+})
 
 function makeDeps(overrides: Partial<SessionRoutingIpcDeps> = {}): SessionRoutingIpcDeps {
   return {

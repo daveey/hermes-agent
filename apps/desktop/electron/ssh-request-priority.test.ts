@@ -2,7 +2,41 @@ import { setImmediate } from 'node:timers'
 
 import { expect, test } from 'vitest'
 
+import { rpcTransportTimer, withRpcPhases } from './rpc-phases'
 import { isBulkPluginRead, SshRequestPriorityGate } from './ssh-request-priority'
+
+test('queued diagnostics retain the waiting request context when another request drains it', async () => {
+  const gate = new SshRequestPriorityGate()
+  let now = 0
+  const phases: Array<[string, number]> = []
+  const releases: Array<() => void> = []
+
+  const blockers = Array.from({ length: 6 }, () => gate.run(
+    { baseUrl: 'http://127.0.0.1:9000', remoteKind: 'ssh' }, '/api/status', 'GET',
+    () => new Promise<void>(resolve => releases.push(resolve))
+  ))
+
+  await tick()
+
+  const pending = withRpcPhases((phase, seconds) => phases.push([phase, seconds]), () => gate.run(
+    { baseUrl: 'http://127.0.0.1:9000', remoteKind: 'ssh' }, '/api/plugins/throughput/kanban', 'GET',
+    async () => {
+      const stop = rpcTransportTimer()
+      now += 25
+      stop()
+
+      return 'decoded'
+    }
+  ), () => now)
+
+  expect(phases).toEqual([])
+  now = 500
+  releases[0]()
+  expect(await pending).toBe('decoded')
+  expect(phases).toEqual([['admission', 0.5], ['ssh_transport', 0.025]])
+  releases.slice(1).forEach(release => release())
+  await Promise.all(blockers)
+})
 
 const ssh = { baseUrl: 'http://127.0.0.1:9000', remoteKind: 'ssh' }
 const tick = () => new Promise<void>(resolve => setImmediate(resolve))
@@ -48,11 +82,13 @@ function heldRequests(gate: SshRequestPriorityGate) {
 
 test('long polls and refreshes cannot hold short interactive plugin reads behind the bulk queue', async () => {
   const requests = heldRequests(new SshRequestPriorityGate())
+
   const polls = [
     '/api/plugins/browser-focus/live/frame?timeout=1.5',
     '/api/plugins/inbox/loops?refresh=1',
     '/api/plugins/inbox/loops?refresh=1&profile=work'
   ]
+
   polls.forEach(path => requests.request(path))
   await tick()
   expect(requests.dispatched).toEqual(polls.slice(0, 2))
