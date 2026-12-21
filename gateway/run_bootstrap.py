@@ -1,6 +1,7 @@
 """Process startup phases; diagnostics remain in the gateway facade."""
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import sys
@@ -845,22 +846,19 @@ async def _start_gateway_listener_and_runner(
 
 async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list, *,
                                     isolated_worker: bool = False) -> Optional[bool]:
-    """MCP discovery, then ``runner.start()``. Returns the exit verdict when the process must end
-    before running mode (start failed, clean exit, aborted startup); None to continue into cron."""
+    """Start the gateway, then refresh MCP discovery in the background.
+
+    Returns the exit verdict when the process must end before running mode (start failed, clean exit,
+    aborted startup); None to continue into cron. Discovery is non-fatal and must not delay the local
+    gateway protocol becoming ready.
+    """
     from gateway.run import (_discover_gateway_mcp_tools, _resolve_gateway_exit_verdict,
                              _shutdown_gateway_health_export, _shutdown_mcp_servers_nonblocking)
-    # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.
-    # Isolated per-slot worker gateways discover MCP lazily on agent build only if configured.
-    if not isolated_worker:
-        try:
-            # MCP tool discovery — run in an executor so the asyncio event loop stays responsive even when a
-            # configured MCP server is slow or unreachable.  discover_mcp_tools() uses a blocking 120s wait
-            # internally; calling it from the loop thread would freeze platform heartbeats (Discord shard,
-            # Telegram polling) until it returned. See #16856.
-            await _discover_gateway_mcp_tools(runner.config)
-        except Exception:
-            logger.debug("MCP tool discovery failed (non-fatal)", exc_info=True)
-
+    # MCP discovery is deliberately post-start. It runs blocking connector work in an executor, but
+    # awaiting even an executor future here keeps ``gateway ensure`` in ``starting`` until every slow
+    # or unreachable MCP server has timed out. Desktop's local RPCs must be available while discovery
+    # converges (and discovery is already non-fatal), so start the gateway first and refresh in the
+    # background. Isolated per-slot worker gateways discover MCP lazily on agent build only if configured.
     try:
         success = await runner.start()
     except BaseException:
@@ -870,7 +868,26 @@ async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list, *,
         _shutdown_gateway_health_export(runner)
         return False
 
+    # Discovery is deliberately post-start: a slow or unreachable MCP server must not keep
+    # ``gateway ensure`` in ``starting`` and make every Desktop RPC wait for the cold start.
+    # The discovery implementation already runs blocking connector work in an executor and is
+    # non-fatal, so let it converge while the ready gateway serves local traffic.
+    discovery_task = None
+    if not isolated_worker:
+        async def discover_after_start() -> None:
+            try:
+                await _discover_gateway_mcp_tools(runner.config)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("MCP tool discovery failed (non-fatal)", exc_info=True)
+
+        discovery_task = asyncio.create_task(discover_after_start(), name="gateway-mcp-discovery")
+
     if runner.should_exit_cleanly:
+        if discovery_task is not None:
+            discovery_task.cancel()
+            await asyncio.gather(discovery_task, return_exceptions=True)
         _shutdown_gateway_health_export(runner)
         if runner.exit_reason:
             logger.error("Gateway exiting cleanly: %s", runner.exit_reason)
@@ -880,6 +897,9 @@ async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list, *,
         return True
     if not runner._running:
         # Startup aborted by restart/shutdown before running mode; preserve that path without starting cron.
+        if discovery_task is not None:
+            discovery_task.cancel()
+            await asyncio.gather(discovery_task, return_exceptions=True)
         try:
             await runner.wait_for_shutdown()
             try:
