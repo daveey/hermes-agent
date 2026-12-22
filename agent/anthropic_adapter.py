@@ -102,7 +102,14 @@ _NO_XHIGH_CLAUDE_SUBSTRINGS = ("claude-opus-4-6", "claude-opus-4.6", "claude-son
 # Adaptive families where thinking is mandatory: ``thinking: {"type": "disabled"}`` answers HTTP
 # 400 (Portal flags them ``reasoning.mandatory``). The failure is asymmetric — a missing entry
 # 400s the turn, a spurious one only leaves thinking on — so when in doubt, add the family.
-_MANDATORY_THINKING_CLAUDE_SUBSTRINGS = ("claude-fable", "claude-mythos", "claude-opus-5-5", "claude-opus-5.5")
+_MANDATORY_THINKING_CLAUDE_SUBSTRINGS = (
+    "claude-fable", "claude-mythos", "claude-opus-5-5", "claude-opus-5.5",
+    "claude-opus-5-6", "claude-opus-5.6", "claude-sonnet-5-6", "claude-sonnet-5.6",
+)
+# Claude 5.6 models reject forced tool_choice (`any`/`tool`) with HTTP 400; downgrade to `auto`.
+_NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS = (
+    "claude-opus-5-6", "claude-opus-5.6", "claude-sonnet-5-6", "claude-sonnet-5.6",
+)
 # Families whose documented "off" is ``thinking: {"type": "between_tools"}`` (no up-front thinking,
 # short notes between tool calls): ``disabled`` 400s there with a message pointing at it.
 _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS = ("claude-sonnet-5-5", "claude-sonnet-5.5")
@@ -777,9 +784,12 @@ def build_anthropic_kwargs(
         elif tool_choice is None or isinstance(tool_choice, str):
             # A forced tool name goes through the OAuth normalizer too: every tools[] entry is
             # mcp__-prefixed/aliased there, so the literal would leak and name a nonexistent tool.
-            kwargs["tool_choice"] = _TOOL_CHOICE_MAP.get(tool_choice) or {
+            tc = _TOOL_CHOICE_MAP.get(tool_choice) or {
                 "type": "tool", "name": to_wire(tool_choice) if to_wire else tool_choice
             }
+            if tc.get("type") in ("any", "tool") and _model_matches(model, _NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS):
+                tc = {"type": "auto"}
+            kwargs["tool_choice"] = tc
     # Map reasoning_config to Anthropic's thinking parameter. Claude 4.6+ models use adaptive thinking +
     # output_config.effort. Older models use manual thinking with budget_tokens. MiniMax Anthropic-compat
     # endpoints support thinking (manual mode only, not adaptive). Haiku through 4.5 gets no thinking

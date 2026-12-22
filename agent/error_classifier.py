@@ -454,9 +454,12 @@ _THINKING_MUTATION_WORDS = ("signature", "cannot be modified", "must remain as t
 
 
 def _is_anthropic_thinking_rejection(msg: str) -> bool:
-    """A thinking block the upstream will not verify: a signature broken by transcript mutation, or a
+    """A thinking block the upstream will not verify: a signature broken by transcript mutation, a
     ``redacted_thinking`` blob it cannot open (another model's sealed reasoning after a /model switch or
-    fallback: ``Invalid `data` in `redacted_thinking` block``). Both heal by stripping the replayed blocks."""
+    fallback: ``Invalid `data` in `redacted_thinking` block``), or Opus 5.6's strict conversation-prefix
+    binding rejection (``bound to a different conversation``). All heal by stripping replayed blocks."""
+    if "bound to a different conversation" in msg:
+        return True
     return "thinking" in msg and (
         any(p in msg for p in _THINKING_MUTATION_WORDS) or ("redacted_thinking" in msg and "invalid" in msg))
 
