@@ -66,6 +66,7 @@ class AuroraBindings(RelationalBindings):
                 **ctx.runtime_fields(), 'source': binding.storage_source, 'profile_name': ctx.profile,
                 'title': binding.title, 'hidden': binding.storage_source == 'bot_room', 'started_at': binding.started_at,
                 'metadata': {'user_id': binding.origin.get('user_id'), 'session_key': binding.route,
+                             'chat_id': binding.origin.get('chat_id'), 'chat_type': binding.origin.get('chat_type'),
                              'origin': dict(binding.origin)},
             }, ensure=True)
             if not isinstance(response, dict) or response.get('session', {}).get('id') != binding.session_id:

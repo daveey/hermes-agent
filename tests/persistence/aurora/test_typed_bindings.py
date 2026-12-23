@@ -1,5 +1,6 @@
 """Public primary bindings and gateway routes use typed state APIs."""
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -97,3 +98,13 @@ def test_explicit_binding_retry_repairs_missing_route(bound):
             del cp.bindings[key]
     store.bindings.bind_api(epoch=7, binding=spec)
     assert 'api:conversation' in store.routing.load_routing_entries()
+
+
+def test_a_new_api_session_reads_back_as_the_one_its_binding_names(bound):
+    """``restore_api_session`` compares these right after the bind; without ``chat_id`` every new API turn got a 409."""
+    _, store = bound
+    origin = {'platform': 'api_server', 'user_id': 'api', 'chat_id': 'session', 'chat_type': 'dm'}
+    store.bindings.bind_api(epoch=7, binding=replace(binding(), origin=origin))
+    row = store.sessions.get('session')
+    assert (row.session_key, row.chat_id, row.user_id) == ('api:conversation', 'session', 'api')
+    assert row.chat_type == 'dm'
